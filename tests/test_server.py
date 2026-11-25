@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -412,10 +413,16 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             for key in ("task_title", "batch_id", "phase", "depends_on", "assignment_reason"):
                 self.assertIn(key, dispatch_props)
             for tool_name in ("dispatch_task", "resume_task"):
-                idle_schema = tools_by_name[tool_name]["inputSchema"]["properties"]["idle_timeout_sec"]
+                properties = tools_by_name[tool_name]["inputSchema"]["properties"]
+                idle_schema = properties["idle_timeout_sec"]
                 self.assertEqual(idle_schema["type"], "integer")
-                self.assertEqual(idle_schema["minimum"], 60)
-                self.assertEqual(idle_schema["maximum"], 900)
+                self.assertEqual(idle_schema["default"], 1080)
+                self.assertEqual(idle_schema["minimum"], 0)
+                self.assertEqual(idle_schema["maximum"], 7200)
+                timeout_schema = properties["timeout_sec"]
+                self.assertEqual(timeout_schema["default"], 14400)
+                self.assertEqual(timeout_schema["minimum"], 30)
+                self.assertEqual(timeout_schema["maximum"], 86400)
 
     def test_resources_list_and_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ui_tmp:
@@ -577,6 +584,8 @@ class TestSchedulerMetadata(unittest.TestCase):
             self.assertEqual(second_meta["task_title"], "Map the codebase")
             self.assertEqual(second_meta["phase"], "explore")
             self.assertEqual(second_meta["parent_job_id"], first["job_id"])
+            self.assertEqual(second_meta["project_root"], first_meta["project_root"])
+            self.assertEqual(second_meta["project_name"], first_meta["project_name"])
             mgr.wait_or_poll([second["job_id"]], wait_seconds=5)
 
     def test_resume_phase_override(self) -> None:
@@ -801,6 +810,7 @@ class TestDashboardTools(unittest.TestCase):
             self.assertEqual(dashboard_job["activity_label"], "梳理方案与代码…")
             self.assertEqual(dashboard_job["last_activity_at"], now - 8)
             self.assertEqual(dashboard_job["idle_sec"], 8.0)
+            self.assertEqual(dashboard_job["idle_state"], "active")
 
             file_job_id = "codex-file-activity"
             file_job_dir = mgr.jobs_dir / file_job_id
@@ -829,11 +839,49 @@ class TestDashboardTools(unittest.TestCase):
                 file_job = mgr._dashboard_job(mgr.load_meta(file_job_id))
             self.assertAlmostEqual(file_job["last_activity_at"], now - 5, places=1)
             self.assertEqual(file_job["idle_sec"], 5.0)
+            self.assertEqual(file_job["idle_state"], "active")
             self.assertEqual(file_job["stage"], "preparing")
 
             done_job = mgr._dashboard_job({**mgr.load_meta(job_id), "status": "completed"})
             self.assertEqual(done_job["idle_sec"], 0.0)
+            self.assertIsNone(done_job["idle_state"])
             self.assertEqual(done_job["stage"], "done")
+
+    def test_dashboard_idle_state_warn_and_stalled_from_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            now = time.time()
+            for job_id, idle_sec, expected in (
+                ("running-active", 30, "active"),
+                ("running-warn", 300, "warn"),
+                ("running-stalled", 1000, "stalled"),
+            ):
+                job_dir = mgr.jobs_dir / job_id
+                job_dir.mkdir()
+                heartbeat = datetime.fromtimestamp(now - idle_sec, timezone.utc).isoformat()
+                mgr._save_meta(
+                    {
+                        "job_id": job_id,
+                        "executor": "codex",
+                        "role": "implementer",
+                        "mode": "workspace_write",
+                        "status": "running",
+                        "created_at": now - idle_sec - 100,
+                        "finished_at": None,
+                        "last_output_at": heartbeat,
+                        "heartbeat_at": heartbeat,
+                        "exit_code": None,
+                        "session_id": None,
+                        "effective_cwd": state_tmp,
+                        "stdout_path": str(job_dir / "stdout.log"),
+                        "stderr_path": str(job_dir / "stderr.log"),
+                        "last_msg_path": str(job_dir / "last_message.md"),
+                    }
+                )
+                with mock.patch("jobs.time.time", return_value=now):
+                    dashboard_job = mgr._dashboard_job(mgr.load_meta(job_id))
+                self.assertAlmostEqual(dashboard_job["idle_sec"], idle_sec, places=1)
+                self.assertEqual(dashboard_job["idle_state"], expected)
 
     def test_resume_chain_aggregates_root_and_attempts(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
@@ -951,12 +999,40 @@ class TestDashboardTools(unittest.TestCase):
 
 
 class TestIdleTimeout(unittest.TestCase):
+    def test_timeout_defaults_clamps_and_zero_idle_disable(self) -> None:
+        self.assertEqual(jobs._normalize_timeout(None), 14400)
+        self.assertEqual(jobs._normalize_timeout(5), 30)
+        self.assertEqual(jobs._normalize_timeout(999999), 86400)
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            cmd = [sys.executable, "-c", "pass"]
+            with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+                default_job = mgr.dispatch_task(executor="codex", prompt="default", cwd=proj_tmp)
+                disabled_job = mgr.dispatch_task(
+                    executor="codex",
+                    prompt="no idle kill",
+                    cwd=proj_tmp,
+                    idle_timeout_sec=0,
+                )
+            default_meta = mgr.load_meta(default_job["job_id"])
+            self.assertEqual(default_meta["timeout_sec"], 14400)
+            self.assertEqual(default_meta["idle_timeout_sec"], 1080)
+            self.assertTrue(Path(default_job["log_dir"]).is_dir())
+            self.assertIn("wait_jobs.py", default_job["wait_command"])
+            self.assertEqual(mgr.load_meta(disabled_job["job_id"])["idle_timeout_sec"], 0)
+            mgr.wait_or_poll(
+                [default_job["job_id"], disabled_job["job_id"]],
+                wait_seconds=5,
+            )
+
     def test_idle_timeout_marks_reason_idle(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
             mgr = jobs.JobManager(Path(state_tmp))
-            self.assertEqual(jobs._normalize_idle_timeout(None), None)
+            self.assertEqual(jobs._normalize_idle_timeout(None), 1080)
             self.assertEqual(jobs._normalize_idle_timeout(5), 60)
-            self.assertEqual(jobs._normalize_idle_timeout(5000), 900)
+            self.assertEqual(jobs._normalize_idle_timeout(5000), 5000)
+            self.assertEqual(jobs._normalize_idle_timeout(0), 0)
+            self.assertEqual(jobs._normalize_idle_timeout(99999), 7200)
 
             cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
             with (
@@ -1219,6 +1295,426 @@ class TestCancelRace(unittest.TestCase):
             meta = mgr.load_meta(job_id)
             self.assertEqual(meta["status"], "canceled")
             self.assertIsNotNone(meta["exit_code"])
+
+
+class TestProjectIsolation(unittest.TestCase):
+    """Strict project and current-run isolation for the Agent Flow dashboard."""
+
+    def _repo(self, root: Path, name: str) -> Path:
+        repo = root / name
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+        (repo / "app.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    def _dispatch(self, mgr: jobs.JobManager, project: Path, **kwargs: object) -> dict:
+        cmd = [sys.executable, "-c", "import time; time.sleep(0.02)"]
+        with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+            job = mgr.dispatch_task(
+                executor="codex",
+                prompt="x",
+                cwd=str(project),
+                role="explorer",
+                **kwargs,
+            )
+        mgr.wait_or_poll([job["job_id"]], wait_seconds=5)
+        return job
+
+    def test_jobs_are_isolated_between_projects(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            project_b = self._repo(root, "project-b")
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+
+            job_a1 = self._dispatch(
+                mgr, project_a, task_title="A one", batch_id="batch-a", phase="explore"
+            )
+            job_a2 = self._dispatch(
+                mgr, project_a, task_title="A two", batch_id="batch-a", phase="execute"
+            )
+            job_b1 = self._dispatch(
+                mgr, project_b, task_title="B one", batch_id="batch-b", phase="explore"
+            )
+
+            root_a = str(project_a.resolve())
+            root_b = str(project_b.resolve())
+
+            state_a = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_dashboard",
+                        "arguments": {"project_root": str(project_a)},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual(
+                state_a["active_project"],
+                {"project_root": root_a, "project_name": "project-a"},
+            )
+            self.assertEqual(
+                {job["job_id"] for job in state_a["jobs"]},
+                {job_a1["job_id"], job_a2["job_id"]},
+            )
+            self.assertEqual({job["project_root"] for job in state_a["jobs"]}, {root_a})
+            self.assertEqual([batch["batch_id"] for batch in state_a["batches"]], ["batch-a"])
+            self.assertEqual(state_a["summary"]["total"], 2)
+
+            state_b = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "app_get_dashboard_state",
+                        "arguments": {"project_root": root_b},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual(
+                state_b["active_project"],
+                {"project_root": root_b, "project_name": "project-b"},
+            )
+            self.assertEqual([job["job_id"] for job in state_b["jobs"]], [job_b1["job_id"]])
+            self.assertEqual([batch["batch_id"] for batch in state_b["batches"]], ["batch-b"])
+            self.assertEqual(state_b["summary"]["total"], 1)
+            self.assertNotIn(job_a1["job_id"], {job["job_id"] for job in state_b["jobs"]})
+
+            context = json.loads(
+                (Path(state_tmp) / "active_context.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(context["project_root"], root_a)
+
+    def test_git_worktree_jobs_group_under_main_repo(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            repo = self._repo(root, "main-repo")
+            linked = root / "linked-worktree"
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "linked", str(linked), "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            mgr = jobs.JobManager(Path(state_tmp))
+
+            job = self._dispatch(mgr, linked, task_title="Linked", phase="execute")
+            meta = mgr.load_meta(job["job_id"])
+            self.assertEqual(meta["project_root"], str(repo.resolve()))
+            self.assertEqual(meta["project_name"], "main-repo")
+
+            state = mgr.get_dashboard_state(project_root=str(repo))
+            self.assertEqual([item["job_id"] for item in state["jobs"]], [job["job_id"]])
+            via_linked = mgr.get_dashboard_state(project_root=str(linked))
+            self.assertEqual([item["job_id"] for item in via_linked["jobs"]], [job["job_id"]])
+            self.assertEqual(via_linked["active_project"]["project_root"], str(repo.resolve()))
+
+            subdir = repo / "packages" / "app"
+            subdir.mkdir(parents=True)
+            via_subdir = mgr.get_dashboard_state(project_root=str(subdir))
+            self.assertEqual([item["job_id"] for item in via_subdir["jobs"]], [job["job_id"]])
+
+    def test_cwd_alias_scopes_open_dashboard(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            project_b = self._repo(root, "project-b")
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+
+            self._dispatch(mgr, project_a, task_title="A", batch_id="batch-a", phase="execute")
+            job_b = self._dispatch(mgr, project_b, task_title="B", batch_id="batch-b", phase="execute")
+
+            state = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_dashboard",
+                        "arguments": {"cwd": str(project_b)},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual([job["job_id"] for job in state["jobs"]], [job_b["job_id"]])
+            context = json.loads(
+                (Path(state_tmp) / "active_context.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(context["project_root"], str(project_b.resolve()))
+
+    def test_empty_call_without_context_defaults_to_latest_job_project(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            project_b = self._repo(root, "project-b")
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+
+            self._dispatch(mgr, project_a, task_title="A", batch_id="batch-a", phase="execute")
+            newer = self._dispatch(
+                mgr, project_b, task_title="B", batch_id="batch-b", phase="execute"
+            )
+            mgr.wait_or_poll([newer["job_id"]], wait_seconds=5)
+
+            # Simulate a fresh server start with no persisted active context.
+            mgr.active_context_path.unlink()
+
+            state = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "open_dashboard", "arguments": {}},
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual(
+                state["active_project"]["project_root"], str(project_b.resolve())
+            )
+            self.assertEqual([job["job_id"] for job in state["jobs"]], [newer["job_id"]])
+            self.assertEqual(
+                {item["project_root"] for item in state["projects"]},
+                {str(project_a.resolve()), str(project_b.resolve())},
+            )
+
+    def test_brand_new_empty_project_isolated_and_persisted(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            empty_project = root / "brand-new-project"
+            empty_project.mkdir()
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+
+            self._dispatch(mgr, project_a, task_title="A job", batch_id="batch-a", phase="execute")
+            empty_root = str(empty_project.resolve())
+
+            opened = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_dashboard",
+                        "arguments": {
+                            "project_root": str(empty_project),
+                            "batch_id": "batch-new",
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual(opened["jobs"], [])
+            self.assertEqual(opened["batches"], [])
+            self.assertEqual(opened["summary"]["total"], 0)
+            self.assertEqual(
+                opened["active_project"],
+                {"project_root": empty_root, "project_name": "brand-new-project"},
+            )
+            empty_entry = next(
+                item for item in opened["projects"] if item["project_root"] == empty_root
+            )
+            self.assertEqual(empty_entry["total"], 0)
+            self.assertEqual(empty_entry["running"], 0)
+            self.assertIsNone(empty_entry["updated_at"])
+
+            context_path = Path(state_tmp) / "active_context.json"
+            self.assertTrue(context_path.exists())
+            context = json.loads(context_path.read_text(encoding="utf-8"))
+            self.assertEqual(context["project_root"], empty_root)
+            self.assertEqual(context["project_name"], "brand-new-project")
+            self.assertEqual(context["batch_id"], "batch-new")
+            self.assertIn("updated_at", context)
+
+            for tool_name in ("open_dashboard", "app_get_dashboard_state"):
+                follow_up = srv.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {}},
+                    }
+                )["result"]["structuredContent"]
+                self.assertEqual(follow_up["jobs"], [])
+                self.assertEqual(follow_up["batches"], [])
+                self.assertEqual(follow_up["active_project"]["project_root"], empty_root)
+
+    def test_all_projects_view_spans_projects_and_lists_them(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            project_b = self._repo(root, "project-b")
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+
+            job_a = self._dispatch(mgr, project_a, task_title="A", batch_id="batch-a", phase="execute")
+            job_b1 = self._dispatch(mgr, project_b, task_title="B1", batch_id="batch-b", phase="execute")
+            job_b2 = self._dispatch(mgr, project_b, task_title="B2", batch_id="batch-b", phase="verify")
+            mgr.wait_or_poll([job_a["job_id"], job_b1["job_id"], job_b2["job_id"]], wait_seconds=5)
+
+            state = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_dashboard",
+                        "arguments": {"project_root": "__all__"},
+                    },
+                }
+            )["result"]["structuredContent"]
+
+            self.assertEqual(
+                state["active_project"],
+                {"project_root": "__all__", "project_name": "全部项目"},
+            )
+            self.assertEqual(
+                {job["job_id"] for job in state["jobs"]},
+                {job_a["job_id"], job_b1["job_id"], job_b2["job_id"]},
+            )
+            self.assertEqual(state["summary"]["total"], 3)
+            self.assertEqual(
+                {batch["batch_id"] for batch in state["batches"]}, {"batch-a", "batch-b"}
+            )
+
+            projects = {item["project_root"]: item for item in state["projects"]}
+            self.assertEqual(set(projects), {str(project_a.resolve()), str(project_b.resolve())})
+            self.assertEqual(projects[str(project_a.resolve())]["total"], 1)
+            self.assertEqual(projects[str(project_a.resolve())]["project_name"], "project-a")
+            self.assertEqual(projects[str(project_b.resolve())]["total"], 2)
+            self.assertEqual(projects[str(project_b.resolve())]["running"], 0)
+            self.assertIsNotNone(projects[str(project_b.resolve())]["updated_at"])
+            self.assertEqual(projects[str(project_b.resolve())]["updated_at"], state["jobs"][0]["finished_at"])
+
+            # The cross-project view must not hijack the persisted active project.
+            context = json.loads(
+                (Path(state_tmp) / "active_context.json").read_text(encoding="utf-8")
+            )
+            self.assertNotEqual(context["project_root"], "__all__")
+            self.assertEqual(context["project_root"], str(project_b.resolve()))
+
+    def test_legacy_meta_backfills_project_root(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = self._repo(root, "project-a")
+            project_b = self._repo(root, "project-b")
+            mgr = jobs.JobManager(Path(state_tmp))
+
+            def legacy_meta(
+                job_id: str,
+                *,
+                original_cwd: str,
+                worktree: dict | None,
+            ) -> None:
+                job_dir = mgr.jobs_dir / job_id
+                job_dir.mkdir()
+                (job_dir / "meta.json").write_text(
+                    json.dumps(
+                        {
+                            "job_id": job_id,
+                            "executor": "codex",
+                            "role": "implementer",
+                            "mode": "workspace_write",
+                            "status": "completed",
+                            "created_at": time.time() - 60,
+                            "finished_at": time.time() - 30,
+                            "exit_code": 0,
+                            "session_id": "legacy",
+                            "original_cwd": original_cwd,
+                            "effective_cwd": original_cwd,
+                            "worktree": worktree,
+                            "worktree_status": "isolated" if worktree else "none",
+                            "stdout_path": str(job_dir / "stdout.log"),
+                            "stderr_path": str(job_dir / "stderr.log"),
+                            "last_msg_path": str(job_dir / "last_message.md"),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            legacy_meta(
+                "codex-legacy-worktree",
+                original_cwd=str(project_a / "nested"),
+                worktree={"repo_root": str(project_a), "worktree_root": str(root / "gone-wt")},
+            )
+            legacy_meta(
+                "codex-legacy-original",
+                original_cwd=str(project_b),
+                worktree=None,
+            )
+            legacy_meta(
+                "codex-legacy-deleted-worktree",
+                original_cwd=str(project_b),
+                worktree={"worktree_root": str(root / "deleted-worktree")},
+            )
+
+            state_a = mgr.get_dashboard_state(project_root=str(project_a))
+            self.assertEqual([job["job_id"] for job in state_a["jobs"]], ["codex-legacy-worktree"])
+            self.assertEqual(state_a["jobs"][0]["project_root"], str(project_a.resolve()))
+            self.assertEqual(state_a["jobs"][0]["project_name"], "project-a")
+
+            state_b = mgr.get_dashboard_state(project_root=str(project_b))
+            self.assertEqual(
+                {job["job_id"] for job in state_b["jobs"]},
+                {"codex-legacy-original", "codex-legacy-deleted-worktree"},
+            )
+            self.assertEqual(
+                {job["project_root"] for job in state_b["jobs"]}, {str(project_b.resolve())}
+            )
+
+            persisted = json.loads(
+                (mgr.jobs_dir / "codex-legacy-original" / "meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(persisted["project_root"], str(project_b.resolve()))
+            self.assertEqual(persisted["project_name"], "project-b")
+
+    def test_resolve_project_identity_handles_missing_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            missing = Path(state_tmp) / "worktrees" / "codex-gone"
+            root, name = jobs.resolve_project_identity(
+                missing,
+                {"repo_root": str(Path(state_tmp) / "real-project")},
+            )
+            self.assertEqual(root, str((Path(state_tmp) / "real-project").resolve()))
+            self.assertEqual(name, "real-project")
+
+            root, name = jobs.resolve_project_identity(
+                missing,
+                {"original_cwd": str(Path(state_tmp) / "fallen-back")},
+            )
+            self.assertEqual(root, str((Path(state_tmp) / "fallen-back").resolve()))
+            self.assertEqual(name, "fallen-back")
+
+            root, name = jobs.resolve_project_identity(missing, None)
+            self.assertEqual(root, str(missing.resolve()))
+            self.assertEqual(name, "codex-gone")
 
 
 if __name__ == "__main__":

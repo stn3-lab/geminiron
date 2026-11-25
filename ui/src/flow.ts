@@ -170,31 +170,34 @@ export function buildFlowGraph<T extends FlowJobLike>(
   });
 
   const nodeIds = new Set(nodes.map((node) => node.id));
+  const nodesById = new Map(nodes.map((node) => [node.id, node]));
   const edges: FlowEdge[] = [];
   const seenEdges = new Set<string>();
   for (const node of nodes) {
-    const dispatchId = `${AGY_ROOT_ID}->${node.id}`;
-    edges.push({
-      id: dispatchId,
-      source: AGY_ROOT_ID,
-      target: node.id,
-      kind: "dispatch",
-      state: nodeStatus(node.latest.status),
-    });
-    seenEdges.add(dispatchId);
-    for (const dependency of node.dependsOn) {
-      if (!nodeIds.has(dependency)) continue;
+    const visibleDependencies = node.dependsOn.filter((dependency) => nodeIds.has(dependency));
+    if (visibleDependencies.length === 0) {
+      const dispatchId = `${AGY_ROOT_ID}->${node.id}`;
+      edges.push({
+        id: dispatchId,
+        source: AGY_ROOT_ID,
+        target: node.id,
+        kind: "dispatch",
+        state: nodeStatus(node.latest.status),
+      });
+      seenEdges.add(dispatchId);
+    }
+    for (const dependency of visibleDependencies) {
       const id = `${dependency}->${node.id}`;
       if (seenEdges.has(id)) continue;
       seenEdges.add(id);
       const targetState = nodeStatus(node.latest.status);
-      const sourceState = nodeStatus(nodes.find((candidate) => candidate.id === dependency)?.latest.status ?? "");
+      const sourceState = nodeStatus(nodesById.get(dependency)?.latest.status ?? "");
       const state: FlowEdgeState =
         targetState === "blocked"
           ? "blocked"
-          : targetState === "active"
+          : targetState === "active" || sourceState === "active"
             ? "active"
-            : targetState === "done" && sourceState === "done"
+            : targetState === "done"
               ? "done"
               : "idle";
       edges.push({ id, source: dependency, target: node.id, kind: "dependency", state });

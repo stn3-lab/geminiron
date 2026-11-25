@@ -1,0 +1,17 @@
+{
+  "local-executors-anti-bloat-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/hook-guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

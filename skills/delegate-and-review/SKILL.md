@@ -22,9 +22,11 @@ AGY is the product lead, planner, dispatcher, and reviewer. Executors do every e
 2. Dispatch a read-only explorer:
    - `dispatch_task(executor="claude", role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")`
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
-3. Call `open_dashboard(batch_id="<feature>")` so the user watches progress in **Agent Flow**.
-4. Poll with `wait_or_poll(job_ids=[...], wait_seconds=25)`; do not dump raw output into the chat.
-5. Synthesize the explorer summary into a short product-level plan and align with the user before implementation.
+3. Call `open_dashboard(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow** switches to and isolates the current project while the user watches progress. Use the workspace/project root, not a subdirectory; pass `project_root="__all__"` only for an explicit cross-project view.
+4. Start the Zero-Token Background Waiter and end the turn immediately:
+   `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   It blocks in the background with 0 wakeups and 0 tokens; do not dump raw output into the chat.
+5. When the waiter returns, read the explorer summary and synthesize it into a short product-level plan and align with the user before implementation.
 
 ## Phase 2: Dispatch Execution
 
@@ -41,18 +43,22 @@ Every dispatch must include:
 Also:
 
 - Use `use_worktree: true` for concurrent writes in the same Git repo.
-- Use `idle_timeout_sec` (60..900) when a long task may stall silently.
-- Call `open_dashboard(batch_id="<feature>", job_id="<job>")` when the batch starts and when state changes.
+- Set `timeout_sec=14400` (4 hours) by default, up to `86400` (24 hours) for long builds. Leave `idle_timeout_sec` at its `1080` default: the two-tier heartbeat shows an amber warning after 3–5 silent minutes and wakes or terminates after 15–20.
+- Call `open_dashboard(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and when state changes, so the dashboard never shows another project's jobs.
+- The `hooks.json` PreToolUse guard denies raw executor log reads and direct edits to `.py`/`.ts`/config files outside `~/.gemini/antigravity/brain/`. If it blocks you, delegate the edit or write to the artifact directory; do not bypass unless `AGY_DIRECT_EDIT_EMERGENCY=1` is genuinely required.
 
 ## Phase 3: Wait and Translate
 
-1. Use `wait_or_poll(..., wait_seconds=25)` or `schedule` for longer work; avoid tight polling loops.
-2. Translate state into product language using the dashboard fields (`activity_label`, `stage_progress`, `idle_sec`, `timeout_reason`).
-3. Tell the user what is happening and what decision is needed, never the raw command, log, job ID, or worktree mechanics.
+1. After every `dispatch_task`, run the Zero-Token Background Waiter and end the turn:
+   `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   It blocks in the background, costs 0 wakeups and 0 tokens, and returns when every listed job finishes.
+2. Never use `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded tail.
+3. Translate state into product language using the dashboard fields (`activity_label`, `stage_progress`, `idle_sec`, `timeout_reason`).
+4. Tell the user what is happening and what decision is needed, never the raw command, log, job ID, or worktree mechanics.
 
 ## Phase 4: Review and Iterate
 
-1. Inspect `summary`, `changed_files`, and `diff_stat` from `wait_or_poll`.
+1. Inspect `summary`, `changed_files`, and `diff_stat` from the completed job result (`get_task_details`).
 2. If a fix or more verification is needed, use `resume_task(job_id=..., prompt="...")`; it inherits `batch_id`, `task_title`, and `phase`. Override `phase="verify"` or `"review"` when the follow-up changes stage.
 3. Optionally dispatch an independent read-only review to the other engine:
    - `dispatch_task(executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent review")`

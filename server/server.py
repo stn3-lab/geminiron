@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from jobs import JobManager  # noqa: E402
+from jobs import ALL_PROJECTS_ROOT, JobManager  # noqa: E402
 
 SERVER_NAME = "local_executors_bridge"
 SERVER_VERSION = "0.1.0"
@@ -71,16 +71,19 @@ _DISPATCH_PROPERTIES = {
     },
     "timeout_sec": {
         "type": "integer",
-        "default": 600,
-        "description": "Hard wall-clock timeout in seconds (30..1800).",
+        "default": 14400,
+        "minimum": 30,
+        "maximum": 86400,
+        "description": "Hard wall-clock timeout in seconds (30..86400; default 4 hours).",
     },
     "idle_timeout_sec": {
         "type": "integer",
-        "minimum": 60,
-        "maximum": 900,
+        "default": 1080,
+        "minimum": 0,
+        "maximum": 7200,
         "description": (
-            "Optional idle-output timeout in seconds (60..900). Terminates the job when "
-            "stdout/stderr stop growing for this long."
+            "Idle-output timeout in seconds (default 1080 / 18 minutes; 60..7200, or 0 to "
+            "disable). Terminates the job when stdout/stderr stop growing for this long."
         ),
     },
     "model": {
@@ -159,14 +162,21 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "job_id": {"type": "string", "description": "Previous job_id to continue."},
                 "prompt": {"type": "string", "description": "Follow-up instruction or fix request."},
-                "timeout_sec": {"type": "integer", "default": 600},
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 14400,
+                    "minimum": 30,
+                    "maximum": 86400,
+                    "description": "Hard wall-clock timeout in seconds (30..86400; default 4 hours).",
+                },
                 "idle_timeout_sec": {
                     "type": "integer",
-                    "minimum": 60,
-                    "maximum": 900,
+                    "default": 1080,
+                    "minimum": 0,
+                    "maximum": 7200,
                     "description": (
-                        "Optional idle-output timeout in seconds (60..900). Terminates the job when "
-                        "stdout/stderr stop growing for this long."
+                        "Idle-output timeout in seconds (default 1080 / 18 minutes; 60..7200, or 0 to "
+                        "disable). Terminates the job when stdout/stderr stop growing for this long."
                     ),
                 },
             },
@@ -228,12 +238,21 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "open_dashboard",
         "description": (
-            "Open the Agent Flow scheduler dashboard. All arguments are optional; an empty call "
-            "opens the global view focused on the latest jobs."
+            "Open the Agent Flow scheduler dashboard focused on a project. Pass project_root with the "
+            "current workspace root so the dashboard switches to and isolates that project. Pass "
+            "project_root=\"__all__\" for the cross-project view, or omit it to keep the last active project."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "project_root": {
+                    "type": "string",
+                    "description": "Absolute path of the project to focus, or '__all__' for all projects.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Alias for project_root; absolute path of the current workspace root.",
+                },
                 "batch_id": {"type": "string", "description": "Optional scheduler batch to focus."},
                 "job_id": {"type": "string", "description": "Optional job to select."},
                 "limit": {"type": "integer", "default": 40},
@@ -258,6 +277,10 @@ TOOLS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "default": 40, "description": "Maximum number of jobs to return."},
                 "selected_job_id": {"type": "string", "description": "Optional job ID to include details for."},
                 "batch_id": {"type": "string", "description": "Optional scheduler batch ID filter."},
+                "project_root": {
+                    "type": "string",
+                    "description": "Absolute path of the project to focus, or '__all__' for all projects.",
+                },
             },
         },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
@@ -423,7 +446,7 @@ class MCPServer:
                 role=args.get("role", "implementer"),
                 mode=args.get("mode"),
                 use_worktree=bool(args.get("use_worktree", False)),
-                timeout_sec=int(args.get("timeout_sec", 600)),
+                timeout_sec=int(args.get("timeout_sec", 14400)),
                 model=args.get("model"),
                 task_title=args.get("task_title"),
                 batch_id=args.get("batch_id"),
@@ -440,7 +463,7 @@ class MCPServer:
             return self.manager.resume_task(
                 job_id=args["job_id"],
                 prompt=args["prompt"],
-                timeout_sec=int(args.get("timeout_sec", 600)),
+                timeout_sec=int(args.get("timeout_sec", 14400)),
                 task_title=args.get("task_title"),
                 batch_id=args.get("batch_id"),
                 phase=args.get("phase"),
@@ -470,13 +493,24 @@ class MCPServer:
             batch_id = args.get("batch_id")
             job_id = args.get("job_id")
             limit = int(args.get("limit", 40))
+            project_root = args.get("project_root") or args.get("cwd")
             state = self.manager.get_dashboard_state(
                 limit=limit,
                 selected_job_id=job_id,
                 batch_id=batch_id,
+                project_root=project_root,
             )
+            active_project = state.get("active_project") or {}
+            active_root = active_project.get("project_root")
+            if project_root and active_root and active_root != ALL_PROJECTS_ROOT:
+                self.manager.save_active_context(
+                    active_root,
+                    active_project.get("project_name"),
+                    batch_id,
+                )
             summary = {
                 "dashboard": DASHBOARD_URI,
+                "active_project": active_project,
                 "focus_batch_id": state["focus_batch_id"],
                 "focus_job_id": state["focus_job_id"],
                 "jobs": state["summary"]["total"],
@@ -488,9 +522,11 @@ class MCPServer:
                 limit=int(args.get("limit", 40)),
                 selected_job_id=args.get("selected_job_id"),
                 batch_id=args.get("batch_id"),
+                project_root=args.get("project_root"),
             )
             summary = {
                 "generated_at": state["generated_at"],
+                "active_project": state.get("active_project"),
                 "jobs": state["summary"]["total"],
                 "running": state["summary"]["running"],
             }

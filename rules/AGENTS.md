@@ -30,13 +30,19 @@ Every `dispatch_task` call must include:
 - `phase`: one of `explore`, `plan`, `execute`, `review`, `verify`, `other`.
 - `depends_on`: job IDs whose output this task consumes, when known.
 - `assignment_reason`: a short reason this executor/role was chosen.
-- `open_dashboard(...)`: call it when a batch starts and when work changes state, so the user can track live progress in **Agent Flow**.
+- `open_dashboard(project_root="<current workspace root>", batch_id="<batch>")`: call it when a batch starts and when work changes state, so the user can track live progress in **Agent Flow**.
 
 Also:
 
+- Always pass `project_root` (the current workspace/project root, not a subdirectory) so **Agent Flow** immediately switches to and isolates the current project instead of showing another project's history. Use `project_root="__all__"` only when the user explicitly wants a cross-project view, or `cwd` as an alias on `open_dashboard`.
 - Set `use_worktree: true` for concurrent write tasks in the same repository.
-- Consider `idle_timeout_sec` (60..900) for long-running tasks that may silently stall.
-- Use `wait_or_poll` with short waits, then continue the product conversation or `schedule` a later check instead of tight polling.
+- Set `timeout_sec=14400` (4 hours) as the default wall-clock budget for real implementation work; long-running tasks may go up to `86400` (24 hours).
+- Rely on the two-tier silent heartbeat: 3–5 minutes without output raises an amber warning on the Agent Flow canvas; 15–20 minutes without output triggers a stall wakeup/termination (`idle_timeout_sec=1080` by default).
+- After **every** `dispatch_task`, start the **Zero-Token Background Waiter** and end the turn immediately:
+  `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+  It blocks in the background and costs 0 wakeups and 0 tokens until the jobs finish.
+- Never run `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly in AGY. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail.
+- A `hooks.json` PreToolUse hard guard denies raw executor log reads and direct AGY edits to code/config files outside `~/.gemini/antigravity/brain/`. Artifacts stay writable; the only bypass is `AGY_DIRECT_EDIT_EMERGENCY=1`.
 - Keep raw scheduler metadata internal. The user sees Agent Flow; the chat stays product-first.
 
 ## Review, Verification, and Publishing

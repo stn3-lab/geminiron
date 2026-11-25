@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import threading
 import time
 import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +23,19 @@ VALID_ROLES = ("explorer", "implementer", "reviewer", "tester")
 VALID_MODES = ("read_only", "workspace_write")
 VALID_PHASES = ("explore", "plan", "execute", "review", "verify", "other")
 
+ALL_PROJECTS_ROOT = "__all__"
+ALL_PROJECTS_NAME = "全部项目"
+
+WALL_TIMEOUT_DEFAULT_SEC = 14400
+WALL_TIMEOUT_MIN_SEC = 30
+WALL_TIMEOUT_MAX_SEC = 86400
+IDLE_TIMEOUT_DEFAULT_SEC = 1080
 IDLE_TIMEOUT_MIN_SEC = 60
-IDLE_TIMEOUT_MAX_SEC = 900
+IDLE_TIMEOUT_MAX_SEC = 7200
 IDLE_POLL_INTERVAL_SEC = 1.0
+OUTPUT_HEARTBEAT_INTERVAL_SEC = 15.0
+IDLE_STATE_WARN_SEC = 180
+IDLE_STATE_STALL_SEC = 900
 
 BLOCKED_ROOTS = {
     Path("/"),
@@ -70,6 +82,72 @@ def validate_cwd(cwd_str: str) -> Path:
     if path in BLOCKED_ROOTS or path == Path.home().resolve():
         raise ValueError(f"Refusing to run executor directly in protected root directory: {path}")
     return path
+
+
+def _git_common_repo_root(path: Path) -> Path | None:
+    """Return the main repository root when path lives inside a linked Git worktree."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(path),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    raw = (res.stdout or "").strip()
+    if not raw:
+        return None
+    common = Path(raw).expanduser()
+    if not common.is_absolute():
+        common = path / common
+    try:
+        common = common.resolve()
+    except OSError:
+        return None
+    if common.name == ".git" and common.is_dir():
+        return common.parent
+    return None
+
+
+def resolve_project_identity(
+    cwd_path: Path | str,
+    worktree: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve the stable project root/name used to isolate Agent Flow project views."""
+    worktree = worktree if isinstance(worktree, dict) else {}
+
+    for key in ("repo_root", "repository_root"):
+        candidate = worktree.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            root = str(Path(candidate).expanduser().resolve())
+            return root, Path(root).name or root
+
+    cwd_text = "" if cwd_path is None else str(cwd_path).strip()
+    raw = Path(cwd_text).expanduser() if cwd_text else Path.cwd()
+    if cwd_text and raw.exists():
+        try:
+            top = git_ops.get_repo_root(raw)
+        except Exception:  # noqa: BLE001 - deleted/unreadable paths must not break dashboards
+            top = None
+        if top is not None:
+            normalized = _git_common_repo_root(top)
+            root_path = normalized or top
+            root = str(root_path.expanduser().resolve())
+            return root, Path(root).name or root
+
+    for key in ("repo_root", "repository_root", "original_cwd"):
+        candidate = worktree.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            root = str(Path(candidate).expanduser().resolve())
+            return root, Path(root).name or root
+
+    root = str(raw.resolve())
+    return root, Path(root).name or root
 
 
 def infer_mode(role: str, mode: str | None) -> str:
@@ -227,14 +305,59 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def _normalize_idle_timeout(value: int | None) -> int | None:
+def _normalize_timeout(value: int | None) -> int:
     if value is None:
-        return None
+        return WALL_TIMEOUT_DEFAULT_SEC
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout_sec must be an integer number of seconds.") from exc
+    return max(WALL_TIMEOUT_MIN_SEC, min(seconds, WALL_TIMEOUT_MAX_SEC))
+
+
+def _normalize_idle_timeout(value: int | None) -> int:
+    if value is None:
+        return IDLE_TIMEOUT_DEFAULT_SEC
     try:
         seconds = int(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("idle_timeout_sec must be an integer number of seconds.") from exc
+    if seconds < 0:
+        raise ValueError("idle_timeout_sec must be 0 or a positive number of seconds.")
+    if seconds == 0:
+        return 0
     return max(IDLE_TIMEOUT_MIN_SEC, min(seconds, IDLE_TIMEOUT_MAX_SEC))
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _idle_state(status: str, idle_sec: float) -> str | None:
+    if status != "running":
+        return None
+    if idle_sec >= IDLE_STATE_STALL_SEC:
+        return "stalled"
+    if idle_sec >= IDLE_STATE_WARN_SEC:
+        return "warn"
+    return "active"
 
 
 def _clip_text(text: str, limit: int) -> str:
@@ -267,6 +390,7 @@ class JobManager:
         self.state_dir = state_dir.resolve()
         self.jobs_dir = self.state_dir / "jobs"
         self.worktrees_dir = self.state_dir / "worktrees"
+        self.active_context_path = self.state_dir / "active_context.json"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -277,6 +401,7 @@ class JobManager:
         return self.jobs_dir / job_id / "meta.json"
 
     def _save_meta(self, meta: dict[str, Any]) -> None:
+        meta = self._ensure_project_identity(meta)
         job_dir = self.jobs_dir / meta["job_id"]
         job_dir.mkdir(parents=True, exist_ok=True)
         tmp = job_dir / "meta.json.tmp"
@@ -287,7 +412,72 @@ class JobManager:
         path = self._meta_path(job_id)
         if not path.exists():
             raise KeyError(f"Unknown job_id: {job_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return self._ensure_project_identity(json.loads(path.read_text(encoding="utf-8")))
+
+    def _ensure_project_identity(self, meta: dict[str, Any]) -> dict[str, Any]:
+        """Backfill project identity for metas written before project isolation existed."""
+        if not isinstance(meta, dict):
+            return meta
+        root = meta.get("project_root")
+        name = meta.get("project_name")
+        if isinstance(root, str) and root.strip():
+            if not isinstance(name, str) or not name.strip():
+                meta["project_name"] = Path(root).name or root
+            return meta
+
+        cwd_value = meta.get("original_cwd") or meta.get("effective_cwd") or ""
+        worktree = meta.get("worktree") if isinstance(meta.get("worktree"), dict) else {}
+        fallback_worktree: dict[str, Any] = dict(worktree)
+        for key in ("repo_root", "repository_root", "original_cwd"):
+            if meta.get(key):
+                fallback_worktree.setdefault(key, meta[key])
+        project_root, project_name = resolve_project_identity(cwd_value, fallback_worktree)
+        meta["project_root"] = project_root
+        meta["project_name"] = project_name
+        return meta
+
+    def load_active_context(self) -> dict[str, Any] | None:
+        """Read the persisted active project context, if any."""
+        try:
+            data = json.loads(self.active_context_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        root = data.get("project_root")
+        if not isinstance(root, str) or not root.strip():
+            return None
+        name = data.get("project_name")
+        if not isinstance(name, str) or not name.strip():
+            data["project_name"] = (
+                ALL_PROJECTS_NAME if root == ALL_PROJECTS_ROOT else (Path(root).name or root)
+            )
+        return data
+
+    def save_active_context(
+        self,
+        project_root: str | None,
+        project_name: str | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically persist which project the Agent Flow dashboard should follow."""
+        if not project_root:
+            return None
+        root = str(project_root)
+        name = project_name
+        if not name:
+            name = ALL_PROJECTS_NAME if root == ALL_PROJECTS_ROOT else (Path(root).name or root)
+        payload = {
+            "project_root": root,
+            "project_name": name,
+            "batch_id": batch_id,
+            "updated_at": time.time(),
+        }
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_dir / "active_context.json.tmp"
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.active_context_path)
+        return payload
 
     def _reconcile_liveness(self, meta: dict[str, Any]) -> dict[str, Any]:
         """Mark orphaned running jobs as interrupted after a server restart."""
@@ -335,7 +525,7 @@ class JobManager:
         role: str = "implementer",
         mode: str | None = None,
         use_worktree: bool = False,
-        timeout_sec: int = 600,
+        timeout_sec: int = WALL_TIMEOUT_DEFAULT_SEC,
         model: str | None = None,
         parent_job_id: str | None = None,
         resume_session_id: str | None = None,
@@ -345,6 +535,8 @@ class JobManager:
         depends_on: list[str] | None = None,
         assignment_reason: str | None = None,
         idle_timeout_sec: int | None = None,
+        project_root: str | None = None,
+        project_name: str | None = None,
     ) -> dict[str, Any]:
         if executor not in VALID_EXECUTORS:
             raise ValueError(f"Invalid executor '{executor}'. Expected one of {VALID_EXECUTORS}.")
@@ -353,7 +545,7 @@ class JobManager:
         if phase is not None and phase not in VALID_PHASES:
             raise ValueError(f"Invalid phase '{phase}'. Expected one of {VALID_PHASES}.")
         resolved_mode = infer_mode(role, mode)
-        timeout_sec = max(30, min(int(timeout_sec), 1800))
+        timeout_sec = _normalize_timeout(timeout_sec)
         idle_timeout_sec = _normalize_idle_timeout(idle_timeout_sec)
         normalized_depends_on = [str(item) for item in (depends_on or [])]
 
@@ -370,6 +562,11 @@ class JobManager:
             worktree_info = git_ops.create_worktree(base_cwd, wt_root, branch_name)
             effective_cwd = Path(worktree_info["effective_cwd"])
 
+        if project_root:
+            resolved_root = str(Path(project_root).expanduser().resolve())
+            resolved_name = project_name or Path(resolved_root).name or resolved_root
+        else:
+            resolved_root, resolved_name = resolve_project_identity(base_cwd, worktree_info)
         is_git = git_ops.is_git_repo(effective_cwd)
         full_prompt = prompt if resume_session_id else f"{ROLE_PREAMBLES[role]}\n\n{prompt}"
 
@@ -400,6 +597,8 @@ class JobManager:
             "executor": executor,
             "role": role,
             "mode": resolved_mode,
+            "project_root": resolved_root,
+            "project_name": resolved_name,
             "original_cwd": str(base_cwd),
             "effective_cwd": str(effective_cwd),
             "worktree": worktree_info,
@@ -407,6 +606,7 @@ class JobManager:
             "timeout_sec": timeout_sec,
             "idle_timeout_sec": idle_timeout_sec,
             "timeout_reason": None,
+            "last_output_at": None,
             "model": model,
             "status": "running",
             "created_at": time.time(),
@@ -422,6 +622,7 @@ class JobManager:
             self._save_meta(meta)
             done_evt = threading.Event()
             self._done_events[job_id] = done_evt
+        self.save_active_context(resolved_root, resolved_name, batch_id)
 
         self._spawn_worker(
             job_id,
@@ -433,7 +634,7 @@ class JobManager:
             stderr_path,
             last_msg_path,
             timeout_sec,
-            idle_timeout_sec,
+            idle_timeout_sec or None,  # 0 explicitly disables the idle timeout.
         )
 
         resp: dict[str, Any] = {
@@ -444,6 +645,10 @@ class JobManager:
             "mode": resolved_mode,
             "effective_cwd": str(effective_cwd),
             "log_dir": str(job_dir),
+            "wait_command": (
+                f"python3 {shlex.quote(str(Path(__file__).resolve().parent / 'wait_jobs.py'))} "
+                f"{shlex.quote(job_id)} --state-dir {shlex.quote(str(self.state_dir))}"
+            ),
         }
         if batch_id:
             resp["batch_id"] = batch_id
@@ -504,49 +709,59 @@ class JobManager:
                     except BrokenPipeError:
                         pass
 
-                if idle_timeout_sec is None:
-                    try:
-                        exit_code = proc.wait(timeout=timeout_sec)
-                    except subprocess.TimeoutExpired:
+                started_at = time.time()
+                last_growth_at = started_at
+                stdout_size = _file_size(stdout_path)
+                stderr_size = _file_size(stderr_path)
+                last_heartbeat_saved = 0.0
+
+                def persist_output_heartbeat() -> None:
+                    with self._lock:
+                        try:
+                            latest = self.load_meta(job_id)
+                        except (KeyError, OSError, json.JSONDecodeError):
+                            return
+                        stamp = _iso_now()
+                        latest["last_output_at"] = stamp
+                        latest["heartbeat_at"] = stamp
+                        try:
+                            self._save_meta(latest)
+                        except OSError:
+                            pass
+
+                while True:
+                    polled = proc.poll()
+                    if polled is not None:
+                        exit_code = polled
+                        break
+
+                    now = time.time()
+                    current_stdout_size = _file_size(stdout_path)
+                    current_stderr_size = _file_size(stderr_path)
+                    if current_stdout_size != stdout_size or current_stderr_size != stderr_size:
+                        stdout_size = current_stdout_size
+                        stderr_size = current_stderr_size
+                        last_growth_at = now
+                        if now - last_heartbeat_saved >= OUTPUT_HEARTBEAT_INTERVAL_SEC:
+                            persist_output_heartbeat()
+                            last_heartbeat_saved = now
+
+                    if now - started_at >= timeout_sec:
                         timed_out = True
                         timeout_reason = "wall_clock"
-                        self._terminate_process_group(proc)
-                        exit_code = proc.wait(timeout=5) if proc.poll() is None else (proc.returncode or -1)
-                else:
-                    started_at = time.time()
-                    last_growth_at = started_at
-                    stdout_size = _file_size(stdout_path)
-                    stderr_size = _file_size(stderr_path)
-                    while True:
-                        polled = proc.poll()
-                        if polled is not None:
-                            exit_code = polled
-                            break
+                        break
+                    if idle_timeout_sec is not None and now - last_growth_at >= idle_timeout_sec:
+                        timed_out = True
+                        timeout_reason = "idle"
+                        break
+                    time.sleep(IDLE_POLL_INTERVAL_SEC)
 
-                        now = time.time()
-                        current_stdout_size = _file_size(stdout_path)
-                        current_stderr_size = _file_size(stderr_path)
-                        if current_stdout_size != stdout_size or current_stderr_size != stderr_size:
-                            stdout_size = current_stdout_size
-                            stderr_size = current_stderr_size
-                            last_growth_at = now
-
-                        if now - started_at >= timeout_sec:
-                            timed_out = True
-                            timeout_reason = "wall_clock"
-                            break
-                        if now - last_growth_at >= idle_timeout_sec:
-                            timed_out = True
-                            timeout_reason = "idle"
-                            break
-                        time.sleep(IDLE_POLL_INTERVAL_SEC)
-
-                    if timed_out:
-                        self._terminate_process_group(proc)
-                        try:
-                            exit_code = proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            exit_code = proc.returncode if proc.returncode is not None else -1
+                if timed_out:
+                    self._terminate_process_group(proc)
+                    try:
+                        exit_code = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        exit_code = proc.returncode if proc.returncode is not None else -1
             except FileNotFoundError as exc:
                 err_f.write(f"Executable not found: {exc}\n".encode("utf-8"))
                 exit_code = 127
@@ -691,7 +906,7 @@ class JobManager:
         self,
         job_id: str,
         prompt: str,
-        timeout_sec: int = 600,
+        timeout_sec: int = WALL_TIMEOUT_DEFAULT_SEC,
         task_title: str | None = None,
         batch_id: str | None = None,
         phase: str | None = None,
@@ -723,16 +938,25 @@ class JobManager:
             task_title=task_title if task_title is not None else prev.get("task_title"),
             phase=phase if phase is not None else prev.get("phase"),
             idle_timeout_sec=idle_timeout_sec,
+            project_root=prev.get("project_root"),
+            project_name=prev.get("project_name"),
         )
 
     def _load_all_metas(self) -> list[dict[str, Any]]:
         metas: list[dict[str, Any]] = []
         for path in self.jobs_dir.glob("*/meta.json"):
             try:
-                meta = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if isinstance(meta, dict) and meta.get("job_id"):
+            if isinstance(raw, dict) and raw.get("job_id"):
+                had_identity = isinstance(raw.get("project_root"), str) and bool(raw.get("project_root"))
+                meta = self._ensure_project_identity(raw)
+                if not had_identity:
+                    try:
+                        self._save_meta(meta)
+                    except OSError:
+                        pass
                 metas.append(self._reconcile_liveness(meta))
         metas.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
         return metas
@@ -772,6 +996,7 @@ class JobManager:
         attempt_index: int | None = None,
         attempt_count: int | None = None,
     ) -> dict[str, Any]:
+        meta = self._ensure_project_identity(meta)
         meta = self._reconcile_liveness(meta)
         if root_job_id is None or attempt_index is None or attempt_count is None:
             chain_info = self._job_chain_info(self._load_all_metas()).get(meta.get("job_id", ""))
@@ -795,16 +1020,22 @@ class JobManager:
             and isinstance(step.get("timestamp"), (int, float))
             and not isinstance(step.get("timestamp"), bool)
         ]
-        if step_timestamps:
-            last_activity_at = max(step_timestamps)
-        else:
-            file_mtimes: list[float] = []
-            for activity_path in (stdout_path, stderr_path):
+        activity_timestamps = list(step_timestamps)
+        if not activity_timestamps:
+            for activity_path in (stdout_path, stderr_path, last_msg_path):
                 try:
-                    file_mtimes.append(activity_path.stat().st_mtime)
+                    activity_timestamps.append(activity_path.stat().st_mtime)
                 except OSError:
                     continue
-            last_activity_at = max(file_mtimes) if file_mtimes else float(meta.get("created_at") or time.time())
+        for heartbeat_key in ("last_output_at", "heartbeat_at", "created_at"):
+            parsed = _parse_timestamp(meta.get(heartbeat_key))
+            if parsed is not None:
+                activity_timestamps.append(parsed)
+        last_activity_at = (
+            max(activity_timestamps)
+            if activity_timestamps
+            else float(meta.get("created_at") or time.time())
+        )
         status = str(meta.get("status") or "").strip().lower()
         idle_sec = round(max(0.0, time.time() - last_activity_at), 1) if status == "running" else 0.0
         worktree = meta.get("worktree") or {}
@@ -833,6 +1064,8 @@ class JobManager:
         return {
             "job_id": meta["job_id"],
             "task_title": meta.get("task_title"),
+            "project_root": meta.get("project_root"),
+            "project_name": meta.get("project_name"),
             "batch_id": meta.get("batch_id"),
             "phase": meta.get("phase"),
             "depends_on": meta.get("depends_on") or [],
@@ -851,7 +1084,11 @@ class JobManager:
             "stage_progress": activity["stage_progress"],
             "last_activity_at": last_activity_at,
             "idle_sec": idle_sec,
+            "idle_state": _idle_state(status, idle_sec),
+            "timeout_sec": meta.get("timeout_sec"),
+            "idle_timeout_sec": meta.get("idle_timeout_sec"),
             "timeout_reason": meta.get("timeout_reason"),
+            "last_output_at": meta.get("last_output_at"),
             "created_at": meta.get("created_at"),
             "finished_at": finished_at,
             "elapsed_sec": elapsed,
@@ -906,14 +1143,143 @@ class JobManager:
         batches.sort(key=lambda batch: batch.get("created_at") or 0, reverse=True)
         return batches
 
+    @staticmethod
+    def _coerce_project_root(project_root: str | None) -> str | None:
+        if project_root is None:
+            return None
+        raw = str(project_root).strip()
+        if not raw:
+            return None
+        if raw == ALL_PROJECTS_ROOT:
+            return ALL_PROJECTS_ROOT
+        return str(Path(raw).expanduser().resolve())
+
+    def _normalize_project_root(self, project_root: str | None) -> str | None:
+        """Normalize an explicit project root, folding subdirectories/worktrees into their repo."""
+        cleaned = self._coerce_project_root(project_root)
+        if cleaned in (None, ALL_PROJECTS_ROOT):
+            return cleaned
+        root, _ = resolve_project_identity(Path(cleaned))
+        return root
+
+    def _resolve_dashboard_project(
+        self,
+        project_root: str | None,
+        metas: list[dict[str, Any]],
+    ) -> tuple[str | None, str | None]:
+        """Resolve the project scope for a dashboard request, defaulting from context or latest job."""
+        normalized = self._normalize_project_root(project_root)
+        if normalized == ALL_PROJECTS_ROOT:
+            return ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME
+        if normalized is not None:
+            return normalized, Path(normalized).name or normalized
+
+        context = self.load_active_context()
+        if context is not None:
+            root = self._coerce_project_root(context.get("project_root"))
+            if root is not None:
+                if root == ALL_PROJECTS_ROOT:
+                    return ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME
+                name = context.get("project_name") or Path(root).name or root
+                return root, name
+
+        if not metas:
+            return None, None
+
+        def activity_key(meta: dict[str, Any]) -> tuple[int, float]:
+            running = 1 if meta.get("status") == "running" else 0
+            stamp = meta.get("finished_at") or meta.get("created_at") or 0
+            try:
+                stamp = float(stamp)
+            except (TypeError, ValueError):
+                stamp = 0.0
+            return running, stamp
+
+        latest = max(metas, key=activity_key)
+        root = self._coerce_project_root(latest.get("project_root"))
+        if root is None:
+            return None, None
+        if root == ALL_PROJECTS_ROOT:
+            return ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME
+        name = latest.get("project_name") or Path(root).name or root
+        return root, name
+
+    def _dashboard_projects(
+        self,
+        metas: list[dict[str, Any]],
+        active_project: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for meta in metas:
+            root = self._coerce_project_root(meta.get("project_root"))
+            if root is None or root == ALL_PROJECTS_ROOT:
+                continue
+            grouped.setdefault(root, []).append(meta)
+
+        active_root = active_project.get("project_root")
+        if (
+            isinstance(active_root, str)
+            and active_root
+            and active_root != ALL_PROJECTS_ROOT
+            and active_root not in grouped
+        ):
+            grouped[active_root] = []
+
+        projects: list[dict[str, Any]] = []
+        for root, project_metas in grouped.items():
+            running = sum(meta.get("status") == "running" for meta in project_metas)
+            timestamps: list[float] = []
+            for meta in project_metas:
+                stamp = meta.get("finished_at") or meta.get("created_at")
+                if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                    timestamps.append(float(stamp))
+            if root == active_root:
+                name = active_project.get("project_name")
+            else:
+                name = next(
+                    (meta.get("project_name") for meta in project_metas if meta.get("project_name")),
+                    None,
+                )
+            projects.append(
+                {
+                    "project_root": root,
+                    "project_name": name or Path(root).name or root,
+                    "running": running,
+                    "total": len(project_metas),
+                    "updated_at": max(timestamps) if timestamps else None,
+                }
+            )
+
+        projects.sort(
+            key=lambda project: (
+                1 if project["running"] > 0 else 0,
+                project.get("updated_at") or 0.0,
+            ),
+            reverse=True,
+        )
+        return projects
+
     def get_dashboard_state(
         self,
         limit: int = 40,
         selected_job_id: str | None = None,
         batch_id: str | None = None,
+        project_root: str | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(int(limit), 200))
         base_metas = self._load_all_metas()
+        unfiltered_metas = base_metas
+        resolved_root, resolved_name = self._resolve_dashboard_project(project_root, base_metas)
+        active_project = {
+            "project_root": resolved_root,
+            "project_name": resolved_name,
+        }
+        if resolved_root is not None and resolved_root != ALL_PROJECTS_ROOT:
+            base_metas = [
+                meta
+                for meta in base_metas
+                if self._coerce_project_root(meta.get("project_root")) == resolved_root
+            ]
         all_metas = base_metas
         if batch_id:
             all_metas = [meta for meta in all_metas if meta.get("batch_id") == batch_id]
@@ -956,7 +1322,7 @@ class JobManager:
         }
 
         selected_details = None
-        if selected_job_id:
+        if selected_job_id and selected_meta is not None:
             selected_details = self.get_task_details(
                 selected_job_id,
                 include_diff=False,
@@ -971,6 +1337,8 @@ class JobManager:
             focus_batch_id = selected_meta.get("batch_id")
         return {
             "generated_at": time.time(),
+            "active_project": active_project,
+            "projects": self._dashboard_projects(unfiltered_metas, active_project),
             "focus_batch_id": focus_batch_id,
             "focus_job_id": selected_job_id,
             "summary": summary,

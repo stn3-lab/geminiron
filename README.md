@@ -9,17 +9,19 @@ AGY stays in the product room: it clarifies direction, plans, dispatches, review
 1. **Product-only chat (甲方 ↔ 调度器)**: Chat is for product design, decisions, tradeoffs, and outcome-level progress. Internal noise such as shell commands, test counts, build logs, Git worktree mechanics, and raw job IDs stays out of the conversation unless the user asks for technical detail.
 2. **Strict delegate-by-default**: AGY only designs, plans, dispatches, reviews, and coordinates publishing. All implementation, UI work, and verification runs go to `codex` / `claude` via `dispatch_task`, even small targeted fixes. The only exceptions are MCP bridge emergency recovery and an explicit user request for direct work.
 
-Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_dashboard` so the user can follow live progress in **Agent Flow**.
+Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_dashboard(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in **Agent Flow**, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
 
 ## Components
 
 - `server/`: Zero-dependency Python 3 stdio MCP server (`local_executors_bridge`).
-  - Async background job execution (`dispatch_task`, `wait_or_poll`) to avoid MCP timeouts.
+  - Async background job execution (`dispatch_task`) with a zero-token `server/wait_jobs.py` background waiter, so AGY never polls.
+  - `hooks.json` + `scripts/hook-guard.py`: a PreToolUse hard guard against raw-log reads and direct AGY code edits.
   - Streaming step tracking for Claude `stream-json` and Codex `--json` output.
   - Human-friendly activity translation: `stage`, `activity_label`, and `stage_progress`.
   - Heartbeat and liveness fields: `last_activity_at`, `idle_sec`, and `timeout_reason`.
   - Resume-chain folding: `root_job_id`, `attempt_index`, and `attempt_count`.
   - Scheduler metadata: `task_title`, `batch_id`, `phase`, `depends_on`, `assignment_reason`.
+  - Project isolation: each job persists `project_root`/`project_name`; `open_dashboard` and `app_get_dashboard_state` strictly filter jobs, batches, and summary to the active project (or `__all__`).
   - Native session continuation (`resume_task`) and isolated Git worktrees (`use_worktree`, `merge_worktree`).
   - On-demand bounded diff/log inspection (`get_task_details`).
 - `rules/AGENTS.md`: Product-first chat and strict-delegation rules.
@@ -30,13 +32,13 @@ Every dispatch carries a human-readable `task_title` in the user's language plus
 
 ## Agent Flow Dashboard
 
-Call `open_dashboard` with no arguments for the global view, or focus a feature stream:
+Call `open_dashboard(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow** to the current project and isolate it. Omitting `project_root` keeps the last active project (`active_context.json`); an empty call falls back to the most recently active job's project. Use `project_root="__all__"` for the cross-project view:
 
 ```json
-{"batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
+{"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-The UI resource remains `ui://local-executors/dashboard.html` for backward compatibility. `open_dashboard` exposes the `aux_pane` and `global` entrypoints under the title **Agent Flow**. If the bundled `server/ui/dashboard.html` is absent, the server serves a placeholder. Set `LOCAL_EXECUTORS_DASHBOARD_HTML` to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. The UI resource remains `ui://local-executors/dashboard.html` for backward compatibility. `open_dashboard` exposes the `aux_pane` and `global` entrypoints under the title **Agent Flow**. If the bundled `server/ui/dashboard.html` is absent, the server serves a placeholder. Set `LOCAL_EXECUTORS_DASHBOARD_HTML` to override the HTML path during development.
 
 ### Activity Payload
 
@@ -50,11 +52,28 @@ Each dashboard job includes:
 - `timeout_reason`: `null`, `"wall_clock"`, or `"idle"`.
 - `root_job_id`, `attempt_index`, `attempt_count`: retries are folded into one logical task node.
 
-### Timeouts and Restart Safety
+### Waiting, Timeouts, and Restart Safety
 
-`dispatch_task` and `resume_task` accept an optional `idle_timeout_sec` (clamped to `60..900`). When set, the server polls every second and terminates the process group if neither stdout nor stderr grows for that long, recording `status="timed_out"` and `timeout_reason="idle"`. Wall-clock expiry records `timeout_reason="wall_clock"`.
+**Zero-Token Background Waiter.** After every `dispatch_task` / `resume_task`, run:
+
+```text
+run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)
+```
+
+and end the turn immediately. `wait_jobs.py` blocks in the background until the listed jobs finish, so AGY costs 0 wakeups and 0 tokens while waiting. Do not use `schedule` + `wait_or_poll` empty polling loops.
+
+`dispatch_task` and `resume_task` default to a 4-hour wall-clock budget (`timeout_sec=14400`) and accept up to 24 hours (`86400`). A two-tier silent heartbeat watches output: 3–5 minutes without new output raises an amber warning on the Agent Flow canvas, and 15–20 minutes without output triggers a stall wakeup/termination (`idle_timeout_sec=1080` by default). Idle termination records `status="timed_out"` and `timeout_reason="idle"`; wall-clock expiry records `timeout_reason="wall_clock"`.
 
 Worker PIDs are persisted as soon as a subprocess starts. If the MCP server restarts while a process is gone, stale running jobs are reconciled to `interrupted` instead of remaining ghost tasks. Mock or live jobs without a recorded PID, and jobs still owned by the current process, are never marked interrupted.
+
+### Anti-Bloat Hard Guard
+
+`hooks.json` registers a `PreToolUse` hook (`python3 scripts/hook-guard.py`) for all tools; the guard only acts on known read, edit, and run tool sets. It returns `{"decision":"deny"}` when AGY tries to:
+
+- read `local-executors/jobs/<id>/stdout.log` or `stderr.log` directly, or reference either path from any `run_command` that is not a direct, un-chained `python`/`python3 .../wait_jobs.py` invocation;
+- edit or write code/config files (`.py`, `.ts`, `.tsx`, `.js`, `.css`, `.json`, `.yaml`, `.sh`, and similar) outside `~/.gemini/antigravity/brain/`.
+
+Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads, and the only edit bypass is `AGY_DIRECT_EDIT_EMERGENCY=1`. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
 
 ## Dispatch Example
 
@@ -69,7 +88,8 @@ Worker PIDs are persisted as soon as a subprocess starts. If the MCP server rest
   "phase": "execute",
   "depends_on": ["claude-101000-abc123"],
   "assignment_reason": "Codex already has the backend context loaded",
-  "idle_timeout_sec": 180
+  "timeout_sec": 14400,
+  "idle_timeout_sec": 1080
 }
 ```
 
