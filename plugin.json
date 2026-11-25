@@ -1,0 +1,12 @@
+{
+  "name": "local-executors",
+  "displayName": "Local Executors (Claude & Codex)",
+  "version": "0.1.0",
+  "description": "Offload codebase exploration, implementation, testing, and review to local Claude Code and Codex CLI executors (e.g. DeepSeek Flash v4.1) via async MCP tasks and Git worktrees to save Gemini Pro quota.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use local-executors to explore this repository and propose an implementation plan",
+    "Split this feature across Claude Code and Codex in parallel worktrees and review the diff",
+    "Use local-executors self-improve to add a new feature to the plugin and run tests"
+  ]
+}

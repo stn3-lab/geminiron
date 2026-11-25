@@ -1,0 +1,16 @@
+---
+name: swarm-offload
+description: >-
+  Use this skill inside an active /swarm session when the user wants Swarm workers
+  or the coordinator to offload heavy coding, exploration, and testing to local
+  Claude Code and Codex executors instead of burning Gemini tokens.
+---
+
+# Swarm Offload Guide
+
+When running `/swarm` with the `local-executors` plugin enabled:
+
+1. **Keep Gemini Workers Lean**: If spawning Swarm workers, give each worker a narrow module scope and instruct it in its brief to call `local_executors_bridge` (`dispatch_task`, `wait_or_poll`, `resume_task`) for deep reading, multi-file edits, and test iterations.
+2. **Avoid Double Worktrees**: If a Swarm worker already runs in `workspace: "share"` or `"branch"`, pass `use_worktree: false` to `dispatch_task` so edits happen directly in that Swarm worker's assigned workspace.
+3. **Prefer Coordinator-Direct Fan-Out for Simple Parallelism**: If tasks do not need peer-to-peer `@mention` negotiation on the swarm board, prefer dispatching parallel `use_worktree: true` jobs directly from the single main conversation instead of adding many Gemini workers.
+4. **Cross-Engine Verification**: Pair a `claude` implementer job with a `codex` reviewer job (`role: "reviewer"`, `mode: "read_only"`) before marking a swarm thread complete.
