@@ -15,6 +15,92 @@ from jobs import JobManager  # noqa: E402
 SERVER_NAME = "local_executors_bridge"
 SERVER_VERSION = "0.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+DASHBOARD_URI = "ui://local-executors/dashboard.html"
+DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app"
+DASHBOARD_FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Executors</title>
+  <style>
+    body { margin: 0; font: 14px/1.5 system-ui, sans-serif; color: #e5e7eb; background: #111827; }
+    main { max-width: 640px; margin: 48px auto; padding: 24px; border: 1px solid #374151; border-radius: 12px; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0; color: #9ca3af; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Local Executors</h1>
+    <p>The dashboard UI bundle is not installed yet. Re-run the plugin publish step to build <code>server/ui/dashboard.html</code>.</p>
+  </main>
+</body>
+</html>
+"""
+
+_DISPATCH_PROPERTIES = {
+    "executor": {
+        "type": "string",
+        "enum": ["claude", "codex"],
+        "description": "Which local agent CLI to invoke.",
+    },
+    "prompt": {
+        "type": "string",
+        "description": "Self-contained task specification with goal, constraints, and acceptance checks.",
+    },
+    "cwd": {
+        "type": "string",
+        "description": "Absolute path to the target project or subdirectory.",
+    },
+    "role": {
+        "type": "string",
+        "enum": ["explorer", "implementer", "reviewer", "tester"],
+        "default": "implementer",
+        "description": "Task role. 'explorer' and 'reviewer' default to read_only mode.",
+    },
+    "mode": {
+        "type": "string",
+        "enum": ["read_only", "workspace_write"],
+        "description": "Optional explicit sandbox override.",
+    },
+    "use_worktree": {
+        "type": "boolean",
+        "default": False,
+        "description": "Run in an isolated Git worktree to prevent conflicts during parallel execution.",
+    },
+    "timeout_sec": {
+        "type": "integer",
+        "default": 600,
+        "description": "Hard wall-clock timeout in seconds (30..1800).",
+    },
+    "model": {
+        "type": "string",
+        "description": "Optional model override; omit to use the CLI's configured default model.",
+    },
+    "task_title": {
+        "type": "string",
+        "description": "Short human-readable title shown in the scheduler dashboard.",
+    },
+    "batch_id": {
+        "type": "string",
+        "description": "Optional scheduler batch/group identifier shared by related jobs.",
+    },
+    "phase": {
+        "type": "string",
+        "enum": ["explore", "plan", "execute", "review", "verify", "other"],
+        "description": "Workflow phase for scheduler grouping.",
+    },
+    "depends_on": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Job IDs this task depends on.",
+    },
+    "assignment_reason": {
+        "type": "string",
+        "description": "Why this executor/role was chosen for the task.",
+    },
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -26,46 +112,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "executor": {
-                    "type": "string",
-                    "enum": ["claude", "codex"],
-                    "description": "Which local agent CLI to invoke.",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Self-contained task specification with goal, constraints, and acceptance checks.",
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Absolute path to the target project or subdirectory.",
-                },
-                "role": {
-                    "type": "string",
-                    "enum": ["explorer", "implementer", "reviewer", "tester"],
-                    "default": "implementer",
-                    "description": "Task role. 'explorer' and 'reviewer' default to read_only mode.",
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": ["read_only", "workspace_write"],
-                    "description": "Optional explicit sandbox override.",
-                },
-                "use_worktree": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Run in an isolated Git worktree to prevent conflicts during parallel execution.",
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "default": 600,
-                    "description": "Hard wall-clock timeout in seconds (30..1800).",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional model override; omit to use the CLI's configured default model.",
-                },
-            },
+            "properties": _DISPATCH_PROPERTIES,
             "required": ["executor", "prompt", "cwd"],
         },
     },
@@ -160,14 +207,83 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "open_dashboard",
+        "description": (
+            "Open the local executors scheduler dashboard. All arguments are optional; an empty call "
+            "opens the global view focused on the latest jobs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "description": "Optional scheduler batch to focus."},
+                "job_id": {"type": "string", "description": "Optional job to select."},
+                "limit": {"type": "integer", "default": 40},
+            },
+        },
+        "_meta": {
+            "ui": {"resourceUri": DASHBOARD_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Executors"},
+                    {"type": "global", "title": "Executors"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "app_get_dashboard_state",
+        "description": "App-only dashboard data endpoint for the Local Executors UI.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 40},
+                "selected_job_id": {"type": "string"},
+                "batch_id": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_job_action",
+        "description": "App-only dashboard action endpoint for job details, cancellation, and worktree operations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["cancel", "cleanup_worktree", "merge_worktree", "get_details"],
+                },
+                "job_id": {"type": "string"},
+                "include_diff": {"type": "boolean", "default": True},
+                "cleanup": {"type": "boolean", "default": False},
+                "diff_max_lines": {"type": "integer", "default": 250},
+                "log_tail_lines": {"type": "integer", "default": 80},
+            },
+            "required": ["action", "job_id"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 
 def resolve_state_dir() -> Path:
-    env_dir = os.environ.get("PLUGIN_DATA") or os.environ.get("LOCAL_EXECUTORS_STATE_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser().resolve()
+    for key in ("PLUGIN_DATA", "LOCAL_EXECUTORS_STATE_DIR"):
+        env_dir = os.environ.get(key)
+        if env_dir and "${" not in env_dir:
+            return Path(env_dir).expanduser().resolve()
     return (Path.home() / ".cache" / "local-executors").resolve()
+
+
+def _dashboard_html() -> str:
+    override = os.environ.get("LOCAL_EXECUTORS_DASHBOARD_HTML")
+    path = Path(override).expanduser() if override else Path(__file__).resolve().parent / "ui" / "dashboard.html"
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return DASHBOARD_FALLBACK_HTML
 
 
 class MCPServer:
@@ -192,7 +308,7 @@ class MCPServer:
                     req_id,
                     {
                         "protocolVersion": client_proto,
-                        "capabilities": {"tools": {}},
+                        "capabilities": {"tools": {}, "resources": {}},
                         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                     },
                 )
@@ -201,13 +317,61 @@ class MCPServer:
             if method == "tools/list":
                 return self._ok(req_id, {"tools": TOOLS})
             if method == "resources/list":
-                return self._ok(req_id, {"resources": []})
+                return self._ok(
+                    req_id,
+                    {
+                        "resources": [
+                            {
+                                "uri": DASHBOARD_URI,
+                                "name": "Local Executors Dashboard",
+                                "description": "Scheduler dashboard for local executor jobs and batches.",
+                                "mimeType": DASHBOARD_MIME_TYPE,
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            }
+                        ]
+                    },
+                )
+            if method == "resources/read":
+                uri = params.get("uri")
+                if uri != DASHBOARD_URI:
+                    return self._err(req_id, -32002, f"Resource not found: {uri}")
+                return self._ok(
+                    req_id,
+                    {
+                        "contents": [
+                            {
+                                "uri": DASHBOARD_URI,
+                                "mimeType": DASHBOARD_MIME_TYPE,
+                                "text": _dashboard_html(),
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            }
+                        ]
+                    },
+                )
             if method == "prompts/list":
                 return self._ok(req_id, {"prompts": []})
             if method == "tools/call":
                 name = params.get("name", "")
                 args = params.get("arguments") or {}
                 result = self._call_tool(name, args)
+                if (
+                    isinstance(result, dict)
+                    and result.get("_content") is not None
+                    and result.get("_structured") is not None
+                ):
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(result["_content"], ensure_ascii=False, indent=2),
+                                }
+                            ],
+                            "structuredContent": result["_structured"],
+                            "isError": False,
+                        },
+                    )
                 return self._ok(
                     req_id,
                     {
@@ -243,6 +407,11 @@ class MCPServer:
                 use_worktree=bool(args.get("use_worktree", False)),
                 timeout_sec=int(args.get("timeout_sec", 600)),
                 model=args.get("model"),
+                task_title=args.get("task_title"),
+                batch_id=args.get("batch_id"),
+                phase=args.get("phase"),
+                depends_on=args.get("depends_on"),
+                assignment_reason=args.get("assignment_reason"),
             )
         if name == "wait_or_poll":
             return {"jobs": self.manager.wait_or_poll(args["job_ids"], args.get("wait_seconds", 20))}
@@ -251,6 +420,9 @@ class MCPServer:
                 job_id=args["job_id"],
                 prompt=args["prompt"],
                 timeout_sec=int(args.get("timeout_sec", 600)),
+                task_title=args.get("task_title"),
+                batch_id=args.get("batch_id"),
+                phase=args.get("phase"),
             )
         if name == "get_task_details":
             return self.manager.get_task_details(
@@ -269,6 +441,44 @@ class MCPServer:
                 action=args["action"],
                 job_id=args.get("job_id"),
                 limit=int(args.get("limit", 20)),
+            )
+        if name == "open_dashboard":
+            batch_id = args.get("batch_id")
+            job_id = args.get("job_id")
+            limit = int(args.get("limit", 40))
+            state = self.manager.get_dashboard_state(
+                limit=limit,
+                selected_job_id=job_id,
+                batch_id=batch_id,
+            )
+            summary = {
+                "dashboard": DASHBOARD_URI,
+                "focus_batch_id": state["focus_batch_id"],
+                "focus_job_id": state["focus_job_id"],
+                "jobs": state["summary"]["total"],
+                "running": state["summary"]["running"],
+            }
+            return {"_content": summary, "_structured": state}
+        if name == "app_get_dashboard_state":
+            state = self.manager.get_dashboard_state(
+                limit=int(args.get("limit", 40)),
+                selected_job_id=args.get("selected_job_id"),
+                batch_id=args.get("batch_id"),
+            )
+            summary = {
+                "generated_at": state["generated_at"],
+                "jobs": state["summary"]["total"],
+                "running": state["summary"]["running"],
+            }
+            return {"_content": summary, "_structured": state}
+        if name == "app_job_action":
+            return self.manager.app_job_action(
+                action=args["action"],
+                job_id=args["job_id"],
+                include_diff=bool(args.get("include_diff", True)),
+                cleanup=bool(args.get("cleanup", False)),
+                diff_max_lines=int(args.get("diff_max_lines", 250)),
+                log_tail_lines=int(args.get("log_tail_lines", 80)),
             )
         raise ValueError(f"Unknown tool: {name}")
 
