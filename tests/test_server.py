@@ -299,6 +299,63 @@ class TestStreamParser(unittest.TestCase):
         failed_command = next(step for step in snapshot["steps"] if step.get("kind") == "command_execution")
         self.assertEqual(failed_command["status"], "failed")
 
+    def test_summarize_activity_maps_stages_labels_and_progress(self) -> None:
+        system_step = {"kind": "system", "label": "Session initialized", "status": "completed"}
+        thinking_step = {"kind": "thinking", "label": "Thinking", "status": "completed"}
+        read_step = {"kind": "tool_use", "label": "Tool: Read (server/jobs.py)", "status": "in_progress"}
+        verify_step = {
+            "kind": "tool_use",
+            "label": "Tool: Bash (python3 -m pytest -q)",
+            "detail": "pytest -q",
+            "status": "in_progress",
+        }
+        work_step = {"kind": "file_change", "label": "File change", "detail": "update server/jobs.py"}
+
+        self.assertEqual(
+            stream_parser.summarize_activity("running", []),
+            {"stage": "preparing", "activity_label": "准备环境中…", "stage_progress": 1},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("running", [system_step]),
+            {"stage": "preparing", "activity_label": "准备环境中…", "stage_progress": 1},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("running", [system_step, thinking_step]),
+            {"stage": "thinking", "activity_label": "梳理方案与代码…", "stage_progress": 2},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("running", [system_step, read_step]),
+            {"stage": "thinking", "activity_label": "梳理方案与代码…", "stage_progress": 2},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("running", [system_step, work_step]),
+            {"stage": "working", "activity_label": "编写实现中…", "stage_progress": 2},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("running", [system_step, verify_step]),
+            {"stage": "verifying", "activity_label": "验证检查中…", "stage_progress": 3},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("completed", [system_step, work_step]),
+            {"stage": "done", "activity_label": "已完成", "stage_progress": 4},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("failed", [system_step, read_step]),
+            {"stage": "blocked", "activity_label": "遇到阻塞", "stage_progress": 2},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("timed_out", [system_step, verify_step]),
+            {"stage": "blocked", "activity_label": "执行超时", "stage_progress": 3},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("canceled", []),
+            {"stage": "blocked", "activity_label": "已取消", "stage_progress": 1},
+        )
+        self.assertEqual(
+            stream_parser.summarize_activity("interrupted", [work_step]),
+            {"stage": "blocked", "activity_label": "已中断", "stage_progress": 2},
+        )
+
 
 class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
     def test_mcp_handshake_and_tools_list(self) -> None:
@@ -337,6 +394,12 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
                 tools_by_name["open_dashboard"]["_meta"]["ui"]["resourceUri"],
                 server.DASHBOARD_URI,
             )
+            entrypoints = tools_by_name["open_dashboard"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+            self.assertEqual(
+                [entry["title"] for entry in entrypoints],
+                ["Agent Flow", "Agent Flow"],
+            )
+            self.assertEqual({entry["type"] for entry in entrypoints}, {"aux_pane", "global"})
             self.assertEqual(
                 tools_by_name["app_get_dashboard_state"]["_meta"],
                 {"ui": {"visibility": ["model", "app"]}},
@@ -348,6 +411,11 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             dispatch_props = tools_by_name["dispatch_task"]["inputSchema"]["properties"]
             for key in ("task_title", "batch_id", "phase", "depends_on", "assignment_reason"):
                 self.assertIn(key, dispatch_props)
+            for tool_name in ("dispatch_task", "resume_task"):
+                idle_schema = tools_by_name[tool_name]["inputSchema"]["properties"]["idle_timeout_sec"]
+                self.assertEqual(idle_schema["type"], "integer")
+                self.assertEqual(idle_schema["minimum"], 60)
+                self.assertEqual(idle_schema["maximum"], 900)
 
     def test_resources_list_and_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ui_tmp:
@@ -359,6 +427,7 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             assert list_resp is not None
             resource = list_resp["result"]["resources"][0]
             self.assertEqual(resource["uri"], server.DASHBOARD_URI)
+            self.assertEqual(resource["name"], "Agent Flow")
             self.assertEqual(resource["mimeType"], "text/html;profile=mcp-app")
             self.assertEqual(resource["_meta"], {"ui": {"prefersBorder": False}})
 
@@ -683,6 +752,236 @@ class TestDashboardTools(unittest.TestCase):
             self.assertIn(structured["status"], ("canceled", "completed"))
             self.assertEqual(mgr.load_meta(cancel_target["job_id"])["status"], "canceled")
             mgr.wait_or_poll([cancel_target["job_id"]], wait_seconds=5)
+
+    def test_dashboard_activity_idle_and_last_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            now = time.time()
+
+            job_id = "codex-activity"
+            job_dir = mgr.jobs_dir / job_id
+            job_dir.mkdir()
+            stdout_path = job_dir / "stdout.log"
+            stdout_path.write_text(
+                _jsonl(
+                    {
+                        "type": "system",
+                        "subtype": "init",
+                        "session_id": "activity-1",
+                        "timestamp": now - 30,
+                    },
+                    {
+                        "type": "assistant",
+                        "timestamp": now - 8,
+                        "message": {"content": [{"type": "thinking", "thinking": "planning"}]},
+                    },
+                ),
+                encoding="utf-8",
+            )
+            mgr._save_meta(
+                {
+                    "job_id": job_id,
+                    "executor": "claude",
+                    "role": "explorer",
+                    "mode": "read_only",
+                    "status": "running",
+                    "created_at": now - 100,
+                    "finished_at": None,
+                    "exit_code": None,
+                    "session_id": None,
+                    "effective_cwd": state_tmp,
+                    "stdout_path": str(stdout_path),
+                    "stderr_path": str(job_dir / "stderr.log"),
+                    "last_msg_path": str(job_dir / "last_message.md"),
+                }
+            )
+            with mock.patch("jobs.time.time", return_value=now):
+                dashboard_job = mgr._dashboard_job(mgr.load_meta(job_id))
+            self.assertEqual(dashboard_job["stage"], "thinking")
+            self.assertEqual(dashboard_job["activity_label"], "梳理方案与代码…")
+            self.assertEqual(dashboard_job["last_activity_at"], now - 8)
+            self.assertEqual(dashboard_job["idle_sec"], 8.0)
+
+            file_job_id = "codex-file-activity"
+            file_job_dir = mgr.jobs_dir / file_job_id
+            file_job_dir.mkdir()
+            file_stdout = file_job_dir / "stdout.log"
+            file_stdout.write_text("plain log without stream events", encoding="utf-8")
+            os.utime(file_stdout, (now - 5, now - 5))
+            mgr._save_meta(
+                {
+                    "job_id": file_job_id,
+                    "executor": "codex",
+                    "role": "implementer",
+                    "mode": "read_only",
+                    "status": "running",
+                    "created_at": now - 100,
+                    "finished_at": None,
+                    "exit_code": None,
+                    "session_id": None,
+                    "effective_cwd": state_tmp,
+                    "stdout_path": str(file_stdout),
+                    "stderr_path": str(file_job_dir / "stderr.log"),
+                    "last_msg_path": str(file_job_dir / "last_message.md"),
+                }
+            )
+            with mock.patch("jobs.time.time", return_value=now):
+                file_job = mgr._dashboard_job(mgr.load_meta(file_job_id))
+            self.assertAlmostEqual(file_job["last_activity_at"], now - 5, places=1)
+            self.assertEqual(file_job["idle_sec"], 5.0)
+            self.assertEqual(file_job["stage"], "preparing")
+
+            done_job = mgr._dashboard_job({**mgr.load_meta(job_id), "status": "completed"})
+            self.assertEqual(done_job["idle_sec"], 0.0)
+            self.assertEqual(done_job["stage"], "done")
+
+    def test_resume_chain_aggregates_root_and_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            cmd = [sys.executable, "-c", "import time; time.sleep(0.02)"]
+            with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+                first = mgr.dispatch_task(
+                    executor="codex",
+                    prompt="plan",
+                    cwd=proj_tmp,
+                    role="explorer",
+                    task_title="规划任务",
+                    batch_id="batch-chain",
+                    phase="explore",
+                )
+            mgr.wait_or_poll([first["job_id"]], wait_seconds=5)
+            first_meta = mgr.load_meta(first["job_id"])
+            first_meta["session_id"] = "thread-chain"
+            mgr._save_meta(first_meta)
+
+            with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+                second = mgr.resume_task(first["job_id"], "continue")
+            mgr.wait_or_poll([second["job_id"]], wait_seconds=5)
+            second_meta = mgr.load_meta(second["job_id"])
+            second_meta["session_id"] = "thread-chain"
+            mgr._save_meta(second_meta)
+
+            with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+                third = mgr.resume_task(second["job_id"], "continue again")
+            mgr.wait_or_poll([third["job_id"]], wait_seconds=5)
+
+            state = mgr.get_dashboard_state()
+            jobs_by_id = {job["job_id"]: job for job in state["jobs"]}
+            for job_id, index in (
+                (first["job_id"], 0),
+                (second["job_id"], 1),
+                (third["job_id"], 2),
+            ):
+                job = jobs_by_id[job_id]
+                self.assertEqual(job["root_job_id"], first["job_id"])
+                self.assertEqual(job["attempt_index"], index)
+                self.assertEqual(job["attempt_count"], 3)
+
+    def test_orphaned_running_job_is_reconciled_as_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+
+            job_id = "codex-orphan"
+            job_dir = mgr.jobs_dir / job_id
+            job_dir.mkdir()
+            mgr._save_meta(
+                {
+                    "job_id": job_id,
+                    "executor": "codex",
+                    "role": "implementer",
+                    "mode": "read_only",
+                    "status": "running",
+                    "pid": dead.pid,
+                    "created_at": time.time() - 10,
+                    "finished_at": None,
+                    "exit_code": None,
+                    "session_id": None,
+                    "effective_cwd": state_tmp,
+                    "stdout_path": str(job_dir / "stdout.log"),
+                    "stderr_path": str(job_dir / "stderr.log"),
+                    "last_msg_path": str(job_dir / "last_message.md"),
+                }
+            )
+
+            state = mgr.get_dashboard_state()
+            job = next(item for item in state["jobs"] if item["job_id"] == job_id)
+            self.assertEqual(job["status"], "interrupted")
+            self.assertEqual(job["stage"], "blocked")
+            self.assertEqual(job["activity_label"], "已中断")
+            self.assertIsNotNone(job["finished_at"])
+
+            persisted = mgr.load_meta(job_id)
+            self.assertEqual(persisted["status"], "interrupted")
+            self.assertIsNotNone(persisted["finished_at"])
+
+            listed = mgr.manage_job("list")["jobs"][0]
+            self.assertEqual(listed["status"], "interrupted")
+            polled = mgr.wait_or_poll([job_id], wait_seconds=0)[0]
+            self.assertEqual(polled["status"], "interrupted")
+
+    def test_liveness_ignores_jobs_without_pid_and_live_pids(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            for job_id, pid in (("codex-no-pid", None), ("codex-live-pid", os.getpid())):
+                job_dir = mgr.jobs_dir / job_id
+                job_dir.mkdir()
+                meta = {
+                    "job_id": job_id,
+                    "executor": "codex",
+                    "role": "implementer",
+                    "mode": "read_only",
+                    "status": "running",
+                    "created_at": time.time(),
+                    "finished_at": None,
+                    "exit_code": None,
+                    "session_id": None,
+                    "effective_cwd": state_tmp,
+                    "stdout_path": str(job_dir / "stdout.log"),
+                    "stderr_path": str(job_dir / "stderr.log"),
+                    "last_msg_path": str(job_dir / "last_message.md"),
+                }
+                if pid is not None:
+                    meta["pid"] = pid
+                mgr._save_meta(meta)
+                state = mgr.get_dashboard_state()
+                job = next(item for item in state["jobs"] if item["job_id"] == job_id)
+                self.assertEqual(job["status"], "running")
+
+
+class TestIdleTimeout(unittest.TestCase):
+    def test_idle_timeout_marks_reason_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            self.assertEqual(jobs._normalize_idle_timeout(None), None)
+            self.assertEqual(jobs._normalize_idle_timeout(5), 60)
+            self.assertEqual(jobs._normalize_idle_timeout(5000), 900)
+
+            cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with (
+                mock.patch("jobs.build_cli_command", return_value=(cmd, None)),
+                mock.patch("jobs.IDLE_TIMEOUT_MIN_SEC", 0),
+                mock.patch("jobs.IDLE_POLL_INTERVAL_SEC", 0.05),
+            ):
+                job = mgr.dispatch_task(
+                    executor="codex",
+                    prompt="stay silent",
+                    cwd=proj_tmp,
+                    idle_timeout_sec=1,
+                    timeout_sec=30,
+                )
+                polled = mgr.wait_or_poll([job["job_id"]], wait_seconds=10)
+
+            meta = mgr.load_meta(job["job_id"])
+            self.assertEqual(meta["idle_timeout_sec"], 1)
+            self.assertEqual(meta["status"], "timed_out")
+            self.assertEqual(meta["timeout_reason"], "idle")
+            self.assertEqual(polled[0]["status"], "timed_out")
+            dashboard_job = mgr._dashboard_job(meta)
+            self.assertEqual(dashboard_job["timeout_reason"], "idle")
+            self.assertEqual(dashboard_job["stage"], "blocked")
+            self.assertEqual(dashboard_job["activity_label"], "执行超时")
 
 
 class TestGitWorktreeWorkflow(unittest.TestCase):

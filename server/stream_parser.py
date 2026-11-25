@@ -13,6 +13,130 @@ from typing import Any
 MAX_STEPS = 40
 DETAIL_LIMIT = 240
 _SHELL_WRAPPER_RE = re.compile(r"^(?:/usr)?/bin/(?:zsh|bash|sh)\s+-lc\s+(.*)$", re.DOTALL)
+_THINKING_TOOL_RE = re.compile(r"\b(?:Read|Glob|Grep)\b", re.IGNORECASE)
+_VERIFY_KEYWORDS = ("unittest", "pytest", "test", "tsc", "typecheck", "lint", "build")
+
+_ACTIVITY_LABELS = {
+    "preparing": "准备环境中…",
+    "thinking": "梳理方案与代码…",
+    "working": "编写实现中…",
+    "verifying": "验证检查中…",
+    "done": "已完成",
+}
+
+_BLOCKED_LABELS = {
+    "failed": "遇到阻塞",
+    "timed_out": "执行超时",
+    "canceled": "已取消",
+    "interrupted": "已中断",
+}
+
+
+def _step_kind(step: dict[str, Any]) -> str:
+    return str(step.get("kind") or step.get("type") or "").strip().lower()
+
+
+def _step_label(step: dict[str, Any]) -> str:
+    return str(step.get("label") or step.get("title") or step.get("name") or "")
+
+
+def _step_text(step: dict[str, Any]) -> str:
+    return f"{_step_label(step)} {step.get('detail') or ''}".strip().lower()
+
+
+def _is_preparing_step(step: dict[str, Any]) -> bool:
+    kind = _step_kind(step)
+    if kind in ("system", "init", "session", "startup"):
+        return True
+    if kind == "turn":
+        status = str(step.get("status") or "").strip().lower()
+        return "started" in _step_label(step).lower() or status in (
+            "in_progress",
+            "pending",
+            "active",
+            "running",
+        )
+    return False
+
+
+def _is_thinking_step(step: dict[str, Any]) -> bool:
+    kind = _step_kind(step)
+    if kind in ("thinking", "reasoning", "analysis"):
+        return True
+    if kind in ("tool_use", "tool", "tool_call"):
+        return bool(_THINKING_TOOL_RE.search(_step_label(step)))
+    return False
+
+
+def _is_verifying_step(step: dict[str, Any]) -> bool:
+    text = _step_text(step)
+    return any(keyword in text for keyword in _VERIFY_KEYWORDS)
+
+
+def _running_stage(steps: list[dict[str, Any]]) -> str:
+    if not steps or all(_is_preparing_step(step) for step in steps):
+        return "preparing"
+    latest = steps[-1]
+    if _is_thinking_step(latest):
+        return "thinking"
+    if _is_verifying_step(latest):
+        return "verifying"
+    return "working"
+
+
+def _stage_progress_for_steps(steps: list[dict[str, Any]]) -> int:
+    stage = _running_stage(steps)
+    if stage == "preparing":
+        return 1
+    if stage == "verifying":
+        return 3
+    return 2
+
+
+def summarize_activity(
+    status: str,
+    steps: list[dict[str, Any]],
+    last_event: str | None = None,
+) -> dict[str, Any]:
+    """Translate raw executor state into a compact, product-friendly activity summary."""
+    del last_event  # Reserved for future event-specific nuance; stage is step-driven today.
+    normalized = str(status or "").strip().lower().replace("-", "_")
+    if normalized == "cancelled":
+        normalized = "canceled"
+    if normalized == "timeout":
+        normalized = "timed_out"
+    if normalized == "error":
+        normalized = "failed"
+
+    steps = [step for step in steps if isinstance(step, dict)]
+
+    if normalized == "completed":
+        return {
+            "stage": "done",
+            "activity_label": _ACTIVITY_LABELS["done"],
+            "stage_progress": 4,
+        }
+
+    if normalized in _BLOCKED_LABELS or normalized == "blocked":
+        return {
+            "stage": "blocked",
+            "activity_label": _BLOCKED_LABELS.get(normalized, "遇到阻塞"),
+            "stage_progress": _stage_progress_for_steps(steps),
+        }
+
+    if normalized in ("queued", "pending", "starting", "created"):
+        return {
+            "stage": "preparing",
+            "activity_label": _ACTIVITY_LABELS["preparing"],
+            "stage_progress": 1,
+        }
+
+    stage = _running_stage(steps)
+    return {
+        "stage": stage,
+        "activity_label": _ACTIVITY_LABELS[stage],
+        "stage_progress": _stage_progress_for_steps(steps),
+    }
 
 
 def _clip(text: str, limit: int = DETAIL_LIMIT) -> str:

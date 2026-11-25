@@ -21,6 +21,10 @@ VALID_ROLES = ("explorer", "implementer", "reviewer", "tester")
 VALID_MODES = ("read_only", "workspace_write")
 VALID_PHASES = ("explore", "plan", "execute", "review", "verify", "other")
 
+IDLE_TIMEOUT_MIN_SEC = 60
+IDLE_TIMEOUT_MAX_SEC = 900
+IDLE_POLL_INTERVAL_SEC = 1.0
+
 BLOCKED_ROOTS = {
     Path("/"),
     Path("/System"),
@@ -216,6 +220,23 @@ def _read_tail(path: Path, lines: int) -> str:
     return "\n".join(content[-lines:])
 
 
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _normalize_idle_timeout(value: int | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("idle_timeout_sec must be an integer number of seconds.") from exc
+    return max(IDLE_TIMEOUT_MIN_SEC, min(seconds, IDLE_TIMEOUT_MAX_SEC))
+
+
 def _clip_text(text: str, limit: int) -> str:
     text = text.strip()
     if len(text) <= limit:
@@ -268,6 +289,44 @@ class JobManager:
             raise KeyError(f"Unknown job_id: {job_id}")
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def _reconcile_liveness(self, meta: dict[str, Any]) -> dict[str, Any]:
+        """Mark orphaned running jobs as interrupted after a server restart."""
+        if not isinstance(meta, dict) or meta.get("status") != "running":
+            return meta
+        job_id = meta.get("job_id")
+        if not job_id or job_id in self._procs:
+            return meta
+        pid = meta.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return meta
+
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError):
+            return meta
+        else:
+            return meta
+
+        with self._lock:
+            try:
+                latest = self.load_meta(job_id)
+            except (KeyError, OSError, json.JSONDecodeError):
+                latest = dict(meta)
+            if latest.get("status") != "running":
+                return latest
+            if job_id in self._procs:
+                return latest
+            latest["status"] = "interrupted"
+            if not latest.get("finished_at"):
+                latest["finished_at"] = time.time()
+            try:
+                self._save_meta(latest)
+            except OSError:
+                pass
+            return latest
+
     def dispatch_task(
         self,
         executor: str,
@@ -285,6 +344,7 @@ class JobManager:
         phase: str | None = None,
         depends_on: list[str] | None = None,
         assignment_reason: str | None = None,
+        idle_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
         if executor not in VALID_EXECUTORS:
             raise ValueError(f"Invalid executor '{executor}'. Expected one of {VALID_EXECUTORS}.")
@@ -294,6 +354,7 @@ class JobManager:
             raise ValueError(f"Invalid phase '{phase}'. Expected one of {VALID_PHASES}.")
         resolved_mode = infer_mode(role, mode)
         timeout_sec = max(30, min(int(timeout_sec), 1800))
+        idle_timeout_sec = _normalize_idle_timeout(idle_timeout_sec)
         normalized_depends_on = [str(item) for item in (depends_on or [])]
 
         base_cwd = validate_cwd(cwd)
@@ -344,6 +405,8 @@ class JobManager:
             "worktree": worktree_info,
             "worktree_status": "isolated" if worktree_info else "none",
             "timeout_sec": timeout_sec,
+            "idle_timeout_sec": idle_timeout_sec,
+            "timeout_reason": None,
             "model": model,
             "status": "running",
             "created_at": time.time(),
@@ -370,6 +433,7 @@ class JobManager:
             stderr_path,
             last_msg_path,
             timeout_sec,
+            idle_timeout_sec,
         )
 
         resp: dict[str, Any] = {
@@ -406,12 +470,14 @@ class JobManager:
         stderr_path: Path,
         last_msg_path: Path,
         timeout_sec: int,
+        idle_timeout_sec: int | None = None,
     ) -> None:
         def runner() -> None:
             out_f = stdout_path.open("wb")
             err_f = stderr_path.open("wb")
             proc: subprocess.Popen[bytes] | None = None
             timed_out = False
+            timeout_reason: str | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -423,7 +489,10 @@ class JobManager:
                 )
                 with self._lock:
                     self._procs[job_id] = proc
-                    should_cancel = self.load_meta(job_id)["status"] == "canceled"
+                    latest = self.load_meta(job_id)
+                    latest["pid"] = proc.pid
+                    self._save_meta(latest)
+                    should_cancel = latest["status"] == "canceled"
 
                 if should_cancel:
                     self._terminate_process_group(proc)
@@ -435,12 +504,49 @@ class JobManager:
                     except BrokenPipeError:
                         pass
 
-                try:
-                    exit_code = proc.wait(timeout=timeout_sec)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    self._terminate_process_group(proc)
-                    exit_code = proc.wait(timeout=5) if proc.poll() is None else (proc.returncode or -1)
+                if idle_timeout_sec is None:
+                    try:
+                        exit_code = proc.wait(timeout=timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        timeout_reason = "wall_clock"
+                        self._terminate_process_group(proc)
+                        exit_code = proc.wait(timeout=5) if proc.poll() is None else (proc.returncode or -1)
+                else:
+                    started_at = time.time()
+                    last_growth_at = started_at
+                    stdout_size = _file_size(stdout_path)
+                    stderr_size = _file_size(stderr_path)
+                    while True:
+                        polled = proc.poll()
+                        if polled is not None:
+                            exit_code = polled
+                            break
+
+                        now = time.time()
+                        current_stdout_size = _file_size(stdout_path)
+                        current_stderr_size = _file_size(stderr_path)
+                        if current_stdout_size != stdout_size or current_stderr_size != stderr_size:
+                            stdout_size = current_stdout_size
+                            stderr_size = current_stderr_size
+                            last_growth_at = now
+
+                        if now - started_at >= timeout_sec:
+                            timed_out = True
+                            timeout_reason = "wall_clock"
+                            break
+                        if now - last_growth_at >= idle_timeout_sec:
+                            timed_out = True
+                            timeout_reason = "idle"
+                            break
+                        time.sleep(IDLE_POLL_INTERVAL_SEC)
+
+                    if timed_out:
+                        self._terminate_process_group(proc)
+                        try:
+                            exit_code = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            exit_code = proc.returncode if proc.returncode is not None else -1
             except FileNotFoundError as exc:
                 err_f.write(f"Executable not found: {exc}\n".encode("utf-8"))
                 exit_code = 127
@@ -479,6 +585,7 @@ class JobManager:
                     meta["finished_at"] = time.time()
                     if timed_out:
                         meta["status"] = "timed_out"
+                        meta["timeout_reason"] = timeout_reason or "wall_clock"
                     elif exit_code == 0:
                         meta["status"] = "completed"
                     else:
@@ -517,7 +624,7 @@ class JobManager:
         deadline = time.time() + wait_seconds
 
         while time.time() < deadline:
-            metas = [self.load_meta(jid) for jid in job_ids]
+            metas = [self._reconcile_liveness(self.load_meta(jid)) for jid in job_ids]
             running = [m["job_id"] for m in metas if m["status"] == "running"]
             if not running:
                 break
@@ -532,7 +639,7 @@ class JobManager:
 
         results: list[dict[str, Any]] = []
         for jid in job_ids:
-            meta = self.load_meta(jid)
+            meta = self._reconcile_liveness(self.load_meta(jid))
             elapsed = round((meta["finished_at"] or time.time()) - meta["created_at"], 1)
             item: dict[str, Any] = {
                 "job_id": jid,
@@ -588,6 +695,7 @@ class JobManager:
         task_title: str | None = None,
         batch_id: str | None = None,
         phase: str | None = None,
+        idle_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
         prev = self.load_meta(job_id)
         if prev["status"] == "running":
@@ -614,6 +722,7 @@ class JobManager:
             batch_id=batch_id if batch_id is not None else prev.get("batch_id"),
             task_title=task_title if task_title is not None else prev.get("task_title"),
             phase=phase if phase is not None else prev.get("phase"),
+            idle_timeout_sec=idle_timeout_sec,
         )
 
     def _load_all_metas(self) -> list[dict[str, Any]]:
@@ -624,15 +733,80 @@ class JobManager:
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(meta, dict) and meta.get("job_id"):
-                metas.append(meta)
+                metas.append(self._reconcile_liveness(meta))
         metas.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
         return metas
 
-    def _dashboard_job(self, meta: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _job_chain_info(metas: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        by_id = {meta["job_id"]: meta for meta in metas if meta.get("job_id")}
+        roots: dict[str, str] = {}
+        depths: dict[str, int] = {}
+        for job_id in by_id:
+            chain: list[str] = []
+            seen: set[str] = set()
+            current: str | None = job_id
+            while current and current not in seen:
+                seen.add(current)
+                chain.append(current)
+                parent = by_id.get(current, {}).get("parent_job_id")
+                current = parent if isinstance(parent, str) and parent in by_id else None
+            chain.reverse()
+            roots[job_id] = chain[0]
+            depths[job_id] = len(chain) - 1
+
+        counts = Counter(roots.values())
+        info: dict[str, dict[str, Any]] = {}
+        for job_id, root_job_id in roots.items():
+            info[job_id] = {
+                "root_job_id": root_job_id,
+                "attempt_index": depths[job_id],
+                "attempt_count": counts[root_job_id],
+            }
+        return info
+
+    def _dashboard_job(
+        self,
+        meta: dict[str, Any],
+        root_job_id: str | None = None,
+        attempt_index: int | None = None,
+        attempt_count: int | None = None,
+    ) -> dict[str, Any]:
+        meta = self._reconcile_liveness(meta)
+        if root_job_id is None or attempt_index is None or attempt_count is None:
+            chain_info = self._job_chain_info(self._load_all_metas()).get(meta.get("job_id", ""))
+            if chain_info:
+                root_job_id = root_job_id or chain_info["root_job_id"]
+                attempt_index = chain_info["attempt_index"] if attempt_index is None else attempt_index
+                attempt_count = chain_info["attempt_count"] if attempt_count is None else attempt_count
         stdout_path = Path(meta["stdout_path"])
         stderr_path = Path(meta["stderr_path"])
         last_msg_path = Path(meta["last_msg_path"])
         snapshot = stream_parser.parse_stdout(stdout_path, executor=meta.get("executor"))
+        activity = stream_parser.summarize_activity(
+            str(meta.get("status") or ""),
+            snapshot.get("steps", []),
+            snapshot.get("last_event"),
+        )
+        step_timestamps = [
+            float(step["timestamp"])
+            for step in snapshot.get("steps", [])
+            if isinstance(step, dict)
+            and isinstance(step.get("timestamp"), (int, float))
+            and not isinstance(step.get("timestamp"), bool)
+        ]
+        if step_timestamps:
+            last_activity_at = max(step_timestamps)
+        else:
+            file_mtimes: list[float] = []
+            for activity_path in (stdout_path, stderr_path):
+                try:
+                    file_mtimes.append(activity_path.stat().st_mtime)
+                except OSError:
+                    continue
+            last_activity_at = max(file_mtimes) if file_mtimes else float(meta.get("created_at") or time.time())
+        status = str(meta.get("status") or "").strip().lower()
+        idle_sec = round(max(0.0, time.time() - last_activity_at), 1) if status == "running" else 0.0
         worktree = meta.get("worktree") or {}
         worktree_status = meta.get("worktree_status")
         if not worktree_status:
@@ -663,12 +837,21 @@ class JobManager:
             "phase": meta.get("phase"),
             "depends_on": meta.get("depends_on") or [],
             "parent_job_id": meta.get("parent_job_id"),
+            "root_job_id": root_job_id or meta["job_id"],
+            "attempt_index": 0 if attempt_index is None else attempt_index,
+            "attempt_count": 1 if attempt_count is None else attempt_count,
             "assignment_reason": meta.get("assignment_reason"),
             "executor": meta.get("executor"),
             "role": meta.get("role"),
             "mode": meta.get("mode"),
             "model": meta.get("model"),
             "status": meta.get("status"),
+            "stage": activity["stage"],
+            "activity_label": activity["activity_label"],
+            "stage_progress": activity["stage_progress"],
+            "last_activity_at": last_activity_at,
+            "idle_sec": idle_sec,
+            "timeout_reason": meta.get("timeout_reason"),
             "created_at": meta.get("created_at"),
             "finished_at": finished_at,
             "elapsed_sec": elapsed,
@@ -730,21 +913,32 @@ class JobManager:
         batch_id: str | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(int(limit), 200))
-        all_metas = self._load_all_metas()
+        base_metas = self._load_all_metas()
+        all_metas = base_metas
         if batch_id:
             all_metas = [meta for meta in all_metas if meta.get("batch_id") == batch_id]
         selected_meta = next(
-            (meta for meta in self._load_all_metas() if meta.get("job_id") == selected_job_id),
+            (meta for meta in base_metas if meta.get("job_id") == selected_job_id),
             None,
         ) if selected_job_id else None
         visible_metas = all_metas[:limit]
         if selected_meta and all(meta["job_id"] != selected_meta["job_id"] for meta in visible_metas):
             visible_metas.append(selected_meta)
 
-        jobs = [self._dashboard_job(meta) for meta in visible_metas]
+        chain_info = self._job_chain_info(base_metas)
+
+        def build_job(meta: dict[str, Any]) -> dict[str, Any]:
+            info = chain_info.get(meta["job_id"]) or {
+                "root_job_id": meta["job_id"],
+                "attempt_index": 0,
+                "attempt_count": 1,
+            }
+            return self._dashboard_job(meta, **info)
+
+        jobs = [build_job(meta) for meta in visible_metas]
         all_jobs = jobs
         if len(visible_metas) != len(all_metas):
-            all_jobs = [self._dashboard_job(meta) for meta in all_metas]
+            all_jobs = [build_job(meta) for meta in all_metas]
         status_counts = Counter(job["status"] for job in all_jobs)
         summary = {
             "total": len(all_jobs),
@@ -753,6 +947,7 @@ class JobManager:
             "failed": status_counts.get("failed", 0),
             "timed_out": status_counts.get("timed_out", 0),
             "canceled": status_counts.get("canceled", 0),
+            "interrupted": status_counts.get("interrupted", 0),
             "claude_count": sum(job["executor"] == "claude" for job in all_jobs),
             "codex_count": sum(job["executor"] == "codex" for job in all_jobs),
             "active_worktrees": sum(
@@ -767,6 +962,9 @@ class JobManager:
                 include_diff=False,
                 log_tail_lines=20,
             )
+            info = chain_info.get(selected_job_id)
+            if info and selected_details is not None:
+                selected_details.update(info)
 
         focus_batch_id = batch_id
         if not focus_batch_id and selected_meta:
@@ -893,7 +1091,7 @@ class JobManager:
             metas: list[dict[str, Any]] = []
             for p in sorted(self.jobs_dir.glob("*/meta.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:limit]:
                 try:
-                    m = json.loads(p.read_text(encoding="utf-8"))
+                    m = self._reconcile_liveness(json.loads(p.read_text(encoding="utf-8")))
                     metas.append({
                         "job_id": m["job_id"],
                         "executor": m["executor"],

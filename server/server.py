@@ -22,7 +22,7 @@ DASHBOARD_FALLBACK_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Local Executors</title>
+  <title>Agent Flow</title>
   <style>
     body { margin: 0; font: 14px/1.5 system-ui, sans-serif; color: #e5e7eb; background: #111827; }
     main { max-width: 640px; margin: 48px auto; padding: 24px; border: 1px solid #374151; border-radius: 12px; }
@@ -32,7 +32,7 @@ DASHBOARD_FALLBACK_HTML = """<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Local Executors</h1>
+    <h1>Agent Flow</h1>
     <p>The dashboard UI bundle is not installed yet. Re-run the plugin publish step to build <code>server/ui/dashboard.html</code>.</p>
   </main>
 </body>
@@ -73,6 +73,15 @@ _DISPATCH_PROPERTIES = {
         "type": "integer",
         "default": 600,
         "description": "Hard wall-clock timeout in seconds (30..1800).",
+    },
+    "idle_timeout_sec": {
+        "type": "integer",
+        "minimum": 60,
+        "maximum": 900,
+        "description": (
+            "Optional idle-output timeout in seconds (60..900). Terminates the job when "
+            "stdout/stderr stop growing for this long."
+        ),
     },
     "model": {
         "type": "string",
@@ -151,6 +160,15 @@ TOOLS: list[dict[str, Any]] = [
                 "job_id": {"type": "string", "description": "Previous job_id to continue."},
                 "prompt": {"type": "string", "description": "Follow-up instruction or fix request."},
                 "timeout_sec": {"type": "integer", "default": 600},
+                "idle_timeout_sec": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 900,
+                    "description": (
+                        "Optional idle-output timeout in seconds (60..900). Terminates the job when "
+                        "stdout/stderr stop growing for this long."
+                    ),
+                },
             },
             "required": ["job_id", "prompt"],
         },
@@ -210,7 +228,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "open_dashboard",
         "description": (
-            "Open the local executors scheduler dashboard. All arguments are optional; an empty call "
+            "Open the Agent Flow scheduler dashboard. All arguments are optional; an empty call "
             "opens the global view focused on the latest jobs."
         ),
         "inputSchema": {
@@ -225,15 +243,15 @@ TOOLS: list[dict[str, Any]] = [
             "ui": {"resourceUri": DASHBOARD_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Executors"},
-                    {"type": "global", "title": "Executors"},
+                    {"type": "aux_pane", "title": "Agent Flow"},
+                    {"type": "global", "title": "Agent Flow"},
                 ]
             },
         },
     },
     {
         "name": "app_get_dashboard_state",
-        "description": "App-only dashboard data endpoint for the Local Executors UI.",
+        "description": "App-only dashboard data endpoint for the Agent Flow UI.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -323,8 +341,8 @@ class MCPServer:
                         "resources": [
                             {
                                 "uri": DASHBOARD_URI,
-                                "name": "Local Executors Dashboard",
-                                "description": "Scheduler dashboard for local executor jobs and batches.",
+                                "name": "Agent Flow",
+                                "description": "Agent Flow living canvas for local executor jobs and batches.",
                                 "mimeType": DASHBOARD_MIME_TYPE,
                                 "_meta": {"ui": {"prefersBorder": False}},
                             }
@@ -412,6 +430,9 @@ class MCPServer:
                 phase=args.get("phase"),
                 depends_on=args.get("depends_on"),
                 assignment_reason=args.get("assignment_reason"),
+                idle_timeout_sec=(
+                    int(args["idle_timeout_sec"]) if args.get("idle_timeout_sec") is not None else None
+                ),
             )
         if name == "wait_or_poll":
             return {"jobs": self.manager.wait_or_poll(args["job_ids"], args.get("wait_seconds", 20))}
@@ -423,6 +444,9 @@ class MCPServer:
                 task_title=args.get("task_title"),
                 batch_id=args.get("batch_id"),
                 phase=args.get("phase"),
+                idle_timeout_sec=(
+                    int(args["idle_timeout_sec"]) if args.get("idle_timeout_sec") is not None else None
+                ),
             )
         if name == "get_task_details":
             return self.manager.get_task_details(
