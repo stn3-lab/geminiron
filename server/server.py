@@ -237,12 +237,12 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "default": 40},
-                "selected_job_id": {"type": "string"},
-                "batch_id": {"type": "string"},
+                "limit": {"type": "integer", "default": 40, "description": "Maximum number of jobs to return."},
+                "selected_job_id": {"type": "string", "description": "Optional job ID to include details for."},
+                "batch_id": {"type": "string", "description": "Optional scheduler batch ID filter."},
             },
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
     {
         "name": "app_job_action",
@@ -262,7 +262,7 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["action", "job_id"],
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
 ]
 

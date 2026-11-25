@@ -87,6 +87,7 @@ interface DetailCache {
 type StatusFilter = "all" | "running" | "done" | "issues";
 type DetailTab = "summary" | "logs" | "diff";
 type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
+type DashboardToolName = "app_get_dashboard_state" | "open_dashboard";
 
 const PHASES = ["explore", "plan", "execute", "review", "verify"] as const;
 const POLL_MS = 1500;
@@ -109,10 +110,14 @@ const state = {
   selectedJobId: "",
   autoRefresh: true,
   polling: false,
+  pollTool: "open_dashboard" as DashboardToolName,
+  pollNoticeKey: "",
+  pollStatus: "",
   pollTimer: undefined as number | undefined,
   detailTab: "summary" as DetailTab,
   detailCache: new Map<string, DetailCache>(),
   busyActions: new Set<string>(),
+  actionToolBlocked: false,
   armedAction: null as string | null,
   armTimer: undefined as number | undefined,
   followUpOpen: false,
@@ -489,16 +494,13 @@ function batchOptions(): string {
 }
 
 function headerMarkup(): string {
-  const updated = state.lastUpdated
-    ? `Updated ${new Date(state.lastUpdated).toLocaleTimeString()}`
-    : state.connected
-      ? "Waiting for dashboard data"
-      : "Connecting to host…";
+  const updated = state.lastUpdated ? `Updated ${new Date(state.lastUpdated).toLocaleTimeString()}` : "";
+  const status = state.pollStatus || updated || (state.connected ? "Waiting for dashboard data" : "Connecting to host…");
   return `
     <header class="topbar">
       <div class="brand">
         <div class="logo" aria-hidden="true">LE</div>
-        <div><h1>Local Executors</h1><p class="sub">${escapeHtml(updated)}</p></div>
+        <div><h1>Local Executors</h1><p class="sub">${escapeHtml(status)}</p></div>
       </div>
       <div class="controls">
         <button class="toggle ${state.autoRefresh ? "on" : ""}" id="auto-toggle" type="button" aria-pressed="${state.autoRefresh}">
@@ -854,7 +856,7 @@ function render(): void {
     SCROLL_SELECTORS.map((selector) => [selector, root.querySelector<HTMLElement>(selector)?.scrollTop ?? 0]),
   );
   const notice = state.notice
-    ? `<div class="banner ${state.noticeKind === "success" ? "success" : state.noticeKind === "danger" ? "danger" : ""}" role="status">${escapeHtml(state.notice)}</div>`
+    ? `<div class="banner ${state.noticeKind}" role="status">${escapeHtml(state.notice)}</div>`
     : "";
   const toolError = state.toolError ? `<div class="banner" role="alert">${escapeHtml(state.toolError)}</div>` : "";
   root.innerHTML = `
@@ -930,21 +932,109 @@ function commitDashboard(value: unknown): void {
   render();
 }
 
-async function fetchDashboard(): Promise<void> {
-  if (!state.connected || state.polling || !state.hostCapabilities?.serverTools) return;
-  state.polling = true;
+function toolResultMessage(result: unknown): string {
+  const record = asRecord(result);
+  const parts: string[] = [];
+  for (const content of asArray(record.content)) {
+    const text = asRecord(content).text;
+    if (typeof text === "string") parts.push(text);
+  }
+  for (const key of ["error", "message"] as const) {
+    const value = record[key];
+    if (typeof value === "string") parts.push(value);
+  }
+  const text = parts.join(" ").trim();
+  if (text) return text;
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return String(result);
+  }
+}
+
+function isHostPolicyBlocked(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes("disabled") || lower.includes("permission_denied");
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return toolResultMessage(error) || String(error);
+}
+
+function retainDashboardWithNotice(text: string, key: string): void {
+  if (!state.dashboard) {
+    state.pollStatus = "";
+    setToolError(text);
+    return;
+  }
+  state.pollStatus = text;
+  if (state.pollNoticeKey === key) return;
+  state.pollNoticeKey = key;
+  setNotice(text);
+}
+
+async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean; payload: unknown; message: string }> {
   try {
     const result = await app.callServerTool({
-      name: "app_get_dashboard_state",
-      arguments: { limit: 40, selected_job_id: state.selectedJobId, batch_id: state.batchFilter },
+      name: tool,
+      arguments:
+        tool === "open_dashboard"
+          ? { limit: 40, job_id: state.selectedJobId, batch_id: state.batchFilter }
+          : { limit: 40, selected_job_id: state.selectedJobId, batch_id: state.batchFilter },
     });
-    if (result.isError) {
-      setToolError("Dashboard state request failed. Check the MCP server connection.");
+    if (result.isError) return { ok: false, payload: null, message: toolResultMessage(result) || "tool error" };
+    return { ok: true, payload: parseToolResult(result), message: "" };
+  } catch (error) {
+    return { ok: false, payload: null, message: describeError(error) };
+  }
+}
+
+async function fetchDashboard(): Promise<void> {
+  if (!state.connected || state.polling) return;
+  if (!state.hostCapabilities?.serverTools) {
+    retainDashboardWithNotice(
+      "This host does not expose server tools. Showing the dashboard snapshot provided by the host.",
+      "no-server-tools",
+    );
+    return;
+  }
+  state.polling = true;
+  try {
+    const primaryTool = state.pollTool;
+    const primary = await requestDashboard(primaryTool);
+    if (primary.ok) {
+      const hadStatus = state.pollStatus !== "";
+      state.pollNoticeKey = "";
+      state.pollStatus = "";
+      commitDashboard(primary.payload);
+      if (hadStatus) render();
       return;
     }
-    commitDashboard(parseToolResult(result));
-  } catch (error) {
-    setToolError(`Unable to load dashboard: ${error instanceof Error ? error.message : String(error)}`);
+    if (isHostPolicyBlocked(primary.message)) {
+      const fallbackTool: DashboardToolName =
+        primaryTool === "open_dashboard" ? "app_get_dashboard_state" : "open_dashboard";
+      const fallback = await requestDashboard(fallbackTool);
+      if (fallback.ok) {
+        state.pollTool = fallbackTool;
+        const hadStatus = state.pollStatus !== "";
+        state.pollNoticeKey = "";
+        state.pollStatus = "";
+        commitDashboard(fallback.payload);
+        if (hadStatus) render();
+        return;
+      }
+      retainDashboardWithNotice(
+        "Live refresh unavailable; showing the last dashboard snapshot.",
+        "dashboard-fallback-failed",
+      );
+      return;
+    }
+    retainDashboardWithNotice(
+      "Dashboard state request failed. Check the MCP server connection.",
+      "dashboard-request-failed",
+    );
   } finally {
     state.polling = false;
   }
@@ -958,6 +1048,18 @@ function schedulePolling(): void {
 async function loadDetails(job: Job, _tab: DetailTab, force = false): Promise<void> {
   const existing = state.detailCache.get(job.id);
   if (!force && (existing?.status === "loading" || (existing?.status === "ready" && Date.now() - existing.fetchedAt < 10_000))) return;
+  if (state.actionToolBlocked && !force) {
+    if (state.selectedJobId === job.id) {
+      state.detailCache.set(job.id, {
+        status: "error",
+        data: existing?.data ?? null,
+        error: "Details are unavailable: the action tool is disabled by host policy.",
+        fetchedAt: Date.now(),
+      });
+      if (!isEditingControl()) render();
+    }
+    return;
+  }
   state.detailCache.set(job.id, { status: "loading", data: existing?.data ?? null, error: "", fetchedAt: existing?.fetchedAt ?? 0 });
   if (!isEditingControl()) render();
   try {
@@ -970,12 +1072,24 @@ async function loadDetails(job: Job, _tab: DetailTab, force = false): Promise<vo
     const data = asRecord(first(payload.details, payload.data, payload));
     state.detailCache.set(job.id, { status: "ready", data, error: "", fetchedAt: Date.now() });
   } catch (error) {
-    state.detailCache.set(job.id, {
-      status: "error",
-      data: existing?.data ?? null,
-      error: `Details unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      fetchedAt: Date.now(),
-    });
+    const message = describeError(error);
+    if (isHostPolicyBlocked(message)) {
+      state.actionToolBlocked = true;
+      state.detailCache.set(job.id, {
+        status: "error",
+        data: existing?.data ?? null,
+        error: "Details are unavailable: the action tool is disabled by host policy.",
+        fetchedAt: Date.now(),
+      });
+      setNotice("Job details are unavailable: the action tool is disabled by host policy.", "danger");
+    } else {
+      state.detailCache.set(job.id, {
+        status: "error",
+        data: existing?.data ?? null,
+        error: `Details unavailable: ${message}`,
+        fetchedAt: Date.now(),
+      });
+    }
   }
   if (state.selectedJobId === job.id && !isEditingControl()) render();
 }
@@ -1016,6 +1130,10 @@ function requestJobAction(action: ActionName, job: Job): void {
 async function runJobAction(action: ActionName, job: Job): Promise<void> {
   const key = `${job.id}:${action}`;
   if (state.busyActions.has(key)) return;
+  if (state.actionToolBlocked) {
+    setNotice("Actions are unavailable: the app_job_action tool is disabled by host policy.", "danger");
+    return;
+  }
   state.busyActions.add(key);
   render();
   try {
@@ -1034,7 +1152,14 @@ async function runJobAction(action: ActionName, job: Job): Promise<void> {
     setNotice(asString(first(payload.message, payload.error), `${fallback} ${shortJobId(job.id)}`), "success");
     await fetchDashboard();
   } catch (error) {
-    setNotice(`Action failed: ${error instanceof Error ? error.message : String(error)}`, "danger");
+    const message = describeError(error);
+    if (isHostPolicyBlocked(message)) state.actionToolBlocked = true;
+    setNotice(
+      isHostPolicyBlocked(message)
+        ? "Actions are unavailable: the app_job_action tool is disabled by host policy, so this action was not applied."
+        : `Action failed: ${message}`,
+      "danger",
+    );
   } finally {
     state.busyActions.delete(key);
     render();
@@ -1260,7 +1385,10 @@ async function boot(): Promise<void> {
     await fetchDashboard();
     schedulePolling();
   } else {
-    setToolError("This host does not expose server tools. Open the dashboard from Antigravity to load live job state.");
+    retainDashboardWithNotice(
+      "This host does not expose server tools. Showing the dashboard snapshot provided by the host.",
+      "no-server-tools",
+    );
   }
   window.setInterval(() => {
     document.querySelectorAll<HTMLElement>("[data-elapsed-start]").forEach((element) => {

@@ -390,6 +390,12 @@ select {
   overflow-wrap: anywhere;
 }
 
+.banner.info {
+  border-color: var(--info-fg);
+  background: var(--info-bg);
+  color: var(--info-fg);
+}
+
 .banner.success {
   border-color: var(--ok-fg);
   background: var(--ok-bg);

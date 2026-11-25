@@ -339,11 +339,11 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             )
             self.assertEqual(
                 tools_by_name["app_get_dashboard_state"]["_meta"],
-                {"ui": {"visibility": ["app"]}},
+                {"ui": {"visibility": ["model", "app"]}},
             )
             self.assertEqual(
                 tools_by_name["app_job_action"]["_meta"],
-                {"ui": {"visibility": ["app"]}},
+                {"ui": {"visibility": ["model", "app"]}},
             )
             dispatch_props = tools_by_name["dispatch_task"]["inputSchema"]["properties"]
             for key in ("task_title", "batch_id", "phase", "depends_on", "assignment_reason"):
