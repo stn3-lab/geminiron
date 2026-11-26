@@ -1,4 +1,5 @@
-import type { OrbStage } from "./orbs";
+import type { OrbState } from "./orbs";
+import { vendorColor } from "./orbs";
 
 export interface FlowJobLike {
   id: string;
@@ -20,14 +21,14 @@ export interface FlowNode<T extends FlowJobLike = FlowJobLike> {
   elapsedSec: number;
   dependsOn: string[];
   depth: number;
-  stage: OrbStage;
+  orbState: OrbState;
   activityLabel: string;
   stageProgress: number;
   idleSec: number;
   lastActivityAt: number | null;
 }
 
-export type FlowEdgeState = "active" | "done" | "blocked" | "idle";
+export type FlowEdgeState = "active" | "done" | "blocked" | "warn" | "idle";
 export type FlowEdgeKind = "dispatch" | "dependency";
 
 export interface FlowEdge {
@@ -44,7 +45,7 @@ export interface FlowGraph<T extends FlowJobLike = FlowJobLike> {
 }
 
 interface NodeDecoration {
-  stage: OrbStage;
+  orbState: OrbState;
   activityLabel: string;
   stageProgress: number;
   idleSec: number;
@@ -56,11 +57,18 @@ const PHASE_ORDER = ["explore", "plan", "execute", "review", "verify", "other"];
 
 function nodeStatus(status: string): FlowEdgeState {
   if (status === "running") return "active";
+  if (status === "queued" || status === "pending" || status === "starting") return "idle";
   if (status === "completed" || status === "done" || status === "success") return "done";
   if (status === "failed" || status === "timed_out" || status === "canceled" || status === "interrupted") {
     return "blocked";
   }
   return "idle";
+}
+
+function edgeStateFor(node: FlowNode<FlowJobLike>): FlowEdgeState {
+  if (node.orbState === "slow_warn") return "warn";
+  if (node.orbState === "stalled" || node.orbState === "failed") return "blocked";
+  return nodeStatus(node.latest.status);
 }
 
 function rootFor<T extends FlowJobLike>(job: T, jobsById: ReadonlyMap<string, T>): string {
@@ -143,6 +151,10 @@ export function buildFlowGraph<T extends FlowJobLike>(
           .filter((dependency) => dependency !== root),
       ),
     ];
+    const parentNode = latest.parentJobId ? originalToNode.get(latest.parentJobId) : undefined;
+    if (parentNode && parentNode !== root && !dependsOn.includes(parentNode)) {
+      dependsOn.push(parentNode);
+    }
     nodes.push({
       id: root,
       latest,
@@ -151,7 +163,7 @@ export function buildFlowGraph<T extends FlowJobLike>(
       elapsedSec: attempts.reduce((total, attempt) => total + Math.max(0, attempt.elapsedSec ?? 0), 0),
       dependsOn,
       depth: 0,
-      stage: decoration?.stage ?? "idle",
+      orbState: decoration?.orbState ?? "queued",
       activityLabel: decoration?.activityLabel ?? "",
       stageProgress: decoration?.stageProgress ?? 1,
       idleSec: decoration?.idleSec ?? 0,
@@ -182,7 +194,7 @@ export function buildFlowGraph<T extends FlowJobLike>(
         source: AGY_ROOT_ID,
         target: node.id,
         kind: "dispatch",
-        state: nodeStatus(node.latest.status),
+        state: edgeStateFor(node),
       });
       seenEdges.add(dispatchId);
     }
@@ -190,16 +202,18 @@ export function buildFlowGraph<T extends FlowJobLike>(
       const id = `${dependency}->${node.id}`;
       if (seenEdges.has(id)) continue;
       seenEdges.add(id);
-      const targetState = nodeStatus(node.latest.status);
-      const sourceState = nodeStatus(nodesById.get(dependency)?.latest.status ?? "");
+      const targetState = edgeStateFor(node);
+      const sourceState = edgeStateFor(nodesById.get(dependency) ?? node);
       const state: FlowEdgeState =
         targetState === "blocked"
           ? "blocked"
-          : targetState === "active" || sourceState === "active"
-            ? "active"
-            : targetState === "done"
-              ? "done"
-              : "idle";
+          : targetState === "warn"
+            ? "warn"
+            : targetState === "active" || sourceState === "active"
+              ? "active"
+              : targetState === "done"
+                ? "done"
+                : "idle";
       edges.push({ id, source: dependency, target: node.id, kind: "dependency", state });
     }
   }
@@ -212,74 +226,92 @@ export interface FlowRouter {
   dispose(): void;
 }
 
-export function mountFlowRouter(
-  stage: HTMLElement,
-  edges: readonly FlowEdge[],
-): FlowRouter {
+interface Port {
+  x: number;
+  y: number;
+}
+
+function portKey(nodeId: string, kind: "entry" | "exit"): string {
+  return `${nodeId}::${kind}`;
+}
+
+/**
+ * Vertical cubic-Bezier router for the narrow aux pane. Every edge leaves the
+ * bottom port of its source and enters the top port of its target through
+ * `C x0,mid x1,mid x1,y1`, so the curves read as sculptural vertical ribbons.
+ */
+export function mountFlowRouter(stage: HTMLElement, edges: readonly FlowEdge[]): FlowRouter {
   const svg = stage.querySelector<SVGSVGElement>(".flow-lines");
   const paths = new Map<string, SVGPathElement>();
+  const beads = new Map<string, SVGPathElement>();
+
   if (svg) {
-    svg.querySelectorAll("path.flow-edge").forEach((path) => path.remove());
+    svg.querySelectorAll("path.flow-edge, path.flow-bead").forEach((path) => path.remove());
     for (const edge of edges) {
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.setAttribute("class", `flow-edge edge-${edge.state} edge-${edge.kind}`);
+      path.setAttribute("class", `flow-edge flow-edge-${edge.kind} edge-${edge.state}`);
       path.dataset.edgeId = edge.id;
       svg.append(path);
       paths.set(edge.id, path);
+
+      const bead = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      bead.setAttribute("class", `flow-bead edge-${edge.state}`);
+      bead.dataset.edgeId = edge.id;
+      svg.append(bead);
+      beads.set(edge.id, bead);
     }
   }
 
   let frame = 0;
   let disposed = false;
 
-  const portPosition = (nodeId: string, kind: "entry" | "exit"): { x: number; y: number } | null => {
-    const ports = stage.querySelectorAll<HTMLElement>("[data-port-node][data-port-kind]");
-    for (const port of ports) {
-      if (port.dataset.portNode !== nodeId || port.dataset.portKind !== kind) continue;
-      const stageRect = stage.getBoundingClientRect();
-      const portRect = port.getBoundingClientRect();
-      return {
-        x: portRect.left - stageRect.left + portRect.width / 2,
-        y: portRect.top - stageRect.top + portRect.height / 2,
-      };
-    }
-    return null;
-  };
-
   const route = (): void => {
     frame = 0;
     if (disposed || !svg) return;
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
-    const vertical = stage.clientWidth < 720;
-    svg.setAttribute("viewBox", `0 0 ${Math.max(1, width)} ${Math.max(1, height)}`);
+    const stageRect = stage.getBoundingClientRect();
+    const width = Math.max(1, stage.clientWidth);
+    const height = Math.max(1, stage.clientHeight);
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+    const ports = new Map<string, Port>();
+    const nodes = new Map<string, HTMLElement>();
+    stage.querySelectorAll<HTMLElement>("[data-flow-node]").forEach((element) => {
+      const nodeId = element.dataset.flowNode;
+      if (nodeId) nodes.set(nodeId, element);
+    });
+    stage.querySelectorAll<HTMLElement>("[data-port-node][data-port-kind]").forEach((port) => {
+      const nodeId = port.dataset.portNode;
+      const kind = port.dataset.portKind;
+      if (!nodeId || (kind !== "entry" && kind !== "exit")) return;
+      const rect = port.getBoundingClientRect();
+      ports.set(portKey(nodeId, kind), {
+        x: rect.left - stageRect.left + rect.width / 2,
+        y: rect.top - stageRect.top + rect.height / 2,
+      });
+    });
 
     for (const edge of edges) {
       const path = paths.get(edge.id);
+      const bead = beads.get(edge.id);
       if (!path) continue;
-      const start = portPosition(edge.source, "exit");
-      const end = portPosition(edge.target, "entry");
+      const start = ports.get(portKey(edge.source, "exit"));
+      const end = ports.get(portKey(edge.target, "entry"));
       if (!start || !end) {
         path.setAttribute("d", "");
+        bead?.setAttribute("d", "");
         continue;
       }
-      if (vertical) {
-        const offset = end.y - start.y;
-        const direction = offset < 0 ? -1 : 1;
-        const bend = Math.min(92, Math.max(26, Math.abs(offset)) * 0.48) * direction;
-        path.setAttribute(
-          "d",
-          `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} C ${start.x.toFixed(2)} ${(start.y + bend).toFixed(2)}, ${end.x.toFixed(2)} ${(end.y - bend).toFixed(2)}, ${end.x.toFixed(2)} ${end.y.toFixed(2)}`,
-        );
-      } else {
-        const offset = end.x - start.x;
-        const direction = offset < 0 ? -1 : 1;
-        const bend = Math.min(132, Math.max(34, Math.abs(offset)) * 0.5) * direction;
-        path.setAttribute(
-          "d",
-          `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} C ${(start.x + bend).toFixed(2)} ${start.y.toFixed(2)}, ${(end.x - bend).toFixed(2)} ${end.y.toFixed(2)}, ${end.x.toFixed(2)} ${end.y.toFixed(2)}`,
-        );
-      }
+      const span = end.y - start.y;
+      const mid = span > 12 ? start.y + span * 0.5 : start.y + 36;
+      const d = `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} C ${start.x.toFixed(2)} ${mid.toFixed(2)}, ${end.x.toFixed(2)} ${mid.toFixed(2)}, ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
+      path.setAttribute("d", d);
+      bead?.setAttribute("d", d);
+
+      const target = nodes.get(edge.target);
+      const vendor = target?.dataset.vendor;
+      const color = vendor === "agy" || vendor === "claude" || vendor === "codex" ? vendorColor(vendor) : "#8A93A6";
+      path.style.setProperty("--edge-color", color);
+      bead?.style.setProperty("--edge-color", color);
     }
   };
 
@@ -291,7 +323,9 @@ export function mountFlowRouter(
   const observer = new ResizeObserver(schedule);
   observer.observe(stage);
   if (svg) observer.observe(svg);
+  stage.querySelectorAll<HTMLElement>(".worker-pill, .origin-node").forEach((element) => observer.observe(element));
   window.addEventListener("resize", schedule);
+  if (typeof document !== "undefined" && document.fonts) void document.fonts.ready.then(schedule);
   schedule();
 
   return {

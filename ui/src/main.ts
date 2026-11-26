@@ -1,19 +1,22 @@
 import {
   App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
   type McpUiHostCapabilities,
-  type McpUiHostContext,
   type McpUiToolResultNotification,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import { AGY_ROOT_ID, buildFlowGraph, mountFlowRouter } from "./flow";
 import type { FlowEdge, FlowJobLike, FlowNode, FlowRouter } from "./flow";
-import { normalizeEngine, normalizeStage, renderOrb } from "./orbs";
-import type { OrbStage } from "./orbs";
+import {
+  mountOrbs,
+  normalizeOrbState,
+  normalizeProvider,
+  normalizeStage,
+  renderOrb,
+  vendorFrom,
+} from "./orbs";
+import type { OrbStage, OrbState, OrbVendor } from "./orbs";
 
 type Json = Record<string, unknown>;
-type CanvasTone = "host" | "dark";
 type BatchScope = "current" | "all";
 type DetailTab = "summary" | "logs" | "diff";
 type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
@@ -53,6 +56,11 @@ interface Job extends FlowJobLike {
   role: string;
   mode: string;
   stage: OrbStage;
+  orbState: OrbState;
+  vendor: OrbVendor;
+  modelProvider: string;
+  modelLabel: string;
+  statusText: string;
   phase: string;
   activityLabel: string;
   stageProgress: number;
@@ -119,7 +127,7 @@ interface DetailCache {
 }
 
 interface NodeMetric {
-  stage: OrbStage;
+  orbState: OrbState;
   activityLabel: string;
   stageProgress: number;
   idleSec: number;
@@ -173,8 +181,6 @@ const root: HTMLDivElement = rootElement;
 const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
-  hostTheme: "light" as "light" | "dark",
-  tone: "dark" as CanvasTone,
   selectedProjectRoot: null as string | null,
   activeProject: { projectRoot: null, projectName: null } as ActiveProject,
   projects: [] as ProjectInfo[],
@@ -195,7 +201,6 @@ const state = {
   followUpDraft: "",
   followUpSending: false,
   contextOpen: false,
-  moreOpen: false,
   lastDashboardSignature: "",
   notice: "",
   noticeKind: "info" as "info" | "success" | "danger",
@@ -466,6 +471,12 @@ function normalizeJob(value: unknown): Job | null {
     .filter(Boolean);
   const createdAt = timestamp(first(job.created_at, job.created));
   const idleSec = asNumber(first(job.idle_sec, job.idleSec)) ?? 0;
+  const executor = asString(first(job.executor, job.agent), "codex").toLowerCase();
+  const vendor = vendorFrom(asString(first(job.vendor, executor)));
+  const modelProvider = normalizeProvider(
+    asString(first(job.model_provider, job.provider, job.model_vendor, job.model)),
+  );
+  const idleState = deriveIdleState(status, idleSec, first(job.idle_state, job.idleState));
   return {
     id,
     parentJobId: asString(first(job.parent_job_id, job.parent_id)),
@@ -476,17 +487,22 @@ function normalizeJob(value: unknown): Job | null {
     batchId: asString(first(job.batch_id, job.batch, job.group_id), "临时任务"),
     projectRoot,
     projectName,
-    executor: asString(first(job.executor, job.agent), "codex").toLowerCase(),
+    executor,
     role: asString(first(job.role, job.agent_role), "implementer"),
     mode: asString(first(job.mode, job.execution_mode)),
     status,
     stage,
+    orbState: deriveOrbState(job, status, stage, idleState),
+    vendor,
+    modelProvider,
+    modelLabel: resolveModelLabel(job, modelProvider),
+    statusText: asString(first(job.orb_status_text, job.orbStatusText)),
     phase: inferPhase(job),
     activityLabel: defaultActivity(job, stage),
     stageProgress: Math.min(4, Math.max(1, asNumber(first(job.stage_progress, job.stageProgress)) ?? 1)),
     lastActivityAt: timestamp(first(job.last_activity_at, job.updated_at, job.finished_at, createdAt)),
     idleSec,
-    idleState: deriveIdleState(status, idleSec, first(job.idle_state, job.idleState)),
+    idleState,
     prompt: asString(first(job.prompt, job.task, job.description)),
     summary: asString(first(job.summary, job.last_message, job.message, job.summary_preview)),
     effectiveCwd,
@@ -704,11 +720,72 @@ function roleLabel(job: Job): string {
   return "协作";
 }
 
-function engineLabel(job: Job): string {
-  const engine = normalizeEngine(job.executor);
-  if (engine === "claude") return "Claude";
-  if (engine === "agy") return "AGY";
+function vendorLabel(vendor: OrbVendor): string {
+  if (vendor === "claude") return "Claude";
+  if (vendor === "agy") return "AGY";
   return "Codex";
+}
+
+function resolveModelLabel(job: Json, provider: string): string {
+  const raw = asString(first(job.resolved_model, job.model, job.model_name)).trim();
+  if (raw) return raw;
+  const defaults: Record<string, string> = {
+    deepseek: "deepseek-v4.1",
+    google: "gemini",
+    openai: "gpt",
+    anthropic: "claude",
+  };
+  return defaults[provider] || "default";
+}
+
+function deriveOrbState(job: Json, status: string, stage: OrbStage, idleState: IdleState): OrbState {
+  const explicit = normalizeOrbState(asString(first(job.orb_state, job.orbState)));
+  if (explicit) return explicit;
+  const normalized = status.toLowerCase();
+  if (normalized === "queued" || normalized === "pending" || normalized === "starting" || normalized === "created") {
+    return "queued";
+  }
+  const kind = statusKind(status);
+  if (kind === "issues") {
+    return /timeout|timed_out|time_out/.test(normalized) ? "stalled" : "failed";
+  }
+  if (kind === "done") return "completed";
+  if (kind === "other") return "queued";
+  if (idleState === "stalled") return "stalled";
+  if (idleState === "warn") return "slow_warn";
+  if (stage === "verifying") return "verifying";
+  if (stage === "thinking" || stage === "preparing") return "thinking";
+  if (stage === "working") return "executing";
+  const role = asString(job.role).toLowerCase();
+  if (role === "explorer" || role === "reviewer") return "thinking";
+  return "executing";
+}
+
+function orbStatusLabel(job: Job): string {
+  if (job.statusText) return job.statusText;
+  switch (job.orbState) {
+    case "queued":
+      return "Queued";
+    case "thinking": {
+      const activity = cleanStepLabel(job.activityLabel).toLowerCase();
+      if (/search|explore|research|grep|find|scan/.test(activity)) return "Searching...";
+      return "Reasoning...";
+    }
+    case "executing":
+      return "Editing...";
+    case "verifying":
+      return "Verifying...";
+    case "slow_warn":
+      return `Slow · ${Math.floor(Math.max(0, job.idleSec) / 60)}m`;
+    case "stalled":
+      return `Stalled · ${Math.floor(Math.max(0, job.idleSec) / 60)}m`;
+    case "failed":
+      return /timeout|timed_out/.test(job.status) ? "Timed out" : "Failed";
+    case "completed":
+      return "Done";
+    default:
+      return "Queued";
+  }
 }
 
 function friendlyActivity(job: Job): string {
@@ -750,7 +827,7 @@ function metricMap(): Map<string, NodeMetric> {
     (state.dashboard?.jobs ?? []).map((job) => [
       job.id,
       {
-        stage: job.stage,
+        orbState: job.orbState,
         activityLabel: job.activityLabel,
         stageProgress: job.stageProgress,
         idleSec: job.idleSec,
@@ -773,173 +850,125 @@ function batchName(nodes: readonly FlowNode<Job>[]): string {
 }
 
 function topbarMarkup(): string {
-  const live = state.autoRefresh && state.connected;
+  const running = visibleJobs().filter((job) => statusKind(job.status) === "running").length;
+  const batches = scopedBatches();
+  const selected = state.batchScope === "all" ? "__all__" : state.activeBatchId;
   return `
-    <header class="topbar">
-      <div class="topbar-left">
-        <button class="context-trigger" id="context-trigger" type="button" aria-haspopup="dialog" aria-expanded="${state.contextOpen}">
-          <span class="ctx-dot" aria-hidden="true"></span>
+    <header class="overview-head">
+      <div class="project-wrap">
+        <button class="project-pill" id="context-trigger" type="button" aria-haspopup="dialog" aria-expanded="${state.contextOpen}">
+          <span class="ctx-dot${running ? " is-live" : ""}" aria-hidden="true"></span>
           <span class="ctx-project">${escapeHtml(selectedProjectName())}</span>
           <span class="ctx-chevron" aria-hidden="true">▾</span>
         </button>
         ${state.contextOpen ? contextPopoverMarkup() : ""}
       </div>
-      <div class="topbar-right">
-        <button class="live-status${live ? " is-live" : ""}" id="live-status" type="button" aria-pressed="${state.autoRefresh}" aria-label="${state.autoRefresh ? "实时刷新已开启" : "实时刷新已暂停"}" title="${state.autoRefresh ? "实时刷新已开启" : "实时刷新已暂停"}" data-live-toggle>
-          <span aria-hidden="true"></span>
-        </button>
-        <div class="more-wrap">
-          <button class="more-button" id="more-toggle" type="button" aria-haspopup="menu" aria-expanded="${state.moreOpen}" aria-label="更多选项" title="更多选项">···</button>
-          ${state.moreOpen ? moreMenuMarkup() : ""}
-        </div>
+      <div class="head-tools">
+        <span class="run-indicator mono${running ? " is-live" : ""}" title="${running} 个任务正在运行">
+          <i class="run-pulse" aria-hidden="true"></i><span class="run-count">${running}</span><span class="run-word">running</span>
+        </span>
+        ${
+          batches.length > 1
+            ? `<select class="batch-select mono" id="batch-select" aria-label="任务批次">
+                ${batches
+                  .map(
+                    (batch) =>
+                      `<option value="${escapeHtml(batch.id)}"${batch.id === selected ? " selected" : ""}>${escapeHtml(batch.title || batch.id)}</option>`,
+                  )
+                  .join("")}
+                <option value="__all__"${selected === "__all__" ? " selected" : ""}>全部轮次</option>
+              </select>`
+            : ""
+        }
+        <button class="refresh-btn" type="button" data-refresh-now aria-label="立即刷新" title="立即刷新">↻</button>
       </div>
     </header>`;
 }
 
 function contextPopoverMarkup(): string {
-  const batches = scopedBatches().slice(0, 8);
   const projects = [...state.projects].sort(
     (left, right) => Number(right.running > 0) - Number(left.running > 0) || left.projectName.localeCompare(right.projectName),
   );
   return `
-    <div class="context-popover" id="context-popover" role="dialog" aria-label="项目与协作轮次">
-      <section class="popover-section">
-        <div class="popover-label">项目</div>
-        <div class="popover-list">
-          ${projects
-            .map(
-              (project) => `
-                <button class="popover-row project-row${project.projectRoot === state.selectedProjectRoot ? " is-selected" : ""}" type="button" data-project-root="${escapeHtml(project.projectRoot)}">
-                  <span class="project-state${project.running ? " is-running" : ""}" aria-hidden="true"></span>
-                  <span class="popover-row-title">${escapeHtml(project.projectName)}</span>
-                  <span class="row-check" aria-hidden="true">${project.projectRoot === state.selectedProjectRoot ? "✓" : ""}</span>
-                </button>`,
-            )
-            .join("")}
-          <button class="popover-row all-projects-row${state.selectedProjectRoot === ALL_PROJECTS ? " is-selected" : ""}" type="button" data-project-root="${ALL_PROJECTS}">
-            <span class="project-state all" aria-hidden="true"></span>
-            <span class="popover-row-title">全部项目</span>
-            <span class="row-check" aria-hidden="true">${state.selectedProjectRoot === ALL_PROJECTS ? "✓" : ""}</span>
-          </button>
-        </div>
-      </section>
-      <section class="popover-section">
-        <div class="popover-label">本项目的协作轮次</div>
-        <div class="popover-list">
-          <button class="popover-row${state.batchScope === "current" ? " is-selected" : ""}" type="button" data-batch-current>
-            <span class="round-state" aria-hidden="true"></span>
-            <span class="popover-row-title">当前轮次</span>
-            <span class="popover-row-note">${escapeHtml(activeBatch()?.title ?? "自动跟随")}</span>
-          </button>
-          ${batches
-            .map(
-              (batch) => `
-                <button class="popover-row batch-row${state.batchScope === "current" && batch.id === state.activeBatchId ? " is-selected" : ""}" type="button" data-batch-id="${escapeHtml(batch.id)}">
-                  <span class="batch-state${batch.running ? " is-running" : ""}" aria-hidden="true"></span>
-                  <span class="popover-row-title">${escapeHtml(batch.title || batch.id)}</span>
-                  <span class="row-check" aria-hidden="true">${state.batchScope === "current" && batch.id === state.activeBatchId ? "✓" : ""}</span>
-                </button>`,
-            )
-            .join("")}
-          <button class="popover-row${state.batchScope === "all" ? " is-selected" : ""}" type="button" data-batch-all>
-            <span class="round-state hollow" aria-hidden="true"></span>
-            <span class="popover-row-title">全部轮次</span>
-            <span class="row-check" aria-hidden="true">${state.batchScope === "all" ? "✓" : ""}</span>
-          </button>
-        </div>
-      </section>
+    <div class="context-popover" id="context-popover" role="dialog" aria-label="选择项目">
+      <div class="popover-label mono">Projects</div>
+      <div class="popover-list">
+        ${projects
+          .map(
+            (project) => `
+              <button class="popover-row project-row${project.projectRoot === state.selectedProjectRoot ? " is-selected" : ""}" type="button" data-project-root="${escapeHtml(project.projectRoot)}">
+                <span class="project-state${project.running ? " is-running" : ""}" aria-hidden="true"></span>
+                <span class="popover-row-title">${escapeHtml(project.projectName)}</span>
+                <span class="row-check" aria-hidden="true">${project.projectRoot === state.selectedProjectRoot ? "✓" : ""}</span>
+              </button>`,
+          )
+          .join("")}
+        <button class="popover-row all-projects-row${state.selectedProjectRoot === ALL_PROJECTS ? " is-selected" : ""}" type="button" data-project-root="${ALL_PROJECTS}">
+          <span class="project-state all" aria-hidden="true"></span>
+          <span class="popover-row-title">全部项目</span>
+          <span class="row-check" aria-hidden="true">${state.selectedProjectRoot === ALL_PROJECTS ? "✓" : ""}</span>
+        </button>
+      </div>
     </div>`;
 }
 
-function moreMenuMarkup(): string {
-  return `
-    <div class="more-menu" id="more-menu" role="menu" aria-label="画布设置">
-      <button class="menu-row" type="button" role="menuitem" data-tone-toggle>
-        <span>${state.tone === "dark" ? "深色画布" : "跟随主题"}</span>
-        <span class="menu-state">${state.tone === "dark" ? "●" : "○"}</span>
-      </button>
-      <button class="menu-row" type="button" role="menuitem" data-refresh-toggle>
-        <span>${state.autoRefresh ? "实时刷新" : "暂停刷新"}</span>
-        <span class="menu-state">${state.autoRefresh ? "●" : "○"}</span>
-      </button>
-      <button class="menu-row" type="button" role="menuitem" data-refresh-now>
-        <span>立即刷新</span>
-        <span class="menu-hint">↻</span>
-      </button>
-    </div>`;
+function originOrbState(nodes: readonly FlowNode<Job>[]): OrbState {
+  const states = nodes.map((node) => node.orbState);
+  if (states.includes("stalled")) return "stalled";
+  if (states.includes("failed")) return "failed";
+  if (states.includes("slow_warn")) return "slow_warn";
+  if (states.includes("executing")) return "executing";
+  if (states.includes("thinking")) return "thinking";
+  if (states.length && states.every((value) => value === "completed")) return "completed";
+  if (states.includes("queued")) return "queued";
+  return "completed";
 }
 
 function originMarkup(nodes: readonly FlowNode<Job>[]): string {
   const running = nodes.filter((node) => node.latest.status === "running").length;
-  const stage: OrbStage = running > 0 ? "working" : nodes.some((node) => node.stage === "verifying") ? "verifying" : "idle";
   return `
-    <div class="origin" data-flow-node="${AGY_ROOT_ID}">
-      <span class="flow-anchor origin-exit" data-port-node="${AGY_ROOT_ID}" data-port-kind="exit" aria-hidden="true"></span>
-      <div class="origin-orb">${renderOrb(stage, "agy", { size: 40 })}</div>
+    <div class="origin-node" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy">
+      <div class="origin-orb">${renderOrb({ state: originOrbState(nodes), vendor: "agy", size: 56, key: "__agy_root__" })}</div>
       <div class="origin-copy">
-        <span class="origin-title">${escapeHtml(batchName(nodes))}</span>
-        ${running ? `<span class="origin-whisper">${running} 位正在执行</span>` : ""}
+        <span class="origin-title mono">AGY · Gemini</span>
+        <span class="origin-sub">${running ? `${running} running · ${escapeHtml(batchName(nodes))}` : escapeHtml(batchName(nodes))}</span>
       </div>
+      <span class="flow-port port-exit" data-port-node="${AGY_ROOT_ID}" data-port-kind="exit" aria-hidden="true"></span>
     </div>`;
 }
 
 function workerCardMarkup(node: FlowNode<Job>): string {
   const job = node.latest;
   const kind = statusKind(job.status);
-  const engine = normalizeEngine(job.executor);
-  const title = job.taskTitle || "协作任务";
   const idleState = job.idleState ?? deriveIdleState(job.status, node.idleSec, null);
-  const slow = idleState === "warn" || idleState === "stalled";
-  const stalled = idleState === "stalled";
-  const activity = idleActivityLabel(idleState, node.idleSec) || friendlyActivity(job);
-  if (kind === "done") {
-    return `
-      <article class="worker-pill done-pill" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}">
-        <span class="flow-anchor anchor-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
-        <span class="flow-anchor anchor-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
-        ${renderOrb("done", engine, { size: 18 })}
-        <span class="pill-title">${escapeHtml(title)}</span>
-        <span class="pill-check" aria-hidden="true">✓</span>
-      </article>`;
-  }
-  if (kind === "other") {
-    return `
-      <article class="worker-pill idle-pill" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}">
-        <span class="flow-anchor anchor-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
-        <span class="flow-anchor anchor-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
-        ${renderOrb(node.stage, engine, { size: 18 })}
-        <span class="pill-title">${escapeHtml(title)}</span>
-        <span class="pill-note">待命</span>
-      </article>`;
-  }
+  const title = job.taskTitle || "协作任务";
+  const stateClass = job.orbState.replaceAll("_", "-");
+  const live = job.status === "running" ? `node:${escapeHtml(node.id)}` : "";
   return `
-    <article class="worker-card state-${kind}${slow ? " is-slow" : ""}${stalled ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}">
-      <span class="flow-anchor anchor-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
-      <span class="flow-anchor anchor-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
-      <div class="worker-orb">${renderOrb(node.stage, engine, { size: 34, slow })}</div>
-      <div class="worker-copy">
-        <div class="worker-heading">
-          <h3>${escapeHtml(title)}</h3>
-          <span class="engine-tag">${escapeHtml(engineLabel(job))}</span>
-        </div>
-        <span class="activity-capsule">
-          <span class="capsule-dot" aria-hidden="true"></span>
-          <span class="capsule-label">${escapeHtml(activity)}</span>
-          <span class="capsule-time" data-live-elapsed="${job.status === "running" ? `node:${escapeHtml(node.id)}` : ""}">· ${escapeHtml(formatElapsed(nodeElapsed(node)))}</span>
+    <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}">
+      <span class="flow-port port-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
+      <span class="flow-port port-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
+      <div class="pill-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 44, key: job.id })}</div>
+      <div class="pill-copy">
+        <span class="pill-title">${escapeHtml(title)}</span>
+        <span class="pill-status mono"><i class="status-dot" aria-hidden="true"></i>${escapeHtml(orbStatusLabel(job))}</span>
+        <span class="pill-meta mono">
+          <span class="vendor-chip">${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(job.modelLabel)}</span>
+          <span class="pill-time" data-live-elapsed="${live}">· ${escapeHtml(formatElapsed(nodeElapsed(node)))}</span>
         </span>
       </div>
     </article>`;
 }
 
-function nodeColumns(nodes: readonly FlowNode<Job>[]): string {
+function nodeTiers(nodes: readonly FlowNode<Job>[]): string {
   const byDepth = new Map<number, FlowNode<Job>[]>();
   for (const node of nodes) byDepth.set(node.depth, [...(byDepth.get(node.depth) ?? []), node]);
   return [...byDepth.entries()]
     .sort(([left], [right]) => left - right)
     .map(
       ([depth, column]) => `
-        <section class="flow-column" data-depth="${depth}" aria-label="协作节点">
-          ${column.map(workerCardMarkup).join("")}
+        <section class="flow-tier" data-depth="${depth}" aria-label="协作层 ${depth + 1}">
+          <div class="tier-grid">${column.map(workerCardMarkup).join("")}</div>
         </section>`,
     )
     .join("");
@@ -948,17 +977,18 @@ function nodeColumns(nodes: readonly FlowNode<Job>[]): string {
 function workspaceMarkup(): string {
   const { nodes } = graph();
   return `
-    <main class="canvas-stage" id="canvas-stage">
+    <main class="aux-stage" id="canvas-stage">
       <svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg>
       ${
         nodes.length
-          ? `<div class="flow-layout">
+          ? `<div class="flow-scroll">
               ${originMarkup(nodes)}
-              <section class="worker-map" aria-label="Agent 协作节点">${nodeColumns(nodes)}</section>
+              <div class="flow-tiers" aria-label="Agent 协作节点">${nodeTiers(nodes)}</div>
             </div>`
           : `<div class="canvas-empty">
-              <div class="empty-orb">${renderOrb("idle", "agy", { size: 56 })}</div>
-              <p>随时说说你的想法</p>
+              <div class="empty-orb">${renderOrb({ state: "queued", vendor: "agy", size: 64, key: "__empty__" })}</div>
+              <p class="empty-title">暂无协作任务</p>
+              <span class="empty-hint mono">AGY · standby</span>
             </div>`
       }
     </main>`;
@@ -1120,7 +1150,7 @@ function detailTabsMarkup(job: Job, loaded: boolean): string {
 function followUpMarkup(job: Job): string {
   if (!state.hostCapabilities?.message) return "";
   if (!state.followUpOpen) {
-    return `<button class="follow-up-trigger" type="button" id="follow-up-open">继续与 ${escapeHtml(engineLabel(job))} 对话 <span>↗</span></button>`;
+    return `<button class="follow-up-trigger" type="button" id="follow-up-open">继续与 ${escapeHtml(vendorLabel(job.vendor))} 对话 <span>↗</span></button>`;
   }
   return `
     <div class="follow-up-composer">
@@ -1130,46 +1160,72 @@ function followUpMarkup(job: Job): string {
     </div>`;
 }
 
+function timeoutNote(job: Job): string {
+  const reason = job.timeoutReason;
+  if (!reason) return "";
+  return reason === "idle" ? "Idle timeout · 静默超时" : "Runtime timeout · 运行超时";
+}
+
+function retryMarkup(job: Job): string {
+  if (statusKind(job.status) === "running") return "";
+  if (!state.hostCapabilities?.message) return "";
+  const busy = state.busyActions.has(`${job.id}:retry`);
+  return `<button class="drawer-action" type="button" data-retry-job="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "重试中…" : "重试任务"}</button>`;
+}
+
 function drawerMarkup(): string {
   const job = selectedJob();
   if (!state.drawerOpen || !job) return "";
-  const engine = normalizeEngine(job.executor);
   const title = job.taskTitle || "协作任务";
   const idleState = job.idleState ?? deriveIdleState(job.status, job.idleSec, null);
-  const slow = idleState === "warn" || idleState === "stalled";
-  const stalled = idleState === "stalled";
+  const stateClass = job.orbState.replaceAll("_", "-");
+  const files = detailFileList(job).length;
+  const idleText = job.status === "running" ? `${formatElapsed(job.idleSec)} idle` : "—";
+  const note = timeoutNote(job);
   return `
     <div class="drawer-layer" data-drawer-layer>
       <button class="drawer-backdrop" type="button" data-close-drawer aria-label="关闭详情"></button>
       <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
         <div class="drawer-grabber" aria-hidden="true"></div>
         <header class="drawer-head">
-          <div class="drawer-orb">${renderOrb(job.stage, engine, { size: 44, slow })}</div>
+          <div class="drawer-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 48, key: `drawer:${job.id}` })}</div>
           <div class="drawer-heading">
-            <div class="drawer-eyebrow">${escapeHtml(engineLabel(job))} · ${escapeHtml(roleLabel(job))} · ${escapeHtml(formatElapsed(jobElapsed(job)))}</div>
+            <div class="drawer-eyebrow mono">${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(job.modelLabel)} · ${escapeHtml(roleLabel(job))}</div>
             <h2 id="drawer-title">${escapeHtml(title)}</h2>
-            <span class="drawer-activity${slow ? " is-slow" : ""}${stalled ? " is-stalled" : ""}"><span class="capsule-dot" aria-hidden="true"></span>${escapeHtml(idleActivityLabel(idleState, job.idleSec) || friendlyActivity(job))}</span>
+            <span class="drawer-badge mono orb-${stateClass}">${escapeHtml(orbStatusLabel(job))}</span>
+            <span class="drawer-activity${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}">${escapeHtml(idleActivityLabel(idleState, job.idleSec) || friendlyActivity(job))}</span>
           </div>
           <button class="drawer-close" type="button" data-close-drawer aria-label="关闭详情">×</button>
         </header>
         <div class="drawer-scroll" id="drawer-scroll">
+          <div class="drawer-meta-grid mono">
+            <div class="meta-cell"><span class="meta-label">State</span><span class="meta-value">${escapeHtml(orbStatusLabel(job))}</span></div>
+            <div class="meta-cell"><span class="meta-label">Elapsed</span><span class="meta-value">${escapeHtml(formatElapsed(jobElapsed(job)))}</span></div>
+            <div class="meta-cell"><span class="meta-label">Idle</span><span class="meta-value">${escapeHtml(idleText)}</span></div>
+            <div class="meta-cell"><span class="meta-label">Files</span><span class="meta-value">${files}</span></div>
+          </div>
+          ${note ? `<div class="drawer-note">${escapeHtml(note)}</div>` : ""}
+          <section class="drawer-section">
+            <div class="section-heading"><span class="section-label">摘要</span><span class="section-count mono">preview</span></div>
+            <p class="detail-prose drawer-summary-preview">${escapeHtml(summaryText(job))}</p>
+          </section>
           <section class="drawer-section intent-section">
             <span class="section-label">调度意图</span>
             <p>${escapeHtml(job.assignmentReason || "由 AGY 根据当前任务上下文分配。")}</p>
           </section>
           <section class="drawer-section">
-            <div class="section-heading"><span class="section-label">里程碑</span><span class="section-count">${job.steps.length}</span></div>
+            <div class="section-heading"><span class="section-label">里程碑</span><span class="section-count mono">${job.steps.length}</span></div>
             ${timelineMarkup(job)}
           </section>
           <section class="drawer-section">
-            <div class="section-heading"><span class="section-label">变更文件</span><span class="section-count">${detailFileList(job).length}</span></div>
+            <div class="section-heading"><span class="section-label">变更文件</span><span class="section-count mono">${files}</span></div>
             ${changedFilesMarkup(job)}
           </section>
+          <div class="intervention-row">${actionMarkup(job)}${retryMarkup(job)}</div>
           <details class="engineering-details"${state.engineeringOpen ? " open" : ""}>
             <summary><span>工程详情与干预</span><span class="summary-chevron" aria-hidden="true">＋</span></summary>
             <div class="engineering-body">
               ${detailTabsMarkup(job, state.detailCache.has(job.id))}
-              <div class="intervention-row">${actionMarkup(job)}</div>
               ${followUpMarkup(job)}
             </div>
           </details>
@@ -1238,20 +1294,11 @@ function render(): void {
       ${workspaceMarkup()}
     </div>
     ${drawerMarkup()}`;
-  document.documentElement.dataset.agentFlowTone = state.tone === "dark" ? "dark" : state.hostTheme;
   restoreView();
   restoreFocus(focus);
+  mountOrbs(root);
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
   if (stage) flowRouter = mountFlowRouter(stage, graph().edges);
-}
-
-function applyHostContext(context: McpUiHostContext | undefined): void {
-  if (!context) return;
-  if (context.theme) {
-    state.hostTheme = context.theme === "dark" ? "dark" : "light";
-    applyDocumentTheme(context.theme);
-  }
-  if (context.styles?.variables) applyHostStyleVariables(context.styles.variables);
 }
 
 function setNotice(text: string, kind: "info" | "success" | "danger" = "info"): void {
@@ -1288,6 +1335,11 @@ function dashboardSignature(value: unknown): string {
       role: job.role,
       status: job.status,
       stage: job.stage,
+      orb_state: job.orb_state,
+      orb_status_text: job.orb_status_text,
+      vendor: job.vendor,
+      resolved_model: job.resolved_model,
+      model_provider: job.model_provider,
       activity_label: job.activity_label,
       stage_progress: job.stage_progress,
       idle_sec: job.idle_sec,
@@ -1541,7 +1593,6 @@ function openDrawer(jobId: string): void {
   state.selectedJobId = jobId;
   state.drawerOpen = true;
   state.contextOpen = false;
-  state.moreOpen = false;
   state.followUpOpen = false;
   state.followUpDraft = "";
   state.detailTab = "summary";
@@ -1573,14 +1624,29 @@ function selectProject(projectRoot: string): void {
   void fetchDashboard();
 }
 
-function selectCurrentBatch(): void {
-  const batches = scopedBatches();
-  state.batchScope = "current";
-  state.activeBatchId = batches.find((batch) => batch.running > 0)?.id ?? batches[0]?.id ?? "";
-  state.contextOpen = false;
-  state.drawerOpen = false;
-  state.selectedJobId = "";
+async function runRetry(job: Job): Promise<void> {
+  const key = `${job.id}:retry`;
+  if (state.busyActions.has(key) || !state.hostCapabilities?.message) return;
+  state.busyActions.add(key);
   render();
+  try {
+    const result = await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `请重试任务「${job.taskTitle || job.id}」，保持目标与约束不变，并说明上次失败的原因。`,
+        },
+      ],
+    });
+    if (result.isError) throw new Error("Host rejected the retry request.");
+    setNotice("已请求重新执行该任务。", "success");
+  } catch (error) {
+    setNotice(`重试失败：${describeError(error)}`, "danger");
+  } finally {
+    state.busyActions.delete(key);
+    render();
+  }
 }
 
 async function sendFollowUp(): Promise<void> {
@@ -1608,32 +1674,10 @@ root.addEventListener("click", (event) => {
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("#context-trigger")) {
     state.contextOpen = !state.contextOpen;
-    state.moreOpen = false;
-    render();
-    return;
-  }
-  if (target.closest("#more-toggle")) {
-    state.moreOpen = !state.moreOpen;
-    state.contextOpen = false;
-    render();
-    return;
-  }
-  if (target.closest("[data-tone-toggle]")) {
-    state.tone = state.tone === "dark" ? "host" : "dark";
-    state.moreOpen = false;
-    render();
-    return;
-  }
-  if (target.closest("[data-refresh-toggle]") || target.closest("[data-live-toggle]")) {
-    state.autoRefresh = !state.autoRefresh;
-    state.moreOpen = false;
-    schedulePolling();
-    if (state.autoRefresh) void fetchDashboard();
     render();
     return;
   }
   if (target.closest("[data-refresh-now]")) {
-    state.moreOpen = false;
     render();
     void fetchDashboard({ manual: true });
     return;
@@ -1641,29 +1685,6 @@ root.addEventListener("click", (event) => {
   const projectButton = target.closest<HTMLButtonElement>("[data-project-root]");
   if (projectButton?.dataset.projectRoot) {
     selectProject(projectButton.dataset.projectRoot);
-    return;
-  }
-  const batchButton = target.closest<HTMLButtonElement>("[data-batch-id]");
-  if (batchButton?.dataset.batchId) {
-    state.batchScope = "current";
-    state.activeBatchId = batchButton.dataset.batchId;
-    state.contextOpen = false;
-    state.drawerOpen = false;
-    state.selectedJobId = "";
-    render();
-    return;
-  }
-  if (target.closest("[data-batch-current]")) {
-    selectCurrentBatch();
-    return;
-  }
-  if (target.closest("[data-batch-all]")) {
-    state.batchScope = "all";
-    state.activeBatchId = "";
-    state.contextOpen = false;
-    state.drawerOpen = false;
-    state.selectedJobId = "";
-    render();
     return;
   }
   if (target.closest("[data-close-drawer]")) {
@@ -1674,6 +1695,12 @@ root.addEventListener("click", (event) => {
   if (action?.dataset.action && action.dataset.jobId) {
     const job = state.dashboard?.jobs.find((candidate) => candidate.id === action.dataset.jobId);
     if (job) requestJobAction(action.dataset.action as ActionName, job);
+    return;
+  }
+  const retry = target.closest<HTMLButtonElement>("[data-retry-job]");
+  if (retry?.dataset.retryJob) {
+    const job = state.dashboard?.jobs.find((candidate) => candidate.id === retry.dataset.retryJob);
+    if (job) void runRetry(job);
     return;
   }
   const file = target.closest<HTMLButtonElement>("[data-file-path]");
@@ -1718,11 +1745,6 @@ root.addEventListener("click", (event) => {
   if (state.contextOpen && !target.closest("#context-popover")) {
     state.contextOpen = false;
     render();
-    return;
-  }
-  if (state.moreOpen && !target.closest("#more-menu")) {
-    state.moreOpen = false;
-    render();
   }
 });
 
@@ -1739,10 +1761,9 @@ root.addEventListener("keydown", (event) => {
       }
       return;
     }
-    if (state.contextOpen || state.moreOpen) {
+    if (state.contextOpen) {
       event.preventDefault();
       state.contextOpen = false;
-      state.moreOpen = false;
       render();
       return;
     }
@@ -1782,6 +1803,22 @@ root.addEventListener("input", (event) => {
   }
 });
 
+root.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLSelectElement) || target.id !== "batch-select") return;
+  if (target.value === "__all__") {
+    state.batchScope = "all";
+    state.activeBatchId = "";
+  } else {
+    state.batchScope = "current";
+    state.activeBatchId = target.value;
+  }
+  state.contextOpen = false;
+  state.drawerOpen = false;
+  state.selectedJobId = "";
+  render();
+});
+
 function tick(): void {
   if (document.hidden) return;
   for (const node of graph().nodes) {
@@ -1814,10 +1851,6 @@ async function boot(): Promise<void> {
   app.ontoolcancelled = () => {
     state.toolError = "";
   };
-  app.onhostcontextchanged = (context) => {
-    applyHostContext(context);
-    if (context.theme) render();
-  };
   try {
     await app.connect();
   } catch (error) {
@@ -1827,7 +1860,6 @@ async function boot(): Promise<void> {
   }
   state.connected = true;
   state.hostCapabilities = app.getHostCapabilities();
-  applyHostContext(app.getHostContext());
   render();
   if (state.hostCapabilities?.serverTools) {
     await fetchDashboard();

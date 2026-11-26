@@ -360,6 +360,125 @@ def _idle_state(status: str, idle_sec: float) -> str | None:
     return "active"
 
 
+def _vendor(executor: str | None) -> str:
+    """Map an executor identifier to the model vendor."""
+    normalized = str(executor or "").strip().lower()
+    if normalized == "claude":
+        return "anthropic"
+    if normalized == "codex":
+        return "openai"
+    if normalized in ("agy", "gemini"):
+        return "google"
+    return "other"
+
+
+def _model_provider(resolved_model: str | None, vendor: str) -> str:
+    """Infer the model provider from the resolved model name, falling back to the vendor."""
+    model = str(resolved_model or "").strip().lower()
+    if "deepseek" in model:
+        return "deepseek"
+    if "claude" in model:
+        return "anthropic"
+    if any(marker in model for marker in ("gpt", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if "gemini" in model:
+        return "google"
+    return vendor
+
+
+_ORB_THINKING_STAGES = {"explore", "plan", "thinking", "searching", "reading"}
+_ORB_VERIFYING_STAGES = {"verify", "review", "testing"}
+_ORB_QUEUED_STATUSES = {"pending", "queued", "starting", "created"}
+_ORB_FAILED_STATUSES = {
+    "failed",
+    "error",
+    "timed_out",
+    "timeout",
+    "interrupted",
+    "canceled",
+    "cancelled",
+    "blocked",
+}
+_ORB_SEARCH_STAGES = {"searching", "reading", "explore"}
+
+
+def _orb_state(
+    status: str | None,
+    idle_state: str | None = None,
+    stage: str | None = None,
+    phase: str | None = None,
+    role: str | None = None,
+) -> str:
+    """Collapse raw job signals into an explicit Agent Flow orb state."""
+    normalized = str(status or "").strip().lower().replace("-", "_")
+    if normalized == "completed":
+        return "completed"
+    if normalized in _ORB_FAILED_STATUSES:
+        return "failed"
+    if normalized in _ORB_QUEUED_STATUSES:
+        return "queued"
+    if normalized != "running":
+        return "queued"
+
+    if idle_state == "warn":
+        return "slow_warn"
+    if idle_state == "stalled":
+        return "stalled"
+
+    markers = {str(stage or "").strip().lower(), str(phase or "").strip().lower()}
+    normalized_role = str(role or "").strip().lower()
+    if markers & _ORB_THINKING_STAGES or normalized_role == "explorer":
+        return "thinking"
+    if markers & _ORB_VERIFYING_STAGES or normalized_role in ("reviewer", "tester"):
+        return "verifying"
+    return "executing"
+
+
+def _duration_label(seconds: float | int | None) -> str:
+    total = int(max(0.0, float(seconds or 0.0)))
+    if total >= 3600:
+        return f"{total // 3600}h"
+    if total >= 60:
+        return f"{total // 60}m"
+    return f"{total}s"
+
+
+def _orb_status_text(
+    orb_state: str,
+    status: str | None = None,
+    idle_sec: float | None = None,
+    stage: str | None = None,
+    phase: str | None = None,
+) -> str:
+    """Produce a crisp, human-facing label for an orb state."""
+    if orb_state == "queued":
+        return "Queued"
+    if orb_state == "slow_warn":
+        return f"Slow · {_duration_label(idle_sec)}"
+    if orb_state == "stalled":
+        return f"Stalled · {_duration_label(idle_sec)}"
+    if orb_state == "thinking":
+        markers = {str(stage or "").strip().lower(), str(phase or "").strip().lower()}
+        if markers & {"searching", "reading", "explore"}:
+            return "Searching..."
+        return "Reasoning..."
+    if orb_state == "verifying":
+        return "Verifying..."
+    if orb_state == "executing":
+        return "Editing..."
+    if orb_state == "completed":
+        return "Done"
+
+    normalized = str(status or "").strip().lower().replace("-", "_")
+    if normalized in ("timed_out", "timeout"):
+        return "Timed Out"
+    if normalized in ("canceled", "cancelled"):
+        return "Canceled"
+    if normalized == "interrupted":
+        return "Interrupted"
+    return "Failed"
+
+
 def _clip_text(text: str, limit: int) -> str:
     text = text.strip()
     if len(text) <= limit:
@@ -1038,6 +1157,26 @@ class JobManager:
         )
         status = str(meta.get("status") or "").strip().lower()
         idle_sec = round(max(0.0, time.time() - last_activity_at), 1) if status == "running" else 0.0
+        idle_state = _idle_state(status, idle_sec)
+        vendor = _vendor(meta.get("executor"))
+        resolved_model = stream_parser.normalize_model_name(meta.get("model"))
+        if not resolved_model:
+            resolved_model = stream_parser.extract_model(stdout_path, meta.get("executor"))
+        model_provider = _model_provider(resolved_model, vendor)
+        orb_state = _orb_state(
+            status,
+            idle_state,
+            activity.get("stage"),
+            meta.get("phase"),
+            meta.get("role"),
+        )
+        orb_status_text = _orb_status_text(
+            orb_state,
+            status,
+            idle_sec,
+            activity.get("stage"),
+            meta.get("phase"),
+        )
         worktree = meta.get("worktree") or {}
         worktree_status = meta.get("worktree_status")
         if not worktree_status:
@@ -1078,13 +1217,18 @@ class JobManager:
             "role": meta.get("role"),
             "mode": meta.get("mode"),
             "model": meta.get("model"),
+            "vendor": vendor,
+            "resolved_model": resolved_model,
+            "model_provider": model_provider,
             "status": meta.get("status"),
             "stage": activity["stage"],
             "activity_label": activity["activity_label"],
             "stage_progress": activity["stage_progress"],
+            "orb_state": orb_state,
+            "orb_status_text": orb_status_text,
             "last_activity_at": last_activity_at,
             "idle_sec": idle_sec,
-            "idle_state": _idle_state(status, idle_sec),
+            "idle_state": idle_state,
             "timeout_sec": meta.get("timeout_sec"),
             "idle_timeout_sec": meta.get("idle_timeout_sec"),
             "timeout_reason": meta.get("timeout_reason"),

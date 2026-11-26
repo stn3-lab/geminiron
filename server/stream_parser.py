@@ -12,6 +12,9 @@ from typing import Any
 
 MAX_STEPS = 40
 DETAIL_LIMIT = 240
+MODEL_SCAN_BYTES = 64 * 1024
+_MODEL_PREFIXES = ("auto/", "group/")
+_MODEL_SUFFIX_RE = re.compile(r"\[[0-9]+[mM]\]$")
 _SHELL_WRAPPER_RE = re.compile(r"^(?:/usr)?/bin/(?:zsh|bash|sh)\s+-lc\s+(.*)$", re.DOTALL)
 _THINKING_TOOL_RE = re.compile(r"\b(?:Read|Glob|Grep)\b", re.IGNORECASE)
 _VERIFY_KEYWORDS = ("unittest", "pytest", "test", "tsc", "typecheck", "lint", "build")
@@ -30,6 +33,66 @@ _BLOCKED_LABELS = {
     "canceled": "已取消",
     "interrupted": "已中断",
 }
+
+
+def normalize_model_name(value: Any) -> str | None:
+    """Normalize a vendor-specific model identifier into a clean display name.
+
+    Strips gateway prefixes (``auto/``, ``group/``) and the ``[1m]`` context-size suffix.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _MODEL_PREFIXES:
+            if text.startswith(prefix):
+                text = text[len(prefix):].strip()
+                changed = True
+    text = _MODEL_SUFFIX_RE.sub("", text).strip()
+    return text or None
+
+
+def _event_model(event: dict[str, Any]) -> Any:
+    """Pull a model name from a single stream event, if it carries one."""
+    event_type = event.get("type")
+    if event_type == "system" and event.get("subtype") == "init":
+        return event.get("model")
+    if event_type == "assistant":
+        message = event.get("message")
+        if isinstance(message, dict) and message.get("model"):
+            return message.get("model")
+    model = event.get("model")
+    if isinstance(model, str) and model.strip():
+        return model
+    return None
+
+
+def extract_model(stdout_path: Path, executor: str | None = None) -> str | None:
+    """Read the first 64 KB of a stdout log and return the running model name, if present."""
+    del executor  # Parsing is executor-agnostic; events self-describe their model.
+    try:
+        with stdout_path.open("rb") as handle:
+            raw = handle.read(MODEL_SCAN_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        model = normalize_model_name(_event_model(event))
+        if model:
+            return model
+    return None
 
 
 def _step_kind(step: dict[str, Any]) -> str:

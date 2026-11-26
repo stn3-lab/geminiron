@@ -263,7 +263,6 @@ TOOLS: list[dict[str, Any]] = [
             "com.google.antigravity/ui": {
                 "entrypoints": [
                     {"type": "aux_pane", "title": "Agent Flow"},
-                    {"type": "global", "title": "Agent Flow"},
                 ]
             },
         },

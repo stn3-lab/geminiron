@@ -358,6 +358,148 @@ class TestStreamParser(unittest.TestCase):
         )
 
 
+class TestModelResolutionAndOrbState(unittest.TestCase):
+    def test_normalize_model_name_strips_prefix_and_suffix(self) -> None:
+        self.assertEqual(
+            stream_parser.normalize_model_name("auto/deepseek-v4.1-flash[1m]"),
+            "deepseek-v4.1-flash",
+        )
+        self.assertEqual(
+            stream_parser.normalize_model_name("group/claude-sonnet[1M]"),
+            "claude-sonnet",
+        )
+        self.assertEqual(stream_parser.normalize_model_name("claude-opus-4"), "claude-opus-4")
+        self.assertIsNone(stream_parser.normalize_model_name(None))
+        self.assertIsNone(stream_parser.normalize_model_name("   "))
+
+    def test_extract_model_prefers_init_and_reads_bounded_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = Path(tmp) / "stdout.log"
+            stdout.write_text(
+                _jsonl(
+                    {"type": "system", "subtype": "init", "model": "auto/deepseek-v4.1-flash[1m]"},
+                    {"type": "assistant", "message": {"model": "group/claude-x[1M]", "content": []}},
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                stream_parser.extract_model(stdout, "claude"), "deepseek-v4.1-flash"
+            )
+
+            assistant_only = Path(tmp) / "assistant.log"
+            assistant_only.write_text(
+                _jsonl({"type": "assistant", "message": {"model": "group/gpt-5-codex[1M]"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(stream_parser.extract_model(assistant_only, "codex"), "gpt-5-codex")
+
+            # A model event beyond the first 64 KB is intentionally not scanned.
+            late = Path(tmp) / "late.log"
+            late.write_text(
+                "x" * (stream_parser.MODEL_SCAN_BYTES + 10)
+                + "\n"
+                + json.dumps({"type": "system", "subtype": "init", "model": "late-model"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(stream_parser.extract_model(late, "claude"))
+
+    def test_vendor_and_model_provider(self) -> None:
+        self.assertEqual(jobs._vendor("claude"), "anthropic")
+        self.assertEqual(jobs._vendor("codex"), "openai")
+        self.assertEqual(jobs._vendor("agy"), "google")
+        self.assertEqual(jobs._vendor("gemini"), "google")
+        self.assertEqual(jobs._vendor("other-cli"), "other")
+
+        self.assertEqual(jobs._model_provider("deepseek-v4.1-flash", "anthropic"), "deepseek")
+        self.assertEqual(jobs._model_provider("claude-opus-4", "anthropic"), "anthropic")
+        self.assertEqual(jobs._model_provider("gpt-5-codex", "openai"), "openai")
+        self.assertEqual(jobs._model_provider("o3-mini", "openai"), "openai")
+        self.assertEqual(jobs._model_provider("gemini-2.5-pro", "google"), "google")
+        self.assertEqual(jobs._model_provider(None, "other"), "other")
+
+    def test_orb_state_transitions(self) -> None:
+        self.assertEqual(jobs._orb_state("queued"), "queued")
+        self.assertEqual(jobs._orb_state("pending"), "queued")
+        self.assertEqual(jobs._orb_state("starting"), "queued")
+        self.assertEqual(jobs._orb_state("running", idle_state="warn"), "slow_warn")
+        self.assertEqual(jobs._orb_state("running", idle_state="stalled"), "stalled")
+        self.assertEqual(jobs._orb_state("running", stage="thinking"), "thinking")
+        self.assertEqual(jobs._orb_state("running", phase="explore"), "thinking")
+        self.assertEqual(jobs._orb_state("running", role="explorer"), "thinking")
+        self.assertEqual(jobs._orb_state("running", phase="verify"), "verifying")
+        self.assertEqual(jobs._orb_state("running", role="reviewer"), "verifying")
+        self.assertEqual(jobs._orb_state("running", role="tester"), "verifying")
+        self.assertEqual(jobs._orb_state("running", role="implementer"), "executing")
+        self.assertEqual(jobs._orb_state("completed"), "completed")
+        for terminal in ("failed", "timed_out", "interrupted", "canceled"):
+            self.assertEqual(jobs._orb_state(terminal), "failed")
+
+    def test_orb_status_text(self) -> None:
+        self.assertEqual(jobs._orb_status_text("queued"), "Queued")
+        self.assertEqual(jobs._orb_status_text("thinking"), "Reasoning...")
+        self.assertEqual(jobs._orb_status_text("thinking", stage="searching"), "Searching...")
+        self.assertEqual(jobs._orb_status_text("executing"), "Editing...")
+        self.assertEqual(jobs._orb_status_text("verifying"), "Verifying...")
+        self.assertEqual(jobs._orb_status_text("slow_warn", idle_sec=240), "Slow · 4m")
+        self.assertEqual(jobs._orb_status_text("stalled", idle_sec=960), "Stalled · 16m")
+        self.assertEqual(jobs._orb_status_text("completed"), "Done")
+        self.assertEqual(jobs._orb_status_text("failed", status="timed_out"), "Timed Out")
+        self.assertEqual(jobs._orb_status_text("failed", status="canceled"), "Canceled")
+        self.assertEqual(jobs._orb_status_text("failed", status="failed"), "Failed")
+
+    def test_dashboard_payload_exposes_resolved_model_and_orb_state(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            job_id = "claude-model"
+            job_dir = mgr.jobs_dir / job_id
+            job_dir.mkdir()
+            now = time.time()
+            stdout_path = job_dir / "stdout.log"
+            stdout_path.write_text(
+                _jsonl(
+                    {"type": "system", "subtype": "init", "model": "auto/deepseek-v4.1-flash[1m]"},
+                    {
+                        "type": "assistant",
+                        "timestamp": now,
+                        "message": {"content": [{"type": "thinking", "thinking": "plan"}]},
+                    },
+                ),
+                encoding="utf-8",
+            )
+            meta = {
+                "job_id": job_id,
+                "executor": "claude",
+                "role": "explorer",
+                "mode": "read_only",
+                "phase": "explore",
+                "status": "running",
+                "created_at": now - 30,
+                "finished_at": None,
+                "exit_code": None,
+                "session_id": None,
+                "effective_cwd": state_tmp,
+                "stdout_path": str(stdout_path),
+                "stderr_path": str(job_dir / "stderr.log"),
+                "last_msg_path": str(job_dir / "last_message.md"),
+            }
+            mgr._save_meta(meta)
+            with mock.patch("jobs.time.time", return_value=now):
+                job = mgr._dashboard_job(mgr.load_meta(job_id))
+            self.assertEqual(job["vendor"], "anthropic")
+            self.assertEqual(job["resolved_model"], "deepseek-v4.1-flash")
+            self.assertEqual(job["model_provider"], "deepseek")
+            self.assertEqual(job["orb_state"], "thinking")
+            self.assertIn(job["orb_status_text"], ("Searching...", "Reasoning..."))
+
+            done_meta = mgr.load_meta(job_id)
+            done_meta["status"] = "completed"
+            done_meta["finished_at"] = now
+            mgr._save_meta(done_meta)
+            done_job = mgr._dashboard_job(mgr.load_meta(job_id))
+            self.assertEqual(done_job["orb_state"], "completed")
+            self.assertEqual(done_job["orb_status_text"], "Done")
+
+
 class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
     def test_mcp_handshake_and_tools_list(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -397,10 +539,9 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             )
             entrypoints = tools_by_name["open_dashboard"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
             self.assertEqual(
-                [entry["title"] for entry in entrypoints],
-                ["Agent Flow", "Agent Flow"],
+                entrypoints,
+                [{"type": "aux_pane", "title": "Agent Flow"}],
             )
-            self.assertEqual({entry["type"] for entry in entrypoints}, {"aux_pane", "global"})
             self.assertEqual(
                 tools_by_name["app_get_dashboard_state"]["_meta"],
                 {"ui": {"visibility": ["model", "app"]}},
