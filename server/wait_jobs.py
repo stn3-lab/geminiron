@@ -26,6 +26,11 @@ DEFAULT_EXIT_CODES = {
     "job_finished": 0,
     "wait_timeout": 4,
 }
+# When a process exits, the monitor thread may still be finalizing (log parsing,
+# telemetry scan) before it writes completed/failed to meta.json. During that
+# window the PID is already dead while meta still says "running", so we must not
+# immediately report "interrupted".
+DEFAULT_DEAD_PID_GRACE_SEC = 15.0
 
 
 def _parse_timestamp(value: Any) -> float | None:
@@ -123,9 +128,25 @@ def _pid_alive(meta: dict[str, Any]) -> bool | None:
     return True
 
 
-def _effective_status(meta: dict[str, Any]) -> str:
+def _effective_status(
+    meta: dict[str, Any],
+    *,
+    dead_since: float | None = None,
+    now: float | None = None,
+    dead_pid_grace_sec: float = 0.0,
+) -> str:
     status = str(meta.get("status") or "unknown").strip().lower()
     if status in RUNNING_STATUSES and _pid_alive(meta) is False:
+        # Give the monitor a grace window to persist the real terminal status. If
+        # ``dead_since``/``now`` are not supplied (or the grace is disabled), keep
+        # the historical immediate-interrupt behaviour.
+        if (
+            dead_pid_grace_sec > 0
+            and dead_since is not None
+            and now is not None
+            and now - dead_since < dead_pid_grace_sec
+        ):
+            return status
         return "interrupted"
     return status
 
@@ -155,8 +176,10 @@ def _snapshot(
     now: float,
     warn_sec: float,
     stall_sec: float,
+    *,
+    status_override: str | None = None,
 ) -> tuple[dict[str, Any], str]:
-    status = _effective_status(meta)
+    status = status_override if status_override is not None else _effective_status(meta)
     created = _parse_timestamp(meta.get("created_at")) or now
     finished = _parse_timestamp(meta.get("finished_at"))
     activity = _activity_at(job_dir, meta, job_dir / "meta.json")
@@ -174,6 +197,8 @@ def _snapshot(
         "elapsed_sec": elapsed_sec,
         "idle_sec": idle_sec,
         "idle_state": _idle_state(status, idle_sec, warn_sec, stall_sec),
+        "loop_health": meta.get("loop_health"),
+        "loop_warning_reason": meta.get("loop_warning_reason"),
         "summary_preview": _summary_preview(job_dir),
     }
     return payload, status
@@ -194,6 +219,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("jobs", nargs="+", help="Job directory paths or bare job IDs.")
     parser.add_argument("--state-dir", help="Explicit local-executors state directory.")
     parser.add_argument("--poll-sec", type=float, default=2.0)
+    parser.add_argument(
+        "--dead-pid-grace-sec",
+        type=float,
+        default=DEFAULT_DEAD_PID_GRACE_SEC,
+        help=(
+            "Seconds to keep reporting a running job after its PID disappears while "
+            "the monitor finalizes (default 15)."
+        ),
+    )
     parser.add_argument("--warn-idle-sec", type=float, default=240.0)
     parser.add_argument("--stall-idle-sec", type=float, default=1200.0)
     parser.add_argument("--max-wait-sec", type=float, default=14400.0)
@@ -217,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     poll_sec = max(0.05, args.poll_sec)
     warn_sec = max(0.0, args.warn_idle_sec)
     stall_sec = max(warn_sec, args.stall_idle_sec)
+    dead_pid_grace_sec = max(0.0, args.dead_pid_grace_sec)
     deadline = time.monotonic() + max(0.0, args.max_wait_sec)
+    # First time each job's PID was observed dead; cleared when meta changes.
+    dead_since_by_job: dict[str, float] = {}
 
     while True:
         now = time.time()
@@ -228,7 +265,22 @@ def main(argv: list[str] | None = None) -> int:
                 meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 return _emit("job_failed", snapshots, f"Unable to read {job_dir / 'meta.json'}: {exc}")
-            snapshot, status = _snapshot(job_dir, meta, now, warn_sec, stall_sec)
+            key = str(job_dir)
+            raw_status = str(meta.get("status") or "unknown").strip().lower()
+            if raw_status in RUNNING_STATUSES and _pid_alive(meta) is False:
+                dead_since = dead_since_by_job.setdefault(key, now)
+            else:
+                dead_since_by_job.pop(key, None)
+                dead_since = None
+            effective = _effective_status(
+                meta,
+                dead_since=dead_since,
+                now=now,
+                dead_pid_grace_sec=dead_pid_grace_sec,
+            )
+            snapshot, status = _snapshot(
+                job_dir, meta, now, warn_sec, stall_sec, status_override=effective
+            )
             snapshots.append(snapshot)
             statuses.append(status)
 
@@ -238,7 +290,11 @@ def main(argv: list[str] | None = None) -> int:
             return _emit("all_done", snapshots)
 
         failed = any(status in FAILURE_STATUSES for status in terminal)
-        if failed and not args.wait_all:
+        loop_tripped = any(
+            snap.get("timeout_reason") == "loop_guard" or snap.get("loop_health") == "tripped"
+            for snap in snapshots
+        )
+        if failed and (loop_tripped or not args.wait_all):
             return _emit("job_failed", snapshots)
 
         stalled = any(

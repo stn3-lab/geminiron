@@ -65,6 +65,13 @@ def _write_job(
     return job_dir
 
 
+def _dead_pid() -> int:
+    """Return the PID of a process that has already exited."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
 def _run_waiter(*args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("PLUGIN_DATA", None)
@@ -91,6 +98,79 @@ class TestWaitJobs(unittest.TestCase):
     def test_default_stall_idle_is_1200_seconds(self) -> None:
         args = waiter_module.build_parser().parse_args(["job-id"])
         self.assertEqual(args.stall_idle_sec, 1200.0)
+
+    def test_default_dead_pid_grace_is_15_seconds(self) -> None:
+        args = waiter_module.build_parser().parse_args(["job-id"])
+        self.assertEqual(args.dead_pid_grace_sec, 15.0)
+
+    def test_dead_pid_grace_keeps_running_then_interrupts(self) -> None:
+        meta = {"status": "running", "pid": _dead_pid()}
+        self.assertFalse(waiter_module._pid_alive(meta))
+        # Inside the grace window the real meta status is preserved (monitor may
+        # still be finalizing before writing completed/failed).
+        self.assertEqual(
+            waiter_module._effective_status(
+                meta, dead_since=100.0, now=110.0, dead_pid_grace_sec=15.0
+            ),
+            "running",
+        )
+        # Once the grace expires and meta still says running, report interrupted.
+        self.assertEqual(
+            waiter_module._effective_status(
+                meta, dead_since=100.0, now=116.0, dead_pid_grace_sec=15.0
+            ),
+            "interrupted",
+        )
+        # Disabled grace (default args) preserves the legacy immediate interrupt.
+        self.assertEqual(waiter_module._effective_status(meta), "interrupted")
+
+    def test_dead_pid_grace_observes_completed_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            job_dir = _write_job(
+                state,
+                "finalizing",
+                status="running",
+                created_at=time.time(),
+                pid=_dead_pid(),
+            )
+            env = os.environ.copy()
+            env.pop("PLUGIN_DATA", None)
+            env.pop("LOCAL_EXECUTORS_STATE_DIR", None)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(WAITER),
+                    "finalizing",
+                    "--state-dir",
+                    str(state),
+                    "--poll-sec",
+                    "0.05",
+                    "--max-wait-sec",
+                    "5",
+                    "--dead-pid-grace-sec",
+                    "30",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                # Simulate the monitor thread finishing its finalization write.
+                time.sleep(0.4)
+                meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
+                meta.update({"status": "completed", "finished_at": time.time(), "exit_code": 0})
+                (job_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                out, err = proc.communicate(timeout=6)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+            self.assertEqual(proc.returncode, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["event"], "all_done")
+            self.assertEqual(payload["jobs"][0]["status"], "completed")
 
     def test_all_done(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,6 +245,32 @@ class TestWaitJobs(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertEqual(payload["event"], "all_done")
             self.assertEqual(payload["jobs"][0]["job_id"], "bare-id")
+
+    def test_loop_guard_failure_wakes_even_with_wait_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            now = time.time()
+            _write_job(state, "still-running", status="running", created_at=now, pid=os.getpid())
+            _write_job(
+                state,
+                "loop-tripped",
+                status="failed",
+                created_at=now - 10,
+                timeout_reason="loop_guard",
+            )
+
+            result = _run_waiter(
+                "still-running",
+                "loop-tripped",
+                "--state-dir",
+                str(state),
+                "--wait-all",
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["event"], "job_failed")
+            tripped = next(job for job in payload["jobs"] if job["job_id"] == "loop-tripped")
+            self.assertEqual(tripped["timeout_reason"], "loop_guard")
 
     def test_stdout_log_is_never_leaked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

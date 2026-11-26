@@ -612,6 +612,7 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
                     "merge_worktree",
                     "manage_job",
                     "open_dashboard",
+                    "open_side_panel",
                     "app_get_dashboard_state",
                     "app_job_action",
                 },
@@ -622,6 +623,13 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             )
             self.assertNotIn("entrypoints", tools_by_name["open_dashboard"]["_meta"]["ui"])
             self.assertNotIn("com.google.antigravity/ui", tools_by_name["open_dashboard"]["_meta"])
+            side_meta = tools_by_name["open_side_panel"]["_meta"]
+            self.assertEqual(side_meta["ui"]["resourceUri"], server.SIDE_PANEL_URI)
+            self.assertEqual(
+                side_meta["com.google.antigravity/ui"]["entrypoints"],
+                [{"type": "aux_pane", "title": "Agent Flow"}],
+            )
+            self.assertEqual(tools_by_name["open_side_panel"]["inputSchema"].get("required", []), [])
             self.assertEqual(
                 tools_by_name["app_get_dashboard_state"]["_meta"],
                 {"ui": {"visibility": ["model", "app"]}},
@@ -670,7 +678,7 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
                 )
             assert read_resp is not None
             contents = read_resp["result"]["contents"][0]
-            self.assertEqual(contents["text"], "<html>dashboard bundle</html>")
+            self.assertEqual(contents["text"], '<meta name="agent-flow-surface" content="inline"><html>dashboard bundle</html>')
             self.assertEqual(contents["mimeType"], "text/html;profile=mcp-app")
             self.assertEqual(contents["_meta"], {"ui": {"prefersBorder": False}})
 
@@ -937,6 +945,49 @@ class TestDashboardTools(unittest.TestCase):
             self.assertEqual(state["focus_batch_id"], "batch-a")
             self.assertEqual(state["focus_job_id"], second["job_id"])
             self.assertEqual(state["selected_details"]["job_id"], second["job_id"])
+
+    def test_app_job_action_refresh_returns_dashboard_state(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            job = self._dispatch(
+                mgr,
+                Path(proj_tmp),
+                role="implementer",
+                task_title="Refresh me",
+                batch_id="batch-refresh",
+                phase="execute",
+            )
+            mgr.wait_or_poll([job["job_id"]], wait_seconds=5)
+
+            resp = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "app_job_action",
+                        "arguments": {
+                            "action": "refresh",
+                            "surface": "side_panel",
+                            "batch_id": "batch-refresh",
+                            "selected_job_id": job["job_id"],
+                        },
+                    },
+                }
+            )
+            assert resp is not None
+            self.assertFalse(resp["result"]["isError"], resp["result"])
+            structured = resp["result"]["structuredContent"]
+            self.assertEqual(structured["surface"], "side_panel")
+            self.assertEqual(structured["focus_job_id"], job["job_id"])
+            self.assertEqual(structured["selected_details"]["job_id"], job["job_id"])
+            self.assertTrue(
+                any(item["job_id"] == job["job_id"] for item in structured["jobs"])
+            )
+            content = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(content["action"], "refresh")
+            self.assertEqual(content["surface"], "side_panel")
 
     def test_get_details_action_and_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:

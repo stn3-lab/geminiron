@@ -4,7 +4,56 @@ import {
   type McpUiToolResultNotification,
 } from "@modelcontextprotocol/ext-apps";
 import { AGY_ROOT_ID, buildFlowGraph, mountFlowRouter } from "./flow";
-import type { FlowEdge, FlowJobLike, FlowNode, FlowRouter } from "./flow";
+import type { FlowEdge, FlowNode, FlowRouter } from "./flow";
+import type {
+  GateStatus,
+  Granularity,
+  HealthSummary,
+  LoopHealth,
+  ReviewInfo,
+  Surface,
+  Telemetry,
+  VerificationCheck,
+  VerificationCheckStatus,
+  VerificationInfo,
+} from "./contract";
+import {
+  cacheTone,
+  escapeHtml,
+  formatCount,
+  formatElapsed,
+  formatPercent,
+  formatTokens,
+  gateLabel,
+  gateSymbol,
+  normalizeRate,
+  verificationChips,
+} from "./format";
+import {
+  jobElapsed,
+  jobTitle,
+  orbStatusLabel,
+  statusKind,
+  summaryPreview,
+  timeoutNote,
+  vendorLabel,
+} from "./labels";
+import type {
+  ActiveProject,
+  BatchInfo,
+  BatchScope,
+  ChangedFile,
+  DashboardState,
+  IdleState,
+  Job,
+  JobLogs,
+  Json,
+  ProjectInfo,
+  StepInfo,
+  WorktreeInfo,
+} from "./model";
+import { SidePanel } from "./sidePanel";
+import type { InspectorTab, SidePanelView } from "./sidePanel";
 import {
   mountOrbs,
   normalizeOrbState,
@@ -14,118 +63,10 @@ import {
   updateOrb,
   vendorFrom,
 } from "./orbs";
-import type { OrbStage, OrbState, OrbVendor } from "./orbs";
+import type { OrbStage, OrbState } from "./orbs";
 
-type Json = Record<string, unknown>;
-type BatchScope = "current" | "all";
-type ActionName = "cancel" | "merge_worktree";
-type DashboardToolName = "app_get_dashboard_state" | "open_dashboard";
-type StatusKind = "running" | "done" | "issues" | "other";
-type IdleState = "active" | "warn" | "stalled" | null;
-
-interface StepInfo {
-  index: number;
-  kind: string;
-  label: string;
-  status: string;
-  detail: string;
-  timestamp: number | null;
-}
-
-interface ChangedFile {
-  path: string;
-  additions: number | null;
-  deletions: number | null;
-  status: string;
-}
-
-interface WorktreeInfo {
-  branch: string;
-  root: string;
-  repoRoot: string;
-  status: string;
-}
-
-interface Job extends FlowJobLike {
-  taskTitle: string;
-  batchId: string;
-  projectRoot: string;
-  projectName: string;
-  executor: string;
-  role: string;
-  mode: string;
-  stage: OrbStage;
-  orbState: OrbState;
-  vendor: OrbVendor;
-  modelProvider: string;
-  modelLabel: string;
-  statusText: string;
-  phase: string;
-  activityLabel: string;
-  stageProgress: number;
-  lastActivityAt: number | null;
-  idleSec: number;
-  prompt: string;
-  summary: string;
-  effectiveCwd: string;
-  originalCwd: string;
-  assignmentReason: string;
-  startedAt: number | null;
-  finishedAt: number | null;
-  currentStep: StepInfo | null;
-  steps: StepInfo[];
-  changedFiles: ChangedFile[];
-  worktree: WorktreeInfo | null;
-  worktreeStatus: string;
-  timeoutSec: number | null;
-  timeoutReason: string;
-  idleState: IdleState;
-  exitCode: number | null;
-  sessionId: string;
-  model: string;
-  raw: Json;
-}
-
-interface BatchInfo {
-  id: string;
-  title: string;
-  projectRoot: string;
-  running: number;
-  completed: number;
-  failed: number;
-  createdAt: number | null;
-  updatedAt: number | null;
-}
-
-interface ProjectInfo {
-  projectRoot: string;
-  projectName: string;
-  running: number;
-  total: number;
-  updatedAt: number | null;
-}
-
-interface ActiveProject {
-  projectRoot: string | null;
-  projectName: string | null;
-}
-
-interface DashboardState {
-  jobs: Job[];
-  batches: BatchInfo[];
-  projects: ProjectInfo[];
-  activeProject: ActiveProject;
-  focusBatchId: string;
-  batchScope: BatchScope;
-}
-
-interface NodeMetric {
-  orbState: OrbState;
-  activityLabel: string;
-  stageProgress: number;
-  idleSec: number;
-  lastActivityAt: number | null;
-}
+type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
+type DashboardToolName = "app_get_dashboard_state" | "open_dashboard" | "app_job_action_refresh";
 
 interface ViewSnapshot {
   scrollX: number;
@@ -139,23 +80,21 @@ interface MountedNode {
   orb: HTMLCanvasElement | null;
   statusEl: HTMLElement | null;
   metaEl: HTMLElement | null;
+  gateEl: HTMLElement | null;
+  loopEl: HTMLElement | null;
+}
+
+interface NodeMetric {
+  orbState: OrbState;
+  activityLabel: string;
+  stageProgress: number;
+  idleSec: number;
+  lastActivityAt: number | null;
 }
 
 const POLL_MS = 2500;
 const ALL_PROJECTS = "__all__";
 const ALL_BATCHES = "__all__";
-const DONE_STATUSES = new Set(["done", "completed", "success", "succeeded"]);
-const RUNNING_STATUSES = new Set(["running", "active", "queued", "pending", "starting", "in_progress"]);
-const ISSUE_STATUSES = new Set([
-  "failed",
-  "error",
-  "canceled",
-  "cancelled",
-  "timed_out",
-  "timeout",
-  "blocked",
-  "interrupted",
-]);
 const PHASES = ["explore", "plan", "execute", "review", "verify"] as const;
 const STAGE_LABELS: Record<OrbStage, string> = {
   idle: "待命",
@@ -175,16 +114,20 @@ const root: HTMLDivElement = rootElement;
 const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
+  surface: readInitialSurface(),
+  sideTab: "overview" as InspectorTab,
+  topologyCollapsed: false,
   activeProject: { projectRoot: null, projectName: null } as ActiveProject,
   projects: [] as ProjectInfo[],
   batchScope: "current" as BatchScope,
   activeBatchId: "",
   /** True once a batch is pinned; polling then keeps it. */
   batchPinned: false,
+  projectPinned: false,
   selectedJobId: "",
   autoRefresh: true,
   polling: false,
-  pollTool: "open_dashboard" as DashboardToolName,
+  pollTool: "app_job_action_refresh" as DashboardToolName,
   pollTimer: undefined as number | undefined,
   connected: false,
   busyActions: new Set<string>(),
@@ -198,6 +141,8 @@ const state = {
 };
 
 let flowRouter: FlowRouter | null = null;
+let sidePanel: SidePanel | null = null;
+let renderedSurface: Surface | null = null;
 let previousView: ViewSnapshot | null = null;
 let mountedNodes = new Map<string, MountedNode>();
 let topologyKey = "";
@@ -273,14 +218,281 @@ function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
 }
 
-function statusKind(status: string): StatusKind {
-  const normalized = status.toLowerCase().replaceAll(" ", "_");
-  if (RUNNING_STATUSES.has(normalized)) return "running";
-  if (DONE_STATUSES.has(normalized)) return "done";
-  if (ISSUE_STATUSES.has(normalized) || normalized.includes("fail") || normalized.includes("cancel")) {
-    return "issues";
+function readInitialSurface(): Surface {
+  const meta = document.querySelector('meta[name="agent-flow-surface"]')?.getAttribute("content");
+  return asString(meta).trim().toLowerCase() === "side_panel" ? "side_panel" : "inline";
+}
+
+function normalizeSurface(value: unknown): Surface | null {
+  const surface = asString(value).trim().toLowerCase();
+  if (surface === "inline" || surface === "side_panel") return surface;
+  return null;
+}
+
+function normalizeGranularity(value: unknown): Granularity {
+  const granularity = asString(value).trim().toLowerCase();
+  if (granularity === "coarse" || granularity === "fine") return granularity;
+  return "balanced";
+}
+
+function normalizeLoopHealth(value: unknown, reason: string): LoopHealth {
+  const health = asString(value).trim().toLowerCase();
+  if (health === "warning" || health === "tripped" || health === "ok") return health;
+  return reason ? "warning" : "ok";
+}
+
+function normalizeTelemetry(value: unknown): Telemetry | null {
+  const telemetry = asRecord(value);
+  if (Object.keys(telemetry).length === 0) return null;
+  const inputTokens = asNumber(first(telemetry.input_tokens, telemetry.inputTokens)) ?? 0;
+  const cachedInputTokens =
+    asNumber(first(telemetry.cached_input_tokens, telemetry.cachedInputTokens, telemetry.cached_tokens)) ?? 0;
+  const cacheCreationTokens =
+    asNumber(first(telemetry.cache_creation_tokens, telemetry.cacheCreationTokens)) ?? 0;
+  const outputTokens = asNumber(first(telemetry.output_tokens, telemetry.outputTokens)) ?? 0;
+  const netNewInputTokens =
+    asNumber(first(telemetry.net_new_input_tokens, telemetry.netNewInputTokens)) ?? 0;
+  const totalTokens =
+    asNumber(first(telemetry.total_tokens, telemetry.totalTokens)) ??
+    inputTokens + outputTokens;
+  const turns = asNumber(first(telemetry.turns, telemetry.total_turns)) ?? 0;
+  const toolCalls = asNumber(first(telemetry.tool_calls, telemetry.toolCalls)) ?? 0;
+  const totalErrors = asNumber(first(telemetry.total_errors, telemetry.totalErrors)) ?? 0;
+  const consecutiveErrors =
+    asNumber(first(telemetry.consecutive_errors, telemetry.consecutiveErrors)) ?? 0;
+  const explicitHasData = telemetry.has_data ?? telemetry.hasData;
+  const hasData =
+    typeof explicitHasData === "boolean"
+      ? explicitHasData
+      : Boolean(
+          inputTokens ||
+            cachedInputTokens ||
+            cacheCreationTokens ||
+            outputTokens ||
+            netNewInputTokens ||
+            totalTokens ||
+            turns ||
+            toolCalls ||
+            totalErrors,
+        );
+  return {
+    inputTokens,
+    cachedInputTokens,
+    cacheCreationTokens,
+    outputTokens,
+    netNewInputTokens,
+    totalTokens,
+    cacheHitRate: asNumber(first(telemetry.cache_hit_rate, telemetry.cacheHitRate)),
+    turns,
+    toolCalls,
+    totalErrors,
+    consecutiveErrors,
+    costUsd: asNumber(first(telemetry.cost_usd, telemetry.costUsd)),
+    hasData,
+  };
+}
+
+function normalizeCheckStatus(value: unknown): VerificationCheckStatus {
+  const status = asString(value).trim().toLowerCase();
+  if (status === "passed" || status === "failed" || status === "warning" || status === "skipped") {
+    return status;
   }
-  return "other";
+  if (status === "pass" || status === "ok" || status === "success") return "passed";
+  if (status === "fail" || status === "error") return "failed";
+  if (status === "warn") return "warning";
+  return "unknown";
+}
+
+function normalizeGateStatus(value: unknown, checks: readonly VerificationCheck[]): GateStatus {
+  const status = asString(value).trim().toLowerCase();
+  if (status === "passed" || status === "warning" || status === "failed" || status === "pending") {
+    return status;
+  }
+  if (checks.some((check) => check.status === "failed")) return "failed";
+  if (checks.some((check) => check.status === "warning")) return "warning";
+  if (checks.length && checks.every((check) => check.status === "passed" || check.status === "skipped")) {
+    return "passed";
+  }
+  return "pending";
+}
+
+function normalizeVerification(value: unknown): VerificationInfo | null {
+  const verification = asRecord(value);
+  if (Object.keys(verification).length === 0) return null;
+  const checks = asArray(verification.checks)
+    .map((entry): VerificationCheck | null => {
+      const check = asRecord(entry);
+      const name = asString(first(check.name, check.key, check.id));
+      const label = asString(first(check.label, check.title), name);
+      if (!name && !label) return null;
+      return {
+        name: name || label,
+        label: label || name,
+        status: normalizeCheckStatus(first(check.status, check.state)),
+        detail: asString(first(check.detail, check.message, check.description)),
+      };
+    })
+    .filter((check): check is VerificationCheck => check !== null);
+  const diff = asRecord(verification.diff_scope ?? verification.diffScope);
+  const diffScope = Object.keys(diff).length
+    ? {
+        filesChanged: asNumber(first(diff.files_changed, diff.filesChanged)) ?? 0,
+        insertions: asNumber(first(diff.insertions, diff.added)) ?? 0,
+        deletions: asNumber(first(diff.deletions, diff.deleted)) ?? 0,
+        outsideAllowedPaths: asArray(
+          first(diff.outside_allowed_paths, diff.outsideAllowedPaths),
+        )
+          .map((path) => asString(path))
+          .filter(Boolean),
+      }
+    : null;
+  const review = asRecord(verification.review);
+  const reviewStatusValue = asString(review.status).trim().toLowerCase();
+  const reviewStatus: ReviewInfo["status"] =
+    reviewStatusValue === "approved" ||
+    reviewStatusValue === "pending" ||
+    reviewStatusValue === "changes_requested"
+      ? reviewStatusValue
+      : "not_required";
+  const normalizedReview: ReviewInfo | null = Object.keys(review).length
+    ? {
+        status: reviewStatus,
+        crossReviewed: Boolean(first(review.cross_reviewed, review.crossReviewed)),
+        reviewerJobId: asString(first(review.reviewer_job_id, review.reviewerJobId)) || null,
+        reviewerExecutor:
+          asString(first(review.reviewer_executor, review.reviewerExecutor)) || null,
+        summary: asString(review.summary) || null,
+      }
+    : null;
+  return {
+    gateStatus: normalizeGateStatus(first(verification.gate_status, verification.gateStatus), checks),
+    checks,
+    diffScope,
+    review: normalizedReview,
+  };
+}
+
+function normalizeHealthSummary(value: unknown): HealthSummary | null {
+  const health = asRecord(value);
+  if (Object.keys(health).length === 0) return null;
+  return {
+    totalJobs: asNumber(first(health.total_jobs, health.totalJobs)) ?? 0,
+    runningJobs: asNumber(first(health.running_jobs, health.runningJobs)) ?? 0,
+    completedJobs: asNumber(first(health.completed_jobs, health.completedJobs)) ?? 0,
+    failedJobs: asNumber(first(health.failed_jobs, health.failedJobs)) ?? 0,
+    warningJobs: asNumber(first(health.warning_jobs, health.warningJobs)) ?? 0,
+    loopTrippedJobs: asNumber(first(health.loop_tripped_jobs, health.loopTrippedJobs)) ?? 0,
+    inputTokens: asNumber(first(health.input_tokens, health.inputTokens)) ?? 0,
+    cachedInputTokens:
+      asNumber(first(health.cached_input_tokens, health.cachedInputTokens)) ?? 0,
+    cacheCreationTokens:
+      asNumber(first(health.cache_creation_tokens, health.cacheCreationTokens)) ?? 0,
+    outputTokens: asNumber(first(health.output_tokens, health.outputTokens)) ?? 0,
+    netNewInputTokens:
+      asNumber(first(health.net_new_input_tokens, health.netNewInputTokens)) ?? 0,
+    totalTokens: asNumber(first(health.total_tokens, health.totalTokens)) ?? 0,
+    cacheHitRate: asNumber(first(health.cache_hit_rate, health.cacheHitRate)),
+    totalTurns: asNumber(first(health.total_turns, health.totalTurns)) ?? 0,
+    totalErrors: asNumber(first(health.total_errors, health.totalErrors)) ?? 0,
+    costUsd: asNumber(first(health.cost_usd, health.costUsd)),
+    gatePassedJobs: asNumber(first(health.gate_passed_jobs, health.gatePassedJobs)) ?? 0,
+    gateWarningJobs: asNumber(first(health.gate_warning_jobs, health.gateWarningJobs)) ?? 0,
+    gateFailedJobs: asNumber(first(health.gate_failed_jobs, health.gateFailedJobs)) ?? 0,
+    hotspotJobId: asString(first(health.hotspot_job_id, health.hotspotJobId)) || null,
+    hotspotReason: asString(first(health.hotspot_reason, health.hotspotReason)) || null,
+  };
+}
+
+function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
+  const hasLayerOne = jobs.some(
+    (job) => job.telemetry?.hasData || job.verification || job.loopHealth !== "ok",
+  );
+  if (!hasLayerOne) return null;
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let cacheCreationTokens = 0;
+  let outputTokens = 0;
+  let netNewInputTokens = 0;
+  let totalTokens = 0;
+  let totalTurns = 0;
+  let totalErrors = 0;
+  let costUsd: number | null = null;
+  let warningJobs = 0;
+  let loopTrippedJobs = 0;
+  let gatePassedJobs = 0;
+  let gateWarningJobs = 0;
+  let gateFailedJobs = 0;
+  let hotspotJobId: string | null = null;
+  let hotspotReason: string | null = null;
+  for (const job of jobs) {
+    if (job.telemetry?.hasData) {
+      inputTokens += job.telemetry.inputTokens;
+      cachedInputTokens += job.telemetry.cachedInputTokens;
+      cacheCreationTokens += job.telemetry.cacheCreationTokens;
+      outputTokens += job.telemetry.outputTokens;
+      netNewInputTokens += job.telemetry.netNewInputTokens;
+      totalTokens += job.telemetry.totalTokens;
+      totalTurns += job.telemetry.turns;
+      totalErrors += job.telemetry.totalErrors;
+      if (job.telemetry.costUsd !== null) costUsd = (costUsd ?? 0) + job.telemetry.costUsd;
+    }
+    if (job.loopHealth === "warning") warningJobs += 1;
+    if (job.loopHealth === "tripped") loopTrippedJobs += 1;
+    if (job.loopHealth !== "ok" && (!hotspotJobId || job.loopHealth === "tripped")) {
+      hotspotJobId = job.id;
+      hotspotReason = job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警");
+    }
+    if (job.verification?.gateStatus === "passed") gatePassedJobs += 1;
+    if (job.verification?.gateStatus === "warning") gateWarningJobs += 1;
+    if (job.verification?.gateStatus === "failed") gateFailedJobs += 1;
+  }
+  const cacheDenominator = cachedInputTokens + netNewInputTokens;
+  return {
+    totalJobs: jobs.length,
+    runningJobs: jobs.filter((job) => statusKind(job.status) === "running").length,
+    completedJobs: jobs.filter((job) => statusKind(job.status) === "done").length,
+    failedJobs: jobs.filter((job) => statusKind(job.status) === "issues").length,
+    warningJobs,
+    loopTrippedJobs,
+    inputTokens,
+    cachedInputTokens,
+    cacheCreationTokens,
+    outputTokens,
+    netNewInputTokens,
+    totalTokens,
+    cacheHitRate: cacheDenominator ? cachedInputTokens / cacheDenominator : null,
+    totalTurns,
+    totalErrors,
+    costUsd,
+    gatePassedJobs,
+    gateWarningJobs,
+    gateFailedJobs,
+    hotspotJobId,
+    hotspotReason,
+  };
+}
+
+function logLines(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.flatMap((entry) => logLines(entry));
+  }
+  if (typeof value === "string") {
+    return value.split(/\r?\n/).filter((line, index, lines) => line.trim() || index < lines.length - 1);
+  }
+  return [];
+}
+
+function normalizeLogs(value: Json): JobLogs {
+  const logs = asRecord(value.logs);
+  const stdout = logLines(
+    first(value.stdout_tail, value.stdoutTail, value.stdout, logs.stdout, logs.stdout_tail),
+  );
+  const stderr = logLines(
+    first(value.stderr_tail, value.stderrTail, value.stderr, logs.stderr, logs.stderr_tail),
+  );
+  if (stdout.length || stderr.length) return { stdout, stderr };
+  const combined = logLines(first(value.log_tail, value.logTail, value.logs));
+  return { stdout: combined, stderr: [] };
 }
 
 function inferPhase(job: Json): string {
@@ -466,6 +678,22 @@ function normalizeJob(value: unknown): Job | null {
     asString(first(job.model_provider, job.provider, job.model_vendor, job.model)),
   );
   const idleState = deriveIdleState(status, idleSec, first(job.idle_state, job.idleState));
+  const loopWarningReason = asString(
+    first(job.loop_warning_reason, job.loopWarningReason, job.loop_reason),
+  );
+  const hasTopLevelTelemetry = [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_creation_tokens",
+    "output_tokens",
+    "net_new_input_tokens",
+    "total_tokens",
+  ].some((key) => job[key] !== undefined);
+  const telemetry =
+    normalizeTelemetry(first(job.telemetry, job.usage)) ??
+    (hasTopLevelTelemetry ? normalizeTelemetry(job) : null);
+  const verification = normalizeVerification(first(job.verification, job.verification_gate));
+  const summary = asString(first(job.summary, job.last_message, job.message, job.summary_preview));
   return {
     id,
     parentJobId: asString(first(job.parent_job_id, job.parent_id)),
@@ -493,7 +721,7 @@ function normalizeJob(value: unknown): Job | null {
     idleSec,
     idleState,
     prompt: asString(first(job.prompt, job.task, job.description)),
-    summary: asString(first(job.summary, job.last_message, job.message, job.summary_preview)),
+    summary,
     effectiveCwd,
     originalCwd,
     assignmentReason: asString(first(job.assignment_reason, job.reason, job.routing_reason)),
@@ -511,6 +739,11 @@ function normalizeJob(value: unknown): Job | null {
     exitCode: asNumber(job.exit_code),
     sessionId: asString(first(job.session_id, job.thread_id)),
     model: asString(first(job.model, job.model_name)),
+    telemetry,
+    loopHealth: normalizeLoopHealth(first(job.loop_health, job.loopHealth), loopWarningReason),
+    loopWarningReason,
+    verification,
+    logs: normalizeLogs(job),
     raw: job,
   };
 }
@@ -628,6 +861,42 @@ function normalizeDashboard(value: unknown): DashboardState {
   const jobs = collectJobCandidates(joined)
     .map(normalizeJob)
     .filter((job): job is Job => job !== null);
+  const selectedJobId = asString(first(joined.selected_job_id, joined.selectedJobId, joined.focus_job_id));
+  const detailValue = first(joined.selected_job_detail, joined.selectedJobDetail, joined.selected_details);
+  const detailRecord = asRecord(detailValue);
+  if (
+    Object.keys(detailRecord).length &&
+    !first(detailRecord.job_id, detailRecord.id) &&
+    selectedJobId
+  ) {
+    detailRecord.job_id = selectedJobId;
+  }
+  const selectedJobDetail = normalizeJob(detailValue);
+  if (selectedJobDetail) {
+    const base = jobs.find((job) => job.id === selectedJobDetail.id);
+    if (base) {
+      if (!base.telemetry?.hasData && selectedJobDetail.telemetry?.hasData) {
+        base.telemetry = selectedJobDetail.telemetry;
+      }
+      if (!base.verification && selectedJobDetail.verification) {
+        base.verification = selectedJobDetail.verification;
+      }
+      if (base.loopHealth === "ok" && selectedJobDetail.loopHealth !== "ok") {
+        base.loopHealth = selectedJobDetail.loopHealth;
+        base.loopWarningReason = selectedJobDetail.loopWarningReason;
+      }
+      if (!base.summary && selectedJobDetail.summary) base.summary = selectedJobDetail.summary;
+      if (!base.changedFiles.length && selectedJobDetail.changedFiles.length) {
+        base.changedFiles = selectedJobDetail.changedFiles;
+      }
+      if (selectedJobDetail.logs.stdout.length || selectedJobDetail.logs.stderr.length) {
+        base.logs = selectedJobDetail.logs;
+      }
+    }
+  }
+  const explicitHealth = normalizeHealthSummary(
+    first(joined.health_summary, joined.healthSummary),
+  );
   return {
     jobs,
     batches: normalizeBatches(first(joined.batches, joined.groups), jobs).sort(
@@ -637,6 +906,16 @@ function normalizeDashboard(value: unknown): DashboardState {
     activeProject: normalizeActiveProject(joined.active_project),
     focusBatchId: asString(joined.focus_batch_id),
     batchScope: asString(joined.batch_scope) === "all" ? "all" : "current",
+    healthSummary: explicitHealth ?? deriveHealthSummary(jobs),
+    projectHealthSummary: normalizeHealthSummary(
+      first(joined.project_health_summary, joined.projectHealthSummary),
+    ),
+    surface: normalizeSurface(first(joined.surface, data.surface)),
+    granularity: normalizeGranularity(
+      first(joined.delegation_granularity, joined.delegationGranularity, joined.granularity),
+    ),
+    selectedJobDetail,
+    selectedJobId,
   };
 }
 
@@ -684,50 +963,13 @@ function selectedJob(): Job | null {
   const jobs = state.dashboard?.jobs ?? [];
   const found = jobs.find((job) => job.id === state.selectedJobId);
   if (found) return found;
+  // The focused selection may be omitted from `jobs[]` (e.g. filtered by project
+  // or batch). The backend still ships `selected_job_detail`, so honour it rather
+  // than dropping the Side Panel inspector.
+  const detail = state.dashboard?.selectedJobDetail;
+  if (detail && detail.id === state.selectedJobId) return detail;
   // A focused batch may hide the previously selected job; fall back to the visible set.
   return visibleJobs().find((job) => job.id === state.selectedJobId) ?? null;
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-
-/**
- * Title shown on every worker pill / drawer. Never collapse multiple distinct jobs
- * into one generic label: a job without an explicit `task_title` falls back to a
- * concise slice of its own prompt, then to its role, and only then to "协作任务".
- */
-function jobTitle(job: Job): string {
-  const explicit = job.taskTitle.trim();
-  if (explicit) return explicit;
-  for (const rawLine of job.prompt.split("\n")) {
-    const line = rawLine
-      .trim()
-      .replace(/^\[Role:[^\]]*\]\s*/i, "")
-      .replace(/^[#>*\-\d.\s]+/, "")
-      .replace(/`/g, "")
-      .trim();
-    if (!line) continue;
-    return line.length > 46 ? `${line.slice(0, 44)}…` : line;
-  }
-  const role = job.role.toLowerCase();
-  if (role === "explorer") return "代码探索";
-  if (role === "reviewer") return "代码审校";
-  if (role === "tester") return "验证任务";
-  if (role === "implementer") return "实现任务";
-  return "协作任务";
-}
-
-function vendorLabel(vendor: OrbVendor): string {
-  if (vendor === "claude") return "Claude";
-  if (vendor === "agy") return "AGY";
-  return "Codex";
 }
 
 function resolveModelLabel(job: Json, provider: string): string {
@@ -765,53 +1007,8 @@ function deriveOrbState(job: Json, status: string, stage: OrbStage, idleState: I
   return "executing";
 }
 
-function orbStatusLabel(job: Job): string {
-  if (job.statusText) return job.statusText;
-  switch (job.orbState) {
-    case "queued":
-      return "Queued";
-    case "thinking": {
-      const activity = cleanStepLabel(job.activityLabel).toLowerCase();
-      if (/search|explore|research|grep|find|scan/.test(activity)) return "Searching...";
-      return "Reasoning...";
-    }
-    case "executing":
-      return "Editing...";
-    case "verifying":
-      return "Verifying...";
-    case "slow_warn":
-    case "stalled":
-      return "Slow";
-    case "failed":
-      return /timeout|timed_out/.test(job.status) ? "Timed Out" : "Failed";
-    case "completed":
-      return "Done";
-    default:
-      return "Queued";
-  }
-}
-
-
-function jobElapsed(job: Job): number {
-  if (job.status === "running") {
-    const start = job.startedAt ?? job.createdAt;
-    return start === null ? (job.elapsedSec ?? 0) : Math.max(0, Date.now() / 1000 - start);
-  }
-  return job.elapsedSec ?? 0;
-}
-
 function nodeElapsed(node: FlowNode<Job>): number {
   return node.attempts.reduce((total, attempt) => total + jobElapsed(attempt), 0);
-}
-
-function formatElapsed(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hours) return `${hours}h ${minutes}m`;
-  if (minutes) return `${minutes}m ${secs}s`;
-  return `${secs}s`;
 }
 
 function metricMap(): Map<string, NodeMetric> {
@@ -854,12 +1051,25 @@ function originMarkup(nodes: readonly FlowNode<Job>[]): string {
     </div>`;
 }
 
+function inlineGateState(job: Job): GateStatus | null {
+  if (statusKind(job.status) !== "done" || !job.verification) return null;
+  return job.verification.gateStatus;
+}
+
 function workerCardMarkup(node: FlowNode<Job>): string {
   const job = node.latest;
   const kind = statusKind(job.status);
   const idleState = job.idleState ?? deriveIdleState(job.status, node.idleSec, null);
   const title = jobTitle(job);
   const stateClass = job.orbState.replaceAll("_", "-");
+  const gate = inlineGateState(job);
+  const gateMarkup = gate
+    ? `<span class="pill-gate is-${gate}" data-pill-gate title="验收${gateLabel(gate)}">${gateSymbol(gate)}</span>`
+    : `<span class="pill-gate" data-pill-gate hidden></span>`;
+  const loopMarkup =
+    job.loopHealth === "ok"
+      ? `<span class="pill-loop" data-pill-loop hidden></span>`
+      : `<span class="pill-loop is-${job.loopHealth}" data-pill-loop>${job.loopHealth === "tripped" ? "熔断" : "循环"}</span>`;
   return `
     <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" data-orb-state="${job.orbState}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}" title="${escapeHtml(title)}">
       <span class="flow-port port-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
@@ -869,6 +1079,7 @@ function workerCardMarkup(node: FlowNode<Job>): string {
         <span class="pill-status mono"><i class="status-dot" aria-hidden="true"></i><span data-pill-status-text>${escapeHtml(orbStatusLabel(job))}</span></span>
         <span class="pill-meta mono"><span data-pill-vendor>${escapeHtml(vendorLabel(job.vendor))}</span><span class="pill-sep" aria-hidden="true"> · </span><span data-live-elapsed="node:${escapeHtml(node.id)}">${escapeHtml(formatElapsed(nodeElapsed(node)))}</span></span>
       </div>
+      <span class="pill-flags">${gateMarkup}${loopMarkup}</span>
     </article>`;
 }
 
@@ -912,10 +1123,6 @@ function changedFileCount(job: Job): number {
   return job.changedFiles.length;
 }
 
-function summaryPreview(job: Job): string {
-  return job.summary.trim() || "暂无摘要，任务仍在执行中。";
-}
-
 function actionMarkup(job: Job): string {
   const buttons: string[] = [];
   const button = (action: ActionName, label: string, quiet = false) => {
@@ -925,17 +1132,52 @@ function actionMarkup(job: Job): string {
     return `<button class="drawer-action${quiet ? " quiet" : ""}${armed ? " armed" : ""}" type="button" data-action="${action}" data-job-id="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "处理中…" : armed ? "再次确认" : label}</button>`;
   };
   const kind = statusKind(job.status);
-  if (kind === "running") buttons.push(button("cancel", "取消", true));
+  if (kind === "running") buttons.push(button("cancel", "取消任务", true));
   if (job.worktreeStatus === "isolated" && (kind === "done" || kind === "issues")) {
-    buttons.push(button("merge_worktree", "合并"));
+    if (kind === "done") buttons.push(button("merge_worktree", "合并分支"));
+    buttons.push(button("cleanup_worktree", "清理工作树", true));
   }
   return buttons.join("");
 }
 
-function timeoutNote(job: Job): string {
-  const reason = job.timeoutReason;
-  if (!reason) return "";
-  return reason === "idle" ? "Idle timeout · 静默超时" : "Runtime timeout · 运行超时";
+function crossReviewMarkup(job: Job): string {
+  const kind = statusKind(job.status);
+  if (kind !== "done" || job.role.toLowerCase() !== "implementer") return "";
+  if (job.verification?.review?.crossReviewed || !state.hostCapabilities?.message) return "";
+  const busy = state.busyActions.has(`${job.id}:cross_review`);
+  return `<button class="drawer-action" type="button" data-request-review="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "请求中…" : "请求交叉审查"}</button>`;
+}
+
+function drawerGateChipsMarkup(job: Job): string {
+  return (
+    verificationChips(job.verification)
+      .map(
+        (chip) =>
+          `<span class="gate-chip is-${chip.status}" title="${escapeHtml(chip.label)} · ${escapeHtml(gateLabel(chip.status))}"><i aria-hidden="true">${gateSymbol(chip.status)}</i>${escapeHtml(chip.label)}</span>`,
+      )
+      .join("") || `<span class="gate-chip is-muted"><i aria-hidden="true">–</i>暂无验收</span>`
+  );
+}
+
+function drawerHealthMarkup(job: Job): string {
+  const telemetry = job.telemetry;
+  const gate = job.verification?.gateStatus;
+  const chips = drawerGateChipsMarkup(job);
+  return `
+    <section class="drawer-section drawer-health" data-drawer-health>
+      <div class="drawer-health-head">
+        <span class="section-label">Health &amp; Verification</span>
+        <span class="gate-status${gate ? ` is-${gate}` : ""}" data-drawer-gate${gate ? "" : " hidden"}>${gate ? `${gateSymbol(gate)} ${escapeHtml(gateLabel(gate))}` : ""}</span>
+      </div>
+      <div class="drawer-health-grid mono">
+        <div><span>Tokens</span><strong data-drawer-tel="tokens">${telemetry?.hasData ? formatTokens(telemetry.totalTokens) : "—"}</strong></div>
+        <div><span>Cache</span><strong class="tone-${cacheTone(telemetry?.cacheHitRate ?? null)}" data-drawer-tel="cache">${telemetry?.hasData ? formatPercent(telemetry.cacheHitRate) : "—"}</strong></div>
+        <div><span>Turns</span><strong data-drawer-tel="turns">${telemetry?.hasData ? formatCount(telemetry.turns) : "—"}</strong></div>
+        <div><span>Errors</span><strong data-drawer-tel="errors">${telemetry?.hasData ? formatCount(telemetry.totalErrors) : "—"}</strong></div>
+      </div>
+      <div class="drawer-gatechips" data-drawer-gatechips>${chips}</div>
+      <div class="drawer-loop ${job.loopHealth === "tripped" ? "is-tripped" : "is-warning"}" data-drawer-loop ${job.loopHealth === "ok" ? "hidden" : ""}>${escapeHtml(job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警"))}</div>
+    </section>`;
 }
 
 function retryMarkup(job: Job): string {
@@ -953,7 +1195,7 @@ function drawerMarkup(): string {
   const files = changedFileCount(job);
   const idleText = job.status === "running" ? `${formatElapsed(job.idleSec)} idle` : "—";
   const note = timeoutNote(job);
-  const actions = `${actionMarkup(job)}${retryMarkup(job)}`;
+  const actions = `${actionMarkup(job)}${crossReviewMarkup(job)}${retryMarkup(job)}`;
   return `
     <div class="drawer-layer" data-drawer-layer>
       <button class="drawer-backdrop" type="button" data-close-drawer aria-label="关闭详情"></button>
@@ -974,6 +1216,7 @@ function drawerMarkup(): string {
             <div class="meta-cell"><span class="meta-label">Idle</span><span class="meta-value" data-meta="idle">${escapeHtml(idleText)}</span></div>
             <div class="meta-cell"><span class="meta-label">Files</span><span class="meta-value" data-meta="files">${files}</span></div>
           </div>
+          ${drawerHealthMarkup(job)}
           <div class="drawer-note" data-drawer-note${note ? "" : " hidden"}>${escapeHtml(note)}</div>
           <section class="drawer-section">
             <span class="section-label">Summary</span>
@@ -1048,16 +1291,72 @@ function setClass(element: Element | null, className: string): void {
   if (element && element.className !== className) element.className = className;
 }
 
+function inlineBatchTitle(): string {
+  if (state.batchScope === "all") return "全部批次";
+  return (
+    scopedBatches().find((batch) => batch.id === state.activeBatchId)?.title ||
+    state.activeProject.projectName ||
+    "Agent Flow"
+  );
+}
+
+function inlineHealthMicro(): { text: string; tone: "good" | "warn" | "bad" | "muted" } {
+  const health = state.dashboard?.healthSummary;
+  if (!health) return { text: "", tone: "muted" };
+  if (health.loopTrippedJobs > 0) {
+    return { text: `已熔断 · ${health.loopTrippedJobs}`, tone: "bad" };
+  }
+  if (health.warningJobs > 0) {
+    return { text: `循环预警 · ${health.warningJobs}`, tone: "warn" };
+  }
+  const rate = normalizeRate(health.cacheHitRate);
+  if (health.totalTokens > 0) {
+    return {
+      text: `缓存 ${formatPercent(rate)} · ${formatTokens(health.totalTokens)}`,
+      tone: cacheTone(rate),
+    };
+  }
+  return { text: `共 ${formatCount(health.totalJobs)} 任务`, tone: "good" };
+}
+
+function inlineHeaderMarkup(): string {
+  const health = inlineHealthMicro();
+  return `
+    <header class="inline-header">
+      <span class="inline-batch-title" data-inline-title title="${escapeHtml(inlineBatchTitle())}">${escapeHtml(inlineBatchTitle())}</span>
+      <span class="granularity-pill mono" data-inline-granularity>${escapeHtml(state.dashboard?.granularity ?? "balanced")}</span>
+      <span class="inline-health tone-${health.tone}" data-inline-health${health.text ? "" : " hidden"}>${escapeHtml(health.text)}</span>
+    </header>`;
+}
+
+function patchInlineHeader(shell: HTMLElement): void {
+  const title = inlineBatchTitle();
+  const titleEl = shell.querySelector<HTMLElement>("[data-inline-title]");
+  if (titleEl) {
+    setText(titleEl, title);
+    if (titleEl.getAttribute("title") !== title) titleEl.setAttribute("title", title);
+  }
+  setText(shell.querySelector("[data-inline-granularity]"), state.dashboard?.granularity ?? "balanced");
+  const health = inlineHealthMicro();
+  const healthEl = shell.querySelector<HTMLElement>("[data-inline-health]");
+  if (healthEl) {
+    healthEl.hidden = !health.text;
+    setText(healthEl, health.text);
+    setClass(healthEl, `inline-health tone-${health.tone}`);
+  }
+}
+
 function ensureShell(): { shell: HTMLElement; stage: HTMLElement } {
   let shell = root.querySelector<HTMLElement>(".app-shell");
   if (!shell) {
-    root.innerHTML = `<div class="app-shell"><button class="refresh-btn" type="button" data-refresh-now aria-label="刷新" title="刷新">↻</button><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main><div id="drawer-mount"></div></div>`;
+    root.innerHTML = `<div class="app-shell">${inlineHeaderMarkup()}<button class="refresh-btn" type="button" data-refresh-now aria-label="刷新" title="刷新">↻</button><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main><div id="drawer-mount"></div></div>`;
     shell = root.querySelector<HTMLElement>(".app-shell");
   }
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
   if (!shell || !stage) throw new Error("Agent Flow shell could not be mounted");
   if (!flowRouter) flowRouter = mountFlowRouter(stage, []);
   observeShell(shell);
+  patchInlineHeader(shell);
   return { shell, stage };
 }
 
@@ -1073,7 +1372,7 @@ function scheduleSizeSync(): void {
   if (sizeFrame !== 0) return;
   sizeFrame = window.requestAnimationFrame(() => {
     sizeFrame = 0;
-    if (!state.connected) return;
+    if (!state.connected || state.surface === "side_panel") return;
     const shell = root.querySelector<HTMLElement>(".app-shell");
     if (!shell) return;
     const height = Math.ceil(shell.getBoundingClientRect().height + 6);
@@ -1117,6 +1416,24 @@ function applyNodeState(node: FlowNode<Job>): void {
   setText(mounted.statusEl, orbStatusLabel(job));
   if (mounted.metaEl) setText(mounted.metaEl, vendorLabel(job.vendor));
   setText(element.querySelector<HTMLElement>("[data-live-elapsed]"), formatElapsed(nodeElapsed(node)));
+  const gate = inlineGateState(job);
+  if (mounted.gateEl) {
+    mounted.gateEl.hidden = !gate;
+    mounted.gateEl.className = gate ? `pill-gate is-${gate}` : "pill-gate";
+    mounted.gateEl.textContent = gate ? gateSymbol(gate) : "";
+    if (gate) mounted.gateEl.setAttribute("title", `验收${gateLabel(gate)}`);
+  }
+  if (mounted.loopEl) {
+    mounted.loopEl.hidden = job.loopHealth === "ok";
+    mounted.loopEl.className =
+      job.loopHealth === "tripped"
+        ? "pill-loop is-tripped"
+        : job.loopHealth === "warning"
+          ? "pill-loop is-warning"
+          : "pill-loop";
+    mounted.loopEl.textContent =
+      job.loopHealth === "tripped" ? "熔断" : job.loopHealth === "warning" ? "循环" : "";
+  }
   if (mounted.orb) {
     updateOrb(mounted.orb, {
       orbState: job.orbState,
@@ -1145,6 +1462,8 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       orb: origin.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
       statusEl: null,
       metaEl: null,
+      gateEl: null,
+      loopEl: null,
     });
   }
   for (const node of nodes) {
@@ -1156,6 +1475,8 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       orb: card.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
       statusEl: card.querySelector<HTMLElement>("[data-pill-status-text]"),
       metaEl: card.querySelector<HTMLElement>("[data-pill-vendor]"),
+      gateEl: card.querySelector<HTMLElement>("[data-pill-gate]"),
+      loopEl: card.querySelector<HTMLElement>("[data-pill-loop]"),
     });
   }
   mountOrbs(stage);
@@ -1219,8 +1540,46 @@ function renderDrawer(): void {
       setText(noteEl, note);
     }
     setText(drawer.querySelector("[data-drawer-summary]"), summaryPreview(job));
+    const telemetry = job.telemetry;
+    setText(
+      drawer.querySelector('[data-drawer-tel="tokens"]'),
+      telemetry?.hasData ? formatTokens(telemetry.totalTokens) : "—",
+    );
+    const cacheEl = drawer.querySelector<HTMLElement>('[data-drawer-tel="cache"]');
+    if (cacheEl) {
+      setText(cacheEl, telemetry?.hasData ? formatPercent(telemetry.cacheHitRate) : "—");
+      setClass(cacheEl, `tone-${cacheTone(telemetry?.cacheHitRate ?? null)}`);
+    }
+    setText(
+      drawer.querySelector('[data-drawer-tel="turns"]'),
+      telemetry?.hasData ? formatCount(telemetry.turns) : "—",
+    );
+    setText(
+      drawer.querySelector('[data-drawer-tel="errors"]'),
+      telemetry?.hasData ? formatCount(telemetry.totalErrors) : "—",
+    );
+    const gate = job.verification?.gateStatus;
+    const gateEl = drawer.querySelector<HTMLElement>("[data-drawer-gate]");
+    if (gateEl) {
+      gateEl.hidden = !gate;
+      gateEl.className = gate ? `gate-status is-${gate}` : "gate-status";
+      setText(gateEl, gate ? `${gateSymbol(gate)} ${gateLabel(gate)}` : "");
+    }
+    const chipsHtml = drawerGateChipsMarkup(job);
+    const chipsEl = drawer.querySelector<HTMLElement>("[data-drawer-gatechips]");
+    if (chipsEl && chipsEl.innerHTML !== chipsHtml) chipsEl.innerHTML = chipsHtml;
+    const loopEl = drawer.querySelector<HTMLElement>("[data-drawer-loop]");
+    if (loopEl) {
+      loopEl.hidden = job.loopHealth === "ok";
+      loopEl.className =
+        job.loopHealth === "tripped" ? "drawer-loop is-tripped" : "drawer-loop is-warning";
+      setText(
+        loopEl,
+        job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警"),
+      );
+    }
     const actionsEl = drawer.querySelector("[data-actions]");
-    const actionsHtml = `${actionMarkup(job)}${retryMarkup(job)}`;
+    const actionsHtml = `${actionMarkup(job)}${crossReviewMarkup(job)}${retryMarkup(job)}`;
     if (actionsEl && actionsEl.innerHTML !== actionsHtml) actionsEl.innerHTML = actionsHtml;
     const orb = drawer.querySelector<HTMLCanvasElement>("canvas[data-orb]");
     if (orb) updateOrb(orb, { orbState: job.orbState, vendor: job.vendor, modelProvider: job.modelProvider });
@@ -1232,17 +1591,52 @@ function renderDrawer(): void {
   mountOrbs(root.querySelector<HTMLElement>("[data-drawer-layer]") ?? root);
 }
 
-/** Full remount: only for shell-level structure changes (first render, project switch). */
+function sidePanelView(): SidePanelView {
+  return {
+    jobs: state.dashboard?.jobs ?? [],
+    visibleJobs: visibleJobs(),
+    projects: state.projects,
+    batches: scopedBatches(),
+    activeProject: state.activeProject,
+    batchScope: state.batchScope,
+    activeBatchId: state.activeBatchId,
+    granularity: state.dashboard?.granularity ?? "balanced",
+    health: state.dashboard?.healthSummary ?? null,
+    projectHealth: state.dashboard?.projectHealthSummary ?? null,
+    graph: graph(),
+    selectedJob: selectedJob(),
+    selectedTab: state.sideTab,
+    topologyCollapsed: state.topologyCollapsed,
+    hostCanMessage: Boolean(state.hostCapabilities?.message),
+    busyActions: state.busyActions,
+    armedAction: state.armedAction,
+    notice: state.notice,
+    noticeKind: state.noticeKind,
+    toolError: state.toolError,
+  };
+}
+
+/** Full remount: only for shell-level structure changes (first render, surface switch). */
 function render(): void {
   saveView();
   const focus = captureFocus();
+  document.body.dataset.surface = state.surface;
   flowRouter?.dispose();
   flowRouter = null;
+  sidePanel?.dispose();
+  sidePanel = null;
   mountedNodes = new Map();
   topologyKey = "";
   drawerJobId = "";
   bannerHtml = "";
+  renderedSurface = state.surface;
   root.innerHTML = "";
+  if (state.surface === "side_panel") {
+    root.classList.remove("drawer-open");
+    sidePanel = new SidePanel(root);
+    sidePanel.update(sidePanelView());
+    return;
+  }
   ensureShell();
   const shell = root.querySelector<HTMLElement>(".app-shell");
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
@@ -1258,6 +1652,18 @@ function render(): void {
 
 /** In-place update used by polling: never touches shell/scroll unless topology changed. */
 function refreshView(): void {
+  if (renderedSurface !== state.surface) {
+    render();
+    return;
+  }
+  if (state.surface === "side_panel") {
+    if (!sidePanel) {
+      render();
+      return;
+    }
+    sidePanel.update(sidePanelView());
+    return;
+  }
   const focus = captureFocus();
   const { shell, stage } = ensureShell();
   patchBanner(shell);
@@ -1323,6 +1729,14 @@ function dashboardSignature(value: unknown): string {
       changed_files: job.changed_files,
       steps: job.steps,
       current_step: job.current_step,
+      summary: first(job.summary, job.last_message, job.message, job.summary_preview),
+      telemetry: job.telemetry,
+      loop_health: job.loop_health,
+      loop_warning_reason: job.loop_warning_reason,
+      verification: job.verification,
+      stdout_tail: job.stdout_tail,
+      stderr_tail: job.stderr_tail,
+      logs: job.logs,
     };
   });
   const batches = asArray(joined.batches).map((entry) => {
@@ -1345,6 +1759,13 @@ function dashboardSignature(value: unknown): string {
       projects: joined.projects,
       active_project: joined.active_project,
       focus_batch_id: joined.focus_batch_id,
+      focus_job_id: joined.focus_job_id,
+      selected_job_id: joined.selected_job_id,
+      selected_job_detail: first(joined.selected_job_detail, joined.selected_details),
+      health_summary: joined.health_summary,
+      project_health_summary: joined.project_health_summary,
+      delegation_granularity: joined.delegation_granularity,
+      surface: joined.surface,
     });
   } catch {
     return "";
@@ -1363,9 +1784,16 @@ function commitDashboard(value: unknown, fromHost = false): void {
   const signature = dashboardSignature(value);
   const dashboard = normalizeDashboard(value);
   const changed = state.dashboard === null || signature !== state.lastDashboardSignature;
+  const surface = dashboard.surface && dashboard.surface !== state.surface ? dashboard.surface : null;
+  if (surface) {
+    state.surface = surface;
+    document.body.dataset.surface = surface;
+  }
   state.dashboard = dashboard;
   state.lastDashboardSignature = signature;
-  state.activeProject = dashboard.activeProject.projectRoot ? dashboard.activeProject : state.activeProject;
+  if (dashboard.activeProject.projectRoot && (!state.projectPinned || fromHost)) {
+    state.activeProject = dashboard.activeProject;
+  }
   mergeProjects([...dashboard.projects, ...deriveProjects(dashboard.jobs)]);
 
   if (fromHost && dashboard.focusBatchId) {
@@ -1391,10 +1819,21 @@ function commitDashboard(value: unknown, fromHost = false): void {
       batches.find((batch) => batch.running > 0)?.id ?? batches[0]?.id ?? "";
   }
   if (!dashboard.jobs.some((job) => job.id === state.selectedJobId)) {
-    state.selectedJobId = "";
+    state.selectedJobId = dashboard.selectedJobId || "";
     state.drawerOpen = false;
   }
-  if (changed) refreshView();
+  if (state.surface === "side_panel" && !state.selectedJobId) {
+    state.selectedJobId =
+      visibleJobs().find((job) => statusKind(job.status) === "running")?.id ??
+      visibleJobs()[0]?.id ??
+      "";
+  }
+  if (surface) {
+    render();
+  } else if (changed) {
+    refreshView();
+  }
+  schedulePolling();
 }
 
 function toolResultMessage(result: unknown): string {
@@ -1423,6 +1862,22 @@ async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean;
     const args: Json = { limit: 80 };
     if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
     else if (state.batchPinned && state.activeBatchId) args.batch_id = state.activeBatchId;
+    if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+    if (tool === "app_job_action_refresh") {
+      args.action = "refresh";
+      args.surface = state.surface;
+      if (state.selectedJobId) {
+        args.selected_job_id = state.selectedJobId;
+        args.job_id = state.selectedJobId;
+      }
+      const result = await app.callServerTool({ name: "app_job_action", arguments: args });
+      if (result.isError) return { ok: false, payload: null, message: toolResultMessage(result) };
+      return { ok: true, payload: parseToolResult(result), message: "" };
+    }
+    if (tool === "open_dashboard" && state.selectedJobId) args.job_id = state.selectedJobId;
+    if (tool === "app_get_dashboard_state" && state.selectedJobId) {
+      args.selected_job_id = state.selectedJobId;
+    }
     const result = await app.callServerTool({ name: tool, arguments: args });
     if (result.isError) return { ok: false, payload: null, message: toolResultMessage(result) };
     return { ok: true, payload: parseToolResult(result), message: "" };
@@ -1436,7 +1891,7 @@ async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void>
   state.polling = true;
   try {
     const primary = await requestDashboard(state.pollTool);
-    if (primary.ok) {
+    if (primary.ok && looksLikeDashboard(primary.payload)) {
       state.toolError = "";
       commitDashboard(primary.payload);
       return;
@@ -1444,7 +1899,7 @@ async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void>
     const fallbackTool: DashboardToolName =
       state.pollTool === "open_dashboard" ? "app_get_dashboard_state" : "open_dashboard";
     const fallback = await requestDashboard(fallbackTool);
-    if (fallback.ok) {
+    if (fallback.ok && looksLikeDashboard(fallback.payload)) {
       state.pollTool = fallbackTool;
       state.toolError = "";
       commitDashboard(fallback.payload);
@@ -1511,8 +1966,8 @@ async function runJobAction(action: ActionName, job: Job): Promise<void> {
       name: "app_job_action",
       arguments:
         action === "cancel"
-          ? { action: "cancel", job_id: job.id }
-          : { action, job_id: job.id, include_diff: false },
+          ? { action: "cancel", job_id: job.id, surface: state.surface }
+          : { action, job_id: job.id, include_diff: false, surface: state.surface },
     });
     if (result.isError) throw new Error(toolResultMessage(result));
     const payload = asRecord(parseToolResult(result));
@@ -1532,7 +1987,15 @@ async function runJobAction(action: ActionName, job: Job): Promise<void> {
 }
 
 function openDrawer(jobId: string): void {
+  const changedJob = state.selectedJobId !== jobId;
   state.selectedJobId = jobId;
+  if (changedJob) state.sideTab = "overview";
+  if (state.surface === "side_panel") {
+    state.drawerOpen = false;
+    refreshView();
+    void fetchDashboard({ manual: true }).then(() => schedulePolling());
+    return;
+  }
   state.drawerOpen = true;
   // Pin the visible batch so live polling cannot swap the stage out from under the
   // drawer the user is reading.
@@ -1575,6 +2038,32 @@ async function runRetry(job: Job): Promise<void> {
   }
 }
 
+async function requestCrossReview(job: Job): Promise<void> {
+  const key = `${job.id}:cross_review`;
+  if (state.busyActions.has(key) || !state.hostCapabilities?.message) return;
+  if (statusKind(job.status) !== "done" || job.role.toLowerCase() !== "implementer") return;
+  state.busyActions.add(key);
+  refreshView();
+  try {
+    const result = await app.sendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `请由 AGY 调度一个与 ${vendorLabel(job.vendor)} 不同的执行器，对已完成任务「${jobTitle(job)}」（job_id: ${job.id}）进行独立交叉审查。请重点检查实现正确性、回归风险、验收证据与改动范围，并回传结构化 review 结论。`,
+        },
+      ],
+    });
+    if (result.isError) throw new Error("Host rejected the cross-review request.");
+    setNotice("已请求 AGY 调度独立交叉审查。", "success");
+  } catch (error) {
+    setNotice(`交叉审查请求失败：${describeError(error)}`, "danger");
+  } finally {
+    state.busyActions.delete(key);
+    refreshView();
+  }
+}
+
 root.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
@@ -1587,10 +2076,30 @@ root.addEventListener("click", (event) => {
     closeDrawer();
     return;
   }
+  if (target.closest("[data-toggle-topology]")) {
+    state.topologyCollapsed = !state.topologyCollapsed;
+    refreshView();
+    return;
+  }
+  const inspectorTab = target.closest<HTMLButtonElement>("[data-inspector-tab]");
+  if (inspectorTab?.dataset.inspectorTab) {
+    const tab = inspectorTab.dataset.inspectorTab;
+    if (tab === "overview" || tab === "files" || tab === "logs") {
+      state.sideTab = tab;
+      refreshView();
+    }
+    return;
+  }
   const action = target.closest<HTMLButtonElement>("[data-action]");
   if (action?.dataset.action && action.dataset.jobId) {
     const job = state.dashboard?.jobs.find((candidate) => candidate.id === action.dataset.jobId);
     if (job) requestJobAction(action.dataset.action as ActionName, job);
+    return;
+  }
+  const review = target.closest<HTMLButtonElement>("[data-request-review]");
+  if (review?.dataset.requestReview) {
+    const job = state.dashboard?.jobs.find((candidate) => candidate.id === review.dataset.requestReview);
+    if (job) void requestCrossReview(job);
     return;
   }
   const retry = target.closest<HTMLButtonElement>("[data-retry-job]");
@@ -1599,9 +2108,44 @@ root.addEventListener("click", (event) => {
     if (job) void runRetry(job);
     return;
   }
+  const selectJobTarget = target.closest<HTMLElement>("[data-select-job]");
+  if (selectJobTarget?.dataset.selectJob) {
+    openDrawer(selectJobTarget.dataset.selectJob);
+    return;
+  }
   const card = target.closest<HTMLElement>("[data-job-id]");
   if (card?.dataset.jobId && !target.closest("[data-drawer-layer]")) {
     openDrawer(card.dataset.jobId);
+  }
+});
+
+root.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLSelectElement)) return;
+  if (target.matches("[data-project-select]")) {
+    const rootPath = target.value;
+    const label = target.selectedOptions[0]?.text.split(" · ")[0] ?? rootPath;
+    state.activeProject = {
+      projectRoot: rootPath,
+      projectName: rootPath === ALL_PROJECTS ? "全部项目" : label,
+    };
+    state.projectPinned = true;
+    state.batchPinned = false;
+    state.batchScope = "current";
+    state.activeBatchId = "";
+    void fetchDashboard({ manual: true }).then(() => schedulePolling());
+    return;
+  }
+  if (target.matches("[data-batch-select]")) {
+    if (target.value === ALL_BATCHES) {
+      state.batchScope = "all";
+      state.activeBatchId = "";
+    } else {
+      state.batchScope = "current";
+      state.activeBatchId = target.value;
+    }
+    state.batchPinned = true;
+    void fetchDashboard({ manual: true }).then(() => schedulePolling());
   }
 });
 

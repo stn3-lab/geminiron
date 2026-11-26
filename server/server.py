@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,36 @@ SERVER_NAME = "local_executors_bridge"
 SERVER_VERSION = "0.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DASHBOARD_URI = "ui://local-executors/dashboard.html"
+SIDE_PANEL_URI = "ui://local-executors/side-panel.html"
 DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app"
+SIDE_PANEL_META = {
+    "ui": {"resourceUri": SIDE_PANEL_URI},
+    "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "Agent Flow"}]},
+}
+_LOOP_PROPERTIES = {
+    "max_consecutive_errors": {
+        "type": "integer",
+        "default": 12,
+        "minimum": 0,
+        "maximum": 100,
+        "description": (
+            "Hard circuit breaker on consecutive tool/command errors (default 12; 0 disables). "
+            "Trips with timeout_reason='loop_guard' when reached."
+        ),
+    },
+    "max_turns": {
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1000,
+        "description": "Optional hard cap on assistant turns (default 0 = no cap). Trips loop guard when reached.",
+    },
+    "allowed_paths": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Optional repo-relative path prefixes; changes outside them warn the diff-scope check.",
+    },
+}
 DASHBOARD_FALLBACK_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -124,7 +154,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": _DISPATCH_PROPERTIES,
+            "properties": {**_DISPATCH_PROPERTIES, **_LOOP_PROPERTIES},
             "required": ["executor", "prompt", "cwd"],
         },
     },
@@ -179,6 +209,7 @@ TOOLS: list[dict[str, Any]] = [
                         "disable). Terminates the job when stdout/stderr stop growing for this long."
                     ),
                 },
+                **_LOOP_PROPERTIES,
             },
             "required": ["job_id", "prompt"],
         },
@@ -269,6 +300,34 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"resourceUri": DASHBOARD_URI}},
     },
     {
+        "name": "open_side_panel",
+        "description": (
+            "Open the Agent Flow side panel (aux pane) focused on a project or batch. Every argument "
+            "is optional, so the side pane's `+` menu can launch it with `{}`. Use this for a "
+            "persistent companion view next to the chat; use open_dashboard for the inline card."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_root": {
+                    "type": "string",
+                    "description": "Absolute path of the project to focus, or '__all__' for all projects.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Alias for project_root; absolute path of the current workspace root.",
+                },
+                "batch_id": {
+                    "type": "string",
+                    "description": "Optional scheduler batch to focus; '__all__' shows every batch.",
+                },
+                "job_id": {"type": "string", "description": "Optional job to select."},
+                "limit": {"type": "integer", "default": 40},
+            },
+        },
+        "_meta": SIDE_PANEL_META,
+    },
+    {
         "name": "app_get_dashboard_state",
         "description": "App-only dashboard data endpoint for the Agent Flow UI.",
         "inputSchema": {
@@ -293,15 +352,28 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["cancel", "cleanup_worktree", "merge_worktree", "get_details"],
+                    "enum": ["refresh", "cancel", "cleanup_worktree", "merge_worktree", "get_details"],
                 },
                 "job_id": {"type": "string"},
                 "include_diff": {"type": "boolean", "default": True},
                 "cleanup": {"type": "boolean", "default": False},
                 "diff_max_lines": {"type": "integer", "default": 250},
                 "log_tail_lines": {"type": "integer", "default": 80},
+                "project_root": {
+                    "type": "string",
+                    "description": "Project scope for refresh; '__all__' for all projects.",
+                },
+                "batch_id": {"type": "string"},
+                "selected_job_id": {"type": "string"},
+                "limit": {"type": "integer", "default": 40},
+                "surface": {
+                    "type": "string",
+                    "enum": ["inline", "side_panel"],
+                    "default": "inline",
+                    "description": "Which surface issued the action; echoed back so refreshes keep their surface.",
+                },
             },
-            "required": ["action", "job_id"],
+            "required": ["action"],
         },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
@@ -316,15 +388,67 @@ def resolve_state_dir() -> Path:
     return (Path.home() / ".cache" / "local-executors").resolve()
 
 
-def _dashboard_html() -> str:
+def _inject_surface_meta(html: str, surface: str) -> str:
+    """Stamp the rendering surface into <head> so the frontend knows it on load."""
+    tag = f'<meta name="agent-flow-surface" content="{surface}">'
+    existing = re.search(r'<meta\s+name=["\']agent-flow-surface["\'][^>]*>', html, re.IGNORECASE)
+    if existing:
+        return html[: existing.start()] + tag + html[existing.end():]
+    head = re.search(r"<head[^>]*>", html, re.IGNORECASE)
+    if head:
+        return html[: head.end()] + tag + html[head.end():]
+    return tag + html
+
+
+def _dashboard_html(surface: str = "inline") -> str:
     override = os.environ.get("LOCAL_EXECUTORS_DASHBOARD_HTML")
     path = Path(override).expanduser() if override else Path(__file__).resolve().parent / "ui" / "dashboard.html"
+    html = DASHBOARD_FALLBACK_HTML
     try:
         if path.is_file():
-            return path.read_text(encoding="utf-8")
+            html = path.read_text(encoding="utf-8")
     except OSError:
         pass
-    return DASHBOARD_FALLBACK_HTML
+    return _inject_surface_meta(html, surface)
+
+
+def _dashboard_payload(
+    manager: JobManager,
+    *,
+    surface: str = "inline",
+    project_root: str | None = None,
+    cwd: str | None = None,
+    batch_id: str | None = None,
+    job_id: str | None = None,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """Build the shared inline/side-panel dashboard payload (health rollups included)."""
+    project_arg = project_root or cwd
+    state = manager.get_dashboard_state(
+        limit=limit,
+        selected_job_id=job_id,
+        batch_id=batch_id,
+        project_root=project_arg,
+    )
+    active_project = state.get("active_project") or {}
+    active_root = active_project.get("project_root")
+    if project_arg and active_root and active_root != ALL_PROJECTS_ROOT:
+        manager.save_active_context(
+            active_root,
+            active_project.get("project_name"),
+            state["focus_batch_id"],
+        )
+    state["surface"] = surface
+    summary = {
+        "dashboard": SIDE_PANEL_URI if surface == "side_panel" else DASHBOARD_URI,
+        "surface": surface,
+        "active_project": active_project,
+        "focus_batch_id": state["focus_batch_id"],
+        "focus_job_id": state["focus_job_id"],
+        "jobs": state["summary"]["total"],
+        "running": state["summary"]["running"],
+    }
+    return {"_content": summary, "_structured": state}
 
 
 class MCPServer:
@@ -368,22 +492,33 @@ class MCPServer:
                                 "description": "Agent Flow living canvas for local executor jobs and batches.",
                                 "mimeType": DASHBOARD_MIME_TYPE,
                                 "_meta": {"ui": {"prefersBorder": False}},
-                            }
+                            },
+                            {
+                                "uri": SIDE_PANEL_URI,
+                                "name": "Agent Flow Side Panel",
+                                "description": "Agent Flow companion view for the aux side pane.",
+                                "mimeType": DASHBOARD_MIME_TYPE,
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            },
                         ]
                     },
                 )
             if method == "resources/read":
                 uri = params.get("uri")
-                if uri != DASHBOARD_URI:
+                if uri == DASHBOARD_URI:
+                    surface = "inline"
+                elif uri == SIDE_PANEL_URI:
+                    surface = "side_panel"
+                else:
                     return self._err(req_id, -32002, f"Resource not found: {uri}")
                 return self._ok(
                     req_id,
                     {
                         "contents": [
                             {
-                                "uri": DASHBOARD_URI,
+                                "uri": uri,
                                 "mimeType": DASHBOARD_MIME_TYPE,
-                                "text": _dashboard_html(),
+                                "text": _dashboard_html(surface),
                                 "_meta": {"ui": {"prefersBorder": False}},
                             }
                         ]
@@ -456,6 +591,9 @@ class MCPServer:
                 idle_timeout_sec=(
                     int(args["idle_timeout_sec"]) if args.get("idle_timeout_sec") is not None else None
                 ),
+                max_consecutive_errors=args.get("max_consecutive_errors"),
+                max_turns=args.get("max_turns"),
+                allowed_paths=args.get("allowed_paths"),
             )
         if name == "wait_or_poll":
             return {"jobs": self.manager.wait_or_poll(args["job_ids"], args.get("wait_seconds", 20))}
@@ -470,6 +608,9 @@ class MCPServer:
                 idle_timeout_sec=(
                     int(args["idle_timeout_sec"]) if args.get("idle_timeout_sec") is not None else None
                 ),
+                max_consecutive_errors=args.get("max_consecutive_errors"),
+                max_turns=args.get("max_turns"),
+                allowed_paths=args.get("allowed_paths"),
             )
         if name == "get_task_details":
             return self.manager.get_task_details(
@@ -489,34 +630,16 @@ class MCPServer:
                 job_id=args.get("job_id"),
                 limit=int(args.get("limit", 20)),
             )
-        if name == "open_dashboard":
-            batch_id = args.get("batch_id")
-            job_id = args.get("job_id")
-            limit = int(args.get("limit", 40))
-            project_root = args.get("project_root") or args.get("cwd")
-            state = self.manager.get_dashboard_state(
-                limit=limit,
-                selected_job_id=job_id,
-                batch_id=batch_id,
-                project_root=project_root,
+        if name in ("open_dashboard", "open_side_panel"):
+            return _dashboard_payload(
+                self.manager,
+                surface="side_panel" if name == "open_side_panel" else "inline",
+                project_root=args.get("project_root"),
+                cwd=args.get("cwd"),
+                batch_id=args.get("batch_id"),
+                job_id=args.get("job_id"),
+                limit=int(args.get("limit", 40)),
             )
-            active_project = state.get("active_project") or {}
-            active_root = active_project.get("project_root")
-            if project_root and active_root and active_root != ALL_PROJECTS_ROOT:
-                self.manager.save_active_context(
-                    active_root,
-                    active_project.get("project_name"),
-                    state["focus_batch_id"],
-                )
-            summary = {
-                "dashboard": DASHBOARD_URI,
-                "active_project": active_project,
-                "focus_batch_id": state["focus_batch_id"],
-                "focus_job_id": state["focus_job_id"],
-                "jobs": state["summary"]["total"],
-                "running": state["summary"]["running"],
-            }
-            return {"_content": summary, "_structured": state}
         if name == "app_get_dashboard_state":
             state = self.manager.get_dashboard_state(
                 limit=int(args.get("limit", 40)),
@@ -534,11 +657,16 @@ class MCPServer:
         if name == "app_job_action":
             return self.manager.app_job_action(
                 action=args["action"],
-                job_id=args["job_id"],
+                job_id=args.get("job_id"),
                 include_diff=bool(args.get("include_diff", True)),
                 cleanup=bool(args.get("cleanup", False)),
                 diff_max_lines=int(args.get("diff_max_lines", 250)),
                 log_tail_lines=int(args.get("log_tail_lines", 80)),
+                surface=args.get("surface", "inline"),
+                project_root=args.get("project_root"),
+                batch_id=args.get("batch_id"),
+                selected_job_id=args.get("selected_job_id"),
+                limit=int(args.get("limit", 40)),
             )
         raise ValueError(f"Unknown tool: {name}")
 

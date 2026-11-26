@@ -17,6 +17,7 @@ from typing import Any
 
 import git_ops
 import stream_parser
+import telemetry
 
 VALID_EXECUTORS = ("claude", "codex")
 VALID_ROLES = ("explorer", "implementer", "reviewer", "tester")
@@ -47,6 +48,15 @@ IDLE_POLL_INTERVAL_SEC = 1.0
 OUTPUT_HEARTBEAT_INTERVAL_SEC = 15.0
 IDLE_STATE_WARN_SEC = 180
 IDLE_STATE_STALL_SEC = 900
+
+LOOP_CHECK_INTERVAL_SEC = 10.0
+LOOP_MAX_CONSECUTIVE_ERRORS_DEFAULT = 12
+LOOP_MAX_CONSECUTIVE_ERRORS_MAX = 100
+LOOP_MAX_TURNS_DEFAULT = 0
+LOOP_MAX_TURNS_MAX = 1000
+LOOP_WARN_CONSECUTIVE_ERRORS = telemetry.WARN_CONSECUTIVE_ERRORS
+LOOP_WARN_TURNS = telemetry.WARN_TURNS
+LOOP_WARN_TOTAL_TOKENS = telemetry.WARN_TOTAL_TOKENS
 
 BLOCKED_ROOTS = {
     Path("/"),
@@ -378,6 +388,47 @@ def _normalize_idle_timeout(value: int | None) -> int:
     return max(IDLE_TIMEOUT_MIN_SEC, min(seconds, IDLE_TIMEOUT_MAX_SEC))
 
 
+def _normalize_max_consecutive_errors(value: int | None) -> int:
+    """Clamp the hard consecutive-error circuit breaker (0 disables it)."""
+    if value is None:
+        return LOOP_MAX_CONSECUTIVE_ERRORS_DEFAULT
+    try:
+        count = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_consecutive_errors must be an integer.") from exc
+    return max(0, min(count, LOOP_MAX_CONSECUTIVE_ERRORS_MAX))
+
+
+def _normalize_max_turns(value: int | None) -> int:
+    """Clamp the optional hard turn cap (0 disables it)."""
+    if value is None:
+        return LOOP_MAX_TURNS_DEFAULT
+    try:
+        turns = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_turns must be an integer.") from exc
+    return max(0, min(turns, LOOP_MAX_TURNS_MAX))
+
+
+def _normalize_allowed_paths(value: list[str] | None) -> list[str]:
+    """Normalize repo-relative prefixes used for diff-scope verification."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("allowed_paths must be a list of repo-relative path prefixes.")
+    paths: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        path = item.strip().replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        path = path.strip("/")
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -457,9 +508,12 @@ def _orb_state(
     stage: str | None = None,
     phase: str | None = None,
     role: str | None = None,
+    loop_health: str | None = None,
 ) -> str:
     """Collapse raw job signals into an explicit Agent Flow orb state."""
     normalized = str(status or "").strip().lower().replace("-", "_")
+    if loop_health == "tripped":
+        return "failed"
     if normalized == "completed":
         return "completed"
     if normalized in _ORB_FAILED_STATUSES:
@@ -469,6 +523,8 @@ def _orb_state(
     if normalized != "running":
         return "queued"
 
+    if loop_health == "warning":
+        return "slow_warn"
     if idle_state == "warn":
         return "slow_warn"
     if idle_state == "stalled":
@@ -498,11 +554,16 @@ def _orb_status_text(
     idle_sec: float | None = None,
     stage: str | None = None,
     phase: str | None = None,
+    loop_health: str | None = None,
 ) -> str:
     """Produce a crisp, human-facing label for an orb state."""
+    if loop_health == "tripped":
+        return "循环熔断"
     if orb_state == "queued":
         return "Queued"
     if orb_state == "slow_warn":
+        if loop_health == "warning":
+            return "循环预警"
         return f"Slow · {_duration_label(idle_sec)}"
     if orb_state == "stalled":
         return f"Stalled · {_duration_label(idle_sec)}"
@@ -613,6 +674,10 @@ class JobManager:
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._done_events: dict[str, threading.Event] = {}
+        # Jobs whose process already exited but whose monitor thread is still
+        # finalizing meta.json. Liveness reconciliation must never mark these
+        # "interrupted" mid-finalization.
+        self._finalizing: set[str] = set()
 
     def _meta_path(self, job_id: str) -> Path:
         return self.jobs_dir / job_id / "meta.json"
@@ -701,7 +766,7 @@ class JobManager:
         if not isinstance(meta, dict) or meta.get("status") != "running":
             return meta
         job_id = meta.get("job_id")
-        if not job_id or job_id in self._procs:
+        if not job_id or job_id in self._procs or job_id in self._finalizing:
             return meta
         pid = meta.get("pid")
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -723,7 +788,7 @@ class JobManager:
                 latest = dict(meta)
             if latest.get("status") != "running":
                 return latest
-            if job_id in self._procs:
+            if job_id in self._procs or job_id in self._finalizing:
                 return latest
             latest["status"] = "interrupted"
             if not latest.get("finished_at"):
@@ -754,6 +819,9 @@ class JobManager:
         idle_timeout_sec: int | None = None,
         project_root: str | None = None,
         project_name: str | None = None,
+        max_consecutive_errors: int | None = None,
+        max_turns: int | None = None,
+        allowed_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         if executor not in VALID_EXECUTORS:
             raise ValueError(f"Invalid executor '{executor}'. Expected one of {VALID_EXECUTORS}.")
@@ -764,6 +832,9 @@ class JobManager:
         resolved_mode = infer_mode(role, mode)
         timeout_sec = _normalize_timeout(timeout_sec)
         idle_timeout_sec = _normalize_idle_timeout(idle_timeout_sec)
+        max_consecutive_errors = _normalize_max_consecutive_errors(max_consecutive_errors)
+        max_turns = _normalize_max_turns(max_turns)
+        allowed_paths = _normalize_allowed_paths(allowed_paths)
         normalized_depends_on = [str(item) for item in (depends_on or [])]
 
         base_cwd = validate_cwd(cwd)
@@ -823,6 +894,11 @@ class JobManager:
             "timeout_sec": timeout_sec,
             "idle_timeout_sec": idle_timeout_sec,
             "timeout_reason": None,
+            "max_consecutive_errors": max_consecutive_errors,
+            "max_turns": max_turns,
+            "allowed_paths": allowed_paths,
+            "loop_health": "ok",
+            "loop_warning_reason": None,
             "last_output_at": None,
             "model": model,
             "status": "running",
@@ -852,6 +928,8 @@ class JobManager:
             last_msg_path,
             timeout_sec,
             idle_timeout_sec or None,  # 0 explicitly disables the idle timeout.
+            max_consecutive_errors=max_consecutive_errors,
+            max_turns=max_turns,
         )
 
         resp: dict[str, Any] = {
@@ -893,6 +971,8 @@ class JobManager:
         last_msg_path: Path,
         timeout_sec: int,
         idle_timeout_sec: int | None = None,
+        max_consecutive_errors: int = LOOP_MAX_CONSECUTIVE_ERRORS_DEFAULT,
+        max_turns: int = LOOP_MAX_TURNS_DEFAULT,
     ) -> None:
         def runner() -> None:
             out_f = stdout_path.open("wb")
@@ -900,6 +980,7 @@ class JobManager:
             proc: subprocess.Popen[bytes] | None = None
             timed_out = False
             timeout_reason: str | None = None
+            loop_warning_reason: str | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -931,6 +1012,9 @@ class JobManager:
                 stdout_size = _file_size(stdout_path)
                 stderr_size = _file_size(stderr_path)
                 last_heartbeat_saved = 0.0
+                last_loop_check = 0.0
+                signature: tuple[int, int] | None = None
+                loop_telemetry: dict[str, Any] = telemetry.empty_telemetry()
 
                 def persist_output_heartbeat() -> None:
                     with self._lock:
@@ -971,6 +1055,43 @@ class JobManager:
                         timed_out = True
                         timeout_reason = "idle"
                         break
+
+                    # Loop / budget circuit breaker: bounded cost per check because
+                    # analyze_stdout() is stat-keyed and capped at MAX_SCAN_BYTES.
+                    if (
+                        (max_consecutive_errors > 0 or max_turns > 0)
+                        and now - last_loop_check >= LOOP_CHECK_INTERVAL_SEC
+                    ):
+                        last_loop_check = now
+                        try:
+                            current = stdout_path.stat()
+                            current_signature = (current.st_size, current.st_mtime_ns)
+                        except OSError:
+                            current_signature = signature
+                        if current_signature is not None and current_signature != signature:
+                            signature = current_signature
+                            loop_telemetry = telemetry.read_telemetry(stdout_path, executor)
+                            consecutive = int(loop_telemetry.get("consecutive_errors") or 0)
+                            turns = int(loop_telemetry.get("turns") or 0)
+                            if (
+                                max_consecutive_errors > 0
+                                and consecutive >= max_consecutive_errors
+                            ):
+                                timeout_reason = "loop_guard"
+                                loop_warning_reason = (
+                                    f"循环熔断：连续工具错误 {consecutive} 次，达到上限 "
+                                    f"{max_consecutive_errors} (loop guard: consecutive_errors="
+                                    f"{consecutive}, max={max_consecutive_errors})"
+                                )
+                            elif max_turns > 0 and turns >= max_turns:
+                                timeout_reason = "loop_guard"
+                                loop_warning_reason = (
+                                    f"循环熔断：轮次 {turns} 达到上限 {max_turns} "
+                                    f"(loop guard: turns={turns}, max={max_turns})"
+                                )
+                        if timeout_reason == "loop_guard":
+                            timed_out = True
+                            break
                     time.sleep(IDLE_POLL_INTERVAL_SEC)
 
                 if timed_out:
@@ -989,14 +1110,20 @@ class JobManager:
                 out_f.close()
                 err_f.close()
 
+            with self._lock:
+                self._finalizing.add(job_id)
+
             parsed_session_id: str | None = None
-            if stdout_path.exists():
-                if executor == "claude":
-                    parsed_session_id, _ = _extract_claude_result(stdout_path, last_msg_path)
-                else:
-                    parsed_session_id, _, fallback = _scan_codex_jsonl(stdout_path)
-                    if not last_msg_path.exists() and fallback:
-                        last_msg_path.write_text(fallback, encoding="utf-8")
+            try:
+                if stdout_path.exists():
+                    if executor == "claude":
+                        parsed_session_id, _ = _extract_claude_result(stdout_path, last_msg_path)
+                    else:
+                        parsed_session_id, _, fallback = _scan_codex_jsonl(stdout_path)
+                        if not last_msg_path.exists() and fallback:
+                            last_msg_path.write_text(fallback, encoding="utf-8")
+            except Exception:  # noqa: BLE001 - log parsing must never strand a "running" job
+                parsed_session_id = None
 
             with self._lock:
                 try:
@@ -1005,6 +1132,7 @@ class JobManager:
                     meta = None
                 if meta is None:
                     self._procs.pop(job_id, None)
+                    self._finalizing.discard(job_id)
                     evt = self._done_events.get(job_id)
                     if evt:
                         evt.set()
@@ -1018,6 +1146,12 @@ class JobManager:
                     if timed_out:
                         meta["status"] = "timed_out"
                         meta["timeout_reason"] = timeout_reason or "wall_clock"
+                        if timeout_reason == "loop_guard":
+                            # A tripped loop guard is a failure, not a silent timeout:
+                            # waiters and the dashboard must treat it as terminal-failed.
+                            meta["status"] = "failed"
+                            meta["loop_health"] = "tripped"
+                            meta["loop_warning_reason"] = loop_warning_reason
                     elif exit_code == 0:
                         meta["status"] = "completed"
                     else:
@@ -1026,8 +1160,27 @@ class JobManager:
                 if parsed_session_id:
                     meta["session_id"] = parsed_session_id
 
-                self._save_meta(meta)
+                analysis = telemetry.analyze_stdout(stdout_path, executor)
+                tele = analysis["telemetry"]
+                meta["telemetry"] = tele
+                if meta.get("loop_health") != "tripped":
+                    health, reason = telemetry.evaluate_loop_health(
+                        tele,
+                        status=meta.get("status"),
+                        timeout_reason=meta.get("timeout_reason"),
+                        persisted=None,
+                    )
+                    meta["loop_health"] = health
+                    meta["loop_warning_reason"] = reason
+                elif not meta.get("loop_warning_reason"):
+                    meta["loop_warning_reason"] = loop_warning_reason
+
+                try:
+                    self._save_meta(meta)
+                except OSError:
+                    pass
                 self._procs.pop(job_id, None)
+                self._finalizing.discard(job_id)
                 evt = self._done_events.get(job_id)
                 if evt:
                     evt.set()
@@ -1128,6 +1281,9 @@ class JobManager:
         batch_id: str | None = None,
         phase: str | None = None,
         idle_timeout_sec: int | None = None,
+        max_consecutive_errors: int | None = None,
+        max_turns: int | None = None,
+        allowed_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         prev = self.load_meta(job_id)
         if prev["status"] == "running":
@@ -1157,6 +1313,13 @@ class JobManager:
             idle_timeout_sec=idle_timeout_sec,
             project_root=prev.get("project_root"),
             project_name=prev.get("project_name"),
+            max_consecutive_errors=(
+                max_consecutive_errors
+                if max_consecutive_errors is not None
+                else prev.get("max_consecutive_errors")
+            ),
+            max_turns=max_turns if max_turns is not None else prev.get("max_turns"),
+            allowed_paths=allowed_paths if allowed_paths is not None else prev.get("allowed_paths"),
         )
 
     def _load_all_metas(self) -> list[dict[str, Any]]:
@@ -1212,6 +1375,7 @@ class JobManager:
         root_job_id: str | None = None,
         attempt_index: int | None = None,
         attempt_count: int | None = None,
+        peers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         meta = self._ensure_project_identity(meta)
         meta = self._reconcile_liveness(meta)
@@ -1224,6 +1388,16 @@ class JobManager:
         stdout_path = Path(meta["stdout_path"])
         stderr_path = Path(meta["stderr_path"])
         last_msg_path = Path(meta["last_msg_path"])
+        analysis = telemetry.analyze_stdout(stdout_path, meta.get("executor"))
+        tele = dict(analysis["telemetry"])
+        loop_health, loop_warning_reason = telemetry.evaluate_loop_health(
+            tele,
+            status=meta.get("status"),
+            timeout_reason=meta.get("timeout_reason"),
+            persisted=meta.get("loop_health"),
+        )
+        if meta.get("loop_health") == "tripped":
+            loop_warning_reason = meta.get("loop_warning_reason") or loop_warning_reason
         snapshot = stream_parser.parse_stdout(stdout_path, executor=meta.get("executor"))
         activity = stream_parser.summarize_activity(
             str(meta.get("status") or ""),
@@ -1267,6 +1441,7 @@ class JobManager:
             activity.get("stage"),
             meta.get("phase"),
             meta.get("role"),
+            loop_health,
         )
         orb_status_text = _orb_status_text(
             orb_state,
@@ -1274,6 +1449,7 @@ class JobManager:
             idle_sec,
             activity.get("stage"),
             meta.get("phase"),
+            loop_health,
         )
         worktree = meta.get("worktree") or {}
         worktree_status = meta.get("worktree_status")
@@ -1298,6 +1474,24 @@ class JobManager:
 
         finished_at = meta.get("finished_at")
         elapsed = round((finished_at or time.time()) - meta.get("created_at", time.time()), 1)
+
+        diff_scope = telemetry.build_diff_scope(
+            changed_files,
+            changed_files_count,
+            diff_stat,
+            meta.get("allowed_paths"),
+        )
+        checks = telemetry.build_checks(analysis["checks"], summary_preview)
+        review = telemetry.compute_review(meta, peers or [])
+        verification = telemetry.build_verification(
+            checks=checks,
+            diff_scope=diff_scope,
+            review=review,
+            status=meta.get("status"),
+            role=meta.get("role"),
+            mode=meta.get("mode"),
+            loop_health=loop_health,
+        )
         return {
             "job_id": meta["job_id"],
             "task_title": _job_title(meta),
@@ -1330,6 +1524,13 @@ class JobManager:
             "timeout_sec": meta.get("timeout_sec"),
             "idle_timeout_sec": meta.get("idle_timeout_sec"),
             "timeout_reason": meta.get("timeout_reason"),
+            "max_consecutive_errors": meta.get("max_consecutive_errors"),
+            "max_turns": meta.get("max_turns"),
+            "allowed_paths": meta.get("allowed_paths") or [],
+            "loop_health": loop_health,
+            "loop_warning_reason": loop_warning_reason,
+            "telemetry": tele,
+            "verification": verification,
             "last_output_at": meta.get("last_output_at"),
             "created_at": meta.get("created_at"),
             "finished_at": finished_at,
@@ -1567,7 +1768,7 @@ class JobManager:
                 "attempt_index": 0,
                 "attempt_count": 1,
             }
-            return self._dashboard_job(meta, **info)
+            return self._dashboard_job(meta, peers=base_metas, **info)
 
         jobs = [build_job(meta) for meta in visible_metas]
         all_jobs = jobs
@@ -1576,6 +1777,8 @@ class JobManager:
         # The header batch selector must list every batch in the project scope, even
         # though the inline card itself only shows the focused batch.
         batch_jobs = [build_job(meta) for meta in base_metas] if focus_batch_id else all_jobs
+        health_summary = telemetry.summarize_health(all_jobs)
+        project_health_summary = telemetry.summarize_health(batch_jobs)
         status_counts = Counter(job["status"] for job in all_jobs)
         summary = {
             "total": len(all_jobs),
@@ -1616,20 +1819,59 @@ class JobManager:
             "latest_batch_id": self._latest_batch_id(base_metas),
             "focus_job_id": selected_job_id,
             "summary": summary,
+            "health_summary": health_summary,
+            "project_health_summary": project_health_summary,
             "batches": self._dashboard_batches(batch_jobs),
             "jobs": jobs,
             "selected_details": selected_details,
+            "selected_job_detail": selected_details,
         }
 
     def app_job_action(
         self,
         action: str,
-        job_id: str,
+        job_id: str | None = None,
         include_diff: bool = True,
         cleanup: bool = False,
         diff_max_lines: int = 250,
         log_tail_lines: int = 80,
+        surface: str = "inline",
+        project_root: str | None = None,
+        batch_id: str | None = None,
+        selected_job_id: str | None = None,
+        limit: int = 40,
     ) -> dict[str, Any]:
+        surface = surface if surface in ("inline", "side_panel") else "inline"
+        if action == "refresh":
+            # The UI polls this action between tool results so both the inline card and
+            # the aux-pane side panel share one refresh path (mirrors open_dashboard).
+            state = self.get_dashboard_state(
+                limit=limit,
+                selected_job_id=selected_job_id or job_id,
+                batch_id=batch_id,
+                project_root=project_root,
+            )
+            active_project = state.get("active_project") or {}
+            active_root = active_project.get("project_root")
+            if project_root and active_root and active_root != ALL_PROJECTS_ROOT:
+                self.save_active_context(
+                    active_root,
+                    active_project.get("project_name"),
+                    state["focus_batch_id"],
+                )
+            state["surface"] = surface
+            summary = {
+                "action": action,
+                "surface": surface,
+                "active_project": active_project,
+                "focus_batch_id": state["focus_batch_id"],
+                "focus_job_id": state["focus_job_id"],
+                "jobs": state["summary"]["total"],
+                "running": state["summary"]["running"],
+            }
+            return {"_content": summary, "_structured": state}
+        if not job_id:
+            raise ValueError(f"job_id is required for action '{action}'.")
         if action == "cancel":
             result = self.manage_job("cancel", job_id)
             summary = {"action": action, "job_id": job_id, "status": result.get("status")}
@@ -1662,8 +1904,12 @@ class JobManager:
             }
         else:
             raise ValueError(
-                f"Invalid action '{action}'. Expected cancel, cleanup_worktree, merge_worktree, or get_details."
+                f"Invalid action '{action}'. Expected refresh, cancel, cleanup_worktree, "
+                "merge_worktree, or get_details."
             )
+        if isinstance(result, dict):
+            result["surface"] = surface
+        summary["surface"] = surface
         return {"_content": summary, "_structured": result}
 
     def get_task_details(
@@ -1683,6 +1929,39 @@ class JobManager:
         )
         full_msg, msg_truncated = _truncate_text(full_msg, 6000)
 
+        analysis = telemetry.analyze_stdout(stdout_path, meta.get("executor"))
+        tele = dict(analysis["telemetry"])
+        loop_health, loop_warning_reason = telemetry.evaluate_loop_health(
+            tele,
+            status=meta.get("status"),
+            timeout_reason=meta.get("timeout_reason"),
+            persisted=meta.get("loop_health"),
+        )
+        if meta.get("loop_health") == "tripped":
+            loop_warning_reason = meta.get("loop_warning_reason") or loop_warning_reason
+
+        diff_scope = telemetry.build_diff_scope(
+            [], 0, "", meta.get("allowed_paths")
+        )
+        if meta.get("mode") == "workspace_write" or meta.get("worktree"):
+            diff_info = _safe_diff_summary(Path(meta["effective_cwd"]), include_diff=False)
+            if diff_info.get("is_git_repo"):
+                diff_scope = telemetry.build_diff_scope(
+                    diff_info.get("changed_files", []),
+                    diff_info.get("changed_files_total", 0),
+                    diff_info.get("diff_stat", ""),
+                    meta.get("allowed_paths"),
+                )
+        verification = telemetry.build_verification(
+            checks=telemetry.build_checks(analysis["checks"], full_msg),
+            diff_scope=diff_scope,
+            review=telemetry.compute_review(meta, self._load_all_metas()),
+            status=meta.get("status"),
+            role=meta.get("role"),
+            mode=meta.get("mode"),
+            loop_health=loop_health,
+        )
+
         details: dict[str, Any] = {
             "job_id": job_id,
             "parent_job_id": meta.get("parent_job_id"),
@@ -1693,6 +1972,10 @@ class JobManager:
             "session_id": meta.get("session_id"),
             "effective_cwd": meta["effective_cwd"],
             "worktree": meta.get("worktree"),
+            "telemetry": tele,
+            "loop_health": loop_health,
+            "loop_warning_reason": loop_warning_reason,
+            "verification": verification,
             "last_message": full_msg,
             "last_message_truncated": msg_truncated,
             "stdout_tail": _read_tail(stdout_path, log_tail_lines),

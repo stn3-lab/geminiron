@@ -42,14 +42,17 @@ Every `dispatch_task` call must include:
 - `phase`: one of `explore`, `plan`, `execute`, `review`, `verify`, `other`.
 - `depends_on`: job IDs whose output this task consumes, when known.
 - `assignment_reason`: a short reason this executor/role was chosen.
-- `open_dashboard(project_root="<current workspace root>", batch_id="<batch>")`: call it when a batch starts and when work changes state, so the user can track live progress in **Agent Flow**.
+- `open_dashboard(project_root="<current workspace root>", batch_id="<batch>")`: call it when a batch starts and when work changes state, so the user can track live progress in **Agent Flow** as an inline card. Use `open_side_panel(...)` (same arguments, all optional — `{}` works from the side pane `+` menu) when the user wants a persistent **aux-pane** companion view; it renders the same dashboard in Side Panel mode.
 
 Also:
 
-- Always pass `project_root` (the current workspace/project root, not a subdirectory) so **Agent Flow** immediately switches to and isolates the current project instead of showing another project's history. Use `project_root="__all__"` only when the user explicitly wants a cross-project view, or `cwd` as an alias on `open_dashboard`.
+- Always pass `project_root` (the current workspace/project root, not a subdirectory) so **Agent Flow** immediately switches to and isolates the current project instead of showing another project's history. Use `project_root="__all__"` only when the user explicitly wants a cross-project view, or `cwd` as an alias on `open_dashboard` / `open_side_panel`.
 - Set `use_worktree: true` for concurrent write tasks in the same repository.
 - Set `timeout_sec=14400` (4 hours) as the default wall-clock budget for real implementation work; long-running tasks may go up to `86400` (24 hours).
 - Rely on the two-tier silent heartbeat: 3–5 minutes without output raises an amber warning on the Agent Flow canvas; 15–20 minutes without output triggers a stall wakeup/termination (`idle_timeout_sec=1080` by default).
+- Leave the loop guards at their defaults: `max_consecutive_errors=12` trips a hard circuit breaker (`loop_guard`, job marked failed) when an executor thrashes on repeated errors, and `max_turns=0` means no turn cap. `loop_health` reports `ok` / `warning` / `tripped`; warnings fire at 5 consecutive errors, 60 turns, or 15M tokens without killing the job.
+- Pass `allowed_paths=[...]` (repo-relative prefixes) for scoped work; changes outside them raise the `diff_scope` check to `warning` and the verification gate to `warning`.
+- Every job carries `telemetry` (tokens, cache hit rate, turns, tool calls, errors, cost) and `verification` (`gate_status`, per-check `tests`/`typecheck`/`build`/`lint`/`diff_scope`, `diff_scope`, cross-`review`). Read `verification.gate_status` and `health_summary` from the dashboard payload instead of guessing success from an exit code.
 - After **every** `dispatch_task`, start the **Zero-Token Background Waiter** and end the turn immediately:
   `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
   It blocks in the background and costs 0 wakeups and 0 tokens until the jobs finish.
@@ -60,7 +63,9 @@ Also:
 ## Review, Verification, and Publishing
 
 1. Review executor summaries, changed files, and diffstat as the independent reviewer.
-2. Dispatch follow-up fixes or verification rather than editing yourself.
-3. Stop the line on failed or uncertain verification; explain the product impact, not the raw log.
-4. Coordinate worktree merge, cleanup, and publishing only after review passes.
-5. Close with a concise product-level outcome: what changed for the user, what was verified, and any remaining risk or decision.
+2. Use structured verification instead of intuition: `verification.gate_status` (`passed` / `pending` / `warning` / `failed`), the `tests`/`typecheck`/`build` checks, and `diff_scope.outside_allowed_paths`.
+3. For independent review, dispatch a `reviewer` job with `depends_on=[<implementer job>]` in the same `batch_id`: the implementation job then reports `verification.review.status` (`pending` → `approved` / `changes_requested`) and `cross_reviewed` when the reviewer runs on the other engine.
+4. Dispatch follow-up fixes or verification rather than editing yourself.
+5. Stop the line on failed or uncertain verification; explain the product impact, not the raw log.
+6. Coordinate worktree merge, cleanup, and publishing only after review passes.
+7. Close with a concise product-level outcome: what changed for the user, what was verified, and any remaining risk or decision.
