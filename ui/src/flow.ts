@@ -223,6 +223,8 @@ export function buildFlowGraph<T extends FlowJobLike>(
 
 export interface FlowRouter {
   schedule(): void;
+  /** Patch edge states in place; only newly added/removed edges touch the DOM. */
+  update(edges: readonly FlowEdge[]): void;
   dispose(): void;
 }
 
@@ -240,27 +242,40 @@ function portKey(nodeId: string, kind: "entry" | "exit"): string {
  * bottom port of its source and enters the top port of its target through
  * `C x0,mid x1,mid x1,y1`, so the curves read as sculptural vertical ribbons.
  */
-export function mountFlowRouter(stage: HTMLElement, edges: readonly FlowEdge[]): FlowRouter {
+export function mountFlowRouter(stage: HTMLElement, initialEdges: readonly FlowEdge[]): FlowRouter {
   const svg = stage.querySelector<SVGSVGElement>(".flow-lines");
   const paths = new Map<string, SVGPathElement>();
   const beads = new Map<string, SVGPathElement>();
+  const kinds = new Map<string, FlowEdgeKind>();
+  let edges: readonly FlowEdge[] = initialEdges;
 
-  if (svg) {
-    svg.querySelectorAll("path.flow-edge, path.flow-bead").forEach((path) => path.remove());
-    for (const edge of edges) {
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.setAttribute("class", `flow-edge flow-edge-${edge.kind} edge-${edge.state}`);
-      path.dataset.edgeId = edge.id;
-      svg.append(path);
-      paths.set(edge.id, path);
+  const createEdge = (edge: FlowEdge): void => {
+    if (!svg || paths.has(edge.id)) return;
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("class", `flow-edge flow-edge-${edge.kind} edge-${edge.state}`);
+    path.dataset.edgeId = edge.id;
+    path.dataset.state = edge.state;
+    svg.append(path);
+    paths.set(edge.id, path);
 
-      const bead = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      bead.setAttribute("class", `flow-bead edge-${edge.state}`);
-      bead.dataset.edgeId = edge.id;
-      svg.append(bead);
-      beads.set(edge.id, bead);
-    }
-  }
+    const bead = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    bead.setAttribute("class", `flow-bead edge-${edge.state}`);
+    bead.dataset.edgeId = edge.id;
+    bead.dataset.state = edge.state;
+    svg.append(bead);
+    beads.set(edge.id, bead);
+    kinds.set(edge.id, edge.kind);
+  };
+
+  const removeEdge = (edgeId: string): void => {
+    paths.get(edgeId)?.remove();
+    beads.get(edgeId)?.remove();
+    paths.delete(edgeId);
+    beads.delete(edgeId);
+    kinds.delete(edgeId);
+  };
+
+  for (const edge of edges) createEdge(edge);
 
   let frame = 0;
   let disposed = false;
@@ -315,6 +330,29 @@ export function mountFlowRouter(stage: HTMLElement, edges: readonly FlowEdge[]):
     }
   };
 
+  const update = (nextEdges: readonly FlowEdge[]): void => {
+    const nextIds = new Set(nextEdges.map((edge) => edge.id));
+    for (const edgeId of [...paths.keys()]) {
+      if (!nextIds.has(edgeId)) removeEdge(edgeId);
+    }
+    for (const edge of nextEdges) {
+      createEdge(edge);
+      const path = paths.get(edge.id);
+      const bead = beads.get(edge.id);
+      const kind = kinds.get(edge.id) ?? edge.kind;
+      if (path) {
+        path.setAttribute("class", `flow-edge flow-edge-${kind} edge-${edge.state}`);
+        path.dataset.state = edge.state;
+      }
+      if (bead) {
+        bead.setAttribute("class", `flow-bead edge-${edge.state}`);
+        bead.dataset.state = edge.state;
+      }
+    }
+    edges = nextEdges;
+    schedule();
+  };
+
   const schedule = (): void => {
     if (disposed || frame !== 0) return;
     frame = window.requestAnimationFrame(route);
@@ -330,6 +368,7 @@ export function mountFlowRouter(stage: HTMLElement, edges: readonly FlowEdge[]):
 
   return {
     schedule,
+    update,
     dispose(): void {
       disposed = true;
       if (frame !== 0) window.cancelAnimationFrame(frame);

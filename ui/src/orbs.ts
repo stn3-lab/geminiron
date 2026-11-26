@@ -126,6 +126,49 @@ export function renderOrb(options: OrbViewOptions): string {
   return `<span class="orb" style="--orb-size:${size}px" aria-hidden="true"><canvas class="orb-canvas" data-orb data-orb-state="${options.state}" data-orb-vendor="${options.vendor}"${providerAttr}${key} data-orb-size="${size}"></canvas></span>`;
 }
 
+export interface OrbUpdate {
+  orbState?: OrbState;
+  vendor?: OrbVendor;
+  modelProvider?: string;
+}
+
+/**
+ * Update a mounted orb in place. Only the target state/vendor/provider change; the
+ * canvas, its rotation angle, and every particle position are preserved, so dots
+ * lerp smoothly to the new formation instead of snapping or flickering.
+ */
+export function updateOrb(canvas: HTMLCanvasElement, update: OrbUpdate): void {
+  let changed = false;
+  if (update.orbState && canvas.dataset.orbState !== update.orbState) {
+    canvas.dataset.orbState = update.orbState;
+    changed = true;
+  }
+  if (update.vendor && canvas.dataset.orbVendor !== update.vendor) {
+    canvas.dataset.orbVendor = update.vendor;
+    changed = true;
+  }
+  if (update.modelProvider !== undefined) {
+    const provider = normalizeProvider(update.modelProvider);
+    if (provider && canvas.dataset.orbProvider !== provider) {
+      canvas.dataset.orbProvider = provider;
+      changed = true;
+    } else if (!provider && canvas.dataset.orbProvider) {
+      delete canvas.dataset.orbProvider;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  // Repaint once from the existing particle positions so the new state is visible
+  // immediately even when the shared RAF loop is paused (reduced motion / hidden tab).
+  for (const instance of instances) {
+    if (instance.canvas === canvas) {
+      instance.redraw();
+      break;
+    }
+  }
+  schedule();
+}
+
 /* ------------------------------------------------------------------ *
  * Palette helpers
  * ------------------------------------------------------------------ */

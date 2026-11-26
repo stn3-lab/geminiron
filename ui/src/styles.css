@@ -32,10 +32,9 @@
 
 html,
 body {
-  min-height: 100%;
   margin: 0;
   padding: 0;
-  background: var(--canvas);
+  background: transparent;
   color: var(--ink);
   font-family: var(--font);
   font-size: 13px;
@@ -79,11 +78,27 @@ input:focus-visible,
 
 /* ---------- shell ---------- */
 
+/*
+ * Inline conversation card. The host (MCP Apps spec, no `entrypoints`) renders the app
+ * directly inside the chat with automatic height resizing between 150px and 800px, so
+ * the root must never claim the full viewport: it sizes to its natural content height
+ * (~220px–420px with a handful of workers) and lets the host draw the outer frame.
+ */
+.app {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .app-shell {
   position: relative;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  min-height: 0;
+  margin: 2px;
+  overflow: hidden;
+  border: 1px solid var(--pill-border);
+  border-radius: 14px;
   background-color: var(--canvas);
   background-image: radial-gradient(circle, var(--dot) 0.85px, transparent 1.1px);
   background-size: 18px 18px;
@@ -91,9 +106,10 @@ input:focus-visible,
 }
 
 .app-shell::after {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 0;
+  border-radius: inherit;
   background: radial-gradient(ellipse 120% 60% at 50% -20%, rgba(124, 107, 255, 0.05), transparent 68%);
   content: "";
   pointer-events: none;
@@ -102,18 +118,16 @@ input:focus-visible,
 /* ---------- header ---------- */
 
 .overview-head {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 9;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 46px;
+  min-height: 40px;
   padding: 8px 14px;
   background: color-mix(in srgb, var(--canvas) 86%, transparent);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(14px);
 }
 
 .project-wrap {
@@ -359,13 +373,13 @@ input:focus-visible,
 
 /* ---------- stage ---------- */
 
-.app-shell > .canvas-banner {
+.canvas-banner-slot {
   position: relative;
   z-index: 8;
-  margin: 8px 14px 0;
 }
 
 .canvas-banner {
+  margin: 8px 14px 0;
   padding: 7px 11px;
   border: 1px solid var(--pill-border);
   border-radius: 9px;
@@ -387,10 +401,9 @@ input:focus-visible,
 .aux-stage {
   position: relative;
   z-index: 1;
-  flex: 1;
   width: 100%;
   min-height: 0;
-  padding: 18px 14px 26px;
+  padding: 14px 14px 18px;
 }
 
 .flow-lines {
@@ -403,6 +416,11 @@ input:focus-visible,
   z-index: 0;
 }
 
+/*
+ * Inline card sizing: the stage grows with its natural content height (no 100vh).
+ * The flow area caps itself so typical cards land around 220px–420px and never
+ * approach the host's 800px inline maximum.
+ */
 .flow-scroll {
   position: relative;
   z-index: 1;
@@ -412,7 +430,20 @@ input:focus-visible,
   gap: 26px;
   width: 100%;
   max-width: 560px;
+  max-height: 560px;
   margin: 0 auto;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.flow-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.flow-scroll::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.1);
 }
 
 /* ---------- origin node ---------- */
@@ -762,7 +793,7 @@ input:focus-visible,
   align-items: center;
   justify-content: center;
   gap: 10px;
-  min-height: 46vh;
+  min-height: 140px;
   text-align: center;
 }
 
@@ -787,21 +818,27 @@ input:focus-visible,
 
 /* ---------- drawer ---------- */
 
+/*
+ * Inline detail drawer: it lives in normal flow below the card (inside the host's
+ * auto-resizing iframe) instead of a fixed viewport overlay, so opening it expands
+ * the conversation card within the 150px–800px inline range.
+ */
+#drawer-mount {
+  display: block;
+}
+
 .drawer-layer {
-  position: fixed;
-  inset: 0;
-  z-index: 30;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
+  position: relative;
+  display: block;
+  margin: 8px 2px 2px;
 }
 
 .drawer-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(4, 4, 6, 0.6);
-  backdrop-filter: blur(2px);
-  animation: fade-in 180ms var(--ease);
+  display: none;
+}
+
+.app.drawer-open .flow-scroll {
+  max-height: 160px;
 }
 
 @keyframes fade-in {
@@ -818,14 +855,15 @@ input:focus-visible,
   z-index: 1;
   display: flex;
   flex-direction: column;
-  width: min(560px, calc(100vw - 12px));
-  max-height: min(78vh, 760px);
-  margin: 0 auto 8px;
+  width: 100%;
+  max-height: 520px;
+  margin: 0;
+  overflow: hidden;
   border: 1px solid var(--pill-border-strong);
-  border-radius: 18px;
-  background: #101013;
-  box-shadow: 0 -18px 70px rgba(0, 0, 0, 0.65);
-  animation: drawer-up 260ms var(--ease);
+  border-radius: 14px;
+  background: #0d0d10;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+  animation: drawer-up 220ms var(--ease);
 }
 
 @keyframes drawer-up {
@@ -937,8 +975,10 @@ input:focus-visible,
 
 .drawer-scroll {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 14px;
+  min-height: 0;
   padding: 14px 16px 20px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1475,7 +1515,7 @@ input:focus-visible,
   }
 
   .aux-stage {
-    padding: 14px 10px 22px;
+    padding: 12px 10px 14px;
   }
 
   .ctx-project {
@@ -1511,7 +1551,11 @@ input:focus-visible,
   }
 
   .aux-stage {
-    padding: 24px 20px 34px;
+    padding: 16px 16px 20px;
+  }
+
+  .flow-scroll {
+    max-height: 620px;
   }
 
   .flow-scroll,

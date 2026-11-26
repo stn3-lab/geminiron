@@ -25,6 +25,14 @@ VALID_PHASES = ("explore", "plan", "execute", "review", "verify", "other")
 
 ALL_PROJECTS_ROOT = "__all__"
 ALL_PROJECTS_NAME = "全部项目"
+ALL_BATCHES = "__all__"
+
+ROLE_TITLES = {
+    "explorer": "代码探索",
+    "implementer": "实现任务",
+    "reviewer": "代码审校",
+    "tester": "验证任务",
+}
 
 WALL_TIMEOUT_DEFAULT_SEC = 14400
 WALL_TIMEOUT_MIN_SEC = 30
@@ -484,6 +492,55 @@ def _clip_text(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 3)] + "..."
+
+
+def _concise_title_from_prompt(prompt: str) -> str:
+    """Derive a short, human-readable title from the first meaningful prompt line."""
+    text = prompt.lstrip()
+    if text.startswith("[Role:"):
+        # Drop the injected role preamble block so we surface the actual task, not
+        # boilerplate like "Complete the requested implementation cleanly...".
+        parts = text.split("\n\n", 1)
+        text = parts[1] if len(parts) > 1 else ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("[Role:"):
+            continue
+        line = line.lstrip("#>-*0123456789. \t").replace("`", "").strip()
+        if line:
+            return _clip_text(line, 52)
+    return ""
+
+
+def _job_title(meta: dict[str, Any]) -> str:
+    """Resolve the pill title: explicit task_title, then prompt-derived, then role label.
+
+    Older jobs (and attempts created by retries that were dispatched without a title)
+    carry ``task_title: None``; the dashboard must never collapse those into a single
+    generic label, so fall back to a concise slice of the task prompt instead.
+    """
+    explicit = meta.get("task_title")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+
+    prompt = meta.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        stdout_path = meta.get("stdout_path")
+        if isinstance(stdout_path, str) and stdout_path:
+            try:
+                prompt = (Path(stdout_path).parent / "prompt.txt").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                prompt = ""
+        else:
+            prompt = ""
+    label = _concise_title_from_prompt(prompt if isinstance(prompt, str) else "")
+    if label:
+        return label
+
+    role = str(meta.get("role") or "").strip().lower()
+    return ROLE_TITLES.get(role, "协作任务")
 
 
 def _safe_diff_summary(
@@ -1202,7 +1259,7 @@ class JobManager:
         elapsed = round((finished_at or time.time()) - meta.get("created_at", time.time()), 1)
         return {
             "job_id": meta["job_id"],
-            "task_title": meta.get("task_title"),
+            "task_title": _job_title(meta),
             "project_root": meta.get("project_root"),
             "project_name": meta.get("project_name"),
             "batch_id": meta.get("batch_id"),
@@ -1403,6 +1460,25 @@ class JobManager:
         )
         return projects
 
+    @staticmethod
+    def _latest_batch_id(metas: list[dict[str, Any]]) -> str | None:
+        """Batch of the newest running job, else the most recently created job."""
+        best_batch: str | None = None
+        best_key: tuple[int, float] | None = None
+        for meta in metas:
+            batch = meta.get("batch_id")
+            if not isinstance(batch, str) or not batch.strip():
+                continue
+            try:
+                created = float(meta.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created = 0.0
+            key = (1 if meta.get("status") == "running" else 0, created)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_batch = batch
+        return best_batch
+
     def get_dashboard_state(
         self,
         limit: int = 40,
@@ -1425,8 +1501,15 @@ class JobManager:
                 if self._coerce_project_root(meta.get("project_root")) == resolved_root
             ]
         all_metas = base_metas
-        if batch_id:
-            all_metas = [meta for meta in all_metas if meta.get("batch_id") == batch_id]
+        batch_scope = "all" if batch_id == ALL_BATCHES else "batch"
+        focus_batch_id: str | None = batch_id if batch_scope == "batch" else None
+        if batch_scope == "batch":
+            if not focus_batch_id and resolved_root != ALL_PROJECTS_ROOT:
+                focus_batch_id = self._latest_batch_id(base_metas)
+            if focus_batch_id:
+                all_metas = [
+                    meta for meta in base_metas if meta.get("batch_id") == focus_batch_id
+                ]
         selected_meta = next(
             (meta for meta in base_metas if meta.get("job_id") == selected_job_id),
             None,
@@ -1449,6 +1532,9 @@ class JobManager:
         all_jobs = jobs
         if len(visible_metas) != len(all_metas):
             all_jobs = [build_job(meta) for meta in all_metas]
+        # The header batch selector must list every batch in the project scope, even
+        # though the inline card itself only shows the focused batch.
+        batch_jobs = [build_job(meta) for meta in base_metas] if focus_batch_id else all_jobs
         status_counts = Counter(job["status"] for job in all_jobs)
         summary = {
             "total": len(all_jobs),
@@ -1476,17 +1562,19 @@ class JobManager:
             if info and selected_details is not None:
                 selected_details.update(info)
 
-        focus_batch_id = batch_id
-        if not focus_batch_id and selected_meta:
+        focus_batch_id = focus_batch_id if batch_scope == "batch" else None
+        if batch_scope == "batch" and not focus_batch_id and selected_meta:
             focus_batch_id = selected_meta.get("batch_id")
         return {
             "generated_at": time.time(),
             "active_project": active_project,
             "projects": self._dashboard_projects(unfiltered_metas, active_project),
             "focus_batch_id": focus_batch_id,
+            "batch_scope": batch_scope,
+            "latest_batch_id": self._latest_batch_id(base_metas),
             "focus_job_id": selected_job_id,
             "summary": summary,
-            "batches": self._dashboard_batches(all_jobs),
+            "batches": self._dashboard_batches(batch_jobs),
             "jobs": jobs,
             "selected_details": selected_details,
         }

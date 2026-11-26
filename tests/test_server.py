@@ -534,14 +534,11 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
                 },
             )
             self.assertEqual(
-                tools_by_name["open_dashboard"]["_meta"]["ui"]["resourceUri"],
-                server.DASHBOARD_URI,
+                tools_by_name["open_dashboard"]["_meta"],
+                {"ui": {"resourceUri": server.DASHBOARD_URI}},
             )
-            entrypoints = tools_by_name["open_dashboard"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
-            self.assertEqual(
-                entrypoints,
-                [{"type": "aux_pane", "title": "Agent Flow"}],
-            )
+            self.assertNotIn("entrypoints", tools_by_name["open_dashboard"]["_meta"]["ui"])
+            self.assertNotIn("com.google.antigravity/ui", tools_by_name["open_dashboard"]["_meta"])
             self.assertEqual(
                 tools_by_name["app_get_dashboard_state"]["_meta"],
                 {"ui": {"visibility": ["model", "app"]}},
@@ -1856,6 +1853,172 @@ class TestProjectIsolation(unittest.TestCase):
             root, name = jobs.resolve_project_identity(missing, None)
             self.assertEqual(root, str(missing.resolve()))
             self.assertEqual(name, "codex-gone")
+
+
+class TestBatchScopingAndTitles(unittest.TestCase):
+    """The inline Agent Flow card shows the current batch with accurate pill titles."""
+
+    def _dispatch(self, mgr: jobs.JobManager, proj: Path, **kwargs: object) -> dict:
+        cmd = [sys.executable, "-c", "import time; time.sleep(0.02)"]
+        with mock.patch("jobs.build_cli_command", return_value=(cmd, None)):
+            job = mgr.dispatch_task(executor="codex", prompt="x", cwd=str(proj), **kwargs)
+        mgr.wait_or_poll([job["job_id"]], wait_seconds=5)
+        return job
+
+    def test_default_scope_is_most_recent_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            old = self._dispatch(mgr, Path(proj_tmp), task_title="Old", batch_id="batch-old")
+            time.sleep(0.02)
+            new = self._dispatch(mgr, Path(proj_tmp), task_title="New", batch_id="batch-new")
+
+            state = mgr.get_dashboard_state()
+            self.assertEqual(state["batch_scope"], "batch")
+            self.assertEqual(state["focus_batch_id"], "batch-new")
+            self.assertEqual([job["job_id"] for job in state["jobs"]], [new["job_id"]])
+            self.assertEqual(
+                {batch["batch_id"] for batch in state["batches"]}, {"batch-old", "batch-new"}
+            )
+            self.assertNotIn(old["job_id"], {job["job_id"] for job in state["jobs"]})
+
+            all_batches = mgr.get_dashboard_state(batch_id="__all__")
+            self.assertEqual(all_batches["batch_scope"], "all")
+            self.assertIsNone(all_batches["focus_batch_id"])
+            self.assertEqual(
+                {job["job_id"] for job in all_batches["jobs"]}, {old["job_id"], new["job_id"]}
+            )
+
+    def test_explicit_batch_scope_filters_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            old = self._dispatch(mgr, Path(proj_tmp), task_title="Old", batch_id="batch-old")
+            self._dispatch(mgr, Path(proj_tmp), task_title="New", batch_id="batch-new")
+
+            state = mgr.get_dashboard_state(batch_id="batch-old")
+            self.assertEqual(state["focus_batch_id"], "batch-old")
+            self.assertEqual([job["job_id"] for job in state["jobs"]], [old["job_id"]])
+
+    def test_running_job_batch_wins_over_newer_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            done = self._dispatch(mgr, Path(proj_tmp), task_title="Done", batch_id="batch-done")
+            running = self._dispatch(mgr, Path(proj_tmp), task_title="Running", batch_id="batch-live")
+            meta = mgr.load_meta(running["job_id"])
+            meta["status"] = "running"
+            meta["finished_at"] = None
+            meta.pop("pid", None)  # no pid: liveness reconciliation leaves it running
+            mgr._save_meta(meta)
+            # A newer terminal job must not steal focus from the live batch.
+            newer_id = "codex-newer-terminal"
+            newer_dir = mgr.jobs_dir / newer_id
+            newer_dir.mkdir()
+            mgr._save_meta(
+                {
+                    "job_id": newer_id,
+                    "task_title": "Newer",
+                    "batch_id": "batch-newer",
+                    "executor": "codex",
+                    "role": "implementer",
+                    "mode": "read_only",
+                    "status": "completed",
+                    "created_at": time.time() + 5,
+                    "finished_at": time.time() + 5,
+                    "exit_code": 0,
+                    "session_id": None,
+                    "effective_cwd": proj_tmp,
+                    "stdout_path": str(newer_dir / "stdout.log"),
+                    "stderr_path": str(newer_dir / "stderr.log"),
+                    "last_msg_path": str(newer_dir / "last_message.md"),
+                }
+            )
+
+            state = mgr.get_dashboard_state()
+            self.assertEqual(state["focus_batch_id"], "batch-live")
+            self.assertEqual([job["job_id"] for job in state["jobs"]], [running["job_id"]])
+            self.assertTrue(any(job["job_id"] == done["job_id"] for job in state["jobs"]) is False)
+
+    def test_missing_task_title_falls_back_to_prompt_not_generic_label(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            job_id = "codex-untitled"
+            job_dir = mgr.jobs_dir / job_id
+            job_dir.mkdir()
+            prompt = (
+                "[Role: Focused Implementer]\n"
+                "Complete the requested implementation cleanly, run relevant verification tests, "
+                "and end with a concise summary of changed files and test results.\n\n"
+                "#### Build the inline Agent Flow card\n"
+                "More detail follows here."
+            )
+            (job_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+            mgr._save_meta(
+                {
+                    "job_id": job_id,
+                    "executor": "codex",
+                    "role": "implementer",
+                    "mode": "read_only",
+                    "status": "completed",
+                    "created_at": time.time(),
+                    "finished_at": time.time(),
+                    "exit_code": 0,
+                    "session_id": None,
+                    "effective_cwd": proj_tmp,
+                    "stdout_path": str(job_dir / "stdout.log"),
+                    "stderr_path": str(job_dir / "stderr.log"),
+                    "last_msg_path": str(job_dir / "last_message.md"),
+                }
+            )
+            dashboard_job = mgr._dashboard_job(mgr.load_meta(job_id))
+            self.assertEqual(dashboard_job["task_title"], "Build the inline Agent Flow card")
+
+            # Truly empty prompt: role-specific label, never the shared generic fallback.
+            empty_id = "codex-empty-prompt"
+            empty_dir = mgr.jobs_dir / empty_id
+            empty_dir.mkdir()
+            (empty_dir / "prompt.txt").write_text("", encoding="utf-8")
+            mgr._save_meta(
+                {
+                    "job_id": empty_id,
+                    "executor": "codex",
+                    "role": "reviewer",
+                    "mode": "read_only",
+                    "status": "completed",
+                    "created_at": time.time(),
+                    "finished_at": time.time(),
+                    "exit_code": 0,
+                    "session_id": None,
+                    "effective_cwd": proj_tmp,
+                    "stdout_path": str(empty_dir / "stdout.log"),
+                    "stderr_path": str(empty_dir / "stderr.log"),
+                    "last_msg_path": str(empty_dir / "last_message.md"),
+                }
+            )
+            self.assertEqual(mgr._dashboard_job(mgr.load_meta(empty_id))["task_title"], "代码审校")
+
+    def test_open_dashboard_persists_resolved_focus_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as proj_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            self._dispatch(mgr, Path(proj_tmp), task_title="Solo", batch_id="batch-solo")
+
+            response = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_dashboard",
+                        "arguments": {"project_root": str(proj_tmp)},
+                    },
+                }
+            )
+            assert response is not None
+            structured = response["result"]["structuredContent"]
+            self.assertEqual(structured["focus_batch_id"], "batch-solo")
+            context = json.loads(
+                (Path(state_tmp) / "active_context.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(context["batch_id"], "batch-solo")
 
 
 if __name__ == "__main__":

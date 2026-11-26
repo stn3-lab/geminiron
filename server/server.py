@@ -253,19 +253,20 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Alias for project_root; absolute path of the current workspace root.",
                 },
-                "batch_id": {"type": "string", "description": "Optional scheduler batch to focus."},
+                "batch_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional scheduler batch to focus. Omit to focus the most recent batch; "
+                        "pass '__all__' to show every batch in the project."
+                    ),
+                },
                 "job_id": {"type": "string", "description": "Optional job to select."},
                 "limit": {"type": "integer", "default": 40},
             },
         },
-        "_meta": {
-            "ui": {"resourceUri": DASHBOARD_URI},
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "aux_pane", "title": "Agent Flow"},
-                ]
-            },
-        },
+        # Omitting `entrypoints` renders the app inline in the chat conversation with
+        # automatic height resizing instead of opening a separate aux-pane tab.
+        "_meta": {"ui": {"resourceUri": DASHBOARD_URI}},
     },
     {
         "name": "app_get_dashboard_state",
@@ -505,7 +506,7 @@ class MCPServer:
                 self.manager.save_active_context(
                     active_root,
                     active_project.get("project_name"),
-                    batch_id,
+                    state["focus_batch_id"],
                 )
             summary = {
                 "dashboard": DASHBOARD_URI,
