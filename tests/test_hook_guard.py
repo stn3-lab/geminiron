@@ -173,12 +173,12 @@ class TestHookGuard(unittest.TestCase):
     def test_fails_open_on_malformed_json(self) -> None:
         proc, output = _run_hook("{this is not json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(output, {})
+        self.assertEqual(output, {"decision": "allow"})
 
     def test_fails_open_on_empty_input(self) -> None:
         proc, output = _run_hook("")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(output, {})
+        self.assertEqual(output, {"decision": "allow"})
 
 
 if __name__ == "__main__":

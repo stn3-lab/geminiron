@@ -2,8 +2,8 @@
 """PreToolUse hard guard for the local-executors anti-context-bloat policy.
 
 Reads an Antigravity hook payload from stdin and emits a hook decision on
-stdout. The guard fails open: any parsing or runtime error prints ``{}`` and
-exits 0 so the agent is never bricked.
+stdout. The guard fails open: any parsing or runtime error prints
+``{"decision": "allow"}`` and exits 0 so the agent is never bricked.
 """
 
 from __future__ import annotations
@@ -244,10 +244,11 @@ def main() -> int:
         if not isinstance(payload, dict):
             payload = {}
         result = decide(payload)
-        print(json.dumps(result if result else {}))
+        print(json.dumps(result if result else {"decision": "allow"}))
     except Exception:
         # Fail open: never brick AGY because a hook payload changed.
-        print("{}")
+        # PreToolUse requires a "decision"; an empty {} is treated as a deny.
+        print(json.dumps({"decision": "allow"}))
     return 0
 
 
