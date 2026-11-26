@@ -11,6 +11,16 @@ AGY stays in the product room: it clarifies direction, plans, dispatches, review
 
 Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_dashboard(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in **Agent Flow**, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
 
+## Task-Splitting Granularity
+
+Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs—not mechanically by expected duration or turn count. Set the mode with `LOCAL_EXECUTORS_GRANULARITY` or `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory:
+
+- `coarse`: Use one strong executor end-to-end for tightly coupled work.
+- `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
+- `fine`: Split each independent change for maximum parallelism and short executor context.
+
+Invalid values fall back to `balanced`. The resolved mode is exposed as `delegation_granularity` in the dashboard payload.
+
 ## Components
 
 - `server/`: Zero-dependency Python 3 stdio MCP server (`local_executors_bridge`).
@@ -102,3 +112,5 @@ python3 -m unittest discover -s tests -v
 ./scripts/publish.sh             # run tests and sync to ~/.gemini/config/plugins/local-executors
 ./scripts/publish.sh --build-ui  # rebuild ui/ bundle, run tests, and sync
 ```
+
+After publishing changes to `server/*.py`, `server/ui/*`, or `mcp_config.json`, toggle `local-executors` off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.

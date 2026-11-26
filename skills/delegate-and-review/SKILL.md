@@ -28,6 +28,14 @@ AGY is the product lead, planner, dispatcher, and reviewer. Executors do every e
    It blocks in the background with 0 wakeups and 0 tokens; do not dump raw output into the chat.
 5. When the waiter returns, read the explorer summary and synthesize it into a short product-level plan and align with the user before implementation.
 
+## Task-Splitting Granularity
+
+Choose task boundaries by **natural problem boundaries**—architecture, file domain, or the explore/implement/review handoffs—not by expected duration or turn count. Read the active mode from `LOCAL_EXECUTORS_GRANULARITY`, then `config.json`, or the dashboard's `delegation_granularity` field. The default is `balanced`.
+
+- `coarse`: Use one strong executor end-to-end for tightly coupled work.
+- `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
+- `fine`: Split each independent change for maximum parallelism and short context.
+
 ## Phase 2: Dispatch Execution
 
 Delegate **all** code edits, UI builds, and test runs, even small targeted fixes. AGY never edits files or runs tests directly.

@@ -21,6 +21,18 @@ AGY only designs, plans, dispatches, reviews, and coordinates publishing. AGY do
 - The only exceptions are MCP bridge emergency recovery and an explicit user request to work directly. State the reason briefly, handle only the emergency, then return to delegation.
 - Prefer `resume_task` for follow-up fixes so the executor keeps its context and the dashboard can fold retries into one logical task node.
 
+## Task-Splitting Granularity
+
+Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs. Do **not** split mechanically by expected duration or turn count.
+
+The active mode is read from `LOCAL_EXECUTORS_GRANULARITY`, then `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory, and defaults to `balanced`:
+
+- `coarse`: Keep tightly coupled work with one strong end-to-end executor; fewer handoffs, more full-context work.
+- `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
+- `fine`: Split each independent change for maximum parallelism and short executor context.
+
+Use the dashboard payload's `delegation_granularity` field when the current mode needs to be surfaced.
+
 ## Required Dispatch Contract
 
 Every `dispatch_task` call must include:

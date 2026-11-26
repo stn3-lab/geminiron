@@ -37,4 +37,14 @@ rsync -a --delete \
   "${REPO_ROOT}/" "${TARGET_DIR}/"
 
 echo "[publish] Sync complete."
-echo "[publish] Note: If server/*.py, server/ui/*, or mcp_config.json changed, restart 'local-executors_local_executors_bridge' in '... > MCP Servers' (or toggle the plugin)."
+
+if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
+  curl -sf -m 3 -X POST \
+    "http://${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" \
+    -H "Content-Type: application/json" \
+    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+    -d '{"serverName": "local-executors_local_executors_bridge"}' \
+    >/dev/null 2>&1 || true
+fi
+
+echo "[publish] Note: If server/*.py, server/ui/*, or mcp_config.json changed, toggle 'local-executors' off/on in the left sidebar Customizations (or restart Antigravity with Cmd+Q)."

@@ -22,6 +22,9 @@ VALID_EXECUTORS = ("claude", "codex")
 VALID_ROLES = ("explorer", "implementer", "reviewer", "tester")
 VALID_MODES = ("read_only", "workspace_write")
 VALID_PHASES = ("explore", "plan", "execute", "review", "verify", "other")
+VALID_DELEGATION_GRANULARITIES = ("coarse", "balanced", "fine")
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 ALL_PROJECTS_ROOT = "__all__"
 ALL_PROJECTS_NAME = "全部项目"
@@ -78,6 +81,44 @@ ROLE_PREAMBLES = {
         "and end with a concise summary of changed files and test results."
     ),
 }
+
+
+def _normalize_delegation_granularity(value: Any) -> str | None:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in VALID_DELEGATION_GRANULARITIES:
+            return normalized
+    return None
+
+
+def get_delegation_granularity(state_dir: Path | str) -> str:
+    """Resolve task-splitting granularity from env, plugin config, or state config."""
+    env_value = _normalize_delegation_granularity(
+        os.environ.get("LOCAL_EXECUTORS_GRANULARITY")
+    )
+    if env_value:
+        return env_value
+
+    candidates = [PLUGIN_ROOT / "config.json", Path(state_dir) / "config.json"]
+    seen: set[Path] = set()
+    for config_path in candidates:
+        try:
+            resolved = config_path.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            config = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(config, dict):
+            continue
+        value = _normalize_delegation_granularity(config.get("delegation_granularity"))
+        if value:
+            return value
+    return "balanced"
 
 
 def validate_cwd(cwd_str: str) -> Path:
@@ -1568,6 +1609,7 @@ class JobManager:
         return {
             "generated_at": time.time(),
             "active_project": active_project,
+            "delegation_granularity": get_delegation_granularity(self.state_dir),
             "projects": self._dashboard_projects(unfiltered_metas, active_project),
             "focus_batch_id": focus_batch_id,
             "batch_scope": batch_scope,

@@ -115,6 +115,89 @@ class TestCommandAndValidation(unittest.TestCase):
             self.assertNotIn("-C", xr_cmd)
 
 
+class TestDelegationGranularity(unittest.TestCase):
+    def _call(self, state_dir: Path, plugin_root: Path, env: dict[str, str] | None = None) -> str:
+        with (
+            mock.patch.object(jobs, "PLUGIN_ROOT", plugin_root),
+            mock.patch.dict(os.environ, env or {}, clear=True),
+        ):
+            return jobs.get_delegation_granularity(state_dir)
+
+    def test_defaults_to_balanced(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as plugin_tmp:
+            self.assertEqual(
+                self._call(Path(state_tmp), Path(plugin_tmp)),
+                "balanced",
+            )
+
+    def test_environment_override_wins_over_config(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as plugin_tmp:
+            (Path(state_tmp) / "config.json").write_text(
+                json.dumps({"delegation_granularity": "fine"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._call(
+                    Path(state_tmp),
+                    Path(plugin_tmp),
+                    {"LOCAL_EXECUTORS_GRANULARITY": "coarse"},
+                ),
+                "coarse",
+            )
+
+    def test_plugin_and_state_config_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as plugin_tmp:
+            (Path(plugin_tmp) / "config.json").write_text(
+                json.dumps({"delegation_granularity": "coarse"}),
+                encoding="utf-8",
+            )
+            (Path(state_tmp) / "config.json").write_text(
+                json.dumps({"delegation_granularity": "fine"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._call(Path(state_tmp), Path(plugin_tmp)),
+                "coarse",
+            )
+            (Path(plugin_tmp) / "config.json").unlink()
+            self.assertEqual(
+                self._call(Path(state_tmp), Path(plugin_tmp)),
+                "fine",
+            )
+
+    def test_invalid_values_fall_back_to_balanced(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as plugin_tmp:
+            self.assertEqual(
+                self._call(
+                    Path(state_tmp),
+                    Path(plugin_tmp),
+                    {"LOCAL_EXECUTORS_GRANULARITY": "maximum"},
+                ),
+                "balanced",
+            )
+            (Path(state_tmp) / "config.json").write_text(
+                json.dumps({"delegation_granularity": "unbounded"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._call(Path(state_tmp), Path(plugin_tmp)),
+                "balanced",
+            )
+
+    def test_dashboard_payload_exposes_granularity(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp, tempfile.TemporaryDirectory() as plugin_tmp:
+            with (
+                mock.patch.object(jobs, "PLUGIN_ROOT", Path(plugin_tmp)),
+                mock.patch.dict(
+                    os.environ,
+                    {"LOCAL_EXECUTORS_GRANULARITY": "fine"},
+                    clear=True,
+                ),
+            ):
+                state = jobs.JobManager(Path(state_tmp)).get_dashboard_state()
+            self.assertEqual(state["delegation_granularity"], "fine")
+
+
 class TestStreamParser(unittest.TestCase):
     def test_iso_timestamps_and_tool_use_target_labels(self) -> None:
         raw = _jsonl(

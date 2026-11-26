@@ -3,7 +3,6 @@ import {
   type McpUiHostCapabilities,
   type McpUiToolResultNotification,
 } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
 import { AGY_ROOT_ID, buildFlowGraph, mountFlowRouter } from "./flow";
 import type { FlowEdge, FlowJobLike, FlowNode, FlowRouter } from "./flow";
 import {
@@ -19,8 +18,7 @@ import type { OrbStage, OrbState, OrbVendor } from "./orbs";
 
 type Json = Record<string, unknown>;
 type BatchScope = "current" | "all";
-type DetailTab = "summary" | "logs" | "diff";
-type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
+type ActionName = "cancel" | "merge_worktree";
 type DashboardToolName = "app_get_dashboard_state" | "open_dashboard";
 type StatusKind = "running" | "done" | "issues" | "other";
 type IdleState = "active" | "warn" | "stalled" | null;
@@ -121,13 +119,6 @@ interface DashboardState {
   batchScope: BatchScope;
 }
 
-interface DetailCache {
-  status: "loading" | "ready" | "error";
-  data: Json | null;
-  error: string;
-  fetchedAt: number;
-}
-
 interface NodeMetric {
   orbState: OrbState;
   activityLabel: string;
@@ -146,13 +137,11 @@ interface MountedNode {
   id: string;
   element: HTMLElement;
   orb: HTMLCanvasElement | null;
-  titleEl: HTMLElement | null;
   statusEl: HTMLElement | null;
   metaEl: HTMLElement | null;
 }
 
 const POLL_MS = 2500;
-const DETAIL_TTL_MS = 10_000;
 const ALL_PROJECTS = "__all__";
 const ALL_BATCHES = "__all__";
 const DONE_STATUSES = new Set(["done", "completed", "success", "succeeded"]);
@@ -178,7 +167,7 @@ const STAGE_LABELS: Record<OrbStage, string> = {
   blocked: "需要关注",
 };
 
-const app = new App({ name: "Agent Flow", version: "0.2.0" }, {});
+const app = new App({ name: "Agent Flow", version: "0.3.0" }, {}, { autoResize: false });
 const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) throw new Error("Missing #app root");
 const root: HTMLDivElement = rootElement;
@@ -186,12 +175,11 @@ const root: HTMLDivElement = rootElement;
 const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
-  selectedProjectRoot: null as string | null,
   activeProject: { projectRoot: null, projectName: null } as ActiveProject,
   projects: [] as ProjectInfo[],
   batchScope: "current" as BatchScope,
   activeBatchId: "",
-  /** True once the user (or host) explicitly chose a batch; polling then keeps it. */
+  /** True once a batch is pinned; polling then keeps it. */
   batchPinned: false,
   selectedJobId: "",
   autoRefresh: true,
@@ -199,21 +187,14 @@ const state = {
   pollTool: "open_dashboard" as DashboardToolName,
   pollTimer: undefined as number | undefined,
   connected: false,
-  detailTab: "summary" as DetailTab,
-  detailCache: new Map<string, DetailCache>(),
   busyActions: new Set<string>(),
   armedAction: null as string | null,
   armTimer: undefined as number | undefined,
-  followUpOpen: false,
-  followUpDraft: "",
-  followUpSending: false,
-  contextOpen: false,
   lastDashboardSignature: "",
   notice: "",
   noticeKind: "info" as "info" | "success" | "danger",
   toolError: "",
   drawerOpen: false,
-  engineeringOpen: false,
 };
 
 let flowRouter: FlowRouter | null = null;
@@ -221,8 +202,9 @@ let previousView: ViewSnapshot | null = null;
 let mountedNodes = new Map<string, MountedNode>();
 let topologyKey = "";
 let drawerJobId = "";
-let headerHtml = "";
 let bannerHtml = "";
+let sizeObserver: ResizeObserver | null = null;
+let sizeFrame = 0;
 
 function asRecord(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
@@ -431,11 +413,6 @@ function deriveIdleState(status: string, idleSec: number, explicit: unknown): Id
   return "active";
 }
 
-function idleActivityLabel(idleState: IdleState, idleSec: number): string {
-  if (idleState === "stalled") return `静默 ${Math.floor(Math.max(0, idleSec) / 60)}m，可能卡死`;
-  if (idleState === "warn") return `静默 ${Math.floor(Math.max(0, idleSec) / 60)}m，仍在执行`;
-  return "";
-}
 
 function defaultActivity(job: Json, stage: OrbStage): string {
   const explicit = asString(first(job.activity_label, job.activityLabel));
@@ -663,22 +640,8 @@ function normalizeDashboard(value: unknown): DashboardState {
   };
 }
 
-function selectedProjectName(): string {
-  if (state.selectedProjectRoot === ALL_PROJECTS) return "全部项目";
-  if (state.selectedProjectRoot) {
-    return (
-      state.projects.find((project) => project.projectRoot === state.selectedProjectRoot)?.projectName ||
-      basename(state.selectedProjectRoot) ||
-      "当前项目"
-    );
-  }
-  return state.activeProject.projectName || "local-executors";
-}
-
 function projectJobs(): Job[] {
-  const jobs = state.dashboard?.jobs ?? [];
-  if (!state.selectedProjectRoot || state.selectedProjectRoot === ALL_PROJECTS) return jobs;
-  return jobs.filter((job) => job.projectRoot === state.selectedProjectRoot);
+  return state.dashboard?.jobs ?? [];
 }
 
 function scopedBatches(): BatchInfo[] {
@@ -686,8 +649,6 @@ function scopedBatches(): BatchInfo[] {
   const byId = new Map<string, Job[]>();
   for (const job of jobs) byId.set(job.batchId, [...(byId.get(job.batchId) ?? []), job]);
   const metadata = new Map((state.dashboard?.batches ?? []).map((batch) => [batch.id, batch]));
-  // Server batch summaries are the source of truth for the selector: when the card is
-  // scoped to one batch, this is the only place the other batches still appear.
   for (const batch of state.dashboard?.batches ?? []) {
     if (!byId.has(batch.id)) byId.set(batch.id, []);
   }
@@ -713,11 +674,6 @@ function scopedBatches(): BatchInfo[] {
     .sort((left, right) => (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0));
 }
 
-function activeBatch(): BatchInfo | null {
-  if (state.batchScope === "all") return null;
-  return scopedBatches().find((batch) => batch.id === state.activeBatchId) ?? null;
-}
-
 function visibleJobs(): Job[] {
   const jobs = projectJobs();
   if (state.batchScope === "all" || !state.activeBatchId) return jobs;
@@ -741,14 +697,6 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function roleLabel(job: Job): string {
-  const role = job.role.toLowerCase();
-  if (role === "explorer") return "探索";
-  if (role === "reviewer") return "代码审校";
-  if (role === "tester") return "验证";
-  if (role === "implementer") return "架构实现";
-  return "协作";
-}
 
 /**
  * Title shown on every worker pill / drawer. Never collapse multiple distinct jobs
@@ -832,11 +780,10 @@ function orbStatusLabel(job: Job): string {
     case "verifying":
       return "Verifying...";
     case "slow_warn":
-      return `Slow · ${Math.floor(Math.max(0, job.idleSec) / 60)}m`;
     case "stalled":
-      return `Stalled · ${Math.floor(Math.max(0, job.idleSec) / 60)}m`;
+      return "Slow";
     case "failed":
-      return /timeout|timed_out/.test(job.status) ? "Timed out" : "Failed";
+      return /timeout|timed_out/.test(job.status) ? "Timed Out" : "Failed";
     case "completed":
       return "Done";
     default:
@@ -844,17 +791,6 @@ function orbStatusLabel(job: Job): string {
   }
 }
 
-function friendlyActivity(job: Job): string {
-  if (job.status === "timed_out" || job.status === "timeout") {
-    return job.timeoutReason === "idle" ? "静默超时终止" : "运行超时终止";
-  }
-  const label = cleanStepLabel(job.activityLabel);
-  if (!label || /^(running|completed|unknown|step|agent)$/i.test(label)) {
-    return STAGE_LABELS[job.stage];
-  }
-  if (/完成|失败|受阻|待命|需要/.test(label)) return label;
-  return label.endsWith("…") ? label : `${label}…`;
-}
 
 function jobElapsed(job: Job): number {
   if (job.status === "running") {
@@ -897,77 +833,6 @@ function graph(): { nodes: FlowNode<Job>[]; edges: FlowEdge[] } {
   return buildFlowGraph(visibleJobs(), metricMap());
 }
 
-function batchName(nodes: readonly FlowNode<Job>[]): string {
-  if (state.batchScope === "all") return "全部协作轮次";
-  const batch = activeBatch();
-  if (batch?.title) return batch.title;
-  const nodeTitle = nodes.map((node) => jobTitle(node.latest)).find((title) => title !== "协作任务");
-  return nodeTitle || state.activeProject.projectName || selectedProjectName() || "当前协作";
-}
-
-function topbarMarkup(): string {
-  const running = visibleJobs().filter((job) => statusKind(job.status) === "running").length;
-  const batches = scopedBatches();
-  const selected = state.batchScope === "all" ? "__all__" : state.activeBatchId;
-  return `
-    <header class="overview-head">
-      <div class="project-wrap">
-        <button class="project-pill" id="context-trigger" type="button" aria-haspopup="dialog" aria-expanded="${state.contextOpen}">
-          <span class="ctx-dot${running ? " is-live" : ""}" aria-hidden="true"></span>
-          <span class="ctx-project">${escapeHtml(selectedProjectName())}</span>
-          <span class="ctx-chevron" aria-hidden="true">▾</span>
-        </button>
-        ${state.contextOpen ? contextPopoverMarkup() : ""}
-      </div>
-      <div class="head-tools">
-        <span class="run-indicator mono${running ? " is-live" : ""}" title="${running} 个任务正在运行">
-          <i class="run-pulse" aria-hidden="true"></i><span class="run-count">${running}</span><span class="run-word">running</span>
-        </span>
-        ${
-          batches.length > 1
-            ? `<select class="batch-select mono" id="batch-select" aria-label="任务批次" title="${escapeHtml(batchName(graph().nodes))}">
-                ${batches
-                  .map(
-                    (batch) =>
-                      `<option value="${escapeHtml(batch.id)}"${batch.id === selected ? " selected" : ""}>${escapeHtml(batch.title || batch.id)}</option>`,
-                  )
-                  .join("")}
-                <option value="__all__"${selected === "__all__" ? " selected" : ""}>全部轮次</option>
-              </select>`
-            : ""
-        }
-        <button class="refresh-btn" type="button" data-refresh-now aria-label="立即刷新" title="立即刷新">↻</button>
-      </div>
-    </header>`;
-}
-
-function contextPopoverMarkup(): string {
-  const projects = [...state.projects].sort(
-    (left, right) => Number(right.running > 0) - Number(left.running > 0) || left.projectName.localeCompare(right.projectName),
-  );
-  return `
-    <div class="context-popover" id="context-popover" role="dialog" aria-label="选择项目">
-      <div class="popover-label mono">Projects</div>
-      <div class="popover-list">
-        ${projects
-          .map(
-            (project) => `
-              <button class="popover-row project-row${project.projectRoot === state.selectedProjectRoot ? " is-selected" : ""}" type="button" data-project-root="${escapeHtml(project.projectRoot)}">
-                <span class="project-state${project.running ? " is-running" : ""}" aria-hidden="true"></span>
-                <span class="popover-row-title">${escapeHtml(project.projectName)}</span>
-                <span class="row-check" aria-hidden="true">${project.projectRoot === state.selectedProjectRoot ? "✓" : ""}</span>
-              </button>`,
-          )
-          .join("")}
-        <button class="popover-row all-projects-row${state.selectedProjectRoot === ALL_PROJECTS ? " is-selected" : ""}" type="button" data-project-root="${ALL_PROJECTS}">
-          <span class="project-state all" aria-hidden="true"></span>
-          <span class="popover-row-title">全部项目</span>
-          <span class="row-check" aria-hidden="true">${state.selectedProjectRoot === ALL_PROJECTS ? "✓" : ""}</span>
-        </button>
-      </div>
-    </div>`;
-}
-
 function originOrbState(nodes: readonly FlowNode<Job>[]): OrbState {
   const states = nodes.map((node) => node.orbState);
   if (states.includes("stalled")) return "stalled";
@@ -981,15 +846,11 @@ function originOrbState(nodes: readonly FlowNode<Job>[]): OrbState {
 }
 
 function originMarkup(nodes: readonly FlowNode<Job>[]): string {
-  const running = nodes.filter((node) => node.latest.status === "running").length;
   return `
-    <div class="origin-node" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy">
-      <div class="origin-orb">${renderOrb({ state: originOrbState(nodes), vendor: "agy", size: 56, key: "__agy_root__" })}</div>
-      <div class="origin-copy">
-        <span class="origin-title mono">AGY · Gemini</span>
-        <span class="origin-sub">${running ? `${running} running · ${escapeHtml(batchName(nodes))}` : escapeHtml(batchName(nodes))}</span>
-      </div>
+    <div class="origin-node" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy" aria-label="AGY 调度器">
       <span class="flow-port port-exit" data-port-node="${AGY_ROOT_ID}" data-port-kind="exit" aria-hidden="true"></span>
+      <div class="origin-orb">${renderOrb({ state: originOrbState(nodes), vendor: "agy", size: 40, key: "__agy_root__" })}</div>
+      <span class="origin-title mono">AGY</span>
     </div>`;
 }
 
@@ -999,19 +860,14 @@ function workerCardMarkup(node: FlowNode<Job>): string {
   const idleState = job.idleState ?? deriveIdleState(job.status, node.idleSec, null);
   const title = jobTitle(job);
   const stateClass = job.orbState.replaceAll("_", "-");
-  const live = `node:${escapeHtml(node.id)}`;
   return `
-    <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" data-orb-state="${job.orbState}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}">
+    <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" data-orb-state="${job.orbState}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}" title="${escapeHtml(title)}">
       <span class="flow-port port-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
       <span class="flow-port port-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
-      <div class="pill-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 44, key: job.id })}</div>
+      <div class="pill-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 38, key: job.id })}</div>
       <div class="pill-copy">
-        <span class="pill-title" data-pill-title>${escapeHtml(title)}</span>
-        <span class="pill-status mono" data-pill-status><i class="status-dot" aria-hidden="true"></i><span data-pill-status-text>${escapeHtml(orbStatusLabel(job))}</span></span>
-        <span class="pill-meta mono" data-pill-meta>
-          <span class="vendor-chip" data-pill-vendor>${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(job.modelLabel)}</span>
-          <span class="pill-time" data-live-elapsed="${live}">· ${escapeHtml(formatElapsed(nodeElapsed(node)))}</span>
-        </span>
+        <span class="pill-status mono"><i class="status-dot" aria-hidden="true"></i><span data-pill-status-text>${escapeHtml(orbStatusLabel(job))}</span></span>
+        <span class="pill-meta mono"><span data-pill-vendor>${escapeHtml(vendorLabel(job.vendor))}</span><span class="pill-sep" aria-hidden="true"> · </span><span data-live-elapsed="node:${escapeHtml(node.id)}">${escapeHtml(formatElapsed(nodeElapsed(node)))}</span></span>
       </div>
     </article>`;
 }
@@ -1052,110 +908,12 @@ function topologyKeyFor(nodes: readonly FlowNode<Job>[], edges: readonly FlowEdg
   return `${nodes.map((node) => `${node.id}:${node.depth}`).join(",")}|${edges.map((edge) => `${edge.id}:${edge.kind}`).join(",")}`;
 }
 
-function detailFileList(job: Job): ChangedFile[] {
-  const cache = state.detailCache.get(job.id);
-  if (cache?.status === "ready" && cache.data) {
-    const files = parseChangedFilesFromDiff(cache.data);
-    if (files.length) return files;
-  }
-  return job.changedFiles;
+function changedFileCount(job: Job): number {
+  return job.changedFiles.length;
 }
 
-function changedFilesMarkup(job: Job): string {
-  const files = detailFileList(job);
-  if (!files.length) return `<p class="drawer-muted">尚无已变更文件。</p>`;
-  const worktreeGone = (job.worktreeStatus === "cleaned" || job.worktreeStatus === "merged") && job.originalCwd;
-  const base = worktreeGone ? job.originalCwd : job.effectiveCwd || job.worktree?.root || job.originalCwd;
-  return `
-    <div class="changed-file-list">
-      ${files
-        .slice(0, 24)
-        .map((file) => {
-          const absolute = file.path.startsWith("/") ? file.path : `${base}/${file.path}`.replace(/\/+/g, "/");
-          const stat =
-            file.additions !== null || file.deletions !== null
-              ? `<span class="file-stat"><span class="plus">+${file.additions ?? 0}</span><span class="minus">−${file.deletions ?? 0}</span></span>`
-              : "";
-          return `<button class="changed-file" type="button" data-file-path="${escapeHtml(absolute)}" title="${escapeHtml(file.path)}"><span class="file-glyph" aria-hidden="true"></span><span class="file-name">${escapeHtml(file.path)}</span>${stat}</button>`;
-        })
-        .join("")}
-    </div>`;
-}
-
-function timelineMarkup(job: Job): string {
-  const steps = job.steps.slice(-6);
-  if (!steps.length) return `<p class="drawer-muted">时间线将在 Agent 开始输出后出现。</p>`;
-  return `
-    <ol class="milestone-list">
-      ${steps
-        .map((step) => {
-          const kind = statusKind(step.status);
-          const time =
-            step.timestamp === null
-              ? ""
-              : new Date(step.timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-          return `<li class="milestone ${kind}">
-            <span class="milestone-node" aria-hidden="true"></span>
-            <span class="milestone-copy">${escapeHtml(cleanStepLabel(step.label) || "推进任务")}</span>
-            <time>${escapeHtml(time)}</time>
-          </li>`;
-        })
-        .join("")}
-    </ol>`;
-}
-
-function summaryText(job: Job): string {
-  const cache = state.detailCache.get(job.id);
-  if (cache?.status === "ready" && cache.data) {
-    return asString(first(cache.data.last_message, cache.data.summary, cache.data.output), job.summary || "暂无摘要。");
-  }
-  if (cache?.status === "loading") return "正在载入执行摘要…";
-  if (cache?.status === "error") return cache.error;
-  return job.summary || "暂无摘要，展开工程详情可加载完整输出。";
-}
-
-function logsMarkup(data: Json | null): string {
-  if (!data) return `<p class="drawer-muted">暂无日志。</p>`;
-  const blocks = [
-    ["STDOUT", asString(first(data.stdout_tail, data.stdout, data.logs))],
-    ["STDERR", asString(first(data.stderr_tail, data.stderr, data.errors))],
-  ].filter(([, text]) => Boolean(text));
-  if (!blocks.length) return `<p class="drawer-muted">暂无日志输出。</p>`;
-  return blocks
-    .map(([label, text]) => `<section class="log-section"><h4>${label}</h4><pre class="detail-pre">${escapeHtml(text)}</pre></section>`)
-    .join("");
-}
-
-function diffMarkup(data: Json | null): string {
-  if (!data) return `<p class="drawer-muted">暂无 Diff。</p>`;
-  const git = asRecord(data.git);
-  const diff = asString(first(data.diff, data.patch, data.git_diff, git.diff));
-  if (!diff) return `<p class="drawer-muted">这个任务没有可展示的代码差异。</p>`;
-  const highlighted = escapeHtml(diff)
-    .split("\n")
-    .map((line) => {
-      if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${line}</span>`;
-      if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${line}</span>`;
-      if (line.startsWith("@@")) return `<span class="diff-hunk">${line}</span>`;
-      return line;
-    })
-    .join("\n");
-  return `<pre class="detail-pre diff-pre">${highlighted}</pre>`;
-}
-
-function detailBody(job: Job): string {
-  const cache = state.detailCache.get(job.id);
-  if (state.detailTab === "summary") return `<p class="detail-prose">${escapeHtml(summaryText(job))}</p>`;
-  return state.detailTab === "logs" ? logsMarkup(cache?.data ?? null) : diffMarkup(cache?.data ?? null);
-}
-
-function detailPlaceholder(job: Job): string {
-  const files = detailFileList(job).length;
-  return `<div class="detail-lazy">
-    <span class="lazy-orbit" aria-hidden="true"></span>
-    <span>按需载入摘要、日志与 Diff${files ? ` · ${files} 个变更文件已就绪` : ""}</span>
-    <button class="load-detail" type="button" id="load-detail">载入工程详情</button>
-  </div>`;
+function summaryPreview(job: Job): string {
+  return job.summary.trim() || "暂无摘要，任务仍在执行中。";
 }
 
 function actionMarkup(job: Job): string {
@@ -1167,55 +925,11 @@ function actionMarkup(job: Job): string {
     return `<button class="drawer-action${quiet ? " quiet" : ""}${armed ? " armed" : ""}" type="button" data-action="${action}" data-job-id="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "处理中…" : armed ? "再次确认" : label}</button>`;
   };
   const kind = statusKind(job.status);
-  if (kind === "running") buttons.push(button("cancel", "取消任务", true));
+  if (kind === "running") buttons.push(button("cancel", "取消", true));
   if (job.worktreeStatus === "isolated" && (kind === "done" || kind === "issues")) {
-    buttons.push(button("merge_worktree", "合并改动"));
+    buttons.push(button("merge_worktree", "合并"));
   }
-  if ((job.worktreeStatus === "isolated" || job.worktreeStatus === "merged") && kind !== "running") {
-    buttons.push(button("cleanup_worktree", "清理工作区", true));
-  }
-  return buttons.join("") || `<span class="drawer-muted">当前无需人工干预。</span>`;
-}
-
-function detailTabsMarkup(job: Job, loaded: boolean): string {
-  const tabs: Array<[DetailTab, string]> = [
-    ["summary", "摘要"],
-    ["logs", "日志"],
-    ["diff", "Diff"],
-  ];
-  const cache = state.detailCache.get(job.id);
-  return `
-    <div class="detail-tabs" role="tablist" aria-label="工程详情">
-      ${tabs
-        .map(
-          ([key, label]) =>
-            `<button class="detail-tab${state.detailTab === key ? " active" : ""}" type="button" data-detail-tab="${key}" role="tab" aria-selected="${state.detailTab === key}">${label}</button>`,
-        )
-        .join("")}
-      ${loaded ? `<button class="reload-detail" type="button" id="reload-detail" title="重新载入" aria-label="重新载入详情">↻</button>` : ""}
-    </div>
-    ${
-      !loaded
-        ? detailPlaceholder(job)
-        : cache?.status === "loading"
-          ? `<div class="detail-loading"><span class="loading-orb"></span>正在载入 ${state.detailTab}…</div>`
-          : cache?.status === "error" && state.detailTab !== "summary"
-            ? `<p class="detail-error">${escapeHtml(cache.error)}</p>`
-            : `<div class="detail-body" role="tabpanel">${detailBody(job)}</div>`
-    }`;
-}
-
-function followUpMarkup(job: Job): string {
-  if (!state.hostCapabilities?.message) return "";
-  if (!state.followUpOpen) {
-    return `<button class="follow-up-trigger" type="button" id="follow-up-open">继续与 ${escapeHtml(vendorLabel(job.vendor))} 对话 <span>↗</span></button>`;
-  }
-  return `
-    <div class="follow-up-composer">
-      <input id="follow-up-input" type="text" value="${escapeHtml(state.followUpDraft)}" placeholder="补充要求或追问这次执行…" aria-label="继续对话" autocomplete="off" />
-      <button class="send-follow-up" type="button" id="follow-up-send" ${state.followUpSending ? "disabled" : ""}>${state.followUpSending ? "发送中" : "发送"}</button>
-      <button class="cancel-follow-up" type="button" id="follow-up-cancel" aria-label="关闭输入">×</button>
-    </div>`;
+  return buttons.join("");
 }
 
 function timeoutNote(job: Job): string {
@@ -1228,65 +942,44 @@ function retryMarkup(job: Job): string {
   if (statusKind(job.status) === "running") return "";
   if (!state.hostCapabilities?.message) return "";
   const busy = state.busyActions.has(`${job.id}:retry`);
-  return `<button class="drawer-action" type="button" data-retry-job="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "重试中…" : "重试任务"}</button>`;
+  return `<button class="drawer-action" type="button" data-retry-job="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "重试中…" : "重试"}</button>`;
 }
 
 function drawerMarkup(): string {
   const job = selectedJob();
   if (!state.drawerOpen || !job) return "";
   const title = jobTitle(job);
-  const idleState = job.idleState ?? deriveIdleState(job.status, job.idleSec, null);
   const stateClass = job.orbState.replaceAll("_", "-");
-  const files = detailFileList(job).length;
+  const files = changedFileCount(job);
   const idleText = job.status === "running" ? `${formatElapsed(job.idleSec)} idle` : "—";
   const note = timeoutNote(job);
+  const actions = `${actionMarkup(job)}${retryMarkup(job)}`;
   return `
     <div class="drawer-layer" data-drawer-layer>
       <button class="drawer-backdrop" type="button" data-close-drawer aria-label="关闭详情"></button>
       <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="false" aria-labelledby="drawer-title">
-        <div class="drawer-grabber" aria-hidden="true"></div>
         <header class="drawer-head">
-          <div class="drawer-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 48, key: `drawer:${job.id}` })}</div>
+          <div class="drawer-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 40, key: `drawer:${job.id}` })}</div>
           <div class="drawer-heading">
-            <div class="drawer-eyebrow mono" data-drawer-eyebrow>${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(job.modelLabel)} · ${escapeHtml(roleLabel(job))}</div>
+            <div class="drawer-eyebrow mono" data-drawer-eyebrow>${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(job.modelLabel)}</div>
             <h2 id="drawer-title" data-drawer-title>${escapeHtml(title)}</h2>
             <span class="drawer-badge mono orb-${stateClass}" data-drawer-badge>${escapeHtml(orbStatusLabel(job))}</span>
-            <span class="drawer-activity${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-drawer-activity>${escapeHtml(idleActivityLabel(idleState, job.idleSec) || friendlyActivity(job))}</span>
           </div>
           <button class="drawer-close" type="button" data-close-drawer aria-label="关闭详情">×</button>
         </header>
         <div class="drawer-scroll" id="drawer-scroll">
           <div class="drawer-meta-grid mono">
-            <div class="meta-cell"><span class="meta-label">State</span><span class="meta-value" data-meta="state">${escapeHtml(orbStatusLabel(job))}</span></div>
+            <div class="meta-cell"><span class="meta-label">Orb</span><span class="meta-value" data-meta="state">${escapeHtml(job.orbState.replaceAll("_", " "))}</span></div>
             <div class="meta-cell"><span class="meta-label">Elapsed</span><span class="meta-value" data-meta="elapsed">${escapeHtml(formatElapsed(jobElapsed(job)))}</span></div>
             <div class="meta-cell"><span class="meta-label">Idle</span><span class="meta-value" data-meta="idle">${escapeHtml(idleText)}</span></div>
             <div class="meta-cell"><span class="meta-label">Files</span><span class="meta-value" data-meta="files">${files}</span></div>
           </div>
           <div class="drawer-note" data-drawer-note${note ? "" : " hidden"}>${escapeHtml(note)}</div>
           <section class="drawer-section">
-            <div class="section-heading"><span class="section-label">摘要</span><span class="section-count mono">preview</span></div>
-            <p class="detail-prose drawer-summary-preview" data-drawer-summary>${escapeHtml(summaryText(job))}</p>
+            <span class="section-label">Summary</span>
+            <p class="detail-prose drawer-summary-preview" data-drawer-summary>${escapeHtml(summaryPreview(job))}</p>
           </section>
-          <section class="drawer-section intent-section">
-            <span class="section-label">调度意图</span>
-            <p data-drawer-intent>${escapeHtml(job.assignmentReason || "由 AGY 根据当前任务上下文分配。")}</p>
-          </section>
-          <section class="drawer-section">
-            <div class="section-heading"><span class="section-label">里程碑</span><span class="section-count mono" data-milestone-count>${job.steps.length}</span></div>
-            <div data-milestones>${timelineMarkup(job)}</div>
-          </section>
-          <section class="drawer-section">
-            <div class="section-heading"><span class="section-label">变更文件</span><span class="section-count mono" data-file-count>${files}</span></div>
-            <div data-files>${changedFilesMarkup(job)}</div>
-          </section>
-          <div class="intervention-row" data-actions>${actionMarkup(job)}${retryMarkup(job)}</div>
-          <details class="engineering-details"${state.engineeringOpen ? " open" : ""}>
-            <summary><span>工程详情与干预</span><span class="summary-chevron" aria-hidden="true">＋</span></summary>
-            <div class="engineering-body" data-engineering>
-              ${detailTabsMarkup(job, state.detailCache.has(job.id))}
-              ${followUpMarkup(job)}
-            </div>
-          </details>
+          <div class="intervention-row" data-actions>${actions}</div>
         </div>
       </aside>
     </div>`;
@@ -1358,37 +1051,35 @@ function setClass(element: Element | null, className: string): void {
 function ensureShell(): { shell: HTMLElement; stage: HTMLElement } {
   let shell = root.querySelector<HTMLElement>(".app-shell");
   if (!shell) {
-    root.innerHTML = `<div class="app-shell"><header class="overview-head"></header><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main></div><div id="drawer-mount"></div>`;
+    root.innerHTML = `<div class="app-shell"><button class="refresh-btn" type="button" data-refresh-now aria-label="刷新" title="刷新">↻</button><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main><div id="drawer-mount"></div></div>`;
     shell = root.querySelector<HTMLElement>(".app-shell");
   }
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
   if (!shell || !stage) throw new Error("Agent Flow shell could not be mounted");
   if (!flowRouter) flowRouter = mountFlowRouter(stage, []);
+  observeShell(shell);
   return { shell, stage };
 }
 
-function patchHeader(shell: HTMLElement): void {
-  const header = shell.querySelector<HTMLElement>(".overview-head");
-  if (!header) return;
-  const markup = topbarMarkup();
-  const holder = document.createElement("div");
-  holder.innerHTML = markup.trim();
-  const next = holder.firstElementChild;
-  if (!next) return;
-  const nextHtml = next.innerHTML;
-  if (headerHtml !== nextHtml) {
-    // Header is cheap and stateless: patch via HTML, but keep the shell and stage alive.
-    // A header re-render detaches focused controls inside it, so restore focus after.
-    const activeId = document.activeElement instanceof HTMLElement ? document.activeElement.id : "";
-    const drawerWasFocused =
-      document.activeElement instanceof HTMLElement &&
-      Boolean(document.activeElement.closest("[data-drawer-layer]"));
-    headerHtml = nextHtml;
-    header.innerHTML = nextHtml;
-    if (activeId && !drawerWasFocused) {
-      root.querySelector<HTMLElement>(`#${CSS.escape(activeId)}`)?.focus({ preventScroll: true });
-    }
-  }
+/** Keep the inline iframe exactly as tall as the card. No viewport math, no scrollbars. */
+function observeShell(shell: HTMLElement): void {
+  if (!sizeObserver) sizeObserver = new ResizeObserver(() => scheduleSizeSync());
+  sizeObserver.disconnect();
+  sizeObserver.observe(shell);
+  scheduleSizeSync();
+}
+
+function scheduleSizeSync(): void {
+  if (sizeFrame !== 0) return;
+  sizeFrame = window.requestAnimationFrame(() => {
+    sizeFrame = 0;
+    if (!state.connected) return;
+    const shell = root.querySelector<HTMLElement>(".app-shell");
+    if (!shell) return;
+    const height = Math.ceil(shell.getBoundingClientRect().height + 6);
+    const width = Math.max(1, Math.ceil(document.documentElement.clientWidth));
+    void app.sendSizeChanged({ width, height }).catch(() => undefined);
+  });
 }
 
 function patchBanner(shell: HTMLElement): void {
@@ -1422,12 +1113,10 @@ function applyNodeState(node: FlowNode<Job>): void {
   if (element.dataset.orbState !== job.orbState) element.dataset.orbState = job.orbState;
   const aria = `查看 ${title}`;
   if (element.getAttribute("aria-label") !== aria) element.setAttribute("aria-label", aria);
-  setText(mounted.titleEl, title);
+  if (element.getAttribute("title") !== title) element.setAttribute("title", title);
   setText(mounted.statusEl, orbStatusLabel(job));
-  const metaText = `${vendorLabel(job.vendor)} · ${job.modelLabel}`;
-  if (mounted.metaEl && mounted.metaEl.textContent !== metaText) mounted.metaEl.textContent = metaText;
-  const timeEl = element.querySelector<HTMLElement>("[data-live-elapsed]");
-  if (timeEl) setText(timeEl, `· ${formatElapsed(nodeElapsed(node))}`);
+  if (mounted.metaEl) setText(mounted.metaEl, vendorLabel(job.vendor));
+  setText(element.querySelector<HTMLElement>("[data-live-elapsed]"), formatElapsed(nodeElapsed(node)));
   if (mounted.orb) {
     updateOrb(mounted.orb, {
       orbState: job.orbState,
@@ -1454,7 +1143,6 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       id: AGY_ROOT_ID,
       element: origin,
       orb: origin.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
-      titleEl: origin.querySelector<HTMLElement>(".origin-sub"),
       statusEl: null,
       metaEl: null,
     });
@@ -1466,7 +1154,6 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       id: node.id,
       element: card,
       orb: card.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
-      titleEl: card.querySelector<HTMLElement>("[data-pill-title]"),
       statusEl: card.querySelector<HTMLElement>("[data-pill-status-text]"),
       metaEl: card.querySelector<HTMLElement>("[data-pill-vendor]"),
     });
@@ -1476,13 +1163,8 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
 
 function patchOrigin(nodes: readonly FlowNode<Job>[]): void {
   const origin = mountedNodes.get(AGY_ROOT_ID);
-  if (!origin) return;
-  const running = nodes.filter((node) => node.latest.status === "running").length;
-  const label = batchName(nodes);
-  setText(origin.titleEl, running ? `${running} running · ${label}` : label);
-  if (origin.orb) {
-    updateOrb(origin.orb, { orbState: originOrbState(nodes), vendor: "agy" });
-  }
+  if (!origin?.orb) return;
+  updateOrb(origin.orb, { orbState: originOrbState(nodes), vendor: "agy" });
 }
 
 function syncStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[], edges: readonly FlowEdge[]): void {
@@ -1504,7 +1186,7 @@ function syncStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[], edges: r
 }
 
 function renderDrawer(): void {
-  // Keep the drawer outside the card so it never inflates the inline card's height.
+  // The drawer is absolutely positioned inside the shell, so it never changes card height.
   const mountPoint = root.querySelector("#drawer-mount") ?? root;
   const existing = root.querySelector<HTMLElement>("[data-drawer-layer]");
   const job = selectedJob();
@@ -1516,60 +1198,30 @@ function renderDrawer(): void {
   const drawer = existing?.querySelector<HTMLElement>(".detail-drawer");
   if (existing && drawer && drawerJobId === job.id) {
     // Same job: patch fields in place, keeping the live orb canvas and scroll offset.
-    const idleState = job.idleState ?? deriveIdleState(job.status, job.idleSec, null);
     const stateClass = job.orbState.replaceAll("_", "-");
-    const files = detailFileList(job).length;
-    setText(drawer.querySelector("[data-drawer-eyebrow]"), `${vendorLabel(job.vendor)} · ${job.modelLabel} · ${roleLabel(job)}`);
+    const files = changedFileCount(job);
+    setText(drawer.querySelector("[data-drawer-eyebrow]"), `${vendorLabel(job.vendor)} · ${job.modelLabel}`);
     setText(drawer.querySelector("[data-drawer-title]"), jobTitle(job));
     const badge = drawer.querySelector<HTMLElement>("[data-drawer-badge]");
     setClass(badge, `drawer-badge mono orb-${stateClass}`);
     setText(badge, orbStatusLabel(job));
-    setText(
-      drawer.querySelector("[data-drawer-activity]"),
-      idleActivityLabel(idleState, job.idleSec) || friendlyActivity(job),
-    );
-    setText(drawer.querySelector('[data-meta="state"]'), orbStatusLabel(job));
+    setText(drawer.querySelector('[data-meta="state"]'), job.orbState.replaceAll("_", " "));
     setText(drawer.querySelector('[data-meta="elapsed"]'), formatElapsed(jobElapsed(job)));
     setText(
       drawer.querySelector('[data-meta="idle"]'),
       job.status === "running" ? `${formatElapsed(job.idleSec)} idle` : "—",
     );
     setText(drawer.querySelector('[data-meta="files"]'), String(files));
-    setText(drawer.querySelector("[data-file-count]"), String(files));
     const note = timeoutNote(job);
     const noteEl = drawer.querySelector<HTMLElement>("[data-drawer-note]");
     if (noteEl) {
       noteEl.hidden = !note;
       setText(noteEl, note);
     }
-    setText(drawer.querySelector("[data-drawer-summary]"), summaryText(job));
-    setText(
-      drawer.querySelector("[data-drawer-intent]"),
-      job.assignmentReason || "由 AGY 根据当前任务上下文分配。",
-    );
-    setText(drawer.querySelector("[data-milestone-count]"), String(job.steps.length));
-    const milestones = drawer.querySelector("[data-milestones]");
-    const milestoneHtml = timelineMarkup(job);
-    if (milestones && milestones.innerHTML !== milestoneHtml) milestones.innerHTML = milestoneHtml;
-    const filesEl = drawer.querySelector("[data-files]");
-    const filesHtml = changedFilesMarkup(job);
-    if (filesEl && filesEl.innerHTML !== filesHtml) filesEl.innerHTML = filesHtml;
+    setText(drawer.querySelector("[data-drawer-summary]"), summaryPreview(job));
     const actionsEl = drawer.querySelector("[data-actions]");
     const actionsHtml = `${actionMarkup(job)}${retryMarkup(job)}`;
     if (actionsEl && actionsEl.innerHTML !== actionsHtml) actionsEl.innerHTML = actionsHtml;
-    // The engineering pane can hold a focused input; never re-render while it is being used.
-    const engineering = drawer.querySelector<HTMLElement>("[data-engineering]");
-    const typing =
-      document.activeElement instanceof HTMLInputElement &&
-      Boolean(drawer.contains(document.activeElement)) &&
-      (state.followUpOpen || state.detailCache.get(job.id)?.status === "loading");
-    const engineeringHtml = `${detailTabsMarkup(job, state.detailCache.has(job.id))}${followUpMarkup(job)}`;
-    if (engineering && !typing && engineering.dataset.rendered !== engineeringHtml) {
-      engineering.dataset.rendered = engineeringHtml;
-      engineering.innerHTML = engineeringHtml;
-    }
-    const details = drawer.querySelector<HTMLDetailsElement>("details.engineering-details");
-    if (details && details.open !== state.engineeringOpen) details.open = state.engineeringOpen;
     const orb = drawer.querySelector<HTMLCanvasElement>("canvas[data-orb]");
     if (orb) updateOrb(orb, { orbState: job.orbState, vendor: job.vendor, modelProvider: job.modelProvider });
     return;
@@ -1577,10 +1229,6 @@ function renderDrawer(): void {
   root.querySelectorAll("[data-drawer-layer]").forEach((element) => element.remove());
   mountPoint.insertAdjacentHTML("beforeend", drawerMarkup());
   drawerJobId = job.id;
-  const engineering = root.querySelector<HTMLElement>("[data-engineering]");
-  if (engineering) {
-    engineering.dataset.rendered = `${detailTabsMarkup(job, state.detailCache.has(job.id))}${followUpMarkup(job)}`;
-  }
   mountOrbs(root.querySelector<HTMLElement>("[data-drawer-layer]") ?? root);
 }
 
@@ -1593,14 +1241,12 @@ function render(): void {
   mountedNodes = new Map();
   topologyKey = "";
   drawerJobId = "";
-  headerHtml = "";
   bannerHtml = "";
   root.innerHTML = "";
   ensureShell();
   const shell = root.querySelector<HTMLElement>(".app-shell");
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
   if (!shell || !stage) return;
-  patchHeader(shell);
   patchBanner(shell);
   const { nodes, edges } = graph();
   syncStage(stage, nodes, edges);
@@ -1614,7 +1260,6 @@ function render(): void {
 function refreshView(): void {
   const focus = captureFocus();
   const { shell, stage } = ensureShell();
-  patchHeader(shell);
   patchBanner(shell);
   const { nodes, edges } = graph();
   syncStage(stage, nodes, edges);
@@ -1727,7 +1372,6 @@ function commitDashboard(value: unknown, fromHost = false): void {
     state.batchScope = "current";
     state.activeBatchId = dashboard.focusBatchId;
     state.batchPinned = true;
-    if (dashboard.activeProject.projectRoot) state.selectedProjectRoot = dashboard.activeProject.projectRoot;
   } else if (fromHost && dashboard.batchScope === "all") {
     state.batchScope = "all";
     state.activeBatchId = "";
@@ -1767,10 +1411,6 @@ function toolResultMessage(result: unknown): string {
   return parts.join(" ").trim() || "请求未成功完成";
 }
 
-function isHostPolicyBlocked(message: string): boolean {
-  const lower = message.toLowerCase();
-  return lower.includes("disabled") || lower.includes("permission_denied");
-}
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -1781,7 +1421,6 @@ function describeError(error: unknown): string {
 async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean; payload: unknown; message: string }> {
   try {
     const args: Json = { limit: 80 };
-    if (state.selectedProjectRoot !== null) args.project_root = state.selectedProjectRoot;
     if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
     else if (state.batchPinned && state.activeBatchId) args.batch_id = state.activeBatchId;
     const result = await app.callServerTool({ name: tool, arguments: args });
@@ -1832,43 +1471,6 @@ async function pollTick(): Promise<void> {
   }
   await fetchDashboard();
   schedulePolling();
-}
-
-async function loadDetails(job: Job, force = false): Promise<void> {
-  const existing = state.detailCache.get(job.id);
-  if (
-    !force &&
-    (existing?.status === "loading" ||
-      (existing?.status === "ready" && Date.now() - existing.fetchedAt < DETAIL_TTL_MS))
-  ) {
-    return;
-  }
-  state.detailCache.set(job.id, {
-    status: "loading",
-    data: existing?.data ?? null,
-    error: "",
-    fetchedAt: existing?.fetchedAt ?? 0,
-  });
-  refreshView();
-  try {
-    const result = await app.callServerTool({
-      name: "app_job_action",
-      arguments: { action: "get_details", job_id: job.id, include_diff: true },
-    });
-    if (result.isError) throw new Error(toolResultMessage(result));
-    const payload = asRecord(parseToolResult(result));
-    const data = asRecord(first(payload.details, payload.data, payload));
-    state.detailCache.set(job.id, { status: "ready", data, error: "", fetchedAt: Date.now() });
-  } catch (error) {
-    const message = describeError(error);
-    state.detailCache.set(job.id, {
-      status: "error",
-      data: existing?.data ?? null,
-      error: isHostPolicyBlocked(message) ? "此视图暂不允许加载工程详情。" : `详情载入失败：${message}`,
-      fetchedAt: Date.now(),
-    });
-  }
-  if (state.drawerOpen && state.selectedJobId === job.id) refreshView();
 }
 
 function disarmAction(refresh = true): void {
@@ -1929,29 +1531,12 @@ async function runJobAction(action: ActionName, job: Job): Promise<void> {
   }
 }
 
-async function openFile(path: string): Promise<void> {
-  try {
-    await app.request(
-      { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri: `file://${path}` } },
-      z.object({ isError: z.boolean().optional() }).passthrough(),
-    );
-    setNotice(`已打开 ${path.split("/").pop() ?? "文件"}`, "success");
-  } catch (error) {
-    setNotice(`无法在当前视图打开文件：${path}${error instanceof Error ? `（${error.message}）` : ""}`, "danger");
-  }
-}
-
 function openDrawer(jobId: string): void {
   state.selectedJobId = jobId;
   state.drawerOpen = true;
   // Pin the visible batch so live polling cannot swap the stage out from under the
   // drawer the user is reading.
   if (state.activeBatchId && state.batchScope === "current") state.batchPinned = true;
-  state.contextOpen = false;
-  state.followUpOpen = false;
-  state.followUpDraft = "";
-  state.detailTab = "summary";
-  state.engineeringOpen = false;
   refreshView();
   window.setTimeout(() => root.querySelector<HTMLElement>(".drawer-close")?.focus({ preventScroll: true }), 0);
 }
@@ -1960,24 +1545,9 @@ function closeDrawer(): void {
   if (!state.drawerOpen) return;
   const jobId = state.selectedJobId;
   state.drawerOpen = false;
-  state.followUpOpen = false;
-  state.followUpDraft = "";
-  state.engineeringOpen = false;
   disarmAction(false);
   refreshView();
   root.querySelector<HTMLElement>(`[data-job-id="${CSS.escape(jobId)}"]`)?.focus({ preventScroll: true });
-}
-
-function selectProject(projectRoot: string): void {
-  state.selectedProjectRoot = projectRoot === ALL_PROJECTS ? ALL_PROJECTS : projectRoot;
-  state.batchScope = "current";
-  state.activeBatchId = "";
-  state.batchPinned = false;
-  state.contextOpen = false;
-  state.selectedJobId = "";
-  state.drawerOpen = false;
-  render();
-  void fetchDashboard().then(() => schedulePolling());
 }
 
 async function runRetry(job: Job): Promise<void> {
@@ -2005,42 +1575,12 @@ async function runRetry(job: Job): Promise<void> {
   }
 }
 
-async function sendFollowUp(): Promise<void> {
-  const job = selectedJob();
-  const text = state.followUpDraft.trim();
-  if (!job || !state.hostCapabilities?.message || !text || state.followUpSending) return;
-  state.followUpSending = true;
-  refreshView();
-  try {
-    const result = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-    if (result.isError) throw new Error("Host rejected the follow-up.");
-    state.followUpOpen = false;
-    state.followUpDraft = "";
-    setNotice("已发送到会话。", "success");
-  } catch (error) {
-    setNotice(`发送失败：${describeError(error)}`, "danger");
-  } finally {
-    state.followUpSending = false;
-    refreshView();
-  }
-}
-
 root.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
-  if (target.closest("#context-trigger")) {
-    state.contextOpen = !state.contextOpen;
-    refreshView();
-    return;
-  }
   if (target.closest("[data-refresh-now]")) {
     refreshView();
     void fetchDashboard({ manual: true }).then(() => schedulePolling());
-    return;
-  }
-  const projectButton = target.closest<HTMLButtonElement>("[data-project-root]");
-  if (projectButton?.dataset.projectRoot) {
-    selectProject(projectButton.dataset.projectRoot);
     return;
   }
   if (target.closest("[data-close-drawer]")) {
@@ -2059,75 +1599,16 @@ root.addEventListener("click", (event) => {
     if (job) void runRetry(job);
     return;
   }
-  const file = target.closest<HTMLButtonElement>("[data-file-path]");
-  if (file?.dataset.filePath) {
-    void openFile(file.dataset.filePath);
-    return;
-  }
-  const tab = target.closest<HTMLButtonElement>("[data-detail-tab]");
-  if (tab?.dataset.detailTab) {
-    state.detailTab = tab.dataset.detailTab as DetailTab;
-    refreshView();
-    const job = selectedJob();
-    if (job) void loadDetails(job);
-    return;
-  }
-  if (target.closest("#reload-detail") || target.closest("#load-detail")) {
-    const job = selectedJob();
-    if (job) void loadDetails(job, true);
-    return;
-  }
-  if (target.closest("#follow-up-open")) {
-    state.followUpOpen = true;
-    refreshView();
-    root.querySelector<HTMLInputElement>("#follow-up-input")?.focus({ preventScroll: true });
-    return;
-  }
-  if (target.closest("#follow-up-cancel")) {
-    state.followUpOpen = false;
-    state.followUpDraft = "";
-    refreshView();
-    return;
-  }
-  if (target.closest("#follow-up-send")) {
-    void sendFollowUp();
-    return;
-  }
   const card = target.closest<HTMLElement>("[data-job-id]");
   if (card?.dataset.jobId && !target.closest("[data-drawer-layer]")) {
     openDrawer(card.dataset.jobId);
-    return;
-  }
-  if (state.contextOpen && !target.closest("#context-popover")) {
-    state.contextOpen = false;
-    refreshView();
   }
 });
 
 root.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    if (state.drawerOpen) {
-      event.preventDefault();
-      if (state.followUpOpen) {
-        state.followUpOpen = false;
-        state.followUpDraft = "";
-        refreshView();
-      } else {
-        closeDrawer();
-      }
-      return;
-    }
-    if (state.contextOpen) {
-      event.preventDefault();
-      state.contextOpen = false;
-      refreshView();
-      return;
-    }
-  }
-  const input = event.target;
-  if (input instanceof HTMLInputElement && input.id === "follow-up-input" && event.key === "Enter") {
+  if (event.key === "Escape" && state.drawerOpen) {
     event.preventDefault();
-    void sendFollowUp();
+    closeDrawer();
     return;
   }
   if (event.key !== "Enter" && event.key !== " ") return;
@@ -2140,49 +1621,11 @@ root.addEventListener("keydown", (event) => {
   }
 });
 
-root.addEventListener("toggle", (event) => {
-  const target = event.target;
-  if (target instanceof HTMLDetailsElement && target.classList.contains("engineering-details")) {
-    if (target.open === state.engineeringOpen) return;
-    state.engineeringOpen = target.open;
-    if (target.open) {
-      const job = selectedJob();
-      if (job) void loadDetails(job);
-    }
-  }
-}, true);
-
-root.addEventListener("input", (event) => {
-  const target = event.target;
-  if (target instanceof HTMLInputElement && target.id === "follow-up-input") {
-    state.followUpDraft = target.value;
-  }
-});
-
-root.addEventListener("change", (event) => {
-  const target = event.target;
-  if (!(target instanceof HTMLSelectElement) || target.id !== "batch-select") return;
-  if (target.value === "__all__") {
-    state.batchScope = "all";
-    state.activeBatchId = "";
-    state.batchPinned = false;
-  } else {
-    state.batchScope = "current";
-    state.activeBatchId = target.value;
-    state.batchPinned = true;
-  }
-  state.contextOpen = false;
-  state.drawerOpen = false;
-  state.selectedJobId = "";
-  refreshView();
-  void fetchDashboard().then(() => schedulePolling());
-});
-
 function tick(): void {
   if (document.hidden) return;
   for (const node of graph().nodes) {
     const element = root.querySelector<HTMLElement>(`[data-live-elapsed="node:${CSS.escape(node.id)}"]`);
-    if (element) element.textContent = `· ${formatElapsed(nodeElapsed(node))}`;
+    if (element) element.textContent = formatElapsed(nodeElapsed(node));
   }
 }
 
