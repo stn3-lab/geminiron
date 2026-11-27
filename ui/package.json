@@ -1,9 +1,9 @@
 {
-  "name": "local-executors-dashboard-ui",
-  "version": "0.1.0",
+  "name": "com.stn3.geminiron",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Antigravity MCP App dashboard for local-executors",
+  "description": "GeminIron (com.stn3.geminiron) Antigravity MCP App UI for Agent Flow and Context & Usage.",
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit"

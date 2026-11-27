@@ -1,5 +1,5 @@
 {
-  "local-executors-anti-bloat-guard": {
+  "geminiron-agy-guard": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 scripts/hook-guard.py",
+            "command": "python3 ${PLUGIN_ROOT}/scripts/hook-guard.py",
             "timeout": 10
           }
         ]

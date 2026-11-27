@@ -27,6 +27,16 @@ VALID_DELEGATION_GRANULARITIES = ("coarse", "balanced", "fine")
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
+
+def _canonical_default_state_dir() -> Path:
+    """Canonical GeminIron state root used by the published default install."""
+    return (Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron").resolve()
+
+
+def _canonical_legacy_state_dir() -> Path:
+    """State root of the pre-rebrand ``local-executors`` install."""
+    return (Path.home() / ".gemini" / "antigravity" / "plugin_data" / "local-executors").resolve()
+
 ALL_PROJECTS_ROOT = "__all__"
 ALL_PROJECTS_NAME = "全部项目"
 ALL_BATCHES = "__all__"
@@ -104,7 +114,8 @@ def _normalize_delegation_granularity(value: Any) -> str | None:
 def get_delegation_granularity(state_dir: Path | str) -> str:
     """Resolve task-splitting granularity from env, plugin config, or state config."""
     env_value = _normalize_delegation_granularity(
-        os.environ.get("LOCAL_EXECUTORS_GRANULARITY")
+        os.environ.get("GEMINIRON_GRANULARITY")
+        or os.environ.get("LOCAL_EXECUTORS_GRANULARITY")
     )
     if env_value:
         return env_value
@@ -682,6 +693,38 @@ class JobManager:
     def _meta_path(self, job_id: str) -> Path:
         return self.jobs_dir / job_id / "meta.json"
 
+    def _legacy_jobs_dir(self) -> Path | None:
+        """Legacy job history, only when this manager runs the canonical root.
+
+        Custom or env-overridden state dirs (including every temp-dir test) must
+        stay 100% isolated, so the legacy tree is invisible unless ``state_dir``
+        resolves to the published default ``~/.gemini/antigravity/plugin_data/geminiron``.
+        """
+        try:
+            if self.state_dir.resolve() != _canonical_default_state_dir():
+                return None
+            legacy = _canonical_legacy_state_dir() / "jobs"
+            if legacy.is_dir() and legacy.resolve() != self.jobs_dir.resolve():
+                return legacy
+        except OSError:
+            return None
+        return None
+
+    def _meta_sources(self) -> list[tuple[Path, bool]]:
+        """Return ``(meta_path, is_legacy)`` pairs, current state dir first."""
+        sources: list[tuple[Path, bool]] = []
+        try:
+            sources.extend((path, False) for path in self.jobs_dir.glob("*/meta.json"))
+        except OSError:
+            pass
+        legacy = self._legacy_jobs_dir()
+        if legacy is not None:
+            try:
+                sources.extend((path, True) for path in legacy.glob("*/meta.json"))
+            except OSError:
+                pass
+        return sources
+
     def _save_meta(self, meta: dict[str, Any]) -> None:
         meta = self._ensure_project_identity(meta)
         job_dir = self.jobs_dir / meta["job_id"]
@@ -693,7 +736,12 @@ class JobManager:
     def load_meta(self, job_id: str) -> dict[str, Any]:
         path = self._meta_path(job_id)
         if not path.exists():
-            raise KeyError(f"Unknown job_id: {job_id}")
+            legacy = self._legacy_jobs_dir()
+            legacy_path = (legacy / job_id / "meta.json") if legacy is not None else None
+            if legacy_path is not None and legacy_path.is_file():
+                path = legacy_path
+            else:
+                raise KeyError(f"Unknown job_id: {job_id}")
         return self._ensure_project_identity(json.loads(path.read_text(encoding="utf-8")))
 
     def _ensure_project_identity(self, meta: dict[str, Any]) -> dict[str, Any]:
@@ -845,7 +893,7 @@ class JobManager:
         worktree_info: dict[str, Any] | None = None
         effective_cwd = base_cwd
         if use_worktree and not resume_session_id:
-            branch_name = f"local-exec/{job_id}"
+            branch_name = f"geminiron/{job_id}"
             wt_root = self.worktrees_dir / job_id
             worktree_info = git_ops.create_worktree(base_cwd, wt_root, branch_name)
             effective_cwd = Path(worktree_info["effective_cwd"])
@@ -1324,20 +1372,27 @@ class JobManager:
 
     def _load_all_metas(self) -> list[dict[str, Any]]:
         metas: list[dict[str, Any]] = []
-        for path in self.jobs_dir.glob("*/meta.json"):
+        seen_ids: set[str] = set()
+        for path, is_legacy in self._meta_sources():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if isinstance(raw, dict) and raw.get("job_id"):
-                had_identity = isinstance(raw.get("project_root"), str) and bool(raw.get("project_root"))
-                meta = self._ensure_project_identity(raw)
-                if not had_identity:
-                    try:
-                        self._save_meta(meta)
-                    except OSError:
-                        pass
-                metas.append(self._reconcile_liveness(meta))
+            if not isinstance(raw, dict) or not raw.get("job_id"):
+                continue
+            job_id = str(raw["job_id"])
+            if job_id in seen_ids:
+                # Current state_dir always wins over duplicate legacy history.
+                continue
+            seen_ids.add(job_id)
+            had_identity = isinstance(raw.get("project_root"), str) and bool(raw.get("project_root"))
+            meta = self._ensure_project_identity(raw)
+            if not had_identity and not is_legacy:
+                try:
+                    self._save_meta(meta)
+                except OSError:
+                    pass
+            metas.append(self._reconcile_liveness(meta))
         metas.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
         return metas
 
@@ -2066,21 +2121,32 @@ class JobManager:
 
     def manage_job(self, action: str, job_id: str | None = None, limit: int = 20) -> dict[str, Any]:
         if action == "list":
-            metas: list[dict[str, Any]] = []
-            for p in sorted(self.jobs_dir.glob("*/meta.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:limit]:
+            # Current state dir is scanned first so duplicate legacy job ids
+            # never shadow the authoritative copy.
+            by_id: dict[str, dict[str, Any]] = {}
+            order: dict[str, float] = {}
+            for p, _is_legacy in self._meta_sources():
                 try:
                     m = self._reconcile_liveness(json.loads(p.read_text(encoding="utf-8")))
-                    metas.append({
-                        "job_id": m["job_id"],
-                        "executor": m["executor"],
-                        "role": m["role"],
-                        "status": m["status"],
-                        "effective_cwd": m["effective_cwd"],
-                        "session_id": m.get("session_id"),
-                    })
                 except Exception:  # noqa: BLE001
                     continue
-            return {"jobs": metas}
+                job_id = m.get("job_id")
+                if not job_id or job_id in by_id:
+                    continue
+                by_id[job_id] = {
+                    "job_id": job_id,
+                    "executor": m.get("executor"),
+                    "role": m.get("role"),
+                    "status": m.get("status"),
+                    "effective_cwd": m.get("effective_cwd"),
+                    "session_id": m.get("session_id"),
+                }
+                try:
+                    order[job_id] = p.stat().st_mtime
+                except OSError:
+                    order[job_id] = 0.0
+            ranked = sorted(by_id, key=lambda job_id: order[job_id], reverse=True)
+            return {"jobs": [by_id[job_id] for job_id in ranked[:limit]]}
 
         if not job_id:
             raise ValueError(f"job_id is required for action '{action}'.")

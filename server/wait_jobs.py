@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Silent background waiter for local-executor jobs.
+"""Silent background waiter for GeminIron executor jobs.
 
 The waiter intentionally emits nothing until a terminal event occurs, so an
 orchestrating agent can sleep without polling or spending tokens.
@@ -51,10 +51,18 @@ def _parse_timestamp(value: Any) -> float | None:
 
 
 def _state_roots(explicit_state_dir: str | None) -> list[Path]:
+    # An explicit --state-dir is authoritative: never fall back to ambient,
+    # legacy, or cache roots. This keeps callers (and tests) fully isolated.
+    if explicit_state_dir:
+        path = Path(explicit_state_dir).expanduser()
+        if path.name == "jobs":
+            path = path.parent
+        return [path]
     candidates = [
-        explicit_state_dir,
         os.environ.get("PLUGIN_DATA"),
+        os.environ.get("GEMINIRON_STATE_DIR"),
         os.environ.get("LOCAL_EXECUTORS_STATE_DIR"),
+        str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron"),
         str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "local-executors"),
         str(Path.home() / ".cache" / "local-executors"),
     ]
@@ -215,9 +223,9 @@ def _emit(event: str, jobs: list[dict[str, Any]], error: str | None = None) -> i
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Wait silently for local-executor jobs.")
+    parser = argparse.ArgumentParser(description="Wait silently for GeminIron executor jobs.")
     parser.add_argument("jobs", nargs="+", help="Job directory paths or bare job IDs.")
-    parser.add_argument("--state-dir", help="Explicit local-executors state directory.")
+    parser.add_argument("--state-dir", help="Explicit GeminIron state directory.")
     parser.add_argument("--poll-sec", type=float, default=2.0)
     parser.add_argument(
         "--dead-pid-grace-sec",

@@ -1,19 +1,32 @@
-# Agent Flow (`local-executors`)
+<p align="center">
+  <img src="assets/logo.svg" alt="GeminIron" width="112" height="112">
+</p>
 
-Agent Flow is the product-facing control room for an Antigravity plugin that delegates local coding work to **Claude Code** (`claude -p`) and **Codex CLI** (`codex exec`), including setups backed by DeepSeek Flash v4.1.
+<h1 align="center">GeminIron <code>com.stn3.geminiron</code></h1>
 
-AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. Every code edit, UI build, and test run is delegated to a local executor through the `local_executors_bridge` MCP server.
+<p align="center">Iron-clad local Claude Code &amp; Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context &amp; Usage telemetry for Antigravity.</p>
+
+GeminIron is the product-facing control room for an Antigravity plugin that delegates local coding work to **Claude Code** (`claude -p`) and **Codex CLI** (`codex exec`), including setups backed by DeepSeek Flash v4.1.
+
+AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. Every code edit, UI build, and test run is delegated to a local executor through the `geminiron_bridge` MCP server (Antigravity namespace `geminiron_geminiron_bridge`).
 
 ## The Two Operating Principles
 
 1. **Product-only chat (甲方 ↔ 调度器)**: Chat is for product design, decisions, tradeoffs, and outcome-level progress. Internal noise such as shell commands, test counts, build logs, Git worktree mechanics, and raw job IDs stays out of the conversation unless the user asks for technical detail.
 2. **Strict delegate-by-default**: AGY only designs, plans, dispatches, reviews, and coordinates publishing. All implementation, UI work, and verification runs go to `codex` / `claude` via `dispatch_task`, even small targeted fixes. The only exceptions are MCP bridge emergency recovery and an explicit user request for direct work.
 
-Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_dashboard(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in **Agent Flow**, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
+Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_side_panel(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in the always-visible **Agent Flow** side panel, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
+
+## Two Surfaces
+
+| Surface | Entrypoint | Purpose |
+| --- | --- | --- |
+| **Agent Flow** | `open_side_panel` (aux pane, default) / `open_dashboard` (inline card) | Live scheduler canvas: orbs, batches, phases, dependency chains, verification gates, health rollups. |
+| **Context & Usage** | `open_context_monitor` (aux pane + global) | Live context breakdown (messages, system prompt/tools, MCP tools, skills, rules), per-turn cache hit rate, compaction alerts, and historical token usage for the conversation and dispatched jobs. |
 
 ## Task-Splitting Granularity
 
-Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs—not mechanically by expected duration or turn count. Set the mode with `LOCAL_EXECUTORS_GRANULARITY` or `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory:
+Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs—not mechanically by expected duration or turn count. Set the mode with `GEMINIRON_GRANULARITY` (legacy alias: `LOCAL_EXECUTORS_GRANULARITY`) or `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory:
 
 - `coarse`: Use one strong executor end-to-end for tightly coupled work.
 - `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
@@ -21,34 +34,43 @@ Split work by **natural problem boundaries** such as architecture, file domain, 
 
 Invalid values fall back to `balanced`. The resolved mode is exposed as `delegation_granularity` in the dashboard payload.
 
-## Components
+## Architecture
 
-- `server/`: Zero-dependency Python 3 stdio MCP server (`local_executors_bridge`).
+- `server/`: Zero-dependency Python 3 stdio MCP server (`geminiron_bridge`).
   - Async background job execution (`dispatch_task`) with a zero-token `server/wait_jobs.py` background waiter, so AGY never polls.
-  - `hooks.json` + `scripts/hook-guard.py`: a PreToolUse hard guard against raw-log reads and direct AGY code edits.
+  - `hooks.json` + `scripts/hook-guard.py`: a PreToolUse hard guard (`geminiron-agy-guard`) against raw-log reads and direct AGY code edits.
   - Streaming step tracking for Claude `stream-json` and Codex `--json` output.
   - Human-friendly activity translation: `stage`, `activity_label`, and `stage_progress`.
   - Heartbeat and liveness fields: `last_activity_at`, `idle_sec`, and `timeout_reason`.
   - Resume-chain folding: `root_job_id`, `attempt_index`, and `attempt_count`.
   - Scheduler metadata: `task_title`, `batch_id`, `phase`, `depends_on`, `assignment_reason`.
-  - Project isolation: each job persists `project_root`/`project_name`; `open_dashboard` and `app_get_dashboard_state` strictly filter jobs, batches, and summary to the active project (or `__all__`).
-  - Native session continuation (`resume_task`) and isolated Git worktrees (`use_worktree`, `merge_worktree`).
+  - Project isolation: each job persists `project_root`/`project_name`; dashboard tools strictly filter jobs, batches, and summary to the active project (or `__all__`).
+  - Native session continuation (`resume_task`) and isolated Git worktrees (`use_worktree`, branches under `geminiron/<job_id>`, `merge_worktree`).
   - On-demand bounded diff/log inspection (`get_task_details`).
+  - `server/context_monitor.py`: cached, bounded Context & Usage aggregation across Antigravity transcripts and dispatched jobs.
+- `server/ui/dashboard.html`: single-file MCP App bundle shared by every surface (inline, side panel, context monitor), built from `ui/`.
 - `rules/AGENTS.md`: Product-first chat and strict-delegation rules.
 - `skills/`:
   - `delegate-and-review`: Product direction -> Explore -> Dispatch -> Review -> Merge workflow.
   - `swarm-offload`: Offloading pattern when running `/swarm`.
   - `self-improve`: Safely evolving this plugin in isolated worktrees.
 
+## State, Data, and Migration
+
+- Default state dir: `~/.gemini/antigravity/plugin_data/geminiron` (respects `PLUGIN_DATA`, then `GEMINIRON_STATE_DIR`, then legacy `LOCAL_EXECUTORS_STATE_DIR`).
+- The state dir carries a `.package-id` file containing `com.stn3.geminiron`.
+- `scripts/publish.sh` performs an idempotent **copy-only** migration from `~/.gemini/antigravity/plugin_data/local-executors`: `jobs/`, `active_context.json`, `monitor_settings.json`, and `config.json` are copied (explicitly excluding `worktrees/`), and `.migrated_from_local_executors` is stamped with an ISO timestamp. The legacy directory is never modified or deleted.
+- The Context & Usage monitor merges legacy job history by `job_id` only when running from the default state root; explicit state dirs stay fully isolated.
+
 ## Agent Flow Dashboard
 
-Call `open_dashboard(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow** to the current project and isolate it. Omitting `project_root` keeps the last active project (`active_context.json`); an empty call falls back to the most recently active job's project. Use `project_root="__all__"` for the cross-project view:
+Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow** to the current project and isolate it. Omitting `project_root` keeps the last active project (`active_context.json`); an empty call falls back to the most recently active job's project. Use `project_root="__all__"` for the cross-project view:
 
 ```json
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. The UI resource remains `ui://local-executors/dashboard.html` for backward compatibility. `open_dashboard` exposes the `aux_pane` and `global` entrypoints under the title **Agent Flow**. If the bundled `server/ui/dashboard.html` is absent, the server serves a placeholder. Set `LOCAL_EXECUTORS_DASHBOARD_HTML` to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Resources are served as `ui://geminiron/dashboard.html`, `ui://geminiron/side-panel.html`, and `ui://geminiron/context-monitor.html`. `open_side_panel` exposes the `aux_pane` entrypoint under the title **Agent Flow**; `open_context_monitor` exposes `aux_pane` + `global` under **Context & Usage**. If the bundled `server/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` (legacy: `LOCAL_EXECUTORS_DASHBOARD_HTML`) to override the HTML path during development.
 
 ### Activity Payload
 
@@ -59,7 +81,7 @@ Each dashboard job includes:
 - `stage_progress`: `1..4` for the living-canvas progress indicator.
 - `last_activity_at`: latest step timestamp, else the newest stdout/stderr mtime, else `created_at`.
 - `idle_sec`: seconds since last activity while running, otherwise `0.0`.
-- `timeout_reason`: `null`, `"wall_clock"`, or `"idle"`.
+- `timeout_reason`: `null`, `"wall_clock"`, `"idle"`, or `"loop_guard"`.
 - `root_job_id`, `attempt_index`, `attempt_count`: retries are folded into one logical task node.
 
 ### Waiting, Timeouts, and Restart Safety
@@ -67,10 +89,10 @@ Each dashboard job includes:
 **Zero-Token Background Waiter.** After every `dispatch_task` / `resume_task`, run:
 
 ```text
-run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)
+run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)
 ```
 
-and end the turn immediately. `wait_jobs.py` blocks in the background until the listed jobs finish, so AGY costs 0 wakeups and 0 tokens while waiting. Do not use `schedule` + `wait_or_poll` empty polling loops.
+and end the turn immediately. `wait_jobs.py` blocks in the background until the listed jobs finish, so AGY costs 0 wakeups and 0 tokens while waiting. The `wait_command` returned by `dispatch_task` already points at whichever plugin directory is running. Do not use `schedule` + `wait_or_poll` empty polling loops.
 
 `dispatch_task` and `resume_task` default to a 4-hour wall-clock budget (`timeout_sec=14400`) and accept up to 24 hours (`86400`). A two-tier silent heartbeat watches output: 3–5 minutes without new output raises an amber warning on the Agent Flow canvas, and 15–20 minutes without output triggers a stall wakeup/termination (`idle_timeout_sec=1080` by default). Idle termination records `status="timed_out"` and `timeout_reason="idle"`; wall-clock expiry records `timeout_reason="wall_clock"`.
 
@@ -78,12 +100,12 @@ Worker PIDs are persisted as soon as a subprocess starts. If the MCP server rest
 
 ### Anti-Bloat Hard Guard
 
-`hooks.json` registers a `PreToolUse` hook (`python3 scripts/hook-guard.py`) for all tools; the guard only acts on known read, edit, and run tool sets. It returns `{"decision":"deny"}` when AGY tries to:
+`hooks.json` registers a `PreToolUse` hook (`python3 ${PLUGIN_ROOT}/scripts/hook-guard.py`, id `geminiron-agy-guard`) for all tools; the guard only acts on known read, edit, and run tool sets. It returns `{"decision":"deny"}` when AGY tries to:
 
-- read `local-executors/jobs/<id>/stdout.log` or `stderr.log` directly, or reference either path from any `run_command` that is not a direct, un-chained `python`/`python3 .../wait_jobs.py` invocation;
+- read `jobs/<id>/stdout.log` or `stderr.log` directly under either `plugin_data/geminiron/` or the legacy `plugin_data/local-executors/`, or reference either path from any `run_command` that is not a direct, un-chained `python`/`python3 .../wait_jobs.py` invocation;
 - edit or write code/config files (`.py`, `.ts`, `.tsx`, `.js`, `.css`, `.json`, `.yaml`, `.sh`, and similar) outside `~/.gemini/antigravity/brain/`.
 
-Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads, and the only edit bypass is `AGY_DIRECT_EDIT_EMERGENCY=1`. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
+Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads, and the edit bypass is `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`). Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
 
 ## Dispatch Example
 
@@ -105,12 +127,19 @@ Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allo
 
 Valid phases are `explore`, `plan`, `execute`, `review`, `verify`, and `other`. `resume_task` inherits `batch_id`, `task_title`, and `phase` unless overridden. Worktree jobs report `worktree_status` as `none`, `isolated`, `merged`, or `cleaned`.
 
-## Running Tests & Publishing
+## Installation & Publishing
+
+The plugin ships with a single-file MCP App bundle, so no frontend toolchain is needed at runtime:
+
+1. Clone this repository (the GeminIron source repository).
+2. Publish it into Antigravity:
 
 ```bash
-python3 -m unittest discover -s tests -v
-./scripts/publish.sh             # run tests and sync to ~/.gemini/config/plugins/local-executors
-./scripts/publish.sh --build-ui  # rebuild ui/ bundle, run tests, and sync
+python3 -m unittest discover -s tests -v   # run the test suite
+./scripts/publish.sh                       # sync to ~/.gemini/config/plugins/geminiron
+./scripts/publish.sh --build-ui            # rebuild the ui/ bundle, run tests, sync
 ```
 
-After publishing changes to `server/*.py`, `server/ui/*`, or `mcp_config.json`, toggle `local-executors` off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.
+`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with its `.package-id` and copy-only legacy migration.
+
+After publishing changes to `server/*.py`, `server/ui/*`, or `mcp_config.json`, toggle **GeminIron** (`geminiron`) off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.

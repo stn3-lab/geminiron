@@ -1,12 +1,12 @@
 {
-  "name": "local-executors",
-  "displayName": "Local Executors (Claude & Codex)",
-  "version": "0.1.0",
-  "description": "Offload codebase exploration, implementation, testing, and review to local Claude Code and Codex CLI executors (e.g. DeepSeek Flash v4.1) via async MCP tasks and Git worktrees to save Gemini Pro quota.",
+  "name": "geminiron",
+  "displayName": "GeminIron",
+  "version": "0.2.0",
+  "description": "GeminIron (com.stn3.geminiron) — iron-clad local Claude Code & Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context & Usage telemetry for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Use local-executors to explore this repository and propose an implementation plan",
-    "Split this feature across Claude Code and Codex in parallel worktrees and review the diff",
-    "Use local-executors self-improve to add a new feature to the plugin and run tests"
+    "Use GeminIron to explore this repository and propose an implementation plan",
+    "Build this feature across parallel Claude Code and Codex worktrees with GeminIron, then review the diff",
+    "Open the GeminIron Context & Usage monitor and suggest how to improve this plugin"
   ]
 }

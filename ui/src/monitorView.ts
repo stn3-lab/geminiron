@@ -1487,7 +1487,7 @@ export class ContextMonitorView {
     return `
       <hr class="cm-divider">
       <div class="cm-exec-head">
-        <span class="cm-exec-title">Local Executors <span class="cm-exec-badge">Claude + Codex</span></span>
+        <span class="cm-exec-title">GeminIron <span class="cm-exec-badge">Claude + Codex</span></span>
         <span class="cm-exec-stats">
           <span><strong>${formatCount(executors.total_jobs)}</strong> jobs</span>
           <span><strong>${formatTokens(executors.offloaded_total_tokens)}</strong> 分流</span>

@@ -841,7 +841,7 @@ class TestDualSurfaceTools(unittest.TestCase):
             html_path = Path(ui_tmp) / "dashboard.html"
             html_path.write_text("<html><head><title>x</title></head><body></body></html>", encoding="utf-8")
             srv = server.MCPServer(jobs.JobManager(Path(tmp)))
-            with mock.patch.dict(os.environ, {"LOCAL_EXECUTORS_DASHBOARD_HTML": str(html_path)}):
+            with mock.patch.dict(os.environ, {"GEMINIRON_DASHBOARD_HTML": str(html_path)}):
                 side = srv.handle_request(
                     {
                         "jsonrpc": "2.0",

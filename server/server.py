@@ -14,12 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from context_monitor import ContextMonitor  # noqa: E402
 from jobs import ALL_PROJECTS_ROOT, JobManager  # noqa: E402
 
-SERVER_NAME = "local_executors_bridge"
-SERVER_VERSION = "0.1.0"
+SERVER_NAME = "geminiron"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-DASHBOARD_URI = "ui://local-executors/dashboard.html"
-SIDE_PANEL_URI = "ui://local-executors/side-panel.html"
-CONTEXT_MONITOR_URI = "ui://local-executors/context-monitor.html"
+DASHBOARD_URI = "ui://geminiron/dashboard.html"
+SIDE_PANEL_URI = "ui://geminiron/side-panel.html"
+CONTEXT_MONITOR_URI = "ui://geminiron/context-monitor.html"
 DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app"
 SIDE_PANEL_META = {
     "ui": {"resourceUri": SIDE_PANEL_URI},
@@ -394,7 +394,7 @@ TOOLS: list[dict[str, Any]] = [
             "Open the Context & Usage monitor (aux pane or global entrypoint). Every argument is "
             "optional, so the pane's `+` menu can launch it with `{}`. Shows the live context "
             "breakdown, per-turn cache hit rate, alerts, and historical token usage for the active "
-            "Antigravity conversation and Antigravity-dispatched local-executors jobs."
+            "Antigravity conversation and Antigravity-dispatched GeminIron jobs."
         ),
         "inputSchema": {
             "type": "object",
@@ -448,12 +448,30 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+DEFAULT_STATE_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron"
+PACKAGE_ID = "com.stn3.geminiron"
+
+
 def resolve_state_dir() -> Path:
-    for key in ("PLUGIN_DATA", "LOCAL_EXECUTORS_STATE_DIR"):
+    """Resolve the persisted state directory, honouring legacy overrides."""
+    for key in ("PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"):
         env_dir = os.environ.get(key)
         if env_dir and "${" not in env_dir:
             return Path(env_dir).expanduser().resolve()
-    return (Path.home() / ".cache" / "local-executors").resolve()
+    return DEFAULT_STATE_DIR.expanduser().resolve()
+
+
+def ensure_state_dir(path: Path) -> Path:
+    """Create the state dir and stamp its package id when it is writable."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        marker = path / ".package-id"
+        if not marker.is_file() or marker.read_text(encoding="utf-8", errors="replace").strip() != PACKAGE_ID:
+            marker.write_text(PACKAGE_ID + "\n", encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        # Read-only state dirs (tests, shared mounts) must never abort startup.
+        pass
+    return path
 
 
 def _inject_surface_meta(html: str, surface: str) -> str:
@@ -473,10 +491,12 @@ def _load_dashboard_html(surface: str = "inline") -> str:
 
     Every surface (inline, side panel, context monitor) boots from the same
     ``server/ui/dashboard.html`` bundle; the surface is chosen at runtime from
-    the injected ``agent-flow-surface`` meta tag. ``LOCAL_EXECUTORS_DASHBOARD_HTML``
-    overrides the bundle path.
+    the injected ``agent-flow-surface`` meta tag. ``GEMINIRON_DASHBOARD_HTML``
+    (or the legacy ``LOCAL_EXECUTORS_DASHBOARD_HTML``) overrides the bundle path.
     """
-    override = os.environ.get("LOCAL_EXECUTORS_DASHBOARD_HTML")
+    override = os.environ.get("GEMINIRON_DASHBOARD_HTML") or os.environ.get(
+        "LOCAL_EXECUTORS_DASHBOARD_HTML"
+    )
     if override:
         path = Path(override).expanduser()
     else:
@@ -815,7 +835,7 @@ class MCPServer:
 
 
 def main() -> None:
-    manager = JobManager(resolve_state_dir())
+    manager = JobManager(ensure_state_dir(resolve_state_dir()))
     server = MCPServer(manager)
 
     for raw_line in sys.stdin.buffer:

@@ -3,8 +3,9 @@
 The module is intentionally dependency-free (stdlib only) and bounded: every
 filesystem scan is cached by its signature ``(path, mtime_ns, size)`` so a
 side-panel poll is a handful of ``stat`` calls once the underlying artifacts
-stop changing.  It also aggregates the token usage of the ``local-executors``
-jobs that Antigravity dispatched, never of standalone Claude/Codex sessions.
+stop changing.  It also aggregates the token usage of the GeminIron jobs that
+Antigravity dispatched (including legacy ``local-executors`` history when the
+default state root is in use), never of standalone Claude/Codex sessions.
 """
 
 from __future__ import annotations
@@ -289,9 +290,22 @@ class ContextMonitor:
         self.plugins_dir = Path(
             plugins_dir or os.environ.get("ANTIGRAVITY_PLUGINS_DIR") or (home / ".gemini" / "config" / "plugins")
         ).expanduser()
+        default_state_dir = self.antigravity_dir / "plugin_data" / "geminiron"
         self.state_dir = Path(
-            state_dir or os.environ.get("LOCAL_EXECUTORS_STATE_DIR") or (self.antigravity_dir / "plugin_data" / "local-executors")
+            state_dir
+            or os.environ.get("PLUGIN_DATA")
+            or os.environ.get("GEMINIRON_STATE_DIR")
+            or os.environ.get("LOCAL_EXECUTORS_STATE_DIR")
+            or default_state_dir
         ).expanduser()
+        # Legacy Antigravity installs keep their job history under the old
+        # plugin id. Only the canonical default root merges that history, no
+        # matter whether the path was passed explicitly (the MCP server always
+        # forwards ``manager.state_dir``); custom or env-overridden state dirs
+        # stay perfectly isolated for tests and alternate installs.
+        self._legacy_state_dir: Path | None = None
+        if self.state_dir.expanduser().resolve() == default_state_dir.expanduser().resolve():
+            self._legacy_state_dir = self.antigravity_dir / "plugin_data" / "local-executors"
         self._clock = clock or now_local
         self._lock = threading.RLock()
 
@@ -1415,8 +1429,7 @@ class ContextMonitor:
         self._stdout_cache[key] = {"signature": signature, "telemetry": telemetry_data}
         return telemetry_data
 
-    def _scan_jobs(self) -> list[dict[str, Any]]:
-        jobs_dir = self.state_dir / "jobs"
+    def _scan_jobs_dir(self, jobs_dir: Path) -> list[dict[str, Any]]:
         if not jobs_dir.is_dir():
             return []
         jobs: list[dict[str, Any]] = []
@@ -1446,6 +1459,27 @@ class ContextMonitor:
                     "telemetry": self._job_telemetry(job_dir, meta, executor),
                 }
             )
+        return jobs
+
+    def _scan_jobs(self) -> list[dict[str, Any]]:
+        """Scan this install's jobs plus the legacy plugin's history once.
+
+        When running from the default ``geminiron`` state root, jobs dispatched
+        by the previous ``local-executors`` plugin are merged in, deduplicated by
+        ``job_id`` with the current root winning. Explicit or env-overridden
+        state dirs never see the legacy root, so tests stay fully isolated.
+        """
+        jobs = self._scan_jobs_dir(self.state_dir / "jobs")
+        legacy = self._legacy_state_dir
+        if legacy is not None:
+            legacy_jobs_dir = legacy / "jobs"
+            if legacy_jobs_dir.is_dir():
+                seen = {job["job_id"] for job in jobs}
+                for job in self._scan_jobs_dir(legacy_jobs_dir):
+                    if job["job_id"] in seen:
+                        continue
+                    seen.add(job["job_id"])
+                    jobs.append(job)
         return jobs
 
     # -- usage -------------------------------------------------------------

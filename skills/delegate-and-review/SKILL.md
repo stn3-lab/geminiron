@@ -3,12 +3,12 @@ name: delegate-and-review
 description: >-
   Use this skill for coding, debugging, refactoring, UI, or codebase exploration
   work when AGY should stay product-facing while delegating all execution to local
-  Claude Code and Codex CLI workers through local_executors_bridge and Agent Flow.
+  Claude Code and Codex CLI workers through GeminIron's geminiron_bridge MCP server and Agent Flow.
 ---
 
 # Product-First Delegation Workflow
 
-AGY is the product lead, planner, dispatcher, and reviewer. Executors do every edit, build, and test run.
+GeminIron is the execution backbone: AGY is the product lead, planner, dispatcher, and reviewer. Executors do every edit, build, and test run.
 
 ## Phase 0: Product Direction
 
@@ -24,13 +24,13 @@ AGY is the product lead, planner, dispatcher, and reviewer. Executors do every e
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
 3. Call `open_side_panel(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow** switches to and isolates the current project while the user watches progress in the always-visible side panel. This is the **default** surface; every argument is optional, so `{}` works from the side pane `+` menu and refreshes stay in Side Panel mode via `app_job_action(surface="side_panel")`. Use the workspace/project root, not a subdirectory; pass `project_root="__all__"` only for an explicit cross-project view. Do **not** call `open_dashboard` (inline card) by default — it gets folded into `Worked for xxm`, unmounts on conversation switch, and duplicates across turns. Only use `open_dashboard` when the user explicitly asks for an inline snapshot in chat.
 4. Start the Zero-Token Background Waiter and end the turn immediately:
-   `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   `run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
    It blocks in the background with 0 wakeups and 0 tokens; do not dump raw output into the chat.
 5. When the waiter returns, read the explorer summary and synthesize it into a short product-level plan and align with the user before implementation.
 
 ## Task-Splitting Granularity
 
-Choose task boundaries by **natural problem boundaries**—architecture, file domain, or the explore/implement/review handoffs—not by expected duration or turn count. Read the active mode from `LOCAL_EXECUTORS_GRANULARITY`, then `config.json`, or the dashboard's `delegation_granularity` field. The default is `balanced`.
+Choose task boundaries by **natural problem boundaries**—architecture, file domain, or the explore/implement/review handoffs—not by expected duration or turn count. Read the active mode from `GEMINIRON_GRANULARITY` (legacy alias `LOCAL_EXECUTORS_GRANULARITY`), then `config.json`, or the dashboard's `delegation_granularity` field. The default is `balanced`.
 
 - `coarse`: Use one strong executor end-to-end for tightly coupled work.
 - `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
@@ -56,12 +56,12 @@ Also:
 - Pass `allowed_paths=["server", "tests"]` when the task must stay inside a file domain; out-of-scope changes turn the `diff_scope` check and the verification gate to `warning`.
 - Every job payload includes `telemetry` (tokens, cache hit rate, turns, errors, cost) and `verification` (`gate_status`, `tests`/`typecheck`/`build`/`lint`/`diff_scope`, `diff_scope`, `review`). The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
 - Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and whenever state changes, so the always-visible side panel never shows another project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit user request for an in-chat snapshot.
-- The `hooks.json` PreToolUse guard denies raw executor log reads and direct edits to `.py`/`.ts`/config files outside `~/.gemini/antigravity/brain/`. If it blocks you, delegate the edit or write to the artifact directory; do not bypass unless `AGY_DIRECT_EDIT_EMERGENCY=1` is genuinely required.
+- The `hooks.json` PreToolUse guard denies raw executor log reads and direct edits to `.py`/`.ts`/config files outside `~/.gemini/antigravity/brain/`. If it blocks you, delegate the edit or write to the artifact directory; do not bypass unless `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is genuinely required.
 
 ## Phase 3: Wait and Translate
 
 1. After every `dispatch_task`, run the Zero-Token Background Waiter and end the turn:
-   `run_command("python3 ~/.gemini/config/plugins/local-executors/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   `run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
    It blocks in the background, costs 0 wakeups and 0 tokens, and returns when every listed job finishes.
 2. Never use `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded tail.
 3. Translate state into product language using the dashboard fields (`activity_label`, `stage_progress`, `idle_sec`, `timeout_reason`, `loop_health`).

@@ -1,7 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="8" y="8" width="112" height="112" rx="24" fill="#18181b" stroke="#38bdf8" stroke-width="4"/>
-  <circle cx="64" cy="36" r="12" fill="#38bdf8"/>
-  <circle cx="36" cy="88" r="11" fill="#a78bfa"/>
-  <circle cx="92" cy="88" r="11" fill="#34d399"/>
-  <path d="M64 48 L36 77 M64 48 L92 77 M47 88 L81 88" stroke="#94a3b8" stroke-width="5" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <!-- Brushed titanium gradient tuned for crisp contrast on BOTH dark and light themes -->
+    <linearGradient id="metalMain" x1="16" y1="14" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="30%" stop-color="#8A96A8"/>
+      <stop offset="66%" stop-color="#4D5766"/>
+      <stop offset="100%" stop-color="#282F3A"/>
+    </linearGradient>
+    <linearGradient id="metalBevel" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#94A3B8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.55"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 4 symmetrical negative-space armor plates framing the Gemini 4-point star -->
+  <g fill="url(#metalMain)" stroke="url(#metalBevel)" stroke-width="1.35" stroke-linejoin="round">
+    <path d="M 57.5 14.5 C 55.2 43.5 43.5 55.2 14.5 57.5 C 12.6 57.6 11.7 55.5 12.7 53.9 C 22.8 36.6 36.6 22.8 53.9 12.7 C 55.5 11.7 57.6 12.6 57.5 14.5 Z"/>
+    <path d="M 70.5 14.5 C 72.8 43.5 84.5 55.2 113.5 57.5 C 115.4 57.6 116.3 55.5 115.3 53.9 C 105.2 36.6 91.4 22.8 74.1 12.7 C 72.5 11.7 70.4 12.6 70.5 14.5 Z"/>
+    <path d="M 70.5 113.5 C 72.8 84.5 84.5 72.8 113.5 70.5 C 115.4 70.4 116.3 72.5 115.3 74.1 C 105.2 91.4 91.4 105.2 74.1 115.3 C 72.5 116.3 70.4 115.4 70.5 113.5 Z"/>
+    <path d="M 57.5 113.5 C 55.2 84.5 43.5 72.8 14.5 70.5 C 12.6 70.4 11.7 72.5 12.7 74.1 C 22.8 91.4 36.6 105.2 53.9 115.3 C 55.5 116.3 57.6 115.4 57.5 113.5 Z"/>
+  </g>
 </svg>

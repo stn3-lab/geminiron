@@ -1,4 +1,4 @@
-"""Tests for the local-executors PreToolUse anti-context-bloat guard."""
+"""Tests for the GeminIron PreToolUse anti-context-bloat guard."""
 
 from __future__ import annotations
 
@@ -11,12 +11,17 @@ from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 GUARD = PLUGIN_DIR / "scripts" / "hook-guard.py"
+PROJECT_ROOT = Path("/srv/work/example-project")
 JOBS_LOG = (
-    "/Users/san/.gemini/config/plugins/local-executors/jobs/"
-    "claude-101010-abcdef/stdout.log"
+    str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron" / "jobs")
+    + "/claude-101010-abcdef/stdout.log"
+)
+LEGACY_JOBS_LOG = (
+    str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "local-executors" / "jobs")
+    + "/codex-101010-fedcba/stderr.log"
 )
 ARTIFACT = (
-    "/Users/san/.gemini/antigravity/brain/"
+    "/home/tester/.gemini/antigravity/brain/"
     "0f1e2d3c-aaaa-bbbb-cccc-ddddeeeeffff/scratch/fix.py"
 )
 
@@ -31,6 +36,7 @@ def _payload(tool: str, args: dict) -> dict:
 def _run_hook(raw_input: str, env_overrides: dict[str, str] | None = None):
     env = os.environ.copy()
     env.pop("AGY_DIRECT_EDIT_EMERGENCY", None)
+    env.pop("GEMINIRON_DIRECT_EDIT_EMERGENCY", None)
     if env_overrides:
         env.update(env_overrides)
     proc = subprocess.run(
@@ -70,10 +76,10 @@ class TestHookGuard(unittest.TestCase):
         output = self.assertDenied(_payload("read_file", {"Path": JOBS_LOG}))
         self.assertIn("get_task_details", output["reason"])
         self.assertIn("wait_jobs.py", output["reason"])
+        self.assertIn("GeminIron", output["reason"])
 
     def test_denies_view_file_of_stderr_log_camel_case(self) -> None:
-        stderr_log = JOBS_LOG.replace("stdout.log", "stderr.log")
-        self.assertDenied(_payload("view_file", {"path": stderr_log}))
+        self.assertDenied(_payload("view_file", {"path": LEGACY_JOBS_LOG}))
 
     def test_denies_cat_stdout_log_via_run_command(self) -> None:
         output = self.assertDenied(
@@ -81,41 +87,32 @@ class TestHookGuard(unittest.TestCase):
         )
         self.assertIn("stdout.log", output["reason"])
 
-    def test_denies_tail_stdout_log_via_run_command_camel_case(self) -> None:
+    def test_denies_tail_legacy_log_via_run_command_camel_case(self) -> None:
         self.assertDenied(
-            _payload("run_command", {"commandLine": f"tail -n 200 {JOBS_LOG}"})
+            _payload("run_command", {"commandLine": f"tail -n 200 {LEGACY_JOBS_LOG}"})
         )
 
     def test_denies_edit_file_on_python_source(self) -> None:
         output = self.assertDenied(
-            _payload(
-                "edit_file",
-                {"Path": "/Users/san/Project/stn3/local-executors/server/jobs.py"},
-            )
+            _payload("edit_file", {"Path": str(PROJECT_ROOT / "server" / "jobs.py")})
         )
         self.assertIn("dispatch_task", output["reason"])
 
     def test_denies_write_file_on_typescript_source(self) -> None:
         self.assertDenied(
-            _payload(
-                "write_file",
-                {"path": "/Users/san/Project/stn3/local-executors/ui/src/flow.ts"},
-            )
+            _payload("write_file", {"path": str(PROJECT_ROOT / "ui" / "src" / "flow.ts")})
         )
 
     def test_denies_write_to_file_on_typescript_source(self) -> None:
         self.assertDenied(
-            _payload(
-                "write_to_file",
-                {"path": "/Users/san/Project/stn3/local-executors/ui/src/flow.ts"},
-            )
+            _payload("write_to_file", {"path": str(PROJECT_ROOT / "ui" / "src" / "flow.ts")})
         )
 
     def test_denies_normalized_write_to_file_tool_name(self) -> None:
         self.assertDenied(
             _payload(
                 "WriteToFile",
-                {"path": "/Users/san/Project/stn3/local-executors/server/wait_jobs.py"},
+                {"path": str(PROJECT_ROOT / "server" / "wait_jobs.py")},
             )
         )
 
@@ -146,7 +143,7 @@ class TestHookGuard(unittest.TestCase):
                 "run_command",
                 {
                     "CommandLine": (
-                        "python3 ~/.gemini/config/plugins/local-executors/"
+                        "python3 ~/.gemini/config/plugins/geminiron/"
                         "server/wait_jobs.py claude-101010-abcdef"
                     )
                 },
@@ -155,20 +152,19 @@ class TestHookGuard(unittest.TestCase):
 
     def test_allows_ordinary_source_read(self) -> None:
         self.assertAllowed(
-            _payload(
-                "read_file",
-                {"Path": "/Users/san/Project/stn3/local-executors/README.md"},
-            )
+            _payload("read_file", {"Path": str(PROJECT_ROOT / "README.md")})
         )
 
-    def test_emergency_env_bypasses_edit_guard(self) -> None:
-        self.assertAllowed(
-            _payload(
-                "edit_file",
-                {"Path": "/Users/san/Project/stn3/local-executors/server/jobs.py"},
-            ),
-            env_overrides={"AGY_DIRECT_EDIT_EMERGENCY": "1"},
-        )
+    def test_edit_emergency_env_bypasses_edit_guard(self) -> None:
+        for key in ("GEMINIRON_DIRECT_EDIT_EMERGENCY", "AGY_DIRECT_EDIT_EMERGENCY"):
+            with self.subTest(key=key):
+                self.assertAllowed(
+                    _payload(
+                        "edit_file",
+                        {"Path": str(PROJECT_ROOT / "server" / "jobs.py")},
+                    ),
+                    env_overrides={key: "1"},
+                )
 
     def test_fails_open_on_malformed_json(self) -> None:
         proc, output = _run_hook("{this is not json")

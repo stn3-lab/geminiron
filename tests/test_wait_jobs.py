@@ -12,13 +12,14 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 WAITER = PLUGIN_DIR / "server" / "wait_jobs.py"
 
 
 def _load_waiter_module():
-    spec = importlib.util.spec_from_file_location("local_executors_wait_jobs", WAITER)
+    spec = importlib.util.spec_from_file_location("geminiron_wait_jobs", WAITER)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load waiter module from {WAITER}")
     module = importlib.util.module_from_spec(spec)
@@ -75,6 +76,7 @@ def _dead_pid() -> int:
 def _run_waiter(*args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("PLUGIN_DATA", None)
+    env.pop("GEMINIRON_STATE_DIR", None)
     env.pop("LOCAL_EXECUTORS_STATE_DIR", None)
     return subprocess.run(
         [
@@ -136,6 +138,7 @@ class TestWaitJobs(unittest.TestCase):
             )
             env = os.environ.copy()
             env.pop("PLUGIN_DATA", None)
+            env.pop("GEMINIRON_STATE_DIR", None)
             env.pop("LOCAL_EXECUTORS_STATE_DIR", None)
             proc = subprocess.Popen(
                 [
@@ -293,6 +296,50 @@ class TestWaitJobs(unittest.TestCase):
             preview = payload["jobs"][0]["summary_preview"]
             self.assertLessEqual(len(preview), 400)
             self.assertTrue(preview.startswith("safe last message"))
+
+
+class TestStateRootSelection(unittest.TestCase):
+    def test_explicit_state_dir_is_exclusive(self) -> None:
+        roots = waiter_module._state_roots("/tmp/geminiron-explicit-state")
+        self.assertEqual(roots, [Path("/tmp/geminiron-explicit-state")])
+
+    def test_explicit_jobs_dir_is_normalized_to_root(self) -> None:
+        roots = waiter_module._state_roots("/tmp/geminiron-explicit-state/jobs")
+        self.assertEqual(roots, [Path("/tmp/geminiron-explicit-state")])
+
+    def test_explicit_state_dir_does_not_include_ambient_roots(self) -> None:
+        env = {
+            "PLUGIN_DATA": "/tmp/plugin-data-should-be-ignored",
+            "GEMINIRON_STATE_DIR": "/tmp/geminiron-env-should-be-ignored",
+            "LOCAL_EXECUTORS_STATE_DIR": "/tmp/legacy-env-should-be-ignored",
+        }
+        with mock.patch.dict(os.environ, env):
+            roots = waiter_module._state_roots("/tmp/explicit-only")
+        self.assertEqual(roots, [Path("/tmp/explicit-only")])
+
+    def test_default_mode_searches_geminiron_then_legacy(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"PLUGIN_DATA": "", "GEMINIRON_STATE_DIR": "", "LOCAL_EXECUTORS_STATE_DIR": ""},
+        ):
+            roots = waiter_module._state_roots(None)
+        raw = [str(root) for root in roots]
+        geminiron = str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron")
+        legacy = str(Path.home() / ".gemini" / "antigravity" / "plugin_data" / "local-executors")
+        self.assertIn(geminiron, raw)
+        self.assertIn(legacy, raw)
+        self.assertLess(raw.index(geminiron), raw.index(legacy))
+
+    def test_explicit_state_dir_resolves_only_that_root_at_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit = Path(tmp) / "explicit"
+            other = Path(tmp) / "other"
+            _write_job(other, "elsewhere", status="running", created_at=time.time(), pid=os.getpid())
+            result = _run_waiter("elsewhere", "--state-dir", str(explicit))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["event"], "job_failed")
+            self.assertIn("Could not locate", payload.get("error", ""))
 
 
 if __name__ == "__main__":

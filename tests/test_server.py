@@ -1,4 +1,4 @@
-"""Unit and Git-worktree integration tests for local-executors MCP server."""
+"""Unit and Git-worktree integration tests for the GeminIron MCP server."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class TestDelegationGranularity(unittest.TestCase):
                 self._call(
                     Path(state_tmp),
                     Path(plugin_tmp),
-                    {"LOCAL_EXECUTORS_GRANULARITY": "coarse"},
+                    {"GEMINIRON_GRANULARITY": "coarse"},
                 ),
                 "coarse",
             )
@@ -171,7 +171,7 @@ class TestDelegationGranularity(unittest.TestCase):
                 self._call(
                     Path(state_tmp),
                     Path(plugin_tmp),
-                    {"LOCAL_EXECUTORS_GRANULARITY": "maximum"},
+                    {"GEMINIRON_GRANULARITY": "maximum"},
                 ),
                 "balanced",
             )
@@ -190,7 +190,7 @@ class TestDelegationGranularity(unittest.TestCase):
                 mock.patch.object(jobs, "PLUGIN_ROOT", Path(plugin_tmp)),
                 mock.patch.dict(
                     os.environ,
-                    {"LOCAL_EXECUTORS_GRANULARITY": "fine"},
+                    {"GEMINIRON_GRANULARITY": "fine"},
                     clear=True,
                 ),
             ):
@@ -669,7 +669,7 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             self.assertEqual(resource["mimeType"], "text/html;profile=mcp-app")
             self.assertEqual(resource["_meta"], {"ui": {"prefersBorder": False}})
 
-            with mock.patch.dict(os.environ, {"LOCAL_EXECUTORS_DASHBOARD_HTML": str(html_path)}):
+            with mock.patch.dict(os.environ, {"GEMINIRON_DASHBOARD_HTML": str(html_path)}):
                 read_resp = srv.handle_request(
                     {
                         "jsonrpc": "2.0",
@@ -695,7 +695,7 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
             srv = server.MCPServer(jobs.JobManager(Path(tmp)))
             with mock.patch.dict(
                 os.environ,
-                {"LOCAL_EXECUTORS_DASHBOARD_HTML": str(Path(tmp) / "missing.html")},
+                {"GEMINIRON_DASHBOARD_HTML": str(Path(tmp) / "missing.html")},
             ):
                 resp = srv.handle_request(
                     {
@@ -854,18 +854,33 @@ class TestSchedulerMetadata(unittest.TestCase):
                 )
 
     def test_resolve_state_dir_ignores_unexpanded_template(self) -> None:
+        default_dir = (Path.home() / ".gemini" / "antigravity" / "plugin_data" / "geminiron").resolve()
         with mock.patch.dict(
             os.environ,
-            {"PLUGIN_DATA": "${PLUGIN_DATA}", "LOCAL_EXECUTORS_STATE_DIR": ""},
+            {
+                "PLUGIN_DATA": "${PLUGIN_DATA}",
+                "GEMINIRON_STATE_DIR": "",
+                "LOCAL_EXECUTORS_STATE_DIR": "",
+            },
         ):
-            self.assertEqual(
-                server.resolve_state_dir(),
-                (Path.home() / ".cache" / "local-executors").resolve(),
-            )
+            self.assertEqual(server.resolve_state_dir(), default_dir)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(
                 os.environ,
-                {"PLUGIN_DATA": "${PLUGIN_DATA}", "LOCAL_EXECUTORS_STATE_DIR": tmp},
+                {
+                    "PLUGIN_DATA": "${PLUGIN_DATA}",
+                    "GEMINIRON_STATE_DIR": "",
+                    "LOCAL_EXECUTORS_STATE_DIR": tmp,
+                },
+            ):
+                self.assertEqual(server.resolve_state_dir(), Path(tmp).resolve())
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PLUGIN_DATA": "${PLUGIN_DATA}",
+                    "GEMINIRON_STATE_DIR": tmp,
+                    "LOCAL_EXECUTORS_STATE_DIR": "/tmp/legacy-should-lose",
+                },
             ):
                 self.assertEqual(server.resolve_state_dir(), Path(tmp).resolve())
 
@@ -1352,7 +1367,7 @@ class TestGitWorktreeWorkflow(unittest.TestCase):
             repo = self._repo(root)
 
             wt_dir = root / "wt1"
-            info = git_ops.create_worktree(repo, wt_dir, "local-exec/test1")
+            info = git_ops.create_worktree(repo, wt_dir, "geminiron/test1")
             wt_path = Path(info["effective_cwd"])
             (wt_path / "app.txt").write_text("v2\n", encoding="utf-8")
             (wt_path / "new_file.txt").write_text("hello\n", encoding="utf-8")
@@ -1401,7 +1416,7 @@ class TestGitWorktreeWorkflow(unittest.TestCase):
             repo = self._repo(Path(root_tmp))
             mgr = jobs.JobManager(Path(state_tmp))
             wt_dir = Path(state_tmp) / "manual-wt"
-            info = git_ops.create_worktree(repo, wt_dir, "local-exec/manual")
+            info = git_ops.create_worktree(repo, wt_dir, "geminiron/manual")
             (Path(info["effective_cwd"]) / "app.txt").write_text("v3\n", encoding="utf-8")
             job_id = "codex-manual"
             job_dir = mgr.jobs_dir / job_id
@@ -1436,7 +1451,7 @@ class TestGitWorktreeWorkflow(unittest.TestCase):
             repo = self._repo(Path(root_tmp))
             mgr = jobs.JobManager(Path(state_tmp))
             wt_dir = Path(state_tmp) / "finished-wt"
-            info = git_ops.create_worktree(repo, wt_dir, "local-exec/finished")
+            info = git_ops.create_worktree(repo, wt_dir, "geminiron/finished")
             (Path(info["effective_cwd"]) / "app.txt").write_text("v4\n", encoding="utf-8")
             (Path(info["effective_cwd"]) / "extra.txt").write_text("extra\n", encoding="utf-8")
             job_id = "codex-finished"

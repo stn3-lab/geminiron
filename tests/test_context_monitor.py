@@ -171,7 +171,7 @@ class TestTranscriptParsing(unittest.TestCase):
 class TestContextBuckets(unittest.TestCase):
     def _fixture(self, base: Path) -> tuple[context_monitor.ContextMonitor, Path, Path, Path]:
         antigravity, plugins, state = _setup_dirs(base)
-        server_dir = antigravity / "mcp" / "local-executors_bridge"
+        server_dir = antigravity / "mcp" / "geminiron_bridge"
         server_dir.mkdir(parents=True)
         for index in range(4):
             (server_dir / f"tool_{index}.json").write_text(
@@ -186,7 +186,7 @@ class TestContextBuckets(unittest.TestCase):
         other_skill.mkdir(parents=True)
         (other_skill / "SKILL.md").write_text("---\nname: beta\ndescription: does beta things\n---\nbody\n", encoding="utf-8")
 
-        rule_dir = plugins / "local-executors" / "rules"
+        rule_dir = plugins / "geminiron" / "rules"
         rule_dir.mkdir(parents=True)
         (rule_dir / "AGENTS.md").write_text("Rule text " * 50, encoding="utf-8")
 
@@ -205,7 +205,7 @@ class TestContextBuckets(unittest.TestCase):
                 40_000,
                 120_000,
                 tool_calls=[
-                    {"name": "call_mcp_tool", "args": {"ServerName": '"local-executors_bridge"', "ToolName": '"tool_0"'}},
+                    {"name": "call_mcp_tool", "args": {"ServerName": '"geminiron_bridge"', "ToolName": '"tool_0"'}},
                     {"name": "read_file", "args": {"Path": json.dumps(str(skill_path))}},
                 ],
             ),
@@ -777,7 +777,7 @@ class TestServerRegistration(unittest.TestCase):
             srv = self._server(base / "state")
             from unittest import mock
 
-            with mock.patch.dict(os.environ, {"LOCAL_EXECUTORS_DASHBOARD_HTML": str(bundle)}):
+            with mock.patch.dict(os.environ, {"GEMINIRON_DASHBOARD_HTML": str(bundle)}):
                 read = srv.handle_request(
                     {
                         "jsonrpc": "2.0",

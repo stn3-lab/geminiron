@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hard guard for the local-executors anti-context-bloat policy.
+"""PreToolUse hard guard for the GeminIron anti-context-bloat policy.
 
 Reads an Antigravity hook payload from stdin and emits a hook decision on
 stdout. The guard fails open: any parsing or runtime error prints
@@ -60,7 +60,7 @@ def _deny(reason: str) -> dict[str, str]:
 
 def _log_reason() -> str:
     return (
-        "Blocked raw executor log read. Do not read local-executors "
+        "Blocked raw executor log read. Do not read GeminIron "
         "jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the "
         "context window. Use get_task_details(job_id=..., log_tail_lines=...) "
         "for a bounded tail, or run server/wait_jobs.py <job_id> to wait for "
@@ -71,10 +71,11 @@ def _log_reason() -> str:
 def _edit_reason(path: str) -> str:
     return (
         f"Blocked direct AGY code edit of {path}. AGY must delegate all code "
-        "and config edits to a local executor via dispatch_task (or "
+        "and config edits to a GeminIron executor via dispatch_task (or "
         "resume_task), then review the result. Artifact/scratch writes under "
         "~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: "
-        "AGY_DIRECT_EDIT_EMERGENCY=1."
+        "GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (legacy alias "
+        "AGY_DIRECT_EDIT_EMERGENCY=1)."
     )
 
 
@@ -208,7 +209,10 @@ def _check_log_read(tool: str, args: dict[str, Any]) -> dict[str, str] | None:
 
 
 def _check_edit(args: dict[str, Any], payload: dict[str, Any]) -> dict[str, str] | None:
-    if os.environ.get("AGY_DIRECT_EDIT_EMERGENCY", "") == "1":
+    if (
+        os.environ.get("GEMINIRON_DIRECT_EDIT_EMERGENCY", "") == "1"
+        or os.environ.get("AGY_DIRECT_EDIT_EMERGENCY", "") == "1"
+    ):
         return None
     for path in _collect(args, PATH_KEYS):
         norm = _norm(path)
