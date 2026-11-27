@@ -867,7 +867,9 @@ class TestDualSurfaceTools(unittest.TestCase):
             listing = srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
             assert listing is not None
             uris = {r["uri"] for r in listing["result"]["resources"]}
-            self.assertEqual(uris, {server.DASHBOARD_URI, server.SIDE_PANEL_URI})
+            self.assertEqual(
+                uris, {server.DASHBOARD_URI, server.SIDE_PANEL_URI, server.CONTEXT_MONITOR_URI}
+            )
 
     def test_app_job_action_echoes_surface(self) -> None:
         with tempfile.TemporaryDirectory() as state_tmp:

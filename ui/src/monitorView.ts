@@ -1,0 +1,1735 @@
+import { App, type McpUiToolResultNotification } from "@modelcontextprotocol/ext-apps";
+// @ts-expect-error esbuild inlines CSS as text; TypeScript has no asset declaration for it.
+import cssText from "./monitor.css" with { type: "text" };
+import { escapeHtml, formatCost, formatCount, formatPercent, formatTokens } from "./format";
+import {
+  BUCKET_COLOR,
+  BUCKET_LABEL,
+  BUCKET_ORDER,
+  DEFAULT_SETTINGS,
+  FALLBACK_BUCKET_COLOR,
+  MODEL_TIER_LABEL,
+  TRACK_COLOR,
+  USAGE_WINDOWS,
+  WEEKDAY_LABEL,
+  WINDOW_PILL_LABEL,
+  clampPercent,
+  emptyMonitorPayload,
+  netNewTokens,
+  normalizeContextMonitorPayload,
+  type ContextBucket,
+  type ContextDeferredItem,
+  type ContextMonitorPayload,
+  type McpServerDetail,
+  type MemoryFileDetail,
+  type ModelTier,
+  type MonitorConversationItem,
+  type MonitorSettings,
+  type SkillDetail,
+  type TurnCacheItem,
+  type UsageWindow,
+} from "./monitorContract";
+
+const POLL_MS = 2500;
+const STYLE_ID = "context-monitor-style";
+const TOOL_NAME = "app_context_monitor_action";
+
+type MonitorTab = "context" | "cache" | "usage";
+type CacheScope = "active" | "all";
+type CacheOrder = "newest" | "chrono";
+
+const TAB_LABEL: Record<MonitorTab, string> = {
+  context: "上下文",
+  cache: "每轮缓存",
+  usage: "消耗统计",
+};
+
+const DETAIL_KEYS = {
+  mcp_tools: "mcp_tools",
+  skills: "skills",
+  memory_files: "memory_files",
+} as const;
+type DetailKey = (typeof DETAIL_KEYS)[keyof typeof DETAIL_KEYS];
+
+function toolResultMessage(result: unknown): string {
+  const record = result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
+  const parts: string[] = [];
+  const content = Array.isArray(record.content) ? record.content : [];
+  for (const entry of content) {
+    if (entry && typeof entry === "object") {
+      const text = (entry as Record<string, unknown>).text;
+      if (typeof text === "string") parts.push(text);
+    }
+  }
+  for (const key of ["error", "message"] as const) {
+    const value = record[key];
+    if (typeof value === "string") parts.push(value);
+  }
+  return parts.join(" ").trim() || "请求未成功完成";
+}
+
+function parseMaybeJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseToolResult(result: unknown): unknown {
+  const record = result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
+  const structured = parseMaybeJson(record.structuredContent);
+  if (structured !== null && structured !== undefined) return structured;
+  const content = Array.isArray(record.content) ? record.content : [];
+  for (const entry of content) {
+    if (entry && typeof entry === "object") {
+      const text = (entry as Record<string, unknown>).text;
+      if (typeof text === "string") {
+        const parsed = parseMaybeJson(text);
+        if (parsed !== null && parsed !== undefined) return parsed;
+      }
+    }
+  }
+  return result;
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return toolResultMessage(error);
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function clockOf(iso: string): string {
+  if (!iso) return "--:--";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "--:--";
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function pctText(value: number, digits = 0): string {
+  const clamped = clampPercent(Number.isFinite(value) ? value : 0);
+  return `${clamped.toFixed(digits).replace(/\.0+$/, "")}%`;
+}
+
+/** Token figures keep three significant digits so `168.6K` never degrades to `169K`. */
+function preciseTokens(value: number): string {
+  const absolute = Math.abs(value);
+  if (absolute >= 1_000_000) {
+    const scaled = value / 1_000_000;
+    return `${scaled.toFixed(Math.abs(scaled) >= 100 ? 0 : 1)}M`;
+  }
+  if (absolute >= 1_000) {
+    const scaled = value / 1_000;
+    return `${scaled.toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return Math.max(0, Math.round(value)).toLocaleString("en-US");
+}
+
+function hitTone(rate: number): "good" | "warn" | "bad" {
+  if (rate >= 0.8) return "good";
+  if (rate >= 0.4) return "warn";
+  return "bad";
+}
+
+function usageTone(usedPct: number): "normal" | "warn" | "critical" {
+  if (usedPct >= 90) return "critical";
+  if (usedPct >= 70) return "warn";
+  return "normal";
+}
+
+function bucketLabel(bucket: ContextBucket): string {
+  const canonical = BUCKET_LABEL[bucket.key];
+  return canonical ?? bucket.label ?? bucket.key ?? "Other";
+}
+
+function deferredLabel(item: ContextDeferredItem): string {
+  const key = item.key.toLowerCase();
+  if (key.includes("mcp")) return "MCP tools (deferred)";
+  if (key.includes("skill")) return "Skills (unloaded)";
+  return item.label || item.key;
+}
+
+function tierClass(tier: ModelTier): string {
+  return `cm-tier is-${tier}`;
+}
+
+function relativeTime(iso: string | null): string {
+  if (!iso) return "";
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "";
+  const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
+  if (seconds < 45) return "刚刚";
+  if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`;
+  if (seconds < 86_400) return `${Math.round(seconds / 3600)} 小时前`;
+  return `${Math.round(seconds / 86_400)} 天前`;
+}
+
+function iconRefresh(): string {
+  return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.4 6.6A5.6 5.6 0 1 0 13.8 8"/><path d="M13.6 2.9v3.7H9.9"/></svg>`;
+}
+
+function iconGear(): string {
+  return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/></svg>`;
+}
+
+/** One-shot CSS hook so layout never depends on evaluating media queries from script. */
+function ensureMonitorCss(): void {
+  if (document.getElementById(STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = STYLE_ID;
+  style.textContent = cssText;
+  document.head.append(style);
+}
+
+export class ContextMonitorView {
+  private readonly app: App;
+  private readonly root: HTMLElement;
+
+  private payload: ContextMonitorPayload = emptyMonitorPayload();
+  private conversations: MonitorConversationItem[] = [];
+  private activeId: string | null = null;
+  private window: UsageWindow = "since_reset";
+  private tab: MonitorTab = "context";
+  private scope: CacheScope = "active";
+  private order: CacheOrder = "newest";
+  private convOpen = false;
+  private settingsOpen = false;
+  private draft: MonitorSettings = { ...DEFAULT_SETTINGS };
+  /** True while the user has unsaved edits, so polling cannot clobber the form. */
+  private draftDirty = false;
+  private settingsStatus = "";
+  private settingsStatusKind: "idle" | "ok" | "err" = "idle";
+  private expanded = new Set<string>();
+  private connected = false;
+  private inFlight = false;
+  private manualRefresh = false;
+  private savingSettings = false;
+  private error = "";
+  private signature = "";
+  private lastSyncAt = 0;
+  private isNarrow = false;
+  private timer: number | undefined;
+  private resizeObserver: ResizeObserver | null = null;
+  private disposed = false;
+  private hasRendered = false;
+  private readonly onVisibilityChange = (): void => {
+    if (!document.hidden && this.connected && !this.inFlight) void this.refresh();
+  };
+  /** Size-sync teardown returned by the SDK; only present on host-connected mounts. */
+  private stopSizeSync: (() => void) | null = null;
+
+  constructor(app: App, root: HTMLElement) {
+    this.app = app;
+    this.root = root;
+  }
+
+  mount(): void {
+    this.activeId = null;
+    ensureMonitorCss();
+    document.body.classList.add("cm-host");
+    document.documentElement.classList.add("cm-root");
+    document.title = "Context & Usage";
+    this.isNarrow = document.documentElement.clientWidth < 720;
+    // The monitor owns the whole panel/page, so let the host grow the iframe with
+    // its content instead of Agent Flow's fixed card sizing.
+    try {
+      this.stopSizeSync = this.app.setupSizeChangedNotifications?.() ?? null;
+    } catch {
+      this.stopSizeSync = null;
+    }
+    this.bindEvents();
+    this.observeSize();
+    this.render(true);
+    this.app.ontoolinput = () => {
+      this.error = "";
+    };
+    this.app.ontoolresult = (params: McpUiToolResultNotification["params"]) => {
+      if (params.isError) return;
+      const data = normalizeContextMonitorPayload(parseToolResult(params));
+      if (data) this.apply(data, true);
+    };
+    void this.connect();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer !== undefined) window.clearInterval(this.timer);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.stopSizeSync?.();
+    this.stopSizeSync = null;
+    document.body.classList.remove("cm-host");
+    document.documentElement.classList.remove("cm-root");
+  }
+
+  private async connect(): Promise<void> {
+    try {
+      await this.app.connect();
+      this.connected = true;
+      const caps = this.app.getHostCapabilities();
+      if (!caps?.serverTools) {
+        this.error = "宿主未开放服务端工具，实时数据不可用。";
+        this.render();
+        return;
+      }
+      if (!this.lastSyncAt) await this.refresh();
+      this.startPolling();
+    } catch (error) {
+      this.error = `无法连接宿主：${describeError(error)}`;
+      this.render();
+    }
+  }
+
+  private startPolling(): void {
+    if (this.timer !== undefined) window.clearInterval(this.timer);
+    this.timer = window.setInterval(() => {
+      if (document.hidden || this.inFlight) return;
+      void this.refresh();
+    }, POLL_MS);
+  }
+
+  private observeSize(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? this.root.clientWidth;
+      const narrow = width > 0 && width < 720;
+      if (narrow === this.isNarrow) return;
+      this.isNarrow = narrow;
+      this.render();
+    });
+    this.resizeObserver.observe(this.root);
+  }
+
+  private actionArgs(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    const args: Record<string, unknown> = {
+      action: "refresh",
+      window: this.window,
+      ...extra,
+    };
+    if (this.activeId) args.conversation_id = this.activeId;
+    return args;
+  }
+
+  private async refresh(): Promise<void> {
+    if (this.disposed || this.inFlight) return;
+    if (!this.connected) return;
+    this.inFlight = true;
+    this.syncTransient();
+    try {
+      const result = await this.app.callServerTool({
+        name: TOOL_NAME,
+        arguments: this.actionArgs(),
+      });
+      if (result.isError) throw new Error(toolResultMessage(result));
+      const next = normalizeContextMonitorPayload(parseToolResult(result));
+      if (!next) throw new Error("监控返回了无法识别的数据结构");
+      this.error = "";
+      this.apply(next);
+    } catch (error) {
+      this.error = `无法刷新监控数据：${describeError(error)}`;
+      this.render();
+    } finally {
+      this.inFlight = false;
+      this.manualRefresh = false;
+      this.syncTransient();
+    }
+  }
+
+  private apply(next: ContextMonitorPayload, fromHost = false): void {
+    const firstPayload = !this.lastSyncAt;
+    this.payload = next;
+    this.lastSyncAt = Date.now();
+    if (next.conversations.length) this.conversations = next.conversations;
+    if (!this.activeId || !this.conversations.some((item) => item.id === this.activeId)) {
+      this.activeId =
+        next.active_conversation_id ??
+        next.context.conversation_id ??
+        this.conversations[0]?.id ??
+        null;
+    }
+    if (firstPayload || fromHost) this.window = next.window;
+    if (!this.settingsOpen || !this.draftDirty) {
+      this.draft = { ...next.settings };
+    }
+    // Never re-render the form underneath a user who is mid-edit; the data is
+    // already stored, so the next explicit render picks it up.
+    if (this.settingsOpen && this.draftDirty) {
+      this.syncTransient();
+      return;
+    }
+    const signature = this.buildSignature();
+    if (signature !== this.signature) {
+      this.signature = signature;
+      this.render(!this.hasRendered);
+    } else {
+      this.syncTransient();
+    }
+  }
+
+  private buildSignature(): string {
+    return JSON.stringify({
+      conversations: this.conversations,
+      active: this.activeId,
+      window: this.window,
+      context: this.payload.context,
+      alerts: this.payload.alerts,
+      usage: this.payload.usage,
+      settings: this.payload.settings,
+      label: this.payload.window_label,
+      error: this.error,
+    });
+  }
+
+  private syncTransient(): void {
+    const refreshBtn = this.root.querySelector<HTMLElement>("[data-refresh]");
+    refreshBtn?.classList.toggle("is-spinning", this.inFlight && this.manualRefresh);
+    const live = this.root.querySelector<HTMLElement>("[data-live]");
+    live?.classList.toggle("is-stale", Date.now() - this.lastSyncAt > POLL_MS * 3 || Boolean(this.error));
+    if (live) {
+      live.title = this.lastSyncAt
+        ? `最后更新 ${clockOf(new Date(this.lastSyncAt).toISOString())}`
+        : "等待数据";
+    }
+  }
+
+  private render(initial = false): void {
+    if (this.disposed) return;
+    // #app is the monitor's own scroll container (fixed-height aux pane hosts
+    // never let the document scroll), so snapshot and restore it explicitly.
+    const scroller = this.root;
+    const scrollTop = initial ? 0 : scroller.scrollTop;
+    const scrolls = initial
+      ? []
+      : [...this.root.querySelectorAll<HTMLElement>("[data-scroll-key]")].map((element) => ({
+          key: element.dataset.scrollKey ?? "",
+          top: element.scrollTop,
+        }));
+    const active = document.activeElement;
+    const focusKey =
+      active instanceof HTMLElement && this.root.contains(active) ? active.dataset.focusKey ?? "" : "";
+
+    const activePanel: MonitorTab | "wide" = this.isNarrow ? this.tab : "wide";
+    this.root.innerHTML = `
+      <div class="cm ${this.isNarrow ? "cm-narrow" : "cm-wide"}" data-active-tab="${activePanel}">
+        <div class="cm-shell">
+          ${this.renderTopbar()}
+          ${this.renderAlertStrip()}
+          ${this.renderErrorStrip()}
+          ${this.renderSettings()}
+          ${this.isNarrow ? this.renderTabs() : ""}
+          <div class="cm-body">
+            <div class="cm-main-grid">
+              <div class="cm-col cm-col-left" data-panel="context">
+                ${this.renderContextSection()}
+              </div>
+              <div class="cm-col cm-col-right" data-panel="cache-usage">
+                ${this.renderUsageSection()}
+                ${this.renderCacheSection()}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    this.hasRendered = true;
+    if (!initial) {
+      for (const item of scrolls) {
+        if (!item.key) continue;
+        const element = this.root.querySelector<HTMLElement>(`[data-scroll-key="${CSS.escape(item.key)}"]`);
+        if (element) element.scrollTop = item.top;
+      }
+      if (scrollTop) scroller.scrollTop = scrollTop;
+      if (focusKey) {
+        this.root
+          .querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
+          ?.focus({ preventScroll: true });
+      }
+    }
+    this.wireChart();
+    this.syncTransient();
+  }
+
+  private renderTopbar(): string {
+    const context = this.payload.context;
+    const conversation = this.activeConversation();
+    const title = conversation?.title || context.title || "未命名对话";
+    const usedPct = conversation?.used_pct ?? context.used_pct;
+    const tone = usageTone(usedPct);
+    const badgeClass = tone === "normal" ? "cm-badge" : `cm-badge is-${tone}`;
+    const project = conversation?.project_name || context.project_name;
+    const model = conversation?.model || context.model;
+    return `
+      <header class="cm-topbar">
+        ${
+          this.isNarrow
+            ? ""
+            : `<div class="cm-brand">
+          <span class="cm-brand-title">Context &amp; Usage</span>
+          <span class="cm-brand-sub">${escapeHtml([project, model].filter(Boolean).join(" · ") || "实时上下文用量")}</span>
+        </div>`
+        }
+        <div class="cm-conv-picker">
+          <button class="cm-conv-trigger" type="button" data-toggle-conv aria-haspopup="listbox"
+            aria-expanded="${this.convOpen ? "true" : "false"}" data-focus-key="conv-trigger">
+            <span class="cm-conv-kicker">Context</span>
+            <span class="cm-conv-title">${escapeHtml(title)}</span>
+            <span class="cm-chevron-sm" aria-hidden="true">▾</span>
+            <span class="${badgeClass}">${pctText(usedPct)}</span>
+          </button>
+          ${this.convOpen ? this.renderConversationMenu() : ""}
+        </div>
+        ${this.isNarrow ? "" : this.renderWindowPills()}
+        <div class="cm-actions">
+          <span class="cm-live${Date.now() - this.lastSyncAt > POLL_MS * 3 || this.error ? " is-stale" : ""}"
+            data-live title="${escapeHtml(this.lastSyncAt ? `最后更新 ${clockOf(new Date(this.lastSyncAt).toISOString())}` : "等待数据")}">
+            <span class="cm-live-dot" aria-hidden="true"></span>
+            <span>实时</span>
+          </span>
+          <button class="cm-icon-btn${this.inFlight ? " is-spinning" : ""}" type="button" data-refresh
+            aria-label="立即刷新" title="立即刷新" data-focus-key="refresh">${iconRefresh()}</button>
+          <button class="cm-icon-btn${this.settingsOpen ? " is-active" : ""}" type="button" data-toggle-settings
+            aria-label="监控设置" aria-expanded="${this.settingsOpen ? "true" : "false"}"
+            title="监控设置" data-focus-key="settings">${iconGear()}</button>
+        </div>
+      </header>
+    `;
+  }
+
+  private renderConversationMenu(): string {
+    const items = this.conversations;
+    if (!items.length) {
+      return `<div class="cm-dropdown" role="listbox"><div class="cm-dropdown-empty">暂无对话记录</div></div>`;
+    }
+    const rows = items
+      .map((item) => {
+        const tone = usageTone(item.used_pct);
+        const fillClass =
+          tone === "normal" ? "cm-conv-mini-fill" : `cm-conv-mini-fill is-${tone === "critical" ? "critical" : "warn"}`;
+        const selected = item.id === this.activeId;
+        return `
+          <button class="cm-conv-option" type="button" role="option" aria-selected="${selected ? "true" : "false"}"
+            data-select-conversation="${escapeHtml(item.id)}">
+            <span class="cm-conv-option-main">
+              <span class="cm-conv-option-title">${escapeHtml(item.title)}</span>
+              <span class="cm-conv-option-meta">${escapeHtml(
+                [item.project_name, `${formatCount(item.turns_count)} 轮`, relativeTime(item.updated_at)]
+                  .filter(Boolean)
+                  .join(" · "),
+              )}</span>
+            </span>
+            <span class="cm-conv-option-side">
+              <span>${pctText(item.used_pct)}</span>
+              <span class="cm-conv-mini-track"><span class="${fillClass}" style="width:${clampPercent(item.used_pct)}%"></span></span>
+            </span>
+          </button>
+        `;
+      })
+      .join("");
+    return `<div class="cm-dropdown" role="listbox" data-scroll-key="conv-menu">${rows}</div>`;
+  }
+
+  private renderWindowPills(): string {
+    const pills = USAGE_WINDOWS.map(
+      (window) => `
+        <button class="cm-window-pill${window === this.window ? " is-active" : ""}" type="button"
+          data-window="${window}" aria-pressed="${window === this.window ? "true" : "false"}">${WINDOW_PILL_LABEL[window]}</button>
+      `,
+    ).join("");
+    return `<div class="cm-window-pills" role="group" aria-label="统计窗口">${pills}</div>`;
+  }
+
+  private renderAlertStrip(): string {
+    const alerts = this.payload.alerts;
+    if (!alerts.length) return "";
+    const critical = alerts.some((alert) => alert.severity === "critical");
+    return `
+      <div class="cm-alert-strip${critical ? " is-critical" : ""}">
+        ${alerts
+          .map(
+            (alert) => `
+          <div class="cm-alert is-${alert.severity}">
+            <span class="cm-alert-dot" aria-hidden="true"></span>
+            <div class="cm-alert-body">
+              <span class="cm-alert-title">${escapeHtml(alert.title)}</span>
+              ${alert.detail ? `<span class="cm-alert-detail"> ${escapeHtml(alert.detail)}</span>` : ""}
+              ${alert.action_hint ? `<span class="cm-alert-hint">${escapeHtml(alert.action_hint)}</span>` : ""}
+            </div>
+          </div>
+        `,
+          )
+          .join("")}
+      </div>
+    `;
+  }
+
+  private renderSettings(): string {
+    if (!this.settingsOpen) return "";
+    const draft = this.draft;
+    const compactK = Math.round(draft.compact_warn_tokens / 1000);
+    const overrideK = draft.context_window_override ? Math.round(draft.context_window_override / 1000) : "";
+    const presets = [150, 200, 300]
+      .map(
+        (value) => `
+        <button class="cm-seg-btn${compactK === value ? " is-active" : ""}" type="button"
+          data-compact-preset="${value}">${value}K</button>
+      `,
+      )
+      .join("");
+    const weekdayOptions = WEEKDAY_LABEL.map(
+      (label, index) =>
+        `<option value="${index}"${draft.weekly_reset_weekday === index ? " selected" : ""}>${label}</option>`,
+    ).join("");
+    const hourOptions = Array.from({ length: 24 }, (_, hour) => {
+      const value = `${pad2(hour)}:00`;
+      return `<option value="${hour}"${draft.weekly_reset_hour === hour ? " selected" : ""}>${value}</option>`;
+    }).join("");
+    const statusClass =
+      this.settingsStatusKind === "ok"
+        ? "cm-settings-status is-ok"
+        : this.settingsStatusKind === "err"
+          ? "cm-settings-status is-err"
+          : "cm-settings-status";
+    return `
+      <section class="cm-settings" aria-label="监控设置">
+        <div class="cm-settings-head">
+          <span class="cm-settings-title">监控设置</span>
+          <span class="cm-settings-sub">保存后写入服务端</span>
+        </div>
+        <div class="cm-settings-grid">
+          <div class="cm-field">
+            <span class="cm-field-label">/compact 预警阈值</span>
+            <div class="cm-field-row">
+              <div class="cm-seg" role="group" aria-label="预警阈值快捷值">${presets}</div>
+              <input class="cm-input" type="number" min="0" step="10" inputmode="numeric"
+                data-setting="compact_warn_tokens" data-focus-key="compact-input"
+                value="${compactK || ""}" placeholder="自定义" aria-label="自定义预警阈值（千 tokens）">
+              <span class="cm-unit">K tokens</span>
+            </div>
+          </div>
+          <div class="cm-field">
+            <span class="cm-field-label">额度重置基线</span>
+            <div class="cm-field-row">
+              <div class="cm-seg" role="group" aria-label="重置模式">
+                <button class="cm-seg-btn${draft.reset_mode === "weekly" ? " is-active" : ""}" type="button"
+                  data-reset-mode="weekly">按周固定</button>
+                <button class="cm-seg-btn${draft.reset_mode === "custom" ? " is-active" : ""}" type="button"
+                  data-reset-mode="custom">指定时间</button>
+              </div>
+              ${
+                draft.reset_mode === "weekly"
+                  ? `<select class="cm-select" data-setting="weekly_reset_weekday" aria-label="重置星期">${weekdayOptions}</select>
+                     <select class="cm-select" data-setting="weekly_reset_hour" aria-label="重置小时">${hourOptions}</select>`
+                  : `<input class="cm-input" type="datetime-local" data-setting="custom_reset_iso"
+                       value="${escapeHtml(draft.custom_reset_iso)}" aria-label="自定义重置时间">`
+              }
+            </div>
+          </div>
+          <div class="cm-field">
+            <span class="cm-field-label">上下文窗口上限</span>
+            <div class="cm-field-row">
+              <input class="cm-input" type="number" min="0" step="1" inputmode="numeric"
+                data-setting="context_window_override" value="${overrideK}"
+                placeholder="自动按模型" aria-label="上下文窗口上限（千 tokens，0 为自动）">
+              <span class="cm-unit">K tokens · 留空自动按模型</span>
+            </div>
+          </div>
+        </div>
+        <div class="cm-settings-foot">
+          <button class="cm-btn is-primary" type="button" data-save-settings>保存设置</button>
+          <button class="cm-btn" type="button" data-cancel-settings>取消</button>
+          <span class="${statusClass}">${escapeHtml(this.settingsStatus)}</span>
+        </div>
+      </section>
+    `;
+  }
+
+  private renderErrorStrip(): string {
+    if (!this.error) return "";
+    return `
+      <div class="cm-alert-strip is-critical" role="status">
+        <div class="cm-alert is-critical">
+          <span class="cm-alert-dot" aria-hidden="true"></span>
+          <div class="cm-alert-body">
+            <span class="cm-alert-title">实时数据中断</span>
+            <span class="cm-alert-detail"> ${escapeHtml(this.error)}</span>
+            <button class="cm-link-btn cm-alert-retry" type="button" data-refresh>重试</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderTabs(): string {
+    return `
+      <nav class="cm-tabs" role="tablist" aria-label="上下文监控视图">
+        ${(Object.keys(TAB_LABEL) as MonitorTab[])
+          .map(
+            (tab) => `
+          <button class="cm-tab${tab === this.tab ? " is-active" : ""}" type="button" role="tab"
+            aria-selected="${tab === this.tab ? "true" : "false"}" data-tab="${tab}"
+            data-focus-key="tab-${tab}">${TAB_LABEL[tab]}</button>
+        `,
+          )
+          .join("")}
+      </nav>
+    `;
+  }
+
+  private activeConversation(): MonitorConversationItem | null {
+    return this.conversations.find((item) => item.id === this.activeId) ?? null;
+  }
+
+  private modelTurns(): TurnCacheItem[] {
+    return this.payload.context.turns.filter((turn) => turn.kind === "turn");
+  }
+
+  private scopedTurns(): TurnCacheItem[] {
+    return this.payload.context.turns.filter(
+      (turn) => this.scope === "all" || turn.in_active_window,
+    );
+  }
+
+  /* ---------------- context breakdown ---------------- */
+
+  private renderContextSection(): string {
+    if (!this.payload.context.buckets.length && !this.lastSyncAt) {
+      return `
+        <section class="cm-section" data-section="context">
+          <div class="cm-usage-head">${this.renderUsageHeader()}</div>
+          ${this.renderProgressBar()}
+          <div class="cm-empty">等待上下文数据…</div>
+        </section>
+      `;
+    }
+    return `
+      <section class="cm-section" data-section="context" aria-label="上下文用量">
+        <div class="cm-usage-head">${this.renderUsageHeader()}</div>
+        ${this.renderProgressBar()}
+        ${this.renderActiveRows()}
+        <hr class="cm-divider">
+        ${this.renderSecondaryRows()}
+        ${this.renderDisclosures()}
+        ${this.renderRecentStrip()}
+      </section>
+    `;
+  }
+
+  private renderUsageHeader(): string {
+    const context = this.payload.context;
+    const tone = usageTone(context.used_pct);
+    const usedClass = tone === "normal" ? "cm-used" : `cm-used is-${tone}`;
+    const captionBits = [
+      context.model,
+      context.compaction_count > 0 ? `${formatCount(context.compaction_count)} 次压缩` : "",
+      context.idle_sec !== null ? `空闲 ${formatIdle(context.idle_sec)}` : "",
+    ].filter(Boolean);
+    return `
+      <div class="cm-usage-line">
+        <span class="${usedClass}">${context.used_pct.toFixed(1).replace(/\.0$/, "")}<small>% used</small></span>
+        <span class="cm-capacity">${preciseTokens(context.total_used_tokens)} / ${preciseTokens(context.window_limit)}</span>
+      </div>
+      <div class="cm-caption">
+        ${captionBits
+          .map((bit, index) => `${index ? '<span class="cm-dot-sep" aria-hidden="true"></span>' : ""}<span>${escapeHtml(bit)}</span>`)
+          .join("")}
+      </div>
+    `;
+  }
+
+  private renderProgressBar(): string {
+    const context = this.payload.context;
+    const segments: string[] = [];
+    let filled = 0;
+    for (const bucket of context.buckets) {
+      if (bucket.tokens <= 0 || bucket.key === "autocompact_buffer") continue;
+      const width = bucket.pct;
+      if (width <= 0) continue;
+      filled += width;
+      segments.push(
+        `<span class="cm-progress-seg" style="width:${width.toFixed(3)}%;background:${BUCKET_COLOR[bucket.key] ?? FALLBACK_BUCKET_COLOR}"
+          title="${escapeHtml(`${bucketLabel(bucket)} · ${formatTokens(bucket.tokens)}`)}"></span>`,
+      );
+    }
+    if (context.autocompact_buffer_tokens > 0) {
+      const width = context.autocompact_buffer_pct;
+      if (width > 0) {
+        filled += width;
+        segments.push(
+          `<span class="cm-progress-seg" style="width:${width.toFixed(3)}%;background:${"#52525b"}"
+            title="${escapeHtml(`Autocompact buffer · ${formatTokens(context.autocompact_buffer_tokens)}`)}"></span>`,
+        );
+      }
+    }
+    const remaining = Math.max(0, 100 - filled);
+    if (remaining > 0) {
+      segments.push(`<span class="cm-progress-seg" style="width:${remaining.toFixed(3)}%;background:${TRACK_COLOR}"></span>`);
+    }
+    return `
+      <div class="cm-progress" role="img" aria-label="上下文占用分布">${segments.join("")}</div>
+    `;
+  }
+
+  private renderActiveRows(): string {
+    const context = this.payload.context;
+    const order = [...BUCKET_ORDER];
+    const extra = context.buckets
+      .filter((bucket) => !order.includes(bucket.key as (typeof BUCKET_ORDER)[number]))
+      .map((bucket) => bucket.key);
+    const keys = [...order, ...extra];
+    const rows = keys
+      .map((key) => context.buckets.find((bucket) => bucket.key === key))
+      .filter((bucket): bucket is ContextBucket => Boolean(bucket))
+      .map((bucket) => this.renderBucketRow(bucket))
+      .join("");
+    return `<div class="cm-rows">${rows || '<div class="cm-empty">暂无活跃上下文</div>'}</div>`;
+  }
+
+  private renderBucketRow(bucket: ContextBucket): string {
+    const detailKey = this.detailKeyFor(bucket.key);
+    const color = BUCKET_COLOR[bucket.key] ?? FALLBACK_BUCKET_COLOR;
+    const tokenTitle = bucket.estimated
+      ? `已按模型校准的估算值${bucket.count ? ` · ${formatCount(bucket.count)} 项` : ""}`
+      : `${formatCount(bucket.tokens)} tokens${bucket.count ? ` · ${formatCount(bucket.count)} 项` : ""}`;
+    const tokens = `<span class="cm-row-tokens" title="${escapeHtml(tokenTitle)}">${
+      bucket.estimated ? '<span class="cm-approx">≈</span>' : ""
+    }${formatTokens(bucket.tokens)}</span>`;
+    const pct = `<span class="cm-row-pct">${pctText(bucket.pct)}</span>`;
+    const name = `<span class="cm-row-name${bucket.estimated ? " cm-estimated-title" : ""}"${
+      bucket.estimated ? ` title="${escapeHtml(tokenTitle)}"` : ""
+    }>${escapeHtml(bucketLabel(bucket))}</span>`;
+    const label = `<span class="cm-row-label"><span class="cm-swatch" style="--swatch:${color}"${
+      bucket.estimated ? ' title="估算值"' : ""
+    }></span>${name}</span>`;
+    if (detailKey) {
+      const open = this.expanded.has(detailKey);
+      return `
+        <button class="cm-row has-detail" type="button" data-jump-detail="${detailKey}"
+          aria-expanded="${open ? "true" : "false"}" title="查看明细">
+          ${label}${tokens}${pct}
+        </button>
+      `;
+    }
+    return `<div class="cm-row">${label}${tokens}${pct}</div>`;
+  }
+
+  private detailKeyFor(key: string): DetailKey | null {
+    if (key === "mcp_tools") return DETAIL_KEYS.mcp_tools;
+    if (key === "skills") return DETAIL_KEYS.skills;
+    if (key === "memory_files") return DETAIL_KEYS.memory_files;
+    return null;
+  }
+
+  private renderSecondaryRows(): string {
+    const context = this.payload.context;
+    const rows: string[] = [];
+    const bufferCount =
+      context.deferred.find((item) => item.key.toLowerCase().includes("autocompact"))?.count ?? 0;
+    // `deferred` arrives in backend order (buffer, deferred MCP, unloaded skills);
+    // free space always closes the secondary block.
+    const autocompactDeferred = context.deferred.find((item) => item.key.toLowerCase().includes("autocompact"));
+    const ordered: ContextDeferredItem[] = [];
+    if (autocompactDeferred) ordered.push(autocompactDeferred);
+    for (const item of context.deferred) {
+      if (item !== autocompactDeferred) ordered.push(item);
+    }
+    if (!autocompactDeferred && context.autocompact_buffer_tokens > 0) {
+      rows.push(
+        this.secondaryRow(
+          "Autocompact buffer",
+          context.autocompact_buffer_tokens,
+          context.autocompact_buffer_pct,
+          "#52525b",
+          bufferCount,
+        ),
+      );
+    }
+    for (const item of ordered) {
+      rows.push(this.secondaryRow(deferredLabel(item), item.tokens, null, "#52525b", item.count, "—"));
+    }
+    rows.push(
+      this.secondaryRow("Free space", context.free_space_tokens, context.free_space_pct, TRACK_COLOR, 0),
+    );
+    return `<div class="cm-rows">${rows.join("")}</div>`;
+  }
+
+  private secondaryRow(
+    label: string,
+    tokens: number,
+    pct: number | null,
+    color: string,
+    count: number,
+    pctOverride?: "—",
+  ): string {
+    const pctCell = pctOverride ?? (pct === null ? "—" : pctText(pct));
+    const countNote = count > 0 ? ` · ${formatCount(count)} 项` : "";
+    return `
+      <div class="cm-row is-secondary">
+        <span class="cm-row-label">
+          <span class="cm-swatch is-muted" style="--swatch:${color}"></span>
+          <span class="cm-row-name" title="${escapeHtml(`${label}${countNote}`)}">${escapeHtml(label)}</span>
+        </span>
+        <span class="cm-row-tokens">${formatTokens(tokens)}</span>
+        <span class="cm-row-pct">${pctCell}</span>
+      </div>
+    `;
+  }
+
+  private renderDisclosures(): string {
+    const details = this.payload.context.details;
+    return `
+      <div class="cm-disclosures">
+        ${this.disclosure(
+          DETAIL_KEYS.mcp_tools,
+          "MCP tools",
+          formatCount(details.mcp_tools.total_count),
+          this.renderMcpDetails(details.mcp_tools.servers, details.mcp_tools.loaded_count, details.mcp_tools.total_count),
+        )}
+        ${this.disclosure(
+          DETAIL_KEYS.skills,
+          "Skills",
+          formatCount(details.skills.total_count),
+          this.renderSkillDetails(details.skills.items, details.skills.loaded_count, details.skills.total_count),
+        )}
+        ${this.disclosure(
+          DETAIL_KEYS.memory_files,
+          "Rules & Memory",
+          formatCount(details.memory_files.total_count),
+          this.renderMemoryDetails(details.memory_files.items),
+        )}
+      </div>
+    `;
+  }
+
+  private disclosure(key: DetailKey, label: string, count: string, body: string): string {
+    const open = this.expanded.has(key);
+    return `
+      <div class="cm-disclosure">
+        <button class="cm-disclosure-toggle" type="button" data-toggle-detail="${key}"
+          aria-expanded="${open ? "true" : "false"}" data-focus-key="detail-${key}">
+          <span class="cm-caret${open ? " is-open" : ""}" aria-hidden="true">›</span>
+          <span class="cm-disclosure-label">${escapeHtml(label)}</span>
+          <span class="cm-disclosure-count">${count}</span>
+        </button>
+        ${open ? `<div class="cm-disclosure-body" id="cm-detail-${key}">${body}</div>` : ""}
+      </div>
+    `;
+  }
+
+  private renderMcpDetails(servers: McpServerDetail[], loadedCount: number, totalCount: number): string {
+    if (!servers.length) {
+      return `<div class="cm-detail-empty">没有已接入的 MCP server</div>`;
+    }
+    const summary = `<div class="cm-detail-head"><span class="cm-detail-name">已加载 ${formatCount(loadedCount)} / ${formatCount(
+      totalCount,
+    )} tools</span></div>`;
+    const rows = servers
+      .map((server) => {
+        const total = Math.max(server.loaded_tokens + server.deferred_tokens, 0);
+        const loadedPct = total > 0 ? (server.loaded_tokens / total) * 100 : 0;
+        const deferredPct = Math.max(0, 100 - loadedPct);
+        const tools = server.tools.length
+          ? `<div class="cm-detail-tool-list">${server.tools
+              .slice(0, 24)
+              .map(
+                (tool) => `
+              <span class="cm-detail-tool${tool.loaded ? " is-loaded" : ""}" title="${escapeHtml(
+                `${tool.name} · ${tool.loaded ? "已加载" : "延迟加载"} · ${formatTokens(tool.tokens)}`,
+              )}">
+                <span class="cm-detail-status${tool.loaded ? " is-loaded" : ""}" aria-hidden="true"></span>
+                ${escapeHtml(tool.name)}
+              </span>
+            `,
+              )
+              .join("")}</div>`
+          : "";
+        return `
+          <div class="cm-detail-group">
+            <div class="cm-detail-head">
+              <span class="cm-detail-name cm-mono-name">${escapeHtml(server.server)}</span>
+              <span class="cm-detail-meta">${formatCount(server.loaded_tools)}/${formatCount(
+                server.total_tools,
+              )} loaded · ${formatTokens(server.loaded_tokens)} + ${formatTokens(server.deferred_tokens)}</span>
+            </div>
+            <div class="cm-detail-bar" role="img" aria-label="已加载 ${pctText(loadedPct)}">
+              <span class="cm-detail-bar-loaded" style="width:${loadedPct}%"></span>
+              <span class="cm-detail-bar-deferred" style="width:${deferredPct}%"></span>
+            </div>
+            ${tools}
+          </div>
+        `;
+      })
+      .join("");
+    return summary + rows;
+  }
+
+  private renderSkillDetails(items: SkillDetail[], loadedCount: number, totalCount: number): string {
+    if (!items.length) {
+      return `<div class="cm-detail-empty">未挂载任何 skill</div>`;
+    }
+    const loaded = items.filter((item) => item.loaded);
+    const catalog = items.filter((item) => !item.loaded);
+    const row = (skill: SkillDetail): string => `
+      <div class="cm-detail-group">
+        <div class="cm-detail-head">
+          <span class="cm-detail-name" title="${escapeHtml(skill.source || skill.name)}">
+            <span class="cm-detail-status${skill.loaded ? " is-loaded" : ""}" aria-hidden="true"></span>
+            ${escapeHtml(skill.name)}
+          </span>
+          <span class="cm-detail-meta">${skill.loaded ? formatTokens(skill.tokens) : "catalog"}</span>
+        </div>
+      </div>
+    `;
+    return `
+      <div class="cm-detail-head"><span class="cm-detail-name">已加载 ${formatCount(loadedCount)} / 目录 ${formatCount(
+        totalCount,
+      )}</span></div>
+      ${loaded.map(row).join("")}
+      ${
+        catalog.length
+          ? `<div class="cm-detail-head"><span class="cm-detail-name">未加载目录 · ${formatCount(
+              catalog.length,
+            )}</span></div>` + catalog.slice(0, 18).map(row).join("")
+          : ""
+      }
+    `;
+  }
+
+  private renderMemoryDetails(items: MemoryFileDetail[]): string {
+    if (!items.length) {
+      return `<div class="cm-detail-empty">没有加载规则或记忆文件</div>`;
+    }
+    return items
+      .map(
+        (file) => `
+      <div class="cm-detail-group">
+        <div class="cm-detail-head">
+          <span class="cm-detail-name" title="${escapeHtml(file.name)}">
+            ${escapeHtml(file.name)}
+            ${file.kind ? `<span class="cm-detail-meta">${escapeHtml(file.kind)}</span>` : ""}
+          </span>
+          <span class="cm-detail-meta">${formatTokens(file.tokens)}</span>
+        </div>
+      </div>
+    `,
+      )
+      .join("");
+  }
+
+  private renderRecentStrip(): string {
+    const turns = this.modelTurns().slice(-4);
+    if (!turns.length) return "";
+    const header = `
+      <div class="cm-recent-cols" aria-hidden="true">
+        <span>轮次</span><span>命中</span><span></span><span>命中 / 净新增</span>
+      </div>
+    `;
+    const rows = turns
+      .map((turn) => {
+        const tone = hitTone(turn.cache_hit_rate);
+        const pill = `cm-cache-pill${tone === "good" ? "" : ` is-${tone}`}`;
+        return `
+          <div class="cm-recent-row">
+            <span class="cm-recent-turn">Turn ${turn.turn_number || turn.step_index}</span>
+            <span class="${pill}">${formatPercent(turn.cache_hit_rate, 0)}</span>
+            <span class="cm-mini-bar"><span class="cm-mini-bar-fill is-${tone}" style="width:${clampPercent(
+              turn.cache_hit_rate * 100,
+            )}%"></span></span>
+            <span class="cm-recent-tokens">${formatTokens(turn.cache_read_tokens)} / ${formatTokens(
+              netNewTokens(turn),
+            )}</span>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <div class="cm-recent">
+        <div class="cm-recent-head">
+          <span class="cm-section-title">最近几轮缓存命中</span>
+          <button class="cm-link-btn" type="button" data-goto-tab="cache">查看全部 →</button>
+        </div>
+        <div class="cm-recent-list">${header}${rows}</div>
+      </div>
+    `;
+  }
+
+  /* ---------------- cache section ---------------- */
+
+  private renderCacheSection(): string {
+    const summary = this.payload.context.turn_summary;
+    const turns = this.scopedTurns();
+    const active = this.scope === "active";
+    const coldStarts = active ? summary.active_cold_starts : summary.all_cold_starts;
+    // The payload only carries all-history cold-start tokens, so derive the
+    // window-scoped figure from the turns we can see.
+    const scopedColdTokens = active
+      ? turns
+          .filter((turn) => turn.kind === "turn" && turn.is_cold_start)
+          .reduce((sum, turn) => sum + (turn.total_prompt_tokens || turn.input_tokens), 0)
+      : summary.all_cold_start_tokens;
+    return `
+      <section class="cm-section cm-right-section" data-section="cache" aria-label="每轮缓存命中">
+        <div class="cm-section-head">
+          <span class="cm-section-title">每轮缓存命中明细</span>
+          <span class="cm-section-note">${formatCount(this.modelTurns().length)} 轮 · ${
+            this.payload.context.compaction_count
+          } 次压缩</span>
+        </div>
+        <div class="cm-summary-strip">
+          ${this.summaryCell(`${active ? "当前窗口" : "全部历史"}平均命中`, pctText((active ? summary.active_avg_cache_hit_rate : summary.all_avg_cache_hit_rate) * 100), active ? summary.active_avg_cache_hit_rate : summary.all_avg_cache_hit_rate)}
+          ${this.summaryCell("最新一轮命中", pctText(summary.latest_cache_hit_rate * 100), summary.latest_cache_hit_rate)}
+          ${this.summaryCell("冷启动次数", formatCount(coldStarts), null)}
+          ${this.summaryCell("冷启动浪费", formatTokens(scopedColdTokens), null)}
+        </div>
+        <div class="cm-scope-row">
+          ${this.scopeToggle()}
+          ${this.orderToggle()}
+          <span class="cm-scope-caption">${active ? "压缩后窗口" : "全部历史"} · ${formatCount(turns.length)} 步</span>
+        </div>
+        ${this.renderTurnVisual(turns)}
+        <div class="cm-turn-table" data-scroll-key="turn-table">
+          ${this.renderTurnList(turns)}
+        </div>
+      </section>
+    `;
+  }
+
+  private summaryCell(label: string, value: string, rate: number | null): string {
+    const tone = rate === null ? "" : rate >= 0.8 ? " cm-tone-good" : rate >= 0.4 ? " cm-tone-warn" : " cm-tone-bad";
+    return `
+      <div class="cm-summary-cell">
+        <span class="cm-summary-label">${escapeHtml(label)}</span>
+        <span class="cm-summary-value${tone}">${escapeHtml(value)}</span>
+      </div>
+    `;
+  }
+
+  private scopeToggle(): string {
+    const button = (scope: CacheScope, label: string): string => `
+      <button class="cm-seg-btn${this.scope === scope ? " is-active" : ""}" type="button"
+        data-scope="${scope}" aria-pressed="${this.scope === scope ? "true" : "false"}">${label}</button>
+    `;
+    return `<div class="cm-seg" role="group" aria-label="缓存统计范围">${button("active", "当前窗口")}${button(
+      "all",
+      "全部历史",
+    )}</div>`;
+  }
+
+  private orderToggle(): string {
+    const button = (order: CacheOrder, label: string): string => `
+      <button class="cm-seg-btn${this.order === order ? " is-active" : ""}" type="button"
+        data-order="${order}" aria-pressed="${this.order === order ? "true" : "false"}">${label}</button>
+    `;
+    return `<div class="cm-seg" role="group" aria-label="轮次排序">${button("newest", "最新优先")}${button(
+      "chrono",
+      "时间顺序",
+    )}</div>`;
+  }
+
+  private renderTurnVisual(turns: TurnCacheItem[]): string {
+    const modelTurns = turns.filter((turn) => turn.kind === "turn");
+    if (!modelTurns.length) return "";
+    const shown = modelTurns.slice(-40);
+    const columns = shown
+      .map((turn) => {
+        const tone = hitTone(turn.cache_hit_rate);
+        return `
+          <span class="cm-hitcol${turn.is_cold_start ? " is-cold" : ""}"
+            title="${escapeHtml(
+              `Turn ${turn.turn_number || turn.step_index} · ${formatPercent(turn.cache_hit_rate, 1)}${
+                turn.is_cold_start ? " · ⚡ 冷启动" : ""
+              }`,
+            )}">
+            <span class="cm-hitcol-fill is-${tone}" style="height:${Math.max(
+              3,
+              clampPercent(turn.cache_hit_rate * 100),
+            )}%"></span>
+          </span>
+        `;
+      })
+      .join("");
+    return `
+      <div class="cm-hitcols" role="img" aria-label="每轮缓存命中率条形图">${columns}</div>
+      <div class="cm-hitcols-axis"><span>更早</span><span>更近</span></div>
+    `;
+  }
+
+  private renderTurnList(turns: TurnCacheItem[]): string {
+    if (!turns.length) {
+      return `<div class="cm-empty">该范围内还没有轮次记录</div>`;
+    }
+    const ordered = this.order === "chrono" ? turns : [...turns].reverse();
+    return `<div class="cm-turn-list">${ordered.map((turn) => this.renderTurn(turn)).join("")}</div>`;
+  }
+
+  private renderTurn(turn: TurnCacheItem): string {
+    if (turn.kind === "checkpoint") {
+      const label = turn.label || "上下文压缩检查点";
+      return `<div class="cm-checkpoint">✂️ ${escapeHtml(label)} · ${clockOf(turn.created_at)}</div>`;
+    }
+    const tone = hitTone(turn.cache_hit_rate);
+    return `
+      <article class="cm-turn">
+        <div class="cm-turn-head">
+          <span class="cm-turn-id">#${turn.turn_number || turn.step_index}</span>
+          <span class="cm-turn-time">${clockOf(turn.created_at)}</span>
+          <span class="${tierClass(turn.model_tier)}">${MODEL_TIER_LABEL[turn.model_tier]}</span>
+          ${
+            turn.label
+              ? `<span class="cm-turn-label" title="${escapeHtml(turn.label)}">${escapeHtml(turn.label)}</span>`
+              : ""
+          }
+        </div>
+        <span class="cm-turn-hit is-${tone}">${formatPercent(turn.cache_hit_rate, 1)}</span>
+        <span class="cm-turn-bar"><span class="cm-turn-bar-fill is-${tone}" style="width:${clampPercent(
+          turn.cache_hit_rate * 100,
+        )}%"></span></span>
+        <div class="cm-turn-meta">
+          <span>缓存命中 ${formatTokens(turn.cache_read_tokens)}</span>
+          <span class="cm-dot-sep" aria-hidden="true"></span>
+          <span>净新增 ${formatTokens(netNewTokens(turn))}</span>
+          <span class="cm-dot-sep" aria-hidden="true"></span>
+          <span>输出 ${formatTokens(turn.output_tokens)}</span>
+          ${turn.is_cold_start ? '<span class="cm-cold-tag">⚡ 冷启动</span>' : ""}
+        </div>
+      </article>
+    `;
+  }
+
+  /* ---------------- usage section ---------------- */
+
+  private renderUsageSection(): string {
+    const usage = this.payload.usage;
+    const gemini = usage.gemini;
+    const executors = usage.executors;
+    const avgRate = gemini.cache_hit_rate;
+    const rateTone = avgRate >= 0.8 ? " cm-tone-good" : avgRate >= 0.4 ? " cm-tone-warn" : " cm-tone-bad";
+    const windowLabel = this.payload.window_label || WINDOW_PILL_LABEL[this.window];
+    return `
+      <section class="cm-section cm-right-section" data-section="usage" aria-label="历史消耗统计">
+        <div class="cm-section-head">
+          <span class="cm-section-title">历史消耗统计</span>
+          <span class="cm-section-note">${escapeHtml(windowLabel)}${
+            this.isNarrow ? "" : ` · ${formatCount(gemini.calls)} 次调用`
+          }</span>
+        </div>
+        ${
+          this.payload.window_label
+            ? `<div class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
+                this.payload.window_start_iso
+                  ? `<span class="cm-dot-sep" aria-hidden="true"></span><span>${clockOf(this.payload.window_start_iso)} 起</span>`
+                  : ""
+              }</div>`
+            : ""
+        }
+        ${this.isNarrow ? `<div class="cm-scope-row" style="margin-top:0">${this.renderWindowPillsInline()}</div>` : ""}
+        <div class="cm-kpis">
+          <div class="cm-kpi">
+            <span class="cm-kpi-label">Gemini 净新增</span>
+            <span class="cm-kpi-value">${formatTokens(gemini.uncached_input_tokens)}</span>
+            <span class="cm-kpi-sub">${formatCount(gemini.calls)} 次调用 · 主额度驱动</span>
+          </div>
+          <div class="cm-kpi">
+            <span class="cm-kpi-label">缓存命中率</span>
+            <span class="cm-kpi-value${rateTone}">${formatPercent(avgRate, 1)}</span>
+            <span class="cm-kpi-sub">命中 ${formatTokens(gemini.cached_input_tokens)}</span>
+          </div>
+          <div class="cm-kpi">
+            <span class="cm-kpi-label">冷启动浪费</span>
+            <span class="cm-kpi-value${gemini.cold_start_count ? " cm-tone-warn" : ""}">${formatTokens(
+              gemini.cold_start_tokens,
+            )}</span>
+            <span class="cm-kpi-sub">${formatCount(gemini.cold_start_count)} 次冷启动</span>
+          </div>
+          <div class="cm-kpi">
+            <span class="cm-kpi-label">本地执行器分流</span>
+            <span class="cm-kpi-value">${formatTokens(executors.offloaded_total_tokens)}</span>
+            <span class="cm-kpi-sub">${formatCount(executors.total_jobs)} 个任务 · ${formatCost(executors.cost_usd)}</span>
+          </div>
+        </div>
+        ${this.renderTimeline()}
+        ${this.renderModelSplit()}
+        ${this.renderLeaderboard()}
+        ${this.renderExecutors()}
+      </section>
+    `;
+  }
+
+  private renderWindowPillsInline(): string {
+    const pills = USAGE_WINDOWS.map(
+      (window) => `
+        <button class="cm-window-pill${window === this.window ? " is-active" : ""}" type="button"
+          data-window="${window}" aria-pressed="${window === this.window ? "true" : "false"}">${WINDOW_PILL_LABEL[window]}</button>
+      `,
+    ).join("");
+    return `<div class="cm-window-pills" role="group" aria-label="统计窗口" style="display:flex">${pills}</div>`;
+  }
+
+  private renderTimeline(): string {
+    const buckets = this.payload.usage.gemini.timeline;
+    if (!buckets.length) {
+      return `<div class="cm-empty">该窗口暂无调用记录</div>`;
+    }
+    const shown = buckets.slice(-48);
+    const totals = shown.map(
+      (bucket) => bucket.cached_input_tokens + bucket.uncached_input_tokens + bucket.output_tokens,
+    );
+    const max = Math.max(1, ...totals);
+    const width = 600;
+    const height = 112;
+    const top = 6;
+    const usable = height - top;
+    const slot = width / shown.length;
+    const barWidth = Math.max(1.5, Math.min(14, slot * 0.64));
+    const bars = shown
+      .map((bucket, index) => {
+        const cached = (bucket.cached_input_tokens / max) * usable;
+        const uncached = (bucket.uncached_input_tokens / max) * usable;
+        const output = (bucket.output_tokens / max) * usable;
+        const cold = (bucket.cold_start_tokens / max) * usable;
+        const x = index * slot + (slot - barWidth) / 2;
+        const tip = [
+          bucket.label,
+          `缓存命中 ${formatTokens(bucket.cached_input_tokens)}`,
+          `净新增 ${formatTokens(bucket.uncached_input_tokens)}`,
+          `输出 ${formatTokens(bucket.output_tokens)}`,
+          `冷启动 ${formatTokens(bucket.cold_start_tokens)}`,
+          `${formatCount(bucket.calls)} 次调用`,
+        ].join("\n");
+        let yCursor = height;
+        const segments: string[] = [];
+        const pushSegment = (value: number, color: string) => {
+          if (value <= 0) return;
+          const y = yCursor - value;
+          segments.push(
+            `<rect class="cm-chart-bar" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(
+              2,
+            )}" height="${value.toFixed(2)}" rx="1" fill="${color}"/>`,
+          );
+          yCursor = y;
+        };
+        pushSegment(uncached, "#3b82f6");
+        pushSegment(cached, "#94a3b8");
+        pushSegment(output, "#10b981");
+        if (cold > 0) {
+          segments.push(
+            `<rect class="cm-chart-bar" x="${x.toFixed(2)}" y="${(height - cold).toFixed(2)}" width="${barWidth.toFixed(
+              2,
+            )}" height="2" rx="1" fill="#eab308"/>`,
+          );
+        }
+        return `
+          <g class="cm-chart-bar-group" data-tip="${escapeHtml(tip)}">
+            ${segments.join("")}
+            <rect x="${(index * slot).toFixed(2)}" y="0" width="${slot.toFixed(2)}" height="${height}" fill="transparent"/>
+          </g>
+        `;
+      })
+      .join("");
+    const axisLabels = shown.length
+      ? [shown[0]?.label ?? "", shown[Math.floor(shown.length / 2)]?.label ?? "", shown[shown.length - 1]?.label ?? ""]
+      : [];
+    return `
+      <div class="cm-chart-wrap" data-chart>
+        <svg class="cm-chart-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none"
+          role="img" aria-label="Gemini 消耗时间线">${bars}</svg>
+        <div class="cm-tooltip" data-chart-tip role="status"></div>
+        <div class="cm-chart-axis">${axisLabels
+          .map((label) => `<span>${escapeHtml(label)}</span>`)
+          .join("")}</div>
+        <div class="cm-chart-legend">
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#94a3b8"></span>缓存命中</span>
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#3b82f6"></span>净新增</span>
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#10b981"></span>输出</span>
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#eab308"></span>冷启动</span>
+          <span class="cm-chart-avg">峰值 ${formatTokens(max)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderModelSplit(): string {
+    const rows = this.payload.usage.gemini.by_model;
+    if (!rows.length) return "";
+    const max = Math.max(1, ...rows.map((row) => row.uncached_input_tokens + row.cached_input_tokens));
+    const body = rows
+      .map((row) => {
+        const cachedPct = (row.cached_input_tokens / max) * 100;
+        const uncachedPct = (row.uncached_input_tokens / max) * 100;
+        return `
+          <div class="cm-model-row">
+            <span class="cm-model-name">${MODEL_TIER_LABEL[row.tier]}
+              <span class="cm-model-calls">${formatCount(row.calls)}×</span>
+            </span>
+            <span class="cm-split-bar" role="img" aria-label="${escapeHtml(
+              `${MODEL_TIER_LABEL[row.tier]} 缓存 ${formatTokens(row.cached_input_tokens)}，净新增 ${formatTokens(
+                row.uncached_input_tokens,
+              )}`,
+            )}">
+              <span class="cm-split-cached" style="width:${cachedPct}%"></span>
+              <span class="cm-split-uncached" style="width:${uncachedPct}%"></span>
+            </span>
+            <span class="cm-model-meta"><strong>${formatPercent(row.cache_hit_rate, 0)}</strong> · ${formatTokens(
+              row.uncached_input_tokens + row.cached_input_tokens,
+            )}</span>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <hr class="cm-divider">
+      <div class="cm-section-head">
+        <span class="cm-section-title">模型分层</span>
+        <span class="cm-section-note">灰=缓存 · 蓝=净新增</span>
+      </div>
+      <div class="cm-model-list">${body}</div>
+    `;
+  }
+
+  private renderLeaderboard(): string {
+    const rows = this.payload.usage.gemini.by_conversation.slice(0, 5);
+    if (!rows.length) return "";
+    const body = rows
+      .map((row, index) => {
+        const selected = row.conversation_id === this.activeId;
+        const tokens = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
+        return `
+          <button class="cm-board-row" type="button" data-inspect-conversation="${escapeHtml(row.conversation_id)}"
+            title="切换到该对话"${selected ? ' style="background:var(--cm-selected)"' : ""}>
+            <span class="cm-board-rank">${index + 1}</span>
+            <span class="cm-board-main">
+              <span class="cm-board-title">${escapeHtml(row.title)}</span>
+              <span class="cm-board-meta">${escapeHtml(
+                [row.project_name, `${formatCount(row.calls)} 次`, formatPercent(row.cache_hit_rate, 0)].filter(Boolean).join(" · "),
+              )}</span>
+            </span>
+            <span class="cm-board-tokens">${formatTokens(tokens)}
+              <small>${row.cold_start_count ? `⚡ ${formatCount(row.cold_start_count)}` : " "}</small>
+            </span>
+          </button>
+        `;
+      })
+      .join("");
+    return `
+      <hr class="cm-divider">
+      <div class="cm-section-head">
+        <span class="cm-section-title">对话消耗排行</span>
+        <span class="cm-section-note">点击切换</span>
+      </div>
+      <div class="cm-board">${body}</div>
+    `;
+  }
+
+  private renderExecutors(): string {
+    const executors = this.payload.usage.executors;
+    const rows = executors.by_executor
+      .map((row) => {
+        const max = Math.max(1, row.total_tokens);
+        const cachedPct = (row.cached_input_tokens / max) * 100;
+        return `
+          <div class="cm-exec-row">
+            <span class="cm-exec-name">${escapeHtml(row.executor)}</span>
+            <span class="cm-split-bar" role="img" aria-label="${escapeHtml(
+              `${row.executor} 缓存 ${formatTokens(row.cached_input_tokens)} / 总计 ${formatTokens(row.total_tokens)}`,
+            )}">
+              <span class="cm-split-cached" style="width:${cachedPct}%"></span>
+            </span>
+            <span class="cm-exec-meta">${formatCount(row.jobs)} jobs · ${formatTokens(row.total_tokens)} · ${formatCost(
+              row.cost_usd,
+            )}</span>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <hr class="cm-divider">
+      <div class="cm-exec-head">
+        <span class="cm-exec-title">Local Executors <span class="cm-exec-badge">Claude + Codex</span></span>
+        <span class="cm-exec-stats">
+          <span><strong>${formatCount(executors.total_jobs)}</strong> jobs</span>
+          <span><strong>${formatTokens(executors.offloaded_total_tokens)}</strong> 分流</span>
+          <span><strong>${formatPercent(executors.cache_hit_rate, 0)}</strong> 命中</span>
+          <span><strong>${formatCost(executors.cost_usd)}</strong> 估算</span>
+        </span>
+      </div>
+      ${rows ? `<div class="cm-exec-list">${rows}</div>` : '<div class="cm-empty">暂无本地执行器分流记录</div>'}
+    `;
+  }
+
+  /* ---------------- interaction ---------------- */
+
+  private bindEvents(): void {
+    this.root.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      const within = (selector: string): HTMLElement | null => target.closest<HTMLElement>(selector);
+
+      if (within("[data-toggle-conv]")) {
+        this.convOpen = !this.convOpen;
+        this.render();
+        return;
+      }
+      const conversation = within("[data-select-conversation]");
+      if (conversation?.dataset.selectConversation) {
+        this.convOpen = false;
+        this.activeId = conversation.dataset.selectConversation;
+        this.render();
+        void this.refresh();
+        return;
+      }
+      if (within("[data-inspect-conversation]")) {
+        const conversationTarget = within("[data-inspect-conversation]");
+        if (conversationTarget?.dataset.inspectConversation) {
+          this.activeId = conversationTarget.dataset.inspectConversation;
+          this.render();
+          void this.refresh();
+        }
+        return;
+      }
+      if (within("[data-refresh]")) {
+        this.manualRefresh = true;
+        void this.refresh();
+        return;
+      }
+      if (within("[data-toggle-settings]")) {
+        this.settingsOpen = !this.settingsOpen;
+        this.draftDirty = false;
+        this.settingsStatus = "";
+        this.settingsStatusKind = "idle";
+        if (this.settingsOpen) this.draft = { ...this.payload.settings };
+        this.render();
+        return;
+      }
+      const windowButton = within("[data-window]");
+      if (windowButton?.dataset.window) {
+        const next = USAGE_WINDOWS.find((window) => window === windowButton.dataset.window);
+        if (next && next !== this.window) {
+          this.window = next;
+          this.render();
+          void this.refresh();
+        }
+        return;
+      }
+      const tabButton = within("[data-tab]");
+      if (tabButton?.dataset.tab) {
+        const tab = tabButton.dataset.tab;
+        if (tab === "context" || tab === "cache" || tab === "usage") {
+          this.tab = tab;
+          this.render();
+        }
+        return;
+      }
+      if (within("[data-goto-tab]")) {
+        const goto = within("[data-goto-tab]");
+        const tab = goto?.dataset.gotoTab;
+        if (tab === "context" || tab === "cache" || tab === "usage") {
+          this.tab = tab;
+          this.render();
+        }
+        return;
+      }
+      const jump = within("[data-jump-detail]");
+      if (jump?.dataset.jumpDetail) {
+        this.expanded.add(jump.dataset.jumpDetail);
+        this.render();
+        const body = this.root.querySelector<HTMLElement>(`#cm-detail-${CSS.escape(jump.dataset.jumpDetail)}`);
+        body?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        body?.classList.add("cm-detail-flash");
+        window.setTimeout(() => body?.classList.remove("cm-detail-flash"), 1300);
+        return;
+      }
+      const disclosure = within("[data-toggle-detail]");
+      if (disclosure?.dataset.toggleDetail) {
+        const key = disclosure.dataset.toggleDetail;
+        if (this.expanded.has(key)) this.expanded.delete(key);
+        else this.expanded.add(key);
+        this.render();
+        return;
+      }
+      const scopeButton = within("[data-scope]");
+      if (scopeButton?.dataset.scope) {
+        this.scope = scopeButton.dataset.scope === "all" ? "all" : "active";
+        this.render();
+        return;
+      }
+      const orderButton = within("[data-order]");
+      if (orderButton?.dataset.order) {
+        this.order = orderButton.dataset.order === "chrono" ? "chrono" : "newest";
+        this.render();
+        return;
+      }
+      const preset = within("[data-compact-preset]");
+      if (preset?.dataset.compactPreset) {
+        this.draft.compact_warn_tokens = Number(preset.dataset.compactPreset) * 1000;
+        this.draftDirty = true;
+        this.render();
+        return;
+      }
+      const resetMode = within("[data-reset-mode]");
+      if (resetMode?.dataset.resetMode) {
+        this.draft.reset_mode = resetMode.dataset.resetMode === "custom" ? "custom" : "weekly";
+        this.draftDirty = true;
+        this.render();
+        return;
+      }
+      if (within("[data-save-settings]")) {
+        void this.saveSettings();
+        return;
+      }
+      if (within("[data-cancel-settings]")) {
+        this.settingsOpen = false;
+        this.draftDirty = false;
+        this.settingsStatus = "";
+        this.settingsStatusKind = "idle";
+        this.render();
+        return;
+      }
+      if (this.convOpen && !target.closest(".cm-conv-picker")) {
+        this.convOpen = false;
+        this.render();
+      }
+    });
+
+    this.root.addEventListener("change", (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+      const setting = target.dataset.setting;
+      if (!setting) return;
+      this.updateDraftFromInput(setting, target.value);
+    });
+
+    this.root.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        let changed = false;
+        if (this.convOpen) {
+          this.convOpen = false;
+          changed = true;
+        }
+        if (this.settingsOpen) {
+          this.settingsOpen = false;
+          this.settingsStatus = "";
+          this.settingsStatusKind = "idle";
+          changed = true;
+        }
+        if (changed) {
+          event.preventDefault();
+          this.render();
+        }
+      }
+    });
+
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
+  }
+
+  private updateDraftFromInput(setting: string, value: string): void {
+    this.draftDirty = true;
+    if (setting === "compact_warn_tokens") {
+      const thousands = Number(value);
+      if (Number.isFinite(thousands) && thousands >= 0) {
+        this.draft.compact_warn_tokens = Math.round(thousands * 1000);
+      }
+      return;
+    }
+    if (setting === "context_window_override") {
+      const thousands = Number(value);
+      if (Number.isFinite(thousands) && thousands >= 0) {
+        this.draft.context_window_override = Math.round(thousands * 1000);
+      }
+      return;
+    }
+    if (setting === "weekly_reset_weekday") {
+      this.draft.weekly_reset_weekday = Math.min(6, Math.max(0, Math.round(Number(value))));
+      return;
+    }
+    if (setting === "weekly_reset_hour") {
+      this.draft.weekly_reset_hour = Math.min(23, Math.max(0, Math.round(Number(value))));
+      return;
+    }
+    if (setting === "custom_reset_iso") {
+      this.draft.custom_reset_iso = value;
+    }
+  }
+
+  private async saveSettings(): Promise<void> {
+    if (this.savingSettings) return;
+    this.savingSettings = true;
+    this.settingsStatus = "正在保存…";
+    this.settingsStatusKind = "idle";
+    this.render();
+    try {
+      const result = await this.app.callServerTool({
+        name: TOOL_NAME,
+        arguments: this.actionArgs({ action: "update_settings", settings: { ...this.draft } }),
+      });
+      if (result.isError) throw new Error(toolResultMessage(result));
+      this.settingsStatus = "已保存";
+      this.settingsStatusKind = "ok";
+      this.draftDirty = false;
+      const payload = normalizeContextMonitorPayload(parseToolResult(result));
+      if (payload) {
+        this.apply(payload);
+      } else {
+        this.payload = { ...this.payload, settings: { ...this.draft } };
+        this.render();
+      }
+      await this.refresh();
+    } catch (error) {
+      this.settingsStatus = `保存失败：${describeError(error)}`;
+      this.settingsStatusKind = "err";
+      this.render();
+    } finally {
+      this.savingSettings = false;
+    }
+  }
+
+  private wireChart(): void {
+    const wrap = this.root.querySelector<HTMLElement>("[data-chart]");
+    const tooltip = wrap?.querySelector<HTMLElement>("[data-chart-tip]");
+    if (!wrap || !tooltip) return;
+    wrap.querySelectorAll<SVGGElement>("[data-tip]").forEach((group) => {
+      const show = (): void => {
+        const text = group.dataset.tip ?? "";
+        const [title, ...rest] = text.split("\n");
+        tooltip.innerHTML = `<div class="cm-tooltip-title">${escapeHtml(title ?? "")}</div>${rest
+          .map((line) => {
+            const splitAt = line.lastIndexOf(" ");
+            const label = splitAt === -1 ? line : line.slice(0, splitAt);
+            const value = splitAt === -1 ? "" : line.slice(splitAt + 1);
+            return `<div class="cm-tooltip-row"><span>${escapeHtml(label)}</span><span>${escapeHtml(
+              value,
+            )}</span></div>`;
+          })
+          .join("")}`;
+        const rect = wrap.getBoundingClientRect();
+        const groupRect = group.getBoundingClientRect();
+        const left = Math.min(Math.max(groupRect.left - rect.left + groupRect.width / 2, 78), Math.max(78, rect.width - 78));
+        const top = Math.max(4, groupRect.top - rect.top - 6);
+        tooltip.style.left = `${left}px`;
+        tooltip.style.top = `${top}px`;
+        tooltip.classList.add("is-visible");
+      };
+      group.addEventListener("mouseenter", show);
+      group.addEventListener("mousemove", show);
+      group.addEventListener("mouseleave", () => tooltip.classList.remove("is-visible"));
+    });
+  }
+}
+
+function formatIdle(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m`;
+  if (total < 86_400) return `${Math.floor(total / 3600)}h`;
+  return `${Math.floor(total / 86_400)}d`;
+}
+
+export function mountContextMonitor(app: App, root: HTMLElement): ContextMonitorView {
+  const view = new ContextMonitorView(app, root);
+  view.mount();
+  return view;
+}

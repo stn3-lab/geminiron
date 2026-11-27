@@ -54,6 +54,8 @@ import type {
 } from "./model";
 import { SidePanel } from "./sidePanel";
 import type { InspectorTab, SidePanelView } from "./sidePanel";
+import { mountContextMonitor } from "./monitorView";
+import type { ContextMonitorView } from "./monitorView";
 import {
   mountOrbs,
   normalizeOrbState,
@@ -67,6 +69,8 @@ import type { OrbStage, OrbState } from "./orbs";
 
 type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
 type DashboardToolName = "app_get_dashboard_state" | "open_dashboard" | "app_job_action_refresh";
+/** `context_monitor` is a separate tool surface served by the same single-file bundle. */
+type AppSurface = Surface | "context_monitor";
 
 interface ViewSnapshot {
   scrollX: number;
@@ -114,7 +118,7 @@ const root: HTMLDivElement = rootElement;
 const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
-  surface: readInitialSurface(),
+  surface: readInitialSurface() as AppSurface,
   sideTab: "overview" as InspectorTab,
   /** Side Panel drill-down: false renders the batch overview, true the job detail. */
   sideDetailOpen: false,
@@ -144,7 +148,8 @@ const state = {
 
 let flowRouter: FlowRouter | null = null;
 let sidePanel: SidePanel | null = null;
-let renderedSurface: Surface | null = null;
+let contextMonitor: ContextMonitorView | null = null;
+let renderedSurface: AppSurface | null = null;
 let previousView: ViewSnapshot | null = null;
 let mountedNodes = new Map<string, MountedNode>();
 let topologyKey = "";
@@ -220,14 +225,17 @@ function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
 }
 
-function readInitialSurface(): Surface {
+function readInitialSurface(): AppSurface {
   const meta = document.querySelector('meta[name="agent-flow-surface"]')?.getAttribute("content");
-  return asString(meta).trim().toLowerCase() === "side_panel" ? "side_panel" : "inline";
+  const surface = asString(meta).trim().toLowerCase();
+  if (surface === "side_panel") return "side_panel";
+  if (surface === "context_monitor") return "context_monitor";
+  return "inline";
 }
 
-function normalizeSurface(value: unknown): Surface | null {
+function normalizeSurface(value: unknown): AppSurface | null {
   const surface = asString(value).trim().toLowerCase();
-  if (surface === "inline" || surface === "side_panel") return surface;
+  if (surface === "inline" || surface === "side_panel" || surface === "context_monitor") return surface;
   return null;
 }
 
@@ -932,7 +940,11 @@ function normalizeDashboard(value: unknown): DashboardState {
     projectHealthSummary: normalizeHealthSummary(
       first(joined.project_health_summary, joined.projectHealthSummary),
     ),
-    surface: normalizeSurface(first(joined.surface, data.surface)),
+    // Agent Flow dashboards only ever render the inline or side-panel surfaces.
+    surface: (() => {
+      const surface = normalizeSurface(first(joined.surface, data.surface));
+      return surface === "side_panel" || surface === "inline" ? surface : null;
+    })(),
     granularity: normalizeGranularity(
       first(joined.delegation_granularity, joined.delegationGranularity, joined.granularity),
     ),
@@ -1647,12 +1659,19 @@ function render(): void {
   flowRouter = null;
   sidePanel?.dispose();
   sidePanel = null;
+  contextMonitor?.dispose();
+  contextMonitor = null;
   mountedNodes = new Map();
   topologyKey = "";
   drawerJobId = "";
   bannerHtml = "";
   renderedSurface = state.surface;
   root.innerHTML = "";
+  if (state.surface === "context_monitor") {
+    root.classList.remove("drawer-open");
+    contextMonitor = mountContextMonitor(app, root);
+    return;
+  }
   if (state.surface === "side_panel") {
     root.classList.remove("drawer-open");
     sidePanel = new SidePanel(root);
@@ -1678,6 +1697,7 @@ function refreshView(): void {
     render();
     return;
   }
+  if (state.surface === "context_monitor") return;
   if (state.surface === "side_panel") {
     if (!sidePanel) {
       render();
@@ -1806,7 +1826,10 @@ function commitDashboard(value: unknown, fromHost = false): void {
   const signature = dashboardSignature(value);
   const dashboard = normalizeDashboard(value);
   const changed = state.dashboard === null || signature !== state.lastDashboardSignature;
-  const surface = dashboard.surface && dashboard.surface !== state.surface ? dashboard.surface : null;
+  const surface =
+    dashboard.surface && dashboard.surface !== state.surface
+      ? (dashboard.surface as AppSurface)
+      : null;
   if (surface) {
     state.surface = surface;
     document.body.dataset.surface = surface;
@@ -2219,6 +2242,7 @@ function looksLikeDashboard(value: unknown): boolean {
 
 async function boot(): Promise<void> {
   render();
+  if (state.surface === "context_monitor") return;
   app.ontoolinput = () => {
     state.toolError = "";
   };

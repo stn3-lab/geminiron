@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from context_monitor import ContextMonitor  # noqa: E402
 from jobs import ALL_PROJECTS_ROOT, JobManager  # noqa: E402
 
 SERVER_NAME = "local_executors_bridge"
@@ -18,10 +19,20 @@ SERVER_VERSION = "0.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DASHBOARD_URI = "ui://local-executors/dashboard.html"
 SIDE_PANEL_URI = "ui://local-executors/side-panel.html"
+CONTEXT_MONITOR_URI = "ui://local-executors/context-monitor.html"
 DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app"
 SIDE_PANEL_META = {
     "ui": {"resourceUri": SIDE_PANEL_URI},
     "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "Agent Flow"}]},
+}
+CONTEXT_MONITOR_META = {
+    "ui": {"resourceUri": CONTEXT_MONITOR_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Context & Usage"},
+            {"type": "global", "title": "Context & Usage"},
+        ]
+    },
 }
 _LOOP_PROPERTIES = {
     "max_consecutive_errors": {
@@ -377,6 +388,59 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
+    {
+        "name": "open_context_monitor",
+        "description": (
+            "Open the Context & Usage monitor (aux pane or global entrypoint). Every argument is "
+            "optional, so the pane's `+` menu can launch it with `{}`. Shows the live context "
+            "breakdown, per-turn cache hit rate, alerts, and historical token usage for the active "
+            "Antigravity conversation and Antigravity-dispatched local-executors jobs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Conversation ID to focus, or '__auto__' / omit for the most recently active.",
+                },                "window": {
+                    "type": "string",
+                    "enum": ["5h", "since_reset", "today", "7d", "all"],
+                    "description": "Historical aggregation window (default since_reset).",
+                },
+                "project_root": {
+                    "type": "string",
+                    "description": "Absolute workspace root used to prefer the matching conversation.",
+                },
+            },
+        },
+        "_meta": CONTEXT_MONITOR_META,
+    },
+    {
+        "name": "app_context_monitor_action",
+        "description": "App-only Context & Usage endpoint for polling and settings updates.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["refresh", "update_settings"],
+                    "description": "refresh returns a fresh payload; update_settings persists then returns one.",
+                },
+                "conversation_id": {"type": "string"},
+                "window": {
+                    "type": "string",
+                    "enum": ["5h", "since_reset", "today", "7d", "all"],
+                },
+                "project_root": {"type": "string"},
+                "settings": {
+                    "type": "object",
+                    "description": "Partial settings patch for update_settings.",
+                },
+            },
+            "required": ["action"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 
@@ -400,9 +464,19 @@ def _inject_surface_meta(html: str, surface: str) -> str:
     return tag + html
 
 
-def _dashboard_html(surface: str = "inline") -> str:
+def _load_dashboard_html(surface: str = "inline") -> str:
+    """Load the single-file MCP App bundle, with an inline fallback when absent.
+
+    Every surface (inline, side panel, context monitor) boots from the same
+    ``server/ui/dashboard.html`` bundle; the surface is chosen at runtime from
+    the injected ``agent-flow-surface`` meta tag. ``LOCAL_EXECUTORS_DASHBOARD_HTML``
+    overrides the bundle path.
+    """
     override = os.environ.get("LOCAL_EXECUTORS_DASHBOARD_HTML")
-    path = Path(override).expanduser() if override else Path(__file__).resolve().parent / "ui" / "dashboard.html"
+    if override:
+        path = Path(override).expanduser()
+    else:
+        path = Path(__file__).resolve().parent / "ui" / "dashboard.html"
     html = DASHBOARD_FALLBACK_HTML
     try:
         if path.is_file():
@@ -451,11 +525,40 @@ def _dashboard_payload(
     return {"_content": summary, "_structured": state}
 
 
+def _context_monitor_payload(
+    monitor: ContextMonitor,
+    *,
+    conversation_id: str | None = None,
+    window: str | None = None,
+    project_root: str | None = None,
+) -> dict[str, Any]:
+    """Build the shared Context & Usage payload for both entrypoints."""
+    payload = monitor.snapshot(
+        conversation_id=conversation_id,
+        window=window,
+        project_root=project_root,
+    )
+    context = payload["context"]
+    summary = {
+        "surface": payload["surface"],
+        "conversation_id": payload["active_conversation_id"],
+        "title": context["title"],
+        "total_used_tokens": context["total_used_tokens"],
+        "window_limit": context["window_limit"],
+        "used_pct": context["used_pct"],
+        "free_space_tokens": context["free_space_tokens"],
+        "alerts": len(payload["alerts"]),
+        "window": payload["window"],
+    }
+    return {"_content": summary, "_structured": payload}
+
+
 class MCPServer:
     """Line-delimited JSON-RPC 2.0 MCP server over stdio."""
 
-    def __init__(self, manager: JobManager) -> None:
+    def __init__(self, manager: JobManager, monitor: ContextMonitor | None = None) -> None:
         self.manager = manager
+        self.monitor = monitor or ContextMonitor(state_dir=manager.state_dir)
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         req_id = req.get("id")
@@ -500,6 +603,13 @@ class MCPServer:
                                 "mimeType": DASHBOARD_MIME_TYPE,
                                 "_meta": {"ui": {"prefersBorder": False}},
                             },
+                            {
+                                "uri": CONTEXT_MONITOR_URI,
+                                "name": "Context & Usage",
+                                "description": "Live context breakdown and historical token usage monitor.",
+                                "mimeType": DASHBOARD_MIME_TYPE,
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            },
                         ]
                     },
                 )
@@ -509,6 +619,8 @@ class MCPServer:
                     surface = "inline"
                 elif uri == SIDE_PANEL_URI:
                     surface = "side_panel"
+                elif uri == CONTEXT_MONITOR_URI:
+                    surface = "context_monitor"
                 else:
                     return self._err(req_id, -32002, f"Resource not found: {uri}")
                 return self._ok(
@@ -518,7 +630,7 @@ class MCPServer:
                             {
                                 "uri": uri,
                                 "mimeType": DASHBOARD_MIME_TYPE,
-                                "text": _dashboard_html(surface),
+                                "text": _load_dashboard_html(surface),
                                 "_meta": {"ui": {"prefersBorder": False}},
                             }
                         ]
@@ -667,6 +779,25 @@ class MCPServer:
                 batch_id=args.get("batch_id"),
                 selected_job_id=args.get("selected_job_id"),
                 limit=int(args.get("limit", 40)),
+            )
+        if name == "open_context_monitor":
+            return _context_monitor_payload(
+                self.monitor,
+                conversation_id=args.get("conversation_id"),
+                window=args.get("window"),
+                project_root=args.get("project_root"),
+            )
+        if name == "app_context_monitor_action":
+            action = args.get("action")
+            if action == "update_settings":
+                self.monitor.update_settings(args.get("settings") or {})
+            elif action != "refresh":
+                raise ValueError(f"Unknown context monitor action: {action}")
+            return _context_monitor_payload(
+                self.monitor,
+                conversation_id=args.get("conversation_id"),
+                window=args.get("window"),
+                project_root=args.get("project_root"),
             )
         raise ValueError(f"Unknown tool: {name}")
 

@@ -615,6 +615,8 @@ class TestMCPProtocolAndAsyncJobs(unittest.TestCase):
                     "open_side_panel",
                     "app_get_dashboard_state",
                     "app_job_action",
+                    "open_context_monitor",
+                    "app_context_monitor_action",
                 },
             )
             self.assertEqual(
