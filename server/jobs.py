@@ -1605,12 +1605,44 @@ class JobManager:
         root, _ = resolve_project_identity(Path(cleaned))
         return root
 
+    @staticmethod
+    def _projects_with_running_jobs(
+        metas: list[dict[str, Any]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Group still-running jobs by their stable project root."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for meta in metas:
+            if str(meta.get("status") or "").strip().lower() != "running":
+                continue
+            root = JobManager._coerce_project_root(meta.get("project_root"))
+            if root is None or root == ALL_PROJECTS_ROOT:
+                continue
+            grouped.setdefault(root, []).append(meta)
+        return grouped
+
+    @staticmethod
+    def _project_activity_stamp(metas: list[dict[str, Any]]) -> float:
+        stamps: list[float] = []
+        for meta in metas:
+            for key in ("finished_at", "created_at"):
+                value = meta.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    stamps.append(float(value))
+        return max(stamps) if stamps else 0.0
+
     def _resolve_dashboard_project(
         self,
         project_root: str | None,
         metas: list[dict[str, Any]],
     ) -> tuple[str | None, str | None]:
-        """Resolve the project scope for a dashboard request, defaulting from context or latest job."""
+        """Resolve the project scope for a dashboard request.
+
+        With no explicit ``project_root`` (e.g. ``open_side_panel({})`` from the side
+        pane ``+`` menu), prefer a project that currently has running jobs over a
+        stale saved context: if the saved ``active_project_root`` still exists but has
+        no live work while another project does, follow the live work. Otherwise keep
+        the saved project, falling back to the most recently updated project.
+        """
         normalized = self._normalize_project_root(project_root)
         if normalized == ALL_PROJECTS_ROOT:
             return ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME
@@ -1620,10 +1652,31 @@ class JobManager:
         context = self.load_active_context()
         if context is not None:
             root = self._coerce_project_root(context.get("project_root"))
-            if root is not None:
+            context_usable = root is not None and (
+                root == ALL_PROJECTS_ROOT or Path(root).exists()
+            )
+            if context_usable:
                 if root == ALL_PROJECTS_ROOT:
                     return ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME
                 name = context.get("project_name") or Path(root).name or root
+                running = self._projects_with_running_jobs(metas)
+                if root not in running and running:
+                    live_root, live_metas = max(
+                        running.items(),
+                        key=lambda item: (
+                            len(item[1]),
+                            self._project_activity_stamp(item[1]),
+                        ),
+                    )
+                    live_name = next(
+                        (
+                            meta.get("project_name")
+                            for meta in live_metas
+                            if meta.get("project_name")
+                        ),
+                        None,
+                    )
+                    return live_root, live_name or Path(live_root).name or live_root
                 return root, name
 
         if not metas:

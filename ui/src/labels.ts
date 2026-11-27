@@ -1,4 +1,5 @@
 import type { Job, StatusKind } from "./model";
+import type { Granularity } from "./contract";
 import type { OrbVendor } from "./orbs";
 import { formatElapsed } from "./format";
 
@@ -80,6 +81,48 @@ export function orbStatusLabel(job: Job): string {
     default:
       return "Queued";
   }
+}
+
+/**
+ * Natural Chinese status copy for the Side Panel. Never expose raw internal
+ * slugs; loop protection wins over the transport status because it is the more
+ * actionable state for the reader.
+ */
+export function sideStatusLabel(job: Job): string {
+  if (job.loopHealth === "tripped") return "循环熔断";
+  if (job.loopHealth === "warning") return "循环预警";
+  const kind = statusKind(job.status);
+  if (kind === "done") return "已完成";
+  if (kind === "issues") {
+    return /timeout|timed_out|time_out/.test(job.status.toLowerCase()) ? "已超时" : "执行失败";
+  }
+  if (kind === "running") {
+    switch (job.orbState) {
+      case "thinking":
+        return "思考中";
+      case "verifying":
+        return "验证中";
+      case "executing":
+        return "执行中";
+      case "slow_warn":
+        return "响应迟缓";
+      case "stalled":
+        return "疑似停滞";
+      case "failed":
+        return "执行失败";
+      case "completed":
+        return "已完成";
+      default:
+        return "排队中";
+    }
+  }
+  return "待执行";
+}
+
+export function granularityLabel(granularity: Granularity): string {
+  if (granularity === "coarse") return "粗粒度";
+  if (granularity === "fine") return "细粒度";
+  return "均衡";
 }
 
 export function jobElapsed(job: Job): number {

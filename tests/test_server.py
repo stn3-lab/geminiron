@@ -1989,6 +1989,142 @@ class TestProjectIsolation(unittest.TestCase):
             self.assertEqual(name, "codex-gone")
 
 
+class TestSmartDefaultProjectSelection(unittest.TestCase):
+    """`open_side_panel({})` must follow live work, not a stale saved context."""
+
+    def _seed(
+        self,
+        mgr: jobs.JobManager,
+        project: Path,
+        job_id: str,
+        status: str,
+        created_at: float,
+    ) -> None:
+        job_dir = mgr.jobs_dir / job_id
+        job_dir.mkdir()
+        root = str(project.resolve())
+        mgr._save_meta(
+            {
+                "job_id": job_id,
+                "task_title": job_id,
+                "executor": "codex",
+                "role": "implementer",
+                "mode": "read_only",
+                "status": status,
+                "created_at": created_at,
+                "finished_at": created_at if status != "running" else None,
+                "exit_code": 0 if status != "running" else None,
+                "session_id": None,
+                "project_root": root,
+                "project_name": project.name,
+                "original_cwd": root,
+                "effective_cwd": root,
+                "stdout_path": str(job_dir / "stdout.log"),
+                "stderr_path": str(job_dir / "stderr.log"),
+                "last_msg_path": str(job_dir / "last_message.md"),
+            }
+        )
+
+    def _open_side_panel(self, srv: server.MCPServer) -> dict:
+        resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "open_side_panel", "arguments": {}},
+            }
+        )
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        return resp["result"]["structuredContent"]
+
+    def test_prefers_project_with_running_jobs_over_saved_context(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = root / "project-a"
+            project_b = root / "project-b"
+            project_a.mkdir()
+            project_b.mkdir()
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            now = time.time()
+            self._seed(mgr, project_a, "a-done", "completed", now - 100)
+            self._seed(mgr, project_b, "b-live", "running", now - 50)
+            mgr.save_active_context(str(project_a.resolve()), "project-a", None)
+
+            state = self._open_side_panel(srv)
+            self.assertEqual(
+                state["active_project"]["project_root"], str(project_b.resolve())
+            )
+            self.assertEqual([job["job_id"] for job in state["jobs"]], ["b-live"])
+
+    def test_saved_context_with_running_jobs_is_kept(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = root / "project-a"
+            project_b = root / "project-b"
+            project_a.mkdir()
+            project_b.mkdir()
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            now = time.time()
+            self._seed(mgr, project_a, "a-live", "running", now - 10)
+            # Another (newer) live project must not steal focus from the saved one.
+            self._seed(mgr, project_b, "b-live", "running", now)
+            mgr.save_active_context(str(project_a.resolve()), "project-a", None)
+
+            state = self._open_side_panel(srv)
+            self.assertEqual(
+                state["active_project"]["project_root"], str(project_a.resolve())
+            )
+
+    def test_no_context_prefers_most_recently_updated_project(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_a = root / "project-a"
+            project_b = root / "project-b"
+            project_a.mkdir()
+            project_b.mkdir()
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            now = time.time()
+            self._seed(mgr, project_a, "a-old", "completed", now - 100)
+            self._seed(mgr, project_b, "b-new", "completed", now)
+            mgr.active_context_path.unlink(missing_ok=True)
+
+            state = self._open_side_panel(srv)
+            self.assertEqual(
+                state["active_project"]["project_root"], str(project_b.resolve())
+            )
+
+    def test_missing_saved_project_falls_back_to_latest(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as state_tmp,
+            tempfile.TemporaryDirectory() as root_tmp,
+        ):
+            root = Path(root_tmp)
+            project_b = root / "project-b"
+            project_b.mkdir()
+            mgr = jobs.JobManager(Path(state_tmp))
+            srv = server.MCPServer(mgr)
+            self._seed(mgr, project_b, "b-done", "completed", time.time())
+            mgr.save_active_context(str(root / "ghost-project"), "ghost", None)
+
+            state = self._open_side_panel(srv)
+            self.assertEqual(
+                state["active_project"]["project_root"], str(project_b.resolve())
+            )
+
+
 class TestBatchScopingAndTitles(unittest.TestCase):
     """The inline Agent Flow card shows the current batch with accurate pill titles."""
 

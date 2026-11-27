@@ -72,6 +72,7 @@ _NO_BLOCKING_RE = re.compile(
 
 _RUNNING_STATUSES = {"running", "queued", "pending", "starting", "in_progress"}
 _FAILED_STATUSES = {"failed", "timed_out", "interrupted", "canceled", "cancelled"}
+_TERMINAL_STATUSES = _FAILED_STATUSES | {"completed"}
 
 _CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -704,6 +705,8 @@ def compute_gate_status(
 ) -> str:
     normalized = str(status or "").strip().lower().replace("-", "_")
     review = review or not_required_review()
+
+    # Hard failures win over every softer signal.
     if normalized in _FAILED_STATUSES:
         return "failed"
     if any(str(check.get("status")) == "failed" for check in checks):
@@ -711,29 +714,30 @@ def compute_gate_status(
     if review.get("status") == "changes_requested":
         return "failed"
 
+    # Real warnings: a live loop warning or out-of-scope edits.
     if loop_health in ("warning", "tripped"):
         return "warning"
     if diff_scope.get("outside_allowed_paths"):
         return "warning"
 
-    verified = [
-        check
-        for check in checks
-        if check.get("name") != "diff_scope"
-        and str(check.get("status")) in ("passed", "failed", "warning")
-    ]
+    # Only the automated verification checks count toward pass/unverified; the
+    # diff_scope row is a scope signal, not a test/build result.
+    real_checks = [check for check in checks if check.get("name") != "diff_scope"]
+    if any(str(check.get("status")) == "warning" for check in real_checks):
+        return "warning"
+    has_passed_check = any(str(check.get("status")) == "passed" for check in real_checks)
 
     if normalized in _RUNNING_STATUSES or review.get("status") == "pending":
         return "pending"
 
     if normalized == "completed":
-        if any(str(check.get("status")) == "passed" for check in checks):
+        if has_passed_check:
             return "passed"
         if role in ("explorer", "reviewer"):
             return "passed"
-        if role == "implementer" and mode == "workspace_write" and not verified:
-            return "warning"
-        return "passed" if verified else "warning"
+        # Completed cleanly but no automated test/build/typecheck command ran:
+        # this is honestly unverified, not a warning (legacy or doc/config work).
+        return "unverified"
 
     return "pending"
 
@@ -862,25 +866,39 @@ def evaluate_loop_health(
     timeout_reason: str | None = None,
     persisted: str | None = None,
 ) -> tuple[str, str | None]:
-    """Return ``(loop_health, loop_warning_reason)`` from telemetry + persisted state."""
-    del status  # Reserved: thresholds currently apply to running and finished jobs alike.
+    """Return ``(loop_health, loop_warning_reason)`` from telemetry + persisted state.
+
+    High turn/token totals only warn while a job is still active, so a big but
+    cleanly finished task never stays flagged forever. Terminal jobs only warn on
+    real trouble: a tripped guard, or an unrecovered error streak in a job that did
+    not complete cleanly.
+    """
     if timeout_reason == "loop_guard" or persisted == "tripped":
-        reason = "循环熔断：达到硬性循环/预算上限 (loop guard tripped)"
-        return "tripped", reason
+        return "tripped", "循环熔断：达到硬性循环/预算上限"
 
     telemetry = telemetry or {}
-    reasons: list[str] = []
+    normalized = str(status or "").strip().lower().replace("-", "_")
     consecutive = _int(telemetry.get("consecutive_errors"))
     turns = _int(telemetry.get("turns"))
     total_tokens = _int(telemetry.get("total_tokens"))
+
+    if normalized in _TERMINAL_STATUSES:
+        # A cleanly completed job is healthy regardless of how large the task was.
+        if normalized != "completed" and consecutive >= WARN_CONSECUTIVE_ERRORS:
+            return "warning", f"连续工具错误 {consecutive} 次，任务未正常完成"
+        return "ok", None
+
+    # Active (or unknown) job: surface in-flight budget/error pressure so AGY and
+    # the user can intervene before it becomes a hard failure.
+    reasons: list[str] = []
     if consecutive >= WARN_CONSECUTIVE_ERRORS:
-        reasons.append(f"连续工具错误 {consecutive} 次 (consecutive_errors={consecutive})")
+        reasons.append(f"连续工具错误 {consecutive} 次，可能在反复试错")
     if turns >= WARN_TURNS:
-        reasons.append(f"轮次偏多 {turns} (turns={turns})")
+        reasons.append(f"轮次偏多（{turns} 轮）")
     if total_tokens >= WARN_TOTAL_TOKENS:
-        reasons.append(f"token 消耗偏高 {total_tokens} (total_tokens={total_tokens})")
+        reasons.append(f"token 消耗偏高（约 {total_tokens / 1_000_000:.1f}M）")
     if reasons:
-        return "warning", "；".join(reasons) + " [loop warning]"
+        return "warning", "；".join(reasons) + "，建议关注或适时干预"
     return "ok", None
 
 
@@ -895,23 +913,37 @@ def _verification_of(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def _hotspot(jobs: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+    """Pick the single most actionable live issue.
+
+    Only genuine active problems count: a tripped/warning loop guard, a stalled or
+    warning idle state, or a running/failed job that is actually erroring. A clean
+    completed historical job is never a hotspot, even if its gate is merely
+    ``unverified``.
+    """
     best: dict[str, Any] | None = None
     best_score = 0
     best_reason: str | None = None
     for job in jobs:
         loop_health = str(job.get("loop_health") or "")
-        gate = str(_verification_of(job).get("gate_status") or "")
-        status = str(job.get("status") or "").strip().lower()
+        status = str(job.get("status") or "").strip().lower().replace("-", "_")
+        idle_state = str(job.get("idle_state") or "")
+        telemetry = _telemetry_of(job)
+        consecutive = _int(telemetry.get("consecutive_errors"))
+        total_errors = _int(telemetry.get("total_errors"))
         reason = None
         score = 0
         if loop_health == "tripped" or job.get("timeout_reason") == "loop_guard":
             score, reason = 4, "loop_guard"
         elif loop_health == "warning":
             score, reason = 3, "loop_warning"
-        elif gate == "failed" or status == "failed":
-            score, reason = 2, "gate_failed"
-        elif gate == "warning":
-            score, reason = 1, "gate_warning"
+        elif idle_state == "stalled":
+            score, reason = 3, "stalled"
+        elif idle_state == "warn":
+            score, reason = 2, "idle_warning"
+        elif status == "failed":
+            score, reason = 2, "job_failed"
+        elif status == "running" and (consecutive > 0 or total_errors > 0):
+            score, reason = 1, "job_errors"
         if score > best_score:
             best, best_score, best_reason = job, score, reason
     if best is None:
@@ -941,6 +973,7 @@ def summarize_health(jobs: list[dict[str, Any]]) -> dict[str, Any]:
         "gate_passed_jobs": 0,
         "gate_warning_jobs": 0,
         "gate_failed_jobs": 0,
+        "gate_unverified_jobs": 0,
     }
     for job in jobs:
         tele = _telemetry_of(job)
@@ -972,12 +1005,22 @@ def summarize_health(jobs: list[dict[str, Any]]) -> dict[str, Any]:
             counts["gate_warning_jobs"] += 1
         elif gate == "failed":
             counts["gate_failed_jobs"] += 1
+        elif gate == "unverified":
+            counts["gate_unverified_jobs"] += 1
 
     input_tokens = totals["input_tokens"]
     hotspot_job_id, hotspot_reason = _hotspot(jobs)
     return {
         "total_jobs": len(jobs),
         **counts,
+        # Denominator for a "verified/total" badge: only jobs with a real
+        # pass/warning/fail gate outcome. Unverified legacy jobs are excluded so the
+        # UI never shows a false-alarm "0/6".
+        "gate_verified_total": (
+            counts["gate_passed_jobs"]
+            + counts["gate_warning_jobs"]
+            + counts["gate_failed_jobs"]
+        ),
         **totals,
         "cache_hit_rate": (
             round(totals["cached_input_tokens"] / input_tokens, 4) if input_tokens > 0 else None

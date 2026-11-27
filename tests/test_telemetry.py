@@ -318,7 +318,7 @@ class TestVerificationGate(unittest.TestCase):
                 status="completed", checks=[], diff_scope=diff_ok, review=None,
                 loop_health="ok", role="implementer", mode="workspace_write",
             ),
-            "warning",
+            "unverified",
         )
         self.assertEqual(
             telemetry.compute_gate_status(
@@ -336,17 +336,80 @@ class TestVerificationGate(unittest.TestCase):
             "failed",
         )
 
+    def test_completed_without_detected_checks_is_unverified(self) -> None:
+        # A legacy or doc/config edit that ran no test/build command must be
+        # neutral "unverified", never a scary warning.
+        diff_ok = {"files_changed": 1, "insertions": 1, "deletions": 0, "outside_allowed_paths": []}
+        checks = [
+            {"name": "tests", "label": "单测", "status": "unknown", "detail": ""},
+            {"name": "typecheck", "label": "类型检查", "status": "unknown", "detail": ""},
+            {"name": "build", "label": "构建", "status": "unknown", "detail": ""},
+            {"name": "diff_scope", "label": "改动范围", "status": "passed", "detail": "1 files"},
+        ]
+        self.assertEqual(
+            telemetry.compute_gate_status(
+                status="completed", checks=checks, diff_scope=diff_ok, review=None,
+                loop_health="ok", role="implementer", mode="workspace_write",
+            ),
+            "unverified",
+        )
+
+    def test_warning_check_escalates_gate_to_warning(self) -> None:
+        diff_ok = {"files_changed": 1, "insertions": 1, "deletions": 0, "outside_allowed_paths": []}
+        checks = [{"name": "typecheck", "label": "类型检查", "status": "warning", "detail": "3 anys"}]
+        self.assertEqual(
+            telemetry.compute_gate_status(
+                status="completed", checks=checks, diff_scope=diff_ok, review=None,
+                loop_health="ok", role="implementer", mode="workspace_write",
+            ),
+            "warning",
+        )
+
 
 class TestLoopHealth(unittest.TestCase):
-    def test_warning_thresholds(self) -> None:
-        health, reason = telemetry.evaluate_loop_health({"consecutive_errors": 5})
+    def test_warning_thresholds_while_active(self) -> None:
+        health, reason = telemetry.evaluate_loop_health(
+            {"consecutive_errors": 5}, status="running"
+        )
         self.assertEqual(health, "warning")
-        self.assertIn("consecutive_errors=5", reason)
-        health, _ = telemetry.evaluate_loop_health({"turns": 60})
-        self.assertEqual(health, "warning")
-        health, _ = telemetry.evaluate_loop_health({"total_tokens": 15_000_000})
-        self.assertEqual(health, "warning")
+        self.assertIn("连续", reason)
+        self.assertEqual(
+            telemetry.evaluate_loop_health({"turns": 60}, status="running")[0], "warning"
+        )
+        self.assertEqual(
+            telemetry.evaluate_loop_health({"total_tokens": 15_000_000}, status="running")[0],
+            "warning",
+        )
+        # Unknown/None status is treated as active (conservative).
+        self.assertEqual(telemetry.evaluate_loop_health({"turns": 60})[0], "warning")
         self.assertEqual(telemetry.evaluate_loop_health({"turns": 10})[0], "ok")
+
+    def test_completed_high_volume_job_stays_ok(self) -> None:
+        health, reason = telemetry.evaluate_loop_health(
+            {"turns": 120, "total_tokens": 20_000_000, "consecutive_errors": 9},
+            status="completed",
+            timeout_reason="idle",
+        )
+        self.assertEqual(health, "ok")
+        self.assertIsNone(reason)
+
+    def test_terminal_non_completed_only_warns_on_error_streak(self) -> None:
+        # High turns alone must not flag a finished (failed) job.
+        self.assertEqual(
+            telemetry.evaluate_loop_health({"turns": 200, "total_tokens": 30_000_000}, status="failed")[0],
+            "ok",
+        )
+        health, reason = telemetry.evaluate_loop_health(
+            {"consecutive_errors": 5, "turns": 100}, status="failed"
+        )
+        self.assertEqual(health, "warning")
+        self.assertIn("连续", reason)
+
+    def test_warning_reason_is_natural_chinese(self) -> None:
+        _, reason = telemetry.evaluate_loop_health({"turns": 70}, status="running")
+        self.assertNotIn("loop_warning", reason)
+        self.assertNotIn("[loop warning]", reason)
+        self.assertIn("轮次", reason)
 
     def test_tripped_from_timeout_reason(self) -> None:
         health, reason = telemetry.evaluate_loop_health({}, timeout_reason="loop_guard")
@@ -670,6 +733,68 @@ class TestHealthSummaryRollup(unittest.TestCase):
             details = mgr.get_task_details("j-one")
             for key in ("telemetry", "loop_health", "loop_warning_reason", "verification"):
                 self.assertIn(key, details)
+
+    def test_completed_high_turn_job_is_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as state_tmp:
+            mgr = jobs.JobManager(Path(state_tmp))
+            turns = [
+                {"type": "turn.completed", "usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 500,
+                }}
+                for _ in range(60)
+            ]
+            _write_job_with_meta(
+                mgr,
+                {
+                    "job_id": "j-big",
+                    "batch_id": "h-big",
+                    "status": "completed",
+                    # A stale persisted warning must be recomputed away.
+                    "loop_health": "warning",
+                    "loop_warning_reason": "轮次偏多（60 轮）",
+                },
+                stdout=_jsonl(*turns),
+            )
+            state = mgr.get_dashboard_state(batch_id="h-big")
+            job = next(item for item in state["jobs"] if item["job_id"] == "j-big")
+            self.assertEqual(job["telemetry"]["turns"], 60)
+            self.assertEqual(job["loop_health"], "ok")
+            self.assertIsNone(job["loop_warning_reason"])
+            self.assertEqual(job["verification"]["gate_status"], "unverified")
+            self.assertEqual(state["health_summary"]["warning_jobs"], 0)
+            self.assertEqual(state["health_summary"]["gate_unverified_jobs"], 1)
+            self.assertIsNone(state["health_summary"]["hotspot_job_id"])
+            self.assertIsNone(state["health_summary"]["hotspot_reason"])
+
+    def test_summarize_counts_unverified_and_verified_total(self) -> None:
+        payload = [
+            {"job_id": "u", "status": "completed", "loop_health": "ok",
+             "verification": {"gate_status": "unverified"}, "telemetry": {}},
+            {"job_id": "p", "status": "completed", "loop_health": "ok",
+             "verification": {"gate_status": "passed"}, "telemetry": {}},
+            {"job_id": "r", "status": "running", "loop_health": "ok",
+             "verification": {"gate_status": "pending"}, "telemetry": {}},
+            {"job_id": "f", "status": "failed", "loop_health": "ok",
+             "verification": {"gate_status": "failed"}, "telemetry": {}},
+            {"job_id": "w", "status": "completed", "loop_health": "ok",
+             "verification": {"gate_status": "warning"}, "telemetry": {}},
+        ]
+        summary = telemetry.summarize_health(payload)
+        self.assertEqual(summary["gate_unverified_jobs"], 1)
+        self.assertEqual(summary["gate_passed_jobs"], 1)
+        self.assertEqual(summary["gate_warning_jobs"], 1)
+        self.assertEqual(summary["gate_failed_jobs"], 1)
+        self.assertEqual(summary["gate_verified_total"], 3)
+
+    def test_clean_completed_job_is_not_a_hotspot(self) -> None:
+        payload = [
+            {"job_id": "clean", "status": "completed", "loop_health": "ok",
+             "idle_state": None, "verification": {"gate_status": "unverified"},
+             "telemetry": {"turns": 80, "total_tokens": 16_000_000}},
+        ]
+        summary = telemetry.summarize_health(payload)
+        self.assertIsNone(summary["hotspot_job_id"])
+        self.assertIsNone(summary["hotspot_reason"])
 
 
 class TestDualSurfaceTools(unittest.TestCase):

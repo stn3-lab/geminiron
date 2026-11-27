@@ -116,6 +116,8 @@ const state = {
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
   surface: readInitialSurface(),
   sideTab: "overview" as InspectorTab,
+  /** Side Panel drill-down: false renders the batch overview, true the job detail. */
+  sideDetailOpen: false,
   topologyCollapsed: false,
   activeProject: { projectRoot: null, projectName: null } as ActiveProject,
   projects: [] as ProjectInfo[],
@@ -305,7 +307,13 @@ function normalizeCheckStatus(value: unknown): VerificationCheckStatus {
 
 function normalizeGateStatus(value: unknown, checks: readonly VerificationCheck[]): GateStatus {
   const status = asString(value).trim().toLowerCase();
-  if (status === "passed" || status === "warning" || status === "failed" || status === "pending") {
+  if (
+    status === "passed" ||
+    status === "warning" ||
+    status === "failed" ||
+    status === "pending" ||
+    status === "unverified"
+  ) {
     return status;
   }
   if (checks.some((check) => check.status === "failed")) return "failed";
@@ -313,6 +321,9 @@ function normalizeGateStatus(value: unknown, checks: readonly VerificationCheck[
   if (checks.length && checks.every((check) => check.status === "passed" || check.status === "skipped")) {
     return "passed";
   }
+  // A completed job whose checklist never ran is "unverified", not a scary
+  // "pending" gate. The Side Panel renders this as a calm neutral state.
+  if (checks.length && checks.every((check) => check.status === "unknown")) return "unverified";
   return "pending";
 }
 
@@ -398,6 +409,13 @@ function normalizeHealthSummary(value: unknown): HealthSummary | null {
     gatePassedJobs: asNumber(first(health.gate_passed_jobs, health.gatePassedJobs)) ?? 0,
     gateWarningJobs: asNumber(first(health.gate_warning_jobs, health.gateWarningJobs)) ?? 0,
     gateFailedJobs: asNumber(first(health.gate_failed_jobs, health.gateFailedJobs)) ?? 0,
+    gateUnverifiedJobs:
+      asNumber(first(health.gate_unverified_jobs, health.gateUnverifiedJobs)) ?? 0,
+    gateVerifiedTotal:
+      asNumber(first(health.gate_verified_total, health.gateVerifiedTotal)) ??
+      (asNumber(first(health.gate_passed_jobs, health.gatePassedJobs)) ?? 0) +
+        (asNumber(first(health.gate_warning_jobs, health.gateWarningJobs)) ?? 0) +
+        (asNumber(first(health.gate_failed_jobs, health.gateFailedJobs)) ?? 0),
     hotspotJobId: asString(first(health.hotspot_job_id, health.hotspotJobId)) || null,
     hotspotReason: asString(first(health.hotspot_reason, health.hotspotReason)) || null,
   };
@@ -422,6 +440,7 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
   let gatePassedJobs = 0;
   let gateWarningJobs = 0;
   let gateFailedJobs = 0;
+  let gateUnverifiedJobs = 0;
   let hotspotJobId: string | null = null;
   let hotspotReason: string | null = null;
   for (const job of jobs) {
@@ -445,6 +464,7 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
     if (job.verification?.gateStatus === "passed") gatePassedJobs += 1;
     if (job.verification?.gateStatus === "warning") gateWarningJobs += 1;
     if (job.verification?.gateStatus === "failed") gateFailedJobs += 1;
+    if (job.verification?.gateStatus === "unverified") gateUnverifiedJobs += 1;
   }
   const cacheDenominator = cachedInputTokens + netNewInputTokens;
   return {
@@ -467,6 +487,8 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
     gatePassedJobs,
     gateWarningJobs,
     gateFailedJobs,
+    gateUnverifiedJobs,
+    gateVerifiedTotal: gatePassedJobs + gateWarningJobs + gateFailedJobs,
     hotspotJobId,
     hotspotReason,
   };
@@ -1604,7 +1626,7 @@ function sidePanelView(): SidePanelView {
     health: state.dashboard?.healthSummary ?? null,
     projectHealth: state.dashboard?.projectHealthSummary ?? null,
     graph: graph(),
-    selectedJob: selectedJob(),
+    selectedJob: state.sideDetailOpen ? selectedJob() : null,
     selectedTab: state.sideTab,
     topologyCollapsed: state.topologyCollapsed,
     hostCanMessage: Boolean(state.hostCapabilities?.message),
@@ -1822,12 +1844,8 @@ function commitDashboard(value: unknown, fromHost = false): void {
     state.selectedJobId = dashboard.selectedJobId || "";
     state.drawerOpen = false;
   }
-  if (state.surface === "side_panel" && !state.selectedJobId) {
-    state.selectedJobId =
-      visibleJobs().find((job) => statusKind(job.status) === "running")?.id ??
-      visibleJobs()[0]?.id ??
-      "";
-  }
+  // The Side Panel starts on the batch overview (View A); drilling into a job is
+  // always an explicit user action and must survive background polling.
   if (surface) {
     render();
   } else if (changed) {
@@ -1992,6 +2010,7 @@ function openDrawer(jobId: string): void {
   if (changedJob) state.sideTab = "overview";
   if (state.surface === "side_panel") {
     state.drawerOpen = false;
+    state.sideDetailOpen = true;
     refreshView();
     void fetchDashboard({ manual: true }).then(() => schedulePolling());
     return;
@@ -2076,6 +2095,12 @@ root.addEventListener("click", (event) => {
     closeDrawer();
     return;
   }
+  if (target.closest("[data-back-overview]")) {
+    state.sideDetailOpen = false;
+    state.sideTab = "overview";
+    refreshView();
+    return;
+  }
   if (target.closest("[data-toggle-topology]")) {
     state.topologyCollapsed = !state.topologyCollapsed;
     refreshView();
@@ -2133,6 +2158,7 @@ root.addEventListener("change", (event) => {
     state.batchPinned = false;
     state.batchScope = "current";
     state.activeBatchId = "";
+    state.sideDetailOpen = false;
     void fetchDashboard({ manual: true }).then(() => schedulePolling());
     return;
   }
@@ -2145,11 +2171,19 @@ root.addEventListener("change", (event) => {
       state.activeBatchId = target.value;
     }
     state.batchPinned = true;
+    state.sideDetailOpen = false;
     void fetchDashboard({ manual: true }).then(() => schedulePolling());
   }
 });
 
 root.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.surface === "side_panel" && state.sideDetailOpen) {
+    event.preventDefault();
+    state.sideDetailOpen = false;
+    state.sideTab = "overview";
+    refreshView();
+    return;
+  }
   if (event.key === "Escape" && state.drawerOpen) {
     event.preventDefault();
     closeDrawer();

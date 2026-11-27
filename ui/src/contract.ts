@@ -1,7 +1,7 @@
 export type Surface = "inline" | "side_panel";
 export type Granularity = "balanced" | "coarse" | "fine";
 export type LoopHealth = "ok" | "warning" | "tripped";
-export type GateStatus = "passed" | "warning" | "failed" | "pending";
+export type GateStatus = "passed" | "warning" | "failed" | "pending" | "unverified";
 export type VerificationCheckStatus = "passed" | "failed" | "warning" | "skipped" | "unknown";
 export type ReviewStatus = "not_required" | "pending" | "approved" | "changes_requested";
 
@@ -70,6 +70,8 @@ export interface HealthSummary {
   gatePassedJobs: number;
   gateWarningJobs: number;
   gateFailedJobs: number;
+  gateUnverifiedJobs: number;
+  gateVerifiedTotal: number;
   hotspotJobId: string | null;
   hotspotReason: string | null;
 }

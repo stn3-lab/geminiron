@@ -42,7 +42,8 @@ Every `dispatch_task` call must include:
 - `phase`: one of `explore`, `plan`, `execute`, `review`, `verify`, `other`.
 - `depends_on`: job IDs whose output this task consumes, when known.
 - `assignment_reason`: a short reason this executor/role was chosen.
-- `open_dashboard(project_root="<current workspace root>", batch_id="<batch>")`: call it when a batch starts and when work changes state, so the user can track live progress in **Agent Flow** as an inline card. Use `open_side_panel(...)` (same arguments, all optional — `{}` works from the side pane `+` menu) when the user wants a persistent **aux-pane** companion view; it renders the same dashboard in Side Panel mode.
+- `open_side_panel(project_root="<current workspace root>", batch_id="<batch>")`: this is the **primary, default** visual surface. Call it every time a batch is dispatched and again whenever batch state changes, so the user tracks live progress in the always-visible **Agent Flow** side panel (aux pane). Every argument is optional, so the side pane's `+` menu can launch it with `{}`.
+- Do **NOT** call `open_dashboard` (the inline conversation card) by default. Inline MCP App cards get folded into `Worked for xxm`, unmount when the user switches conversations, and duplicate across turns, so they are a poor live monitor. Call `open_dashboard` only when the user explicitly asks for an inline snapshot in chat.
 
 Also:
 

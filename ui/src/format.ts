@@ -91,6 +91,16 @@ export function formatElapsed(seconds: number): string {
   return `${secs}s`;
 }
 
+/** Serene, compact elapsed label for the side panel (`18m`, `1h 4m`, `42s`). */
+export function formatElapsedCompact(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (hours) return `${hours}h ${minutes}m`;
+  if (minutes) return `${minutes}m`;
+  return `${total % 60}s`;
+}
+
 export function cacheTone(value: number | null | undefined): "good" | "warn" | "bad" | "muted" {
   const rate = normalizeRate(value);
   if (rate === null) return "muted";
@@ -118,6 +128,7 @@ export function gateLabel(status: VerificationCheckStatus | GateStatus): string 
   if (status === "warning") return "预警";
   if (status === "skipped") return "跳过";
   if (status === "pending") return "待验";
+  if (status === "unverified") return "未验证";
   return "未知";
 }
 
