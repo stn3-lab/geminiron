@@ -439,7 +439,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["action"],
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
+        # Antigravity only registers tools whose visibility includes "model" in its
+        # per-server registry, so an app-only tool is reported as disabled when the
+        # UI calls it via app.callServerTool. Keep "model" alongside "app" so the
+        # schema is materialized and the endpoint stays reachable from the app.
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
 ]
 

@@ -740,7 +740,7 @@ class TestServerRegistration(unittest.TestCase):
             )
             self.assertEqual(tools["open_context_monitor"]["inputSchema"].get("required", []), [])
             self.assertEqual(
-                tools["app_context_monitor_action"]["_meta"], {"ui": {"visibility": ["app"]}}
+                tools["app_context_monitor_action"]["_meta"], {"ui": {"visibility": ["model", "app"]}}
             )
             self.assertEqual(tools["app_context_monitor_action"]["inputSchema"]["required"], ["action"])
 
@@ -920,6 +920,46 @@ class TestServerRegistration(unittest.TestCase):
             self.assertEqual(settings["compact_warn_tokens"], 250_000)
             self.assertEqual(settings["weekly_reset_hour"], 9)
             self.assertTrue((state / "monitor_settings.json").is_file())
+
+    def test_open_tool_serves_refresh_fallback_payload(self) -> None:
+        """The UI falls back to open_context_monitor when the app action tool is disabled."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / "state"
+            (state / "jobs").mkdir(parents=True)
+            srv = self._server(state)
+            srv.monitor = self._monitor(base, state)
+
+            action = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "app_context_monitor_action",
+                        "arguments": {"action": "refresh", "window": "today", "conversation_id": "conv-server"},
+                    },
+                }
+            )
+            fallback = srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "open_context_monitor",
+                        "arguments": {"window": "today", "conversation_id": "conv-server"},
+                    },
+                }
+            )
+            self.assertFalse(action["result"]["isError"], action["result"])
+            self.assertFalse(fallback["result"]["isError"], fallback["result"])
+            action_payload = action["result"]["structuredContent"]
+            fallback_payload = fallback["result"]["structuredContent"]
+            self.assertEqual(fallback_payload["window"], "today")
+            self.assertEqual(fallback_payload["window"], action_payload["window"])
+            self.assertEqual(fallback_payload["context"], action_payload["context"])
+            self.assertEqual(fallback_payload["settings"], action_payload["settings"])
 
     def test_existing_tools_still_work(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

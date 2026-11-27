@@ -33,6 +33,11 @@ import {
 const POLL_MS = 2500;
 const STYLE_ID = "context-monitor-style";
 const TOOL_NAME = "app_context_monitor_action";
+// Hosts only register tools whose visibility includes "model" in their server
+// registry. `open_context_monitor` is always registered (it ships the panel), and
+// it returns the same payload as a `refresh`, so it doubles as the fallback when a
+// host has `app_context_monitor_action` disabled (stale tool list, opted-out tool).
+const OPEN_TOOL_NAME = "open_context_monitor";
 
 type MonitorTab = "context" | "cache" | "usage";
 type CacheScope = "active" | "all";
@@ -98,6 +103,17 @@ function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return toolResultMessage(error);
+}
+
+/** True when the host refused the tool itself rather than the request it carried. */
+function isToolUnavailableError(error: unknown): boolean {
+  const message = describeError(error).toLowerCase();
+  return (
+    message.includes("permission_denied") ||
+    message.includes("is disabled") ||
+    message.includes("tool not found") ||
+    message.includes("unknown tool")
+  );
 }
 
 function pad2(value: number): string {
@@ -316,17 +332,39 @@ export class ContextMonitorView {
     return args;
   }
 
-  private async refresh(): Promise<void> {
-    if (this.disposed || this.inFlight) return;
-    if (!this.connected) return;
-    this.inFlight = true;
-    this.syncTransient();
+  /** Arguments for `open_context_monitor`, which takes the same focus fields minus `action`. */
+  private openArgs(): Record<string, unknown> {
+    const args: Record<string, unknown> = { window: this.window };
+    if (this.activeId) args.conversation_id = this.activeId;
+    return args;
+  }
+
+  private async callRefreshTool(): Promise<unknown> {
     try {
       const result = await this.app.callServerTool({
         name: TOOL_NAME,
         arguments: this.actionArgs(),
       });
       if (result.isError) throw new Error(toolResultMessage(result));
+      return result;
+    } catch (error) {
+      if (!isToolUnavailableError(error)) throw error;
+      const result = await this.app.callServerTool({
+        name: OPEN_TOOL_NAME,
+        arguments: this.openArgs(),
+      });
+      if (result.isError) throw new Error(toolResultMessage(result));
+      return result;
+    }
+  }
+
+  private async refresh(): Promise<void> {
+    if (this.disposed || this.inFlight) return;
+    if (!this.connected) return;
+    this.inFlight = true;
+    this.syncTransient();
+    try {
+      const result = await this.callRefreshTool();
       const next = normalizeContextMonitorPayload(parseToolResult(result));
       if (!next) throw new Error("监控返回了无法识别的数据结构");
       this.error = "";
