@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="GeminIron" width="112" height="112">
+  <img src="assets/geminiron-reveal.gif" alt="GeminIron armor suit-up reveal" width="480">
 </p>
 
 <h1 align="center">GeminIron <code>com.stn3.geminiron</code></h1>
