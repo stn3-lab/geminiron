@@ -3,7 +3,7 @@ __pycache__/
 .pytest_cache/
 .state/
 .DS_Store
-node_modules/
+node_modules
 ui/.vite/
 ui/dist/
 .test-dist/

@@ -97,6 +97,9 @@ async function buildTests() {
 
 const wantsTests = process.argv.includes("--tests");
 if (wantsTests) {
+  // Tests spawn the real `dist/*.mjs` entrypoints, so make sure they are fresh
+  // even when `npm test` runs without a preceding `npm run build`.
+  await buildEntrypoints();
   await buildTests();
 } else {
   await buildEntrypoints();
