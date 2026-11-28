@@ -192,7 +192,7 @@ function deny(reason) {
   return { decision: "deny", reason };
 }
 function logReason() {
-  return "Blocked raw executor log read. Do not read GeminIron jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the context window. Use get_task_details(job_id=..., log_tail_lines=...) for a bounded tail, or run server/wait_jobs.py <job_id> to wait for completion with zero context cost.";
+  return "Blocked raw executor log read. Do not read GeminIron jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the context window. Use get_task_details(job_id=..., log_tail_lines=...) for a bounded tail, or run dist/wait-jobs.mjs <job_id> to wait for completion with zero context cost.";
 }
 function editReason(filePath) {
   return `Blocked direct AGY code edit of ${filePath}. AGY must delegate all code and config edits to a GeminIron executor via dispatch_task (or resume_task), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (legacy alias AGY_DIRECT_EDIT_EMERGENCY=1).`;

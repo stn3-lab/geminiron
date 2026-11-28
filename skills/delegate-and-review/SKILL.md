@@ -24,7 +24,7 @@ GeminIron is the execution backbone: AGY is the product lead, planner, dispatche
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
 3. Call `open_side_panel(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow** switches to and isolates the current project while the user watches progress in the always-visible side panel. This is the **default** surface; every argument is optional, so `{}` works from the side pane `+` menu and refreshes stay in Side Panel mode via `app_job_action(surface="side_panel")`. Use the workspace/project root, not a subdirectory; pass `project_root="__all__"` only for an explicit cross-project view. Do **not** call `open_dashboard` (inline card) by default — it gets folded into `Worked for xxm`, unmounts on conversation switch, and duplicates across turns. Only use `open_dashboard` when the user explicitly asks for an inline snapshot in chat.
 4. Start the Zero-Token Background Waiter and end the turn immediately:
-   `run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   `run_command("node ~/.gemini/config/plugins/geminiron/dist/wait-jobs.mjs <job_id ...>", WaitMsBeforeAsync=500)`
    It blocks in the background with 0 wakeups and 0 tokens; do not dump raw output into the chat.
 5. When the waiter returns, read the explorer summary and synthesize it into a short product-level plan and align with the user before implementation.
 
@@ -61,7 +61,7 @@ Also:
 ## Phase 3: Wait and Translate
 
 1. After every `dispatch_task`, run the Zero-Token Background Waiter and end the turn:
-   `run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)`
+   `run_command("node ~/.gemini/config/plugins/geminiron/dist/wait-jobs.mjs <job_id ...>", WaitMsBeforeAsync=500)`
    It blocks in the background, costs 0 wakeups and 0 tokens, and returns when every listed job finishes.
 2. Never use `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded tail.
 3. Translate state into product language using the dashboard fields (`activity_label`, `stage_progress`, `idle_sec`, `timeout_reason`, `loop_health`).

@@ -4,12 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-// Wave 1 dual-writes the bundle: `dist/` is the new Node runtime home, while
-// `server/ui/` keeps the Python bridge working until the Wave 3 cutover.
-const outPaths = [
-  path.resolve(root, "..", "dist", "ui", "dashboard.html"),
-  path.resolve(root, "..", "server", "ui", "dashboard.html"),
-];
+// The Node runtime serves the single-file bundle from `dist/ui/dashboard.html`.
+const outPaths = [path.resolve(root, "..", "dist", "ui", "dashboard.html")];
 
 const result = await build({
   entryPoints: ["src/main.ts"],

@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ${PLUGIN_ROOT}/scripts/hook-guard.py",
+            "command": "node ./dist/hook-guard.mjs",
             "timeout": 10
           }
         ]

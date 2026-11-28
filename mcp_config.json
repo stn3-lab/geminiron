@@ -1,13 +1,10 @@
 {
   "mcpServers": {
     "geminiron_bridge": {
-      "command": "python3",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/server/server.py"
-      ],
-      "env": {
-        "PYTHONUNBUFFERED": "1"
-      }
+        "${PLUGIN_ROOT}/dist/server.mjs"
+      ]
     }
   }
 }

@@ -1903,7 +1903,7 @@ export class ContextMonitor {
     projectRoot: string | null,
     now: Date,
   ): Dict | null {
-    if (conversationId && conversationId !== "auto") {
+    if (conversationId && conversationId !== "auto" && conversationId !== "__auto__") {
       const exact = conversations.find((conversation) => conversation.id === conversationId);
       if (exact) {
         return exact;

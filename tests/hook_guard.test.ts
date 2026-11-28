@@ -98,7 +98,7 @@ function assertAllowed(
 test("denies read_file of stdout log", () => {
   const output = assertDenied(payload("read_file", { Path: JOBS_LOG }));
   assert.ok(String(output.reason).includes("get_task_details"));
-  assert.ok(String(output.reason).includes("wait_jobs.py"));
+  assert.ok(String(output.reason).includes("dist/wait-jobs.mjs"));
   assert.ok(String(output.reason).includes("GeminIron"));
 });
 

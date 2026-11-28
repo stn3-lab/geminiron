@@ -96,7 +96,7 @@ function logReason(): string {
     "Blocked raw executor log read. Do not read GeminIron " +
     "jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the " +
     "context window. Use get_task_details(job_id=..., log_tail_lines=...) " +
-    "for a bounded tail, or run server/wait_jobs.py <job_id> to wait for " +
+    "for a bounded tail, or run dist/wait-jobs.mjs <job_id> to wait for " +
     "completion with zero context cost."
   );
 }

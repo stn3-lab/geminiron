@@ -36,9 +36,9 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
 
 ## Architecture
 
-- `server/`: Zero-dependency Python 3 stdio MCP server (`geminiron_bridge`).
-  - Async background job execution (`dispatch_task`) with a zero-token `server/wait_jobs.py` background waiter, so AGY never polls.
-  - `hooks.json` + `scripts/hook-guard.py`: a PreToolUse hard guard (`geminiron-agy-guard`) against raw-log reads and direct AGY code edits.
+- `src/` + `dist/`: Zero-runtime-dependency TypeScript/Node.js (>= 18) stdio MCP server (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only).
+  - Async background job execution (`dispatch_task`) with a zero-token `dist/wait-jobs.mjs` background waiter, so AGY never polls.
+  - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse hard guard (`geminiron-agy-guard`) against raw-log reads and direct AGY code edits.
   - Streaming step tracking for Claude `stream-json` and Codex `--json` output.
   - Human-friendly activity translation: `stage`, `activity_label`, and `stage_progress`.
   - Heartbeat and liveness fields: `last_activity_at`, `idle_sec`, and `timeout_reason`.
@@ -47,8 +47,8 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
   - Project isolation: each job persists `project_root`/`project_name`; dashboard tools strictly filter jobs, batches, and summary to the active project (or `__all__`).
   - Native session continuation (`resume_task`) and isolated Git worktrees (`use_worktree`, branches under `geminiron/<job_id>`, `merge_worktree`).
   - On-demand bounded diff/log inspection (`get_task_details`).
-  - `server/context_monitor.py`: cached, bounded Context & Usage aggregation across Antigravity transcripts and dispatched jobs.
-- `server/ui/dashboard.html`: single-file MCP App bundle shared by every surface (inline, side panel, context monitor), built from `ui/`.
+  - `src/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity transcripts and dispatched jobs.
+- `dist/ui/dashboard.html`: single-file MCP App bundle shared by every surface (inline, side panel, context monitor), built from `ui/`.
 - `rules/AGENTS.md`: Product-first chat and strict-delegation rules.
 - `skills/`:
   - `delegate-and-review`: Product direction -> Explore -> Dispatch -> Review -> Merge workflow.
@@ -70,7 +70,7 @@ Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Resources are served as `ui://geminiron/dashboard.html`, `ui://geminiron/side-panel.html`, and `ui://geminiron/context-monitor.html`. `open_side_panel` exposes the `aux_pane` entrypoint under the title **Agent Flow**; `open_context_monitor` exposes `aux_pane` + `global` under **Context & Usage**. If the bundled `server/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` (legacy: `LOCAL_EXECUTORS_DASHBOARD_HTML`) to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Resources are served as `ui://geminiron/dashboard.html`, `ui://geminiron/side-panel.html`, and `ui://geminiron/context-monitor.html`. `open_side_panel` exposes the `aux_pane` entrypoint under the title **Agent Flow**; `open_context_monitor` exposes `aux_pane` + `global` under **Context & Usage**. If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` (legacy: `LOCAL_EXECUTORS_DASHBOARD_HTML`) to override the HTML path during development.
 
 ### Activity Payload
 
@@ -89,10 +89,10 @@ Each dashboard job includes:
 **Zero-Token Background Waiter.** After every `dispatch_task` / `resume_task`, run:
 
 ```text
-run_command("python3 ~/.gemini/config/plugins/geminiron/server/wait_jobs.py <job_id ...>", WaitMsBeforeAsync=500)
+run_command("node ~/.gemini/config/plugins/geminiron/dist/wait-jobs.mjs <job_id ...>", WaitMsBeforeAsync=500)
 ```
 
-and end the turn immediately. `wait_jobs.py` blocks in the background until the listed jobs finish, so AGY costs 0 wakeups and 0 tokens while waiting. The `wait_command` returned by `dispatch_task` already points at whichever plugin directory is running. Do not use `schedule` + `wait_or_poll` empty polling loops.
+and end the turn immediately. `wait-jobs.mjs` blocks in the background until the listed jobs finish, so AGY costs 0 wakeups and 0 tokens while waiting. The `wait_command` returned by `dispatch_task` already points at whichever plugin directory is running. Do not use `schedule` + `wait_or_poll` empty polling loops.
 
 `dispatch_task` and `resume_task` default to a 4-hour wall-clock budget (`timeout_sec=14400`) and accept up to 24 hours (`86400`). A two-tier silent heartbeat watches output: 3–5 minutes without new output raises an amber warning on the Agent Flow canvas, and 15–20 minutes without output triggers a stall wakeup/termination (`idle_timeout_sec=1080` by default). Idle termination records `status="timed_out"` and `timeout_reason="idle"`; wall-clock expiry records `timeout_reason="wall_clock"`.
 
@@ -100,9 +100,9 @@ Worker PIDs are persisted as soon as a subprocess starts. If the MCP server rest
 
 ### Anti-Bloat Hard Guard
 
-`hooks.json` registers a `PreToolUse` hook (`python3 ${PLUGIN_ROOT}/scripts/hook-guard.py`, id `geminiron-agy-guard`) for all tools; the guard only acts on known read, edit, and run tool sets. It returns `{"decision":"deny"}` when AGY tries to:
+`hooks.json` registers a `PreToolUse` hook (`node ./dist/hook-guard.mjs`, id `geminiron-agy-guard`) for all tools; the guard only acts on known read, edit, and run tool sets. It returns `{"decision":"deny"}` when AGY tries to:
 
-- read `jobs/<id>/stdout.log` or `stderr.log` directly under either `plugin_data/geminiron/` or the legacy `plugin_data/local-executors/`, or reference either path from any `run_command` that is not a direct, un-chained `python`/`python3 .../wait_jobs.py` invocation;
+- read `jobs/<id>/stdout.log` or `stderr.log` directly under either `plugin_data/geminiron/` or the legacy `plugin_data/local-executors/`, or reference either path from any `run_command` that is not a direct, un-chained `node .../dist/wait-jobs.mjs` invocation;
 - edit or write code/config files (`.py`, `.ts`, `.tsx`, `.js`, `.css`, `.json`, `.yaml`, `.sh`, and similar) outside `~/.gemini/antigravity/brain/`.
 
 Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads, and the edit bypass is `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`). Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
@@ -135,11 +135,15 @@ The plugin ships with a single-file MCP App bundle, so no frontend toolchain is 
 2. Publish it into Antigravity:
 
 ```bash
-python3 -m unittest discover -s tests -v   # run the test suite
-./scripts/publish.sh                       # sync to ~/.gemini/config/plugins/geminiron
+npm run typecheck                          # typecheck root + ui
+npm run build:all                          # build dist/*.mjs and dist/ui/dashboard.html
+npm test                                   # run the complete node:test suite
+./scripts/publish.sh                       # build, test, and sync to ~/.gemini/config/plugins/geminiron
 ./scripts/publish.sh --build-ui            # rebuild the ui/ bundle, run tests, sync
 ```
 
 `publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with its `.package-id` and copy-only legacy migration.
 
-After publishing changes to `server/*.py`, `server/ui/*`, or `mcp_config.json`, toggle **GeminIron** (`geminiron`) off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.
+Node.js **>= 18** is required. If `node` is not on `PATH`, use Antigravity's built-in Node; `dist/*.mjs` has zero runtime npm dependencies.
+
+After publishing changes to `dist/*`, `hooks.json`, or `mcp_config.json`, toggle **GeminIron** (`geminiron`) off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.

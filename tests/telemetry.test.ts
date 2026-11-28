@@ -17,6 +17,8 @@ import {
   normalizeMaxConsecutiveErrors,
   normalizeMaxTurns,
 } from "../src/limits";
+import * as jobs from "../src/jobs";
+import * as server from "../src/server";
 
 type Dict = Record<string, any>;
 
@@ -45,6 +47,42 @@ function readTele(text: string, executor = "claude"): Dict {
 
 function readChecksFile(text: string, executor = "claude"): Dict {
   return withTempFile(text, (stdoutPath) => telemetry.readChecks(stdoutPath, executor));
+}
+
+function writeJobWithMeta(manager: jobs.JobManager, meta: Dict, stdout = "", summary = ""): void {
+  const jobId = String(meta.job_id);
+  const jobDir = path.join(manager.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const stdoutPath = path.join(jobDir, "stdout.log");
+  fs.writeFileSync(stdoutPath, stdout, "utf8");
+  const lastMsgPath = path.join(jobDir, "last_message.md");
+  fs.writeFileSync(lastMsgPath, summary, "utf8");
+  const now = Date.now() / 1000;
+  meta.executor ??= "codex";
+  meta.role ??= "implementer";
+  meta.mode ??= "workspace_write";
+  meta.status ??= "completed";
+  meta.created_at ??= now;
+  meta.finished_at ??= now;
+  meta.exit_code ??= 0;
+  meta.session_id ??= null;
+  meta.effective_cwd ??= manager.stateDir;
+  meta.stdout_path ??= stdoutPath;
+  meta.stderr_path ??= path.join(jobDir, "stderr.log");
+  meta.last_msg_path ??= lastMsgPath;
+  manager._save_meta(meta);
+}
+
+async function waitForTerminal(manager: jobs.JobManager, jobId: string, timeoutMs = 20000): Promise<Dict> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const meta = manager.loadMeta(jobId);
+    if (meta.status !== "running") {
+      return meta;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return manager.loadMeta(jobId);
 }
 
 const CLAUDE_LIVE: Dict[] = [
@@ -494,11 +532,111 @@ test("orb mapping for loop health", () => {
   assert.equal(orbStatusText("failed", { loopHealth: "tripped" }), "循环熔断");
 });
 
-test.skip("circuit breaker terminates job (Wave 2: requires jobs.ts JobManager)", () => {});
+test("circuit breaker terminates job", async () => {
+  telemetry.clearCache();
+  const stateDir = tmpDir();
+  const projectDir = tmpDir();
+  try {
+    const script =
+      "for (let i = 0; i < 8; i += 1) {" +
+      "console.log(JSON.stringify({type:'item.completed',item:{id:String(i),type:'command_execution',command:'false',exit_code:1}}));" +
+      "await new Promise((r) => setTimeout(r, 50));" +
+      "}" +
+      "setTimeout(() => {}, 30000);";
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => [[process.execPath, "-e", script], null],
+    });
+    const job = manager.dispatchTask({
+      executor: "codex",
+      prompt: "spin",
+      cwd: projectDir,
+      maxConsecutiveErrors: 3,
+      maxTurns: 0,
+      timeoutSec: 60,
+      idleTimeoutSec: 0,
+    });
+    const meta = await waitForTerminal(manager, job.job_id);
+    assert.equal(meta.status, "failed");
+    assert.equal(meta.timeout_reason, "loop_guard");
+    assert.equal(meta.loop_health, "tripped");
+    assert.ok(String(meta.loop_warning_reason).includes("循环熔断"));
+    const dashboardJob = manager._dashboard_job(meta);
+    assert.equal(dashboardJob.loop_health, "tripped");
+    assert.equal(dashboardJob.orb_state, "failed");
+    assert.equal(dashboardJob.orb_status_text, "循环熔断");
+    assert.equal(dashboardJob.verification.gate_status, "failed");
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
 
-test.skip("max turns guard (Wave 2: requires jobs.ts JobManager)", () => {});
+test("max turns guard", async () => {
+  telemetry.clearCache();
+  const stateDir = tmpDir();
+  const projectDir = tmpDir();
+  try {
+    const script =
+      "for (let i = 0; i < 6; i += 1) {" +
+      "console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:10,cached_input_tokens:0,output_tokens:5}}));" +
+      "await new Promise((r) => setTimeout(r, 50));" +
+      "}" +
+      "setTimeout(() => {}, 30000);";
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => [[process.execPath, "-e", script], null],
+    });
+    const job = manager.dispatchTask({
+      executor: "codex",
+      prompt: "spin turns",
+      cwd: projectDir,
+      maxConsecutiveErrors: 0,
+      maxTurns: 2,
+      timeoutSec: 60,
+      idleTimeoutSec: 0,
+    });
+    const meta = await waitForTerminal(manager, job.job_id);
+    assert.equal(meta.timeout_reason, "loop_guard");
+    assert.ok(String(meta.loop_warning_reason).includes("turns="));
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
 
-test.skip("dispatch persists limits and resume inherits (Wave 2: requires jobs.ts JobManager)", () => {});
+test("dispatch persists limits and resume inherits", async () => {
+  const stateDir = tmpDir();
+  const projectDir = tmpDir();
+  try {
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => [[process.execPath, "-e", ""], null],
+    });
+    const first = manager.dispatchTask({
+      executor: "codex",
+      prompt: "x",
+      cwd: projectDir,
+      role: "explorer",
+      maxConsecutiveErrors: 7,
+      maxTurns: 30,
+      allowedPaths: ["server"],
+    });
+    await manager.waitOrPoll([first.job_id], 5);
+    const meta = manager.loadMeta(first.job_id);
+    assert.equal(meta.max_consecutive_errors, 7);
+    assert.equal(meta.max_turns, 30);
+    assert.deepEqual(meta.allowed_paths, ["server"]);
+    meta.session_id = "sess";
+    manager._save_meta(meta);
+    const second = manager.resumeTask({ jobId: first.job_id, prompt: "continue" });
+    const resumed = manager.loadMeta(second.job_id);
+    assert.equal(resumed.max_consecutive_errors, 7);
+    assert.equal(resumed.max_turns, 30);
+    assert.deepEqual(resumed.allowed_paths, ["server"]);
+    await manager.waitOrPoll([second.job_id], 5);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Cross review
@@ -648,7 +786,27 @@ test("rollup totals and hotspot", () => {
   assert.equal(health.hotspot_reason, "loop_guard");
 });
 
-test.skip("every job exposes telemetry loop and verification (Wave 2: JobManager surface)", () => {});
+test("every job exposes telemetry loop and verification", () => {
+  const stateDir = tmpDir();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    writeJobWithMeta(manager, { job_id: "j-one", batch_id: "h2" });
+    const state = manager.getDashboardState({ batchId: "h2", selectedJobId: "j-one" });
+    const job = state.jobs[0];
+    for (const key of ["telemetry", "loop_health", "loop_warning_reason", "verification"]) {
+      assert.ok(key in job, `missing ${key} on dashboard job`);
+    }
+    for (const key of ["telemetry", "loop_health", "loop_warning_reason", "verification"]) {
+      assert.ok(key in state.selected_details, `missing ${key} in selected details`);
+    }
+    const details = manager.getTaskDetails("j-one");
+    for (const key of ["telemetry", "loop_health", "loop_warning_reason", "verification"]) {
+      assert.ok(key in details, `missing ${key} in task details`);
+    }
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
 
 test("completed high turn job is not flagged", () => {
   telemetry.clearCache();
@@ -728,7 +886,113 @@ test("clean completed job is not a hotspot", () => {
 // Dual-surface tools (deferred)
 // ---------------------------------------------------------------------------
 
-test.skip("open side panel with empty args (Wave 3: requires server.ts MCPServer)", () => {});
-test.skip("open dashboard is inline (Wave 3: requires server.ts MCPServer)", () => {});
-test.skip("side panel resource injects surface meta (Wave 3: requires server.ts MCPServer)", () => {});
-test.skip("app job action echoes surface (Wave 3: requires server.ts MCPServer)", () => {});
+test("open side panel with empty args", async () => {
+  const stateDir = tmpDir();
+  const projectDir = tmpDir();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const srv = new server.MCPServer(manager);
+    writeJobWithMeta(manager, { job_id: "s-1", batch_id: "s" });
+    const resp = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "open_side_panel", arguments: {} },
+    });
+    assert.ok(resp !== null);
+    assert.equal(resp.result.isError, false);
+    const content = JSON.parse(resp.result.content[0].text);
+    assert.equal(content.surface, "side_panel");
+    assert.equal(content.dashboard, server.SIDE_PANEL_URI);
+    assert.equal(resp.result.structuredContent.surface, "side_panel");
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test("open dashboard is inline", async () => {
+  const stateDir = tmpDir();
+  try {
+    const srv = new server.MCPServer(new jobs.JobManager(stateDir));
+    const resp = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "open_dashboard", arguments: {} },
+    });
+    assert.ok(resp !== null);
+    assert.equal(resp.result.structuredContent.surface, "inline");
+    assert.equal(JSON.parse(resp.result.content[0].text).dashboard, server.DASHBOARD_URI);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("side panel resource injects surface meta", async () => {
+  const stateDir = tmpDir();
+  const uiDir = tmpDir();
+  const saved = process.env.GEMINIRON_DASHBOARD_HTML;
+  try {
+    const htmlPath = path.join(uiDir, "dashboard.html");
+    fs.writeFileSync(htmlPath, "<html><head><title>x</title></head><body></body></html>", "utf8");
+    process.env.GEMINIRON_DASHBOARD_HTML = htmlPath;
+    const srv = new server.MCPServer(new jobs.JobManager(stateDir));
+    const side = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "resources/read",
+      params: { uri: server.SIDE_PANEL_URI },
+    });
+    const inline = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "resources/read",
+      params: { uri: server.DASHBOARD_URI },
+    });
+    assert.ok(side !== null && inline !== null);
+    const sideText = side.result.contents[0].text;
+    const inlineText = inline.result.contents[0].text;
+    assert.ok(sideText.includes('<head><meta name="agent-flow-surface" content="side_panel">'));
+    assert.ok(inlineText.includes('<head><meta name="agent-flow-surface" content="inline">'));
+    const listing = await srv.handleRequest({ jsonrpc: "2.0", id: 3, method: "resources/list" });
+    assert.ok(listing !== null);
+    const uris = new Set(listing.result.resources.map((resource: Dict) => resource.uri));
+    assert.deepEqual(
+      uris,
+      new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI, server.CONTEXT_MONITOR_URI]),
+    );
+  } finally {
+    if (saved === undefined) {
+      delete process.env.GEMINIRON_DASHBOARD_HTML;
+    } else {
+      process.env.GEMINIRON_DASHBOARD_HTML = saved;
+    }
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(uiDir, { recursive: true, force: true });
+  }
+});
+
+test("app job action echoes surface", async () => {
+  const stateDir = tmpDir();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const srv = new server.MCPServer(manager);
+    writeJobWithMeta(manager, { job_id: "s-2" });
+    const resp = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "app_job_action",
+        arguments: { action: "get_details", job_id: "s-2", surface: "side_panel" },
+      },
+    });
+    assert.ok(resp !== null);
+    const structured = resp.result.structuredContent;
+    assert.equal(structured.surface, "side_panel");
+    assert.equal(JSON.parse(resp.result.content[0].text).surface, "side_panel");
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
