@@ -837,6 +837,7 @@ export interface AppJobActionOptions {
   action: string;
   jobId?: string | null;
   job_id?: string | null;
+  granularity?: string | null;
   includeDiff?: boolean;
   include_diff?: boolean;
   cleanup?: boolean;
@@ -852,6 +853,9 @@ export interface AppJobActionOptions {
   selectedJobId?: string | null;
   selected_job_id?: string | null;
   limit?: number;
+  window?: string | null;
+  conversationId?: string | null;
+  conversation_id?: string | null;
 }
 
 interface DoneEvent {
@@ -873,6 +877,7 @@ export class JobManager {
   private readonly procs = new Map<string, ChildProcess>();
   private readonly doneEvents = new Map<string, DoneEvent>();
   private readonly finalizing = new Set<string>();
+  private cockpitStateBuilder: ((options: Dict) => Dict) | null = null;
 
   constructor(stateDir: string, options: JobManagerOptions = {}) {
     this.stateDir = safeRealpath(expandUser(stateDir));
@@ -1076,6 +1081,68 @@ export class JobManager {
     batchId?: string | null,
   ): Dict | null {
     return this.saveActiveContext(projectRoot, projectName, batchId);
+  }
+
+  /**
+   * Atomically persist the task-splitting granularity into the state-dir
+   * `config.json` while preserving unrelated keys (`cockpit_api`, etc.).
+   * The value is re-read from disk after the rename so callers observe the
+   * committed value even when env overrides mask it in the dashboard.
+   */
+  setDelegationGranularity(granularity: string): string {
+    const normalized = normalizeDelegationGranularity(granularity);
+    if (normalized === null) {
+      throw new Error(
+        `Invalid granularity '${String(granularity)}'. Expected one of ${JSON.stringify(
+          VALID_DELEGATION_GRANULARITIES,
+        )}.`,
+      );
+    }
+    const configPath = path.join(this.stateDir, "config.json");
+    let existing: Dict = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      if (isDict(raw)) {
+        existing = raw;
+      }
+    } catch {
+      existing = {};
+    }
+    const payload = { ...existing, delegation_granularity: normalized };
+    fs.mkdirSync(this.stateDir, { recursive: true });
+    const tempPath = path.join(
+      this.stateDir,
+      `.config.json.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`,
+    );
+    try {
+      fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      fs.renameSync(tempPath, configPath);
+    } catch (error) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // best-effort temp cleanup
+      }
+      throw error;
+    }
+    const committed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    return normalizeDelegationGranularity(committed?.delegation_granularity) ?? normalized;
+  }
+
+  set_delegation_granularity(granularity: string): string {
+    return this.setDelegationGranularity(granularity);
+  }
+
+  /** Register the cockpit payload builder to avoid a jobs -> bridge import cycle. */
+  setCockpitStateBuilder(builder: ((options: Dict) => Dict) | null): void {
+    this.cockpitStateBuilder = builder;
+  }
+
+  private buildCockpitState(options: Dict): Dict {
+    if (this.cockpitStateBuilder === null) {
+      throw new Error("Cockpit state builder is not configured.");
+    }
+    return this.cockpitStateBuilder(options);
   }
 
   private reconcileLiveness(meta: Dict): Dict {
@@ -2567,6 +2634,46 @@ export class JobManager {
     const batchIdOpt = options.batchId ?? options.batch_id ?? null;
     const selectedJobIdOpt = options.selectedJobId ?? options.selected_job_id ?? null;
 
+    if (action === "get_cockpit_state") {
+      const state = this.buildCockpitState({
+        projectRoot: projectRootOpt,
+        batchId: batchIdOpt,
+        window: options.window ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null,
+        limit: options.limit ?? 40,
+        selectedJobId: selectedJobIdOpt || jobIdOpt,
+      });
+      const summary = {
+        action,
+        surface,
+        priority_state: state.priority_state,
+        jobs: state.dashboard?.summary?.total ?? 0,
+        running: state.dashboard?.summary?.running ?? 0,
+      };
+      return { _content: summary, _structured: state };
+    }
+
+    if (action === "set_granularity") {
+      const granularity = this.setDelegationGranularity(String(options.granularity ?? ""));
+      const state = this.getDashboardState({
+        limit: options.limit ?? 40,
+        selectedJobId: selectedJobIdOpt || jobIdOpt,
+        batchId: batchIdOpt,
+        projectRoot: projectRootOpt,
+      });
+      state.surface = surface;
+      const summary = {
+        action,
+        surface,
+        granularity,
+        active_project: state.active_project,
+        focus_batch_id: state.focus_batch_id,
+        jobs: state.summary.total,
+        running: state.summary.running,
+      };
+      return { _content: summary, _structured: state };
+    }
+
     if (action === "refresh") {
       const state = this.getDashboardState({
         limit: options.limit ?? 40,
@@ -2622,7 +2729,8 @@ export class JobManager {
       summary = { action, job_id: jobIdOpt, status: result.status };
     } else {
       throw new Error(
-        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, or get_details.`,
+        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, ` +
+          "get_details, set_granularity, or get_cockpit_state.",
       );
     }
 

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 
 import { ContextMonitor } from "./context_monitor";
+import { buildCockpitState, CockpitHttpBridge } from "./cockpit_bridge";
 import {
   ALL_PROJECTS_ROOT,
   JobManager,
@@ -357,15 +358,39 @@ export const TOOL_DEFINITIONS: Dict[] = [
   },
   {
     name: "app_job_action",
-    description: "App-only dashboard action endpoint for job details, cancellation, and worktree operations.",
+    description:
+      "App-only dashboard action endpoint for unified cockpit state, 0-token granularity changes, " +
+      "job details, cancellation, and worktree operations.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["refresh", "cancel", "cleanup_worktree", "merge_worktree", "get_details"],
+          enum: [
+            "refresh",
+            "cancel",
+            "cleanup_worktree",
+            "merge_worktree",
+            "get_details",
+            "set_granularity",
+            "get_cockpit_state",
+          ],
         },
         job_id: { type: "string" },
+        granularity: {
+          type: "string",
+          enum: ["coarse", "balanced", "fine"],
+          description: "Task-splitting granularity for set_granularity (0 Gemini tokens).",
+        },
+        window: {
+          type: "string",
+          enum: ["5h", "since_reset", "today", "7d", "all"],
+          description: "Context usage window for get_cockpit_state.",
+        },
+        conversation_id: {
+          type: "string",
+          description: "Optional conversation to focus for get_cockpit_state.",
+        },
         include_diff: { type: "boolean", default: true },
         cleanup: { type: "boolean", default: false },
         diff_max_lines: { type: "integer", default: 250 },
@@ -581,6 +606,9 @@ export class MCPServer {
   constructor(manager: JobManager, monitor?: ContextMonitor | null) {
     this.manager = manager;
     this.monitor = monitor ?? new ContextMonitor({ stateDir: manager.stateDir });
+    this.manager.setCockpitStateBuilder((options) =>
+      buildCockpitState(this.manager, this.monitor, options),
+    );
   }
 
   async handleRequest(req: Dict): Promise<Dict | null> {
@@ -783,9 +811,28 @@ export class MCPServer {
       return { _content: summary, _structured: state };
     }
     if (name === "app_job_action") {
+      if (args.action === "get_cockpit_state") {
+        const cockpitState = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          batchId: args.batch_id ?? null,
+          window: args.window ?? null,
+          conversationId: args.conversation_id ?? null,
+          limit: Number(args.limit ?? 40),
+          selectedJobId: args.selected_job_id ?? null,
+        });
+        return {
+          _content: {
+            ok: true,
+            priority_state: cockpitState.priority_state,
+            jobs: cockpitState.dashboard.summary.total,
+          },
+          _structured: cockpitState,
+        };
+      }
       return this.manager.appJobAction({
         action: args.action,
         jobId: args.job_id ?? null,
+        granularity: args.granularity ?? null,
         includeDiff: Boolean(args.include_diff ?? true),
         cleanup: Boolean(args.cleanup ?? false),
         diffMaxLines: Number(args.diff_max_lines ?? 250),
@@ -795,6 +842,8 @@ export class MCPServer {
         batchId: args.batch_id ?? null,
         selectedJobId: args.selected_job_id ?? null,
         limit: Number(args.limit ?? 40),
+        window: args.window ?? null,
+        conversationId: args.conversation_id ?? null,
       });
     }
     if (name === "open_context_monitor") {
@@ -847,6 +896,33 @@ export async function main(): Promise<void> {
 
   const manager = new JobManager(ensureStateDir(resolveStateDir()));
   const server = new MCPServer(manager);
+  const bridge = new CockpitHttpBridge(manager, server.monitor);
+  let shuttingDown = false;
+  const shutdown = async (code = 0): Promise<void> => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    try {
+      await bridge.stop();
+    } catch {
+      // Shutdown must never mask the original exit path.
+    }
+    process.exit(code);
+  };
+  process.once("SIGINT", () => {
+    void shutdown(0);
+  });
+  process.once("SIGTERM", () => {
+    void shutdown(0);
+  });
+  if (bridge.enabled) {
+    try {
+      await bridge.start();
+    } catch (error) {
+      process.stderr.write(`[geminiron] cockpit bridge disabled: ${errorMessage(error)}\n`);
+    }
+  }
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const rawLine of rl) {
     const line = rawLine.trim();
@@ -873,7 +949,7 @@ export async function main(): Promise<void> {
   // a lingering background job timer cannot keep the plugin process alive after
   // Antigravity disables or reloads it. Only the CLI stdio entrypoint reaches
   // this line; tests call `handleRequest` directly and never run `main()`.
-  process.exit(0);
+  await shutdown(0);
 }
 
 function isEntrypoint(): boolean {

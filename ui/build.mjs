@@ -4,10 +4,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-// The Node runtime serves the single-file bundle from `dist/ui/dashboard.html`.
-const outPaths = [path.resolve(root, "..", "dist", "ui", "dashboard.html")];
+const distUi = path.resolve(root, "..", "dist", "ui");
+const dashboardPath = path.join(distUi, "dashboard.html");
+const widgetPath = path.join(distUi, "cockpit-widget.js");
+const MIB = 1024 * 1024;
 
-const result = await build({
+const inlineCss = {
+  name: "inline-css",
+  setup(buildApi) {
+    buildApi.onResolve({ filter: /\?inline$/ }, (args) => ({
+      path: path.resolve(args.resolveDir, args.path.replace(/\?inline$/, "")),
+      namespace: "inline-css",
+    }));
+    buildApi.onLoad({ filter: /.*/, namespace: "inline-css" }, async (args) => ({
+      contents: await readFile(args.path, "utf8"),
+      loader: "text",
+    }));
+  },
+};
+
+/* ------------------------------------------------------------------ *
+ * 1. Single-file dashboard (inline + side panel + context monitor)
+ * ------------------------------------------------------------------ */
+
+const dashboard = await build({
   entryPoints: ["src/main.ts"],
   bundle: true,
   minify: true,
@@ -19,8 +39,24 @@ const result = await build({
   absWorkingDir: root,
 });
 
-const javascript = result.outputFiles.map((file) => file.text).join("\n");
+const javascript = dashboard.outputFiles.map((file) => file.text).join("\n");
 const stylesheet = await readFile(path.join(root, "src", "styles.css"), "utf8");
+const cockpitStylesheet = await readFile(path.join(root, "src", "cockpit", "cockpit.css"), "utf8");
+
+// Minify CSS through esbuild so the single-file dashboard keeps headroom under
+// the 1 MiB ceiling as the cockpit grows.
+async function minifyCss(text) {
+  const result = await build({
+    stdin: { contents: text, loader: "css", resolveDir: root },
+    bundle: false,
+    minify: true,
+    write: false,
+    legalComments: "none",
+  });
+  return result.outputFiles.map((file) => file.text).join("\n");
+}
+
+const minifiedStyles = await minifyCss(`${stylesheet}\n${cockpitStylesheet}`);
 
 function inlineSafe(text) {
   return text.replace(/<\/(script|style)/gi, "<\\/$1");
@@ -33,7 +69,7 @@ const html = `<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Agent Flow</title>
-  <style>${inlineSafe(stylesheet)}</style>
+  <style>${inlineSafe(minifiedStyles)}</style>
 </head>
 <body>
   <div id="app" class="app"></div>
@@ -42,26 +78,53 @@ const html = `<!doctype html>
 </html>
 `;
 
+/* ------------------------------------------------------------------ *
+ * 2. Standalone zero-dependency `<geminiron-cockpit>` widget
+ * ------------------------------------------------------------------ */
+
+const widget = await build({
+  entryPoints: ["src/cockpit/widgetEntry.ts"],
+  bundle: true,
+  minify: true,
+  format: "iife",
+  globalName: "GeminIronCockpitBundle",
+  platform: "browser",
+  target: "es2022",
+  write: false,
+  legalComments: "none",
+  absWorkingDir: root,
+  plugins: [inlineCss],
+});
+
+const widgetCode = widget.outputFiles.map((file) => file.text).join("\n");
+
+const problems = [];
 const externalScript = /<script\b[^>]*\bsrc\s*=\s*["']?https?:\/\//i;
 const externalStyle = /<link\b[^>]*\bhref\s*=\s*["']?https?:\/\//i;
-const problems = [];
-
-for (const outPath of outPaths) {
-  await mkdir(path.dirname(outPath), { recursive: true });
-  await writeFile(outPath, html, "utf8");
-
-  const bytes = (await stat(outPath)).size;
-  const relative = path.relative(path.resolve(root, ".."), outPath);
-  if (bytes >= 1024 * 1024) problems.push(`${relative} is ${bytes} bytes (must be below 1 MiB)`);
-  console.log(`Built ${relative}: ${bytes} bytes.`);
+if (externalScript.test(html)) problems.push("dashboard.html has an external http(s) script tag");
+if (externalStyle.test(html)) problems.push("dashboard.html has an external http(s) stylesheet link");
+if (/https?:\/\/[^"')\s]+\.(css|js)(\?|["')]|$)/i.test(widgetCode)) {
+  problems.push("cockpit-widget.js references an external http(s) asset");
 }
 
-if (externalScript.test(html)) problems.push("external http(s) script tag");
-if (externalStyle.test(html)) problems.push("external http(s) stylesheet link");
+await mkdir(distUi, { recursive: true });
+await writeFile(dashboardPath, html, "utf8");
+await writeFile(widgetPath, `${widgetCode}\n`, "utf8");
+
+const dashboardBytes = (await stat(dashboardPath)).size;
+const widgetBytes = (await stat(widgetPath)).size;
+
+console.log(`Built dist/ui/dashboard.html: ${dashboardBytes} bytes (${(dashboardBytes / 1024).toFixed(1)} KiB).`);
+console.log(`Built dist/ui/cockpit-widget.js: ${widgetBytes} bytes (${(widgetBytes / 1024).toFixed(1)} KiB).`);
+
+if (dashboardBytes >= MIB) {
+  problems.push(`dist/ui/dashboard.html is ${dashboardBytes} bytes (must be strictly below 1 MiB / ${MIB})`);
+}
 
 if (problems.length) {
   for (const problem of problems) console.error(`VALIDATION ERROR: ${problem}`);
   process.exitCode = 1;
 } else {
-  console.log("Dashboard bundle has no external scripts/styles and stays below 1 MiB.");
+  console.log("Both bundles have no external scripts/styles.");
+  console.log(`dashboard.html is ${MIB - dashboardBytes} bytes under the 1 MiB ceiling.`);
 }

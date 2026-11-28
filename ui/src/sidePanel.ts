@@ -33,6 +33,8 @@ import {
 import type { ActiveProject, BatchInfo, BatchScope, Job, ProjectInfo } from "./model";
 import { mountOrbs, renderOrb, updateOrb } from "./orbs";
 import type { OrbState } from "./orbs";
+import { CockpitController } from "./cockpit/cockpitView";
+import type { CockpitAdapter, CockpitState } from "./cockpit/cockpitContract";
 
 export type InspectorTab = "overview" | "files" | "logs";
 
@@ -57,6 +59,14 @@ export interface SidePanelView {
   notice: string;
   noticeKind: "info" | "success" | "danger";
   toolError: string;
+  /** Pre-normalized cockpit state pushed by the host, when available. */
+  cockpitState?: CockpitState | null;
+  /** Adapter that lets the embedded cockpit drive the host (0-Token actions). */
+  cockpitAdapter?: CockpitAdapter;
+  /** Which side-panel sub-view is active: the cockpit or the full node list. */
+  cockpitView?: "cockpit" | "nodes";
+  /** Host callback when the user toggles the sub-view. */
+  onCockpitViewChange?: (view: "cockpit" | "nodes") => void;
 }
 
 type Tone = "good" | "warn" | "bad" | "muted";
@@ -653,6 +663,7 @@ function shellMarkup(): string {
           <span class="side-crumb"><select class="side-crumb-select" data-batch-select aria-label="选择批次"></select></span>
         </div>
         <div class="side-topbar-right">
+          <button class="side-toggle" type="button" data-toggle-cockpit aria-pressed="false" title="切换驾驶舱与完整节点列表">⇄ 节点</button>
           <span class="side-live" data-side-live><i class="side-live-dot" aria-hidden="true"></i><span data-side-live-text>空闲</span></span>
           <button class="side-refresh" type="button" data-refresh-now aria-label="刷新" title="刷新">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 6.6A5.4 5.4 0 1 0 13 10.2"/><path d="M13.4 3v3.8H9.6"/></svg>
@@ -661,6 +672,7 @@ function shellMarkup(): string {
       </header>
       <div class="side-body" data-side-body>
         <div class="side-message-slot" data-side-messages></div>
+        <section class="side-cockpit" data-side-cockpit aria-label="GeminIron 驾驶舱"></section>
         <div class="side-view side-overview" data-side-overview>
           <section class="side-hero" data-side-hero aria-label="Thinking Orbs 拓扑">
             <svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg>
@@ -731,6 +743,12 @@ export class SidePanel {
   private readonly taskList: HTMLElement;
   private readonly health: HTMLElement;
   private readonly messages: HTMLElement;
+  private readonly cockpitSlot: HTMLElement;
+  private readonly toggleBtn: HTMLButtonElement;
+  private cockpit: CockpitController | null = null;
+  private cockpitAdapter: CockpitAdapter | null = null;
+  private currentView: "cockpit" | "nodes" = "cockpit";
+  private onViewChange: ((view: "cockpit" | "nodes") => void) | undefined;
 
   private topologyRefs = new Map<string, TopologyRefs>();
   private taskRows = new Map<string, TaskRowRefs>();
@@ -761,6 +779,8 @@ export class SidePanel {
     const taskList = root.querySelector<HTMLElement>("[data-side-task-list]");
     const health = root.querySelector<HTMLElement>("[data-side-health]");
     const messages = root.querySelector<HTMLElement>("[data-side-messages]");
+    const cockpitSlot = root.querySelector<HTMLElement>("[data-side-cockpit]");
+    const toggleBtn = root.querySelector<HTMLButtonElement>("[data-toggle-cockpit]");
     if (
       !shell ||
       !body ||
@@ -772,7 +792,9 @@ export class SidePanel {
       !flowSlot ||
       !taskList ||
       !health ||
-      !messages
+      !messages ||
+      !cockpitSlot ||
+      !toggleBtn
     ) {
       throw new Error("Side panel shell could not be mounted");
     }
@@ -787,12 +809,68 @@ export class SidePanel {
     this.taskList = taskList;
     this.health = health;
     this.messages = messages;
+    this.cockpitSlot = cockpitSlot;
+    this.toggleBtn = toggleBtn;
     this.health.innerHTML = healthStripMarkup();
+    toggleBtn.addEventListener("click", () => {
+      this.currentView = this.currentView === "cockpit" ? "nodes" : "cockpit";
+      this.onViewChange?.(this.currentView);
+      this.applyCockpitView();
+    });
+  }
+
+  /* --------------------------- cockpit ----------------------------- */
+
+  private syncCockpit(view: SidePanelView): void {
+    this.onViewChange = view.onCockpitViewChange;
+    this.currentView = view.cockpitView ?? this.currentView;
+    if (view.cockpitAdapter && view.cockpitState) {
+      if (!this.cockpit || this.cockpitAdapter !== view.cockpitAdapter) {
+        this.cockpit?.dispose();
+        this.cockpitAdapter = view.cockpitAdapter;
+        this.cockpitSlot.replaceChildren();
+        this.cockpitSlot.hidden = false;
+        this.cockpit = new CockpitController(this.cockpitSlot, {
+          mode: "embedded",
+          adapter: view.cockpitAdapter,
+          showFullPanel: true,
+          manualPolling: true,
+          pollMs: 2500,
+          embeddedView: this.currentView,
+          onToggleMode: (mode) => {
+            this.currentView = mode;
+            this.onViewChange?.(mode);
+            this.applyCockpitView();
+          },
+        });
+      }
+      this.cockpit.update(view.cockpitState);
+      this.toggleBtn.hidden = false;
+      this.applyCockpitView();
+      return;
+    }
+    // No adapter yet (first paint before the host boots): keep the classic view.
+    this.cockpitSlot.hidden = true;
+    this.toggleBtn.hidden = true;
+    this.root.classList.remove("is-cockpit-only");
+    this.overview.hidden = false;
+  }
+
+  private applyCockpitView(): void {
+    const showNodes = this.currentView === "nodes";
+    this.cockpit?.setEmbeddedView(showNodes ? "nodes" : "cockpit");
+    this.toggleBtn.setAttribute("aria-pressed", String(showNodes));
+    this.toggleBtn.textContent = showNodes ? "⇄ 驾驶舱" : "⇄ 节点";
+    this.root.classList.toggle("is-cockpit-only", !showNodes);
+    this.cockpitSlot.hidden = showNodes;
+    this.overview.hidden = !showNodes;
   }
 
   dispose(): void {
     this.flowRouter?.dispose();
     this.flowRouter = null;
+    this.cockpit?.dispose();
+    this.cockpit = null;
   }
 
   scheduleTopology(): void {
@@ -802,6 +880,7 @@ export class SidePanel {
   update(view: SidePanelView): void {
     this.syncTopbar(view);
     this.syncMessages(view);
+    this.syncCockpit(view);
     const job = view.selectedJob;
     if (job) {
       if (!this.detailOpen) {
@@ -811,6 +890,8 @@ export class SidePanel {
         this.shell.dataset.sideView = "detail";
         this.body.scrollTop = 0;
       }
+      this.cockpitSlot.hidden = true;
+      this.toggleBtn.hidden = true;
       this.syncDetail(job, view);
       return;
     }

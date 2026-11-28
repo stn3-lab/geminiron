@@ -2406,3 +2406,46 @@ body[data-surface="side_panel"] .app-shell {
     display: none;
   }
 }
+
+/* ---------- embedded cockpit (side panel) ---------- */
+
+.side-toggle {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--side-hairline-strong);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink-soft);
+  font-size: 10.5px;
+  white-space: nowrap;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+
+.side-toggle:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.side-cockpit {
+  flex: none;
+  padding: 10px 12px 2px;
+}
+
+.side-cockpit:empty {
+  display: none;
+}
+
+/* Cockpit mode keeps the header + tab bodies visible without a second scroller. */
+.side-shell.is-cockpit-only .side-body {
+  overflow-y: auto;
+}
+
+.side-shell.is-cockpit-only .side-message-slot {
+  padding-bottom: 0;
+}
+
+/* The embedded cockpit owns its own inner scroll region. */
+.side-cockpit .gi-drawer-body,
+.side-cockpit .gi-inline-body {
+  overscroll-behavior: contain;
+}

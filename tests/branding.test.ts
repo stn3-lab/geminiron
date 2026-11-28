@@ -478,6 +478,12 @@ test("publish script syncs lean runtime and node server works", () => {
       },
     );
     assert.equal(result.status, 0, `publish failed:\n${result.stdout}\n${result.stderr}`);
+    const widget = path.join(target, "dist", "ui", "cockpit-widget.js");
+    assert.ok(fs.statSync(widget).size > 0, "publish must ship the cockpit widget");
+    assert.ok(
+      fs.readFileSync(widget, "utf8").includes("geminiron-cockpit"),
+      "published widget must register the cockpit element",
+    );
     const files = walkFiles(target).map((file) => path.relative(target, file)).sort();
     assert.deepEqual(
       files,
@@ -488,6 +494,7 @@ test("publish script syncs lean runtime and node server works", () => {
         "assets/logo.svg",
         "dist/hook-guard.mjs",
         "dist/server.mjs",
+        "dist/ui/cockpit-widget.js",
         "dist/ui/dashboard.html",
         "dist/wait-jobs.mjs",
         "hooks.json",

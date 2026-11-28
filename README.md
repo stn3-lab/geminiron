@@ -72,6 +72,29 @@ Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to
 
 Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Resources are served as `ui://geminiron/dashboard.html`, `ui://geminiron/side-panel.html`, and `ui://geminiron/context-monitor.html`. `open_side_panel` exposes the `aux_pane` entrypoint under the title **Agent Flow**; `open_context_monitor` exposes `aux_pane` + `global` under **Context & Usage**. If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` (legacy: `LOCAL_EXECUTORS_DASHBOARD_HTML`) to override the HTML path during development.
 
+### Cockpit Mode
+
+The upgraded **Agent Flow** surface defaults to Cockpit mode: an Orb topology (AGY brain → workers → cross-engine review), a priority pulse with hotspot drill-down, verification-gate and changed-file cards, plus a **Context / Token Savings** tab with the live context meter, cache TTL countdown, and a brain-vs-local savings ledger. The official side panel embeds the same component without duplicating the footer row.
+
+The standalone `<geminiron-cockpit>` widget can talk to an optional local Cockpit API, which is **off by default**. Enable it with `GEMINIRON_COCKPIT_API=1` or `config.json`:
+
+```json
+{"cockpit_api": {"enabled": true}}
+```
+
+Optionally pin the port with `GEMINIRON_COCKPIT_PORT` or `cockpit_api.port`. The bridge binds only to `127.0.0.1` and requires a Bearer token. On startup it writes runtime discovery info (URL, token, PID) to `<state_dir>/cockpit-api.json` with mode `0600`. Endpoints mirror the MCP contract: `GET /api/state?project_root=…&window=…` and `POST /api/action` (`set_granularity`, `cancel`, `get_details`, `update_monitor_settings`, `refresh`).
+
+Use the built widget (`dist/ui/cockpit-widget.js`) from any local page:
+
+```html
+<script src="dist/ui/cockpit-widget.js"></script>
+<geminiron-cockpit
+  api-url="http://127.0.0.1:PORT"
+  api-token="TOKEN"
+  project-root="/path/to/project">
+</geminiron-cockpit>
+```
+
 ### Activity Payload
 
 Each dashboard job includes:

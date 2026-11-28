@@ -377,6 +377,108 @@ test("dashboard payload exposes granularity", () => {
   }
 });
 
+test("set granularity action persists and refreshes dashboard", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const pluginDir = tmp();
+  try {
+    writeFile(
+      path.join(stateDir, "config.json"),
+      JSON.stringify({ cockpit_api: { enabled: false }, keep_me: 42 }),
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      pluginRoot: pluginDir,
+      env: {},
+      buildCliCommand: () => sleepCommand(0.02),
+    });
+    const srv = new server.MCPServer(manager);
+    const job = dispatch(manager, projectDir, { batchId: "batch-gran" });
+    await manager.waitOrPoll([job.job_id], 5);
+    const resp = response(
+      await callTool(srv, "app_job_action", {
+        action: "set_granularity",
+        granularity: "fine",
+        surface: "side_panel",
+        batch_id: "batch-gran",
+      }),
+    );
+    assert.equal(resp.result.isError, false);
+    const structuredState = resp.result.structuredContent;
+    assert.equal(structuredState.delegation_granularity, "fine");
+    assert.equal(structuredState.surface, "side_panel");
+    assert.equal(structuredState.focus_batch_id, "batch-gran");
+    const summary = JSON.parse(resp.result.content[0].text);
+    assert.equal(summary.action, "set_granularity");
+    assert.equal(summary.granularity, "fine");
+    const config = JSON.parse(fs.readFileSync(path.join(stateDir, "config.json"), "utf8"));
+    assert.equal(config.delegation_granularity, "fine");
+    assert.deepEqual(config.cockpit_api, { enabled: false });
+    assert.equal(config.keep_me, 42);
+
+    const invalid = response(
+      await callTool(srv, "app_job_action", {
+        action: "set_granularity",
+        granularity: "maximum",
+      }),
+    );
+    assert.equal(invalid.result.isError, true);
+    assert.match(invalid.result.content[0].text, /Invalid granularity/);
+  } finally {
+    cleanup(stateDir, projectDir, pluginDir);
+  }
+});
+
+test("get cockpit state action returns unified payload", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const srv = new server.MCPServer(manager);
+    const job = dispatch(manager, projectDir, {
+      taskTitle: "Cockpit job",
+      batchId: "batch-cockpit",
+      phase: "execute",
+    });
+    await manager.waitOrPoll([job.job_id], 5);
+    const resp = response(
+      await callTool(srv, "app_job_action", {
+        action: "get_cockpit_state",
+        project_root: projectDir,
+        batch_id: "batch-cockpit",
+        window: "since_reset",
+        surface: "side_panel",
+      }),
+    );
+    assert.equal(resp.result.isError, false);
+    const state = resp.result.structuredContent;
+    for (const key of [
+      "generated_at",
+      "project_root",
+      "project_name",
+      "delegation_granularity",
+      "priority_state",
+      "pulse",
+      "topology",
+      "context",
+      "dashboard",
+    ]) {
+      assert.ok(key in state, `missing ${key}`);
+    }
+    assert.equal(state.dashboard.focus_batch_id, "batch-cockpit");
+    assert.equal(state.priority_state, "done");
+    assert.equal(state.topology.nodes[0].id, "brain");
+    assert.ok(state.topology.nodes.some((node: Dict) => node.id === job.job_id));
+    const summary = JSON.parse(resp.result.content[0].text);
+    assert.deepEqual(summary, {
+      ok: true,
+      priority_state: "done",
+      jobs: 1,
+    });
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Stream parser
 // ---------------------------------------------------------------------------

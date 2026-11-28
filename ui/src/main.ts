@@ -54,6 +54,9 @@ import type {
 } from "./model";
 import { SidePanel } from "./sidePanel";
 import type { InspectorTab, SidePanelView } from "./sidePanel";
+import { normalizeCockpitState } from "./cockpit/cockpitContract";
+import type { CockpitState } from "./cockpit/cockpitContract";
+import { SidePanelCockpitAdapter, dashboardToCockpitPayload } from "./cockpit/sidePanelAdapter";
 import { mountContextMonitor } from "./monitorView";
 import type { ContextMonitorView } from "./monitorView";
 import {
@@ -144,11 +147,13 @@ const state = {
   noticeKind: "info" as "info" | "success" | "danger",
   toolError: "",
   drawerOpen: false,
+  cockpitView: "cockpit" as "cockpit" | "nodes",
 };
 
 let flowRouter: FlowRouter | null = null;
 let sidePanel: SidePanel | null = null;
 let contextMonitor: ContextMonitorView | null = null;
+let sidePanelCockpit: SidePanelCockpitAdapter | null = null;
 let renderedSurface: AppSurface | null = null;
 let previousView: ViewSnapshot | null = null;
 let mountedNodes = new Map<string, MountedNode>();
@@ -1625,6 +1630,45 @@ function renderDrawer(): void {
   mountOrbs(root.querySelector<HTMLElement>("[data-drawer-layer]") ?? root);
 }
 
+/**
+ * Build the embedded cockpit adapter once. It re-reads live state through the
+ * closures below, so background polling never needs to rebuild it.
+ */
+function cockpitAdapter(): SidePanelCockpitAdapter {
+  if (!sidePanelCockpit) {
+    sidePanelCockpit = new SidePanelCockpitAdapter({
+      app,
+      dashboard: () => state.dashboard,
+      scope: () => ({
+        projectRoot: state.activeProject.projectRoot,
+        batchId: state.batchPinned ? state.activeBatchId : null,
+        window: null,
+      }),
+      hostCapabilities: () => state.hostCapabilities,
+      refresh: () => fetchDashboard({ manual: true }),
+      notify: (message, kind) => setNotice(message, kind ?? "info"),
+      openFullPanel: (target) => {
+        if (target === "context_monitor") {
+          void app.callServerTool({ name: "open_context_monitor", arguments: { project_root: state.activeProject.projectRoot ?? undefined } });
+          return;
+        }
+        state.cockpitView = "nodes";
+        state.sideDetailOpen = false;
+        refreshView();
+      },
+      applyPayload: (payload) => commitDashboard(payload, true),
+    });
+  }
+  return sidePanelCockpit;
+}
+
+/** Normalize the dashboard into cockpit state without an extra host round-trip. */
+function cockpitStateFromDashboard(): CockpitState {
+  const payload = dashboardToCockpitPayload(state.dashboard);
+  const raw = state.dashboard && payload ? { ...(payload as Record<string, unknown>), dashboard: state.dashboard } : null;
+  return normalizeCockpitState(raw);
+}
+
 function sidePanelView(): SidePanelView {
   return {
     jobs: state.dashboard?.jobs ?? [],
@@ -1647,6 +1691,13 @@ function sidePanelView(): SidePanelView {
     notice: state.notice,
     noticeKind: state.noticeKind,
     toolError: state.toolError,
+    cockpitState: state.dashboard ? cockpitStateFromDashboard() : null,
+    cockpitAdapter: cockpitAdapter(),
+    cockpitView: state.cockpitView,
+    onCockpitViewChange: (view) => {
+      state.cockpitView = view;
+      refreshView();
+    },
   };
 }
 

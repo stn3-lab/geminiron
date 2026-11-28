@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import * as fs7 from "node:fs";
-import * as path6 from "node:path";
+import * as fs8 from "node:fs";
+import * as path7 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import * as readline from "node:readline";
 
@@ -281,17 +281,17 @@ function readBounded(filePath, maxBytes = MAX_SCAN_BYTES) {
     }
   }
 }
-function analyzeStdout(path7, executor) {
-  const signature = fileStatSig(path7);
+function analyzeStdout(path8, executor) {
+  const signature = fileStatSig(path8);
   if (!signature) {
     return emptyAnalysis();
   }
-  const key = String(path7);
+  const key = String(path8);
   const cached = CACHE.get(key);
   if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
     return cached.analysis;
   }
-  const text2 = readBounded(path7);
+  const text2 = readBounded(path8);
   let analysis;
   if (executor === "claude") {
     analysis = parseClaude(text2);
@@ -303,8 +303,8 @@ function analyzeStdout(path7, executor) {
   CACHE.set(key, { size: signature.size, mtimeNs: signature.mtimeNs, analysis });
   return analysis;
 }
-function readTelemetry(path7, executor) {
-  return { ...analyzeStdout(path7, executor).telemetry };
+function readTelemetry(path8, executor) {
+  return { ...analyzeStdout(path8, executor).telemetry };
 }
 function isDict(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -795,12 +795,12 @@ function diffScopePaths(changedFiles) {
   }
   return paths;
 }
-function matchesPrefix(path7, prefix) {
+function matchesPrefix(path8, prefix) {
   const cleaned = prefix.trim().replace(/^\/+|\/+$/g, "");
   if (!cleaned || cleaned === ".") {
     return true;
   }
-  return path7 === cleaned || path7.startsWith(`${cleaned}/`);
+  return path8 === cleaned || path8.startsWith(`${cleaned}/`);
 }
 function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const paths = diffScopePaths(changedFiles ?? []);
@@ -818,9 +818,9 @@ function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const outside = [];
   const prefixes = (allowedPaths ?? []).filter((p) => typeof p === "string" && p.trim());
   if (prefixes.length > 0) {
-    for (const path7 of paths) {
-      if (!prefixes.some((prefix) => matchesPrefix(path7, prefix))) {
-        outside.push(path7);
+    for (const path8 of paths) {
+      if (!prefixes.some((prefix) => matchesPrefix(path8, prefix))) {
+        outside.push(path8);
       }
     }
   }
@@ -3270,17 +3270,844 @@ var ContextMonitor = class _ContextMonitor {
   }
 };
 
+// src/cockpit_bridge.ts
+import * as crypto from "node:crypto";
+import * as fs4 from "node:fs";
+import * as http from "node:http";
+import * as path4 from "node:path";
+
+// src/constants.ts
+import * as os2 from "node:os";
+import * as path3 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var PACKAGE_ID = "com.stn3.geminiron";
+var SERVER_NAME = "geminiron";
+var SERVER_VERSION = "0.2.0";
+var PLUGIN_ROOT = path3.resolve(path3.dirname(fileURLToPath2(import.meta.url)), "..");
+function canonicalDefaultStateDir() {
+  return path3.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
+}
+function canonicalLegacyStateDir() {
+  return path3.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors");
+}
+var DEFAULT_STATE_DIR = canonicalDefaultStateDir();
+
+// src/cockpit_bridge.ts
+var CACHE_TTL_SEC = 300;
+var TTL_WARN_SEC = 90;
+var HEAVY_CONTEXT_TOKENS = 1e5;
+var MAX_ACTION_BODY_BYTES = 64 * 1024;
+var WIDGET_RELATIVE_PATH = ["dist", "ui", "cockpit-widget.js"];
+var MIN_TOKEN_LENGTH = 32;
+function isDict2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asNumber(value, fallback = 0) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
+function asInt2(value, fallback = 0) {
+  const number = asNumber(value, fallback);
+  return Number.isFinite(number) ? Math.trunc(number) : fallback;
+}
+function asString(value, fallback = "") {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return fallback;
+}
+function statusText(value) {
+  return asString(value).trim().toLowerCase().replace(/-/g, "_");
+}
+function percent(part, total) {
+  if (!(total > 0)) {
+    return 0;
+  }
+  return roundHalfEven(part / total * 100, 1);
+}
+function compactUsage(payload) {
+  const gemini = isDict2(payload.usage?.gemini) ? payload.usage.gemini : {};
+  const executors = isDict2(payload.usage?.executors) ? payload.usage.executors : {};
+  return {
+    total_tokens: asInt2(gemini.total_tokens),
+    input_tokens: asInt2(gemini.total_prompt_tokens),
+    output_tokens: asInt2(gemini.output_tokens),
+    cache_hit_rate: asNumber(gemini.cache_hit_rate),
+    cold_start_count: asInt2(gemini.cold_start_count),
+    local_tokens: asInt2(executors.offloaded_total_tokens),
+    local_cost_usd: asNumber(executors.cost_usd),
+    total_jobs: asInt2(executors.total_jobs)
+  };
+}
+function jobWarning(job) {
+  const loopHealth = statusText(job.loop_health);
+  if (loopHealth === "tripped" || job.timeout_reason === "loop_guard") {
+    return {
+      severity: "critical",
+      message: asString(job.loop_warning_reason) || "\u5FAA\u73AF\u4FDD\u62A4\u5DF2\u89E6\u53D1\uFF0C\u4EFB\u52A1\u5DF2\u505C\u6B62\u3002"
+    };
+  }
+  const idleState2 = statusText(job.idle_state);
+  const status = statusText(job.status);
+  const gateStatus = statusText(job.verification?.gate_status);
+  if (loopHealth === "warning") {
+    return {
+      severity: "warning",
+      message: asString(job.loop_warning_reason) || "\u68C0\u6D4B\u5230\u91CD\u590D\u52A8\u4F5C\u6216\u9519\u8BEF\u589E\u591A\uFF0C\u5EFA\u8BAE\u5173\u6CE8\u3002"
+    };
+  }
+  if (idleState2 === "stalled") {
+    return { severity: "warning", message: "\u4EFB\u52A1\u957F\u65F6\u95F4\u65E0\u65B0\u8F93\u51FA\uFF0C\u53EF\u80FD\u5DF2\u5361\u4F4F\u3002" };
+  }
+  if (idleState2 === "warn") {
+    return { severity: "warning", message: "\u4EFB\u52A1\u8F93\u51FA\u53D8\u6162\uFF0C\u5EFA\u8BAE\u7559\u610F\u3002" };
+  }
+  if (["failed", "timed_out", "timeout", "interrupted"].includes(status)) {
+    return { severity: "warning", message: "\u4EFB\u52A1\u672A\u6B63\u5E38\u5B8C\u6210\uFF0C\u9700\u8981\u68C0\u67E5\u65E5\u5FD7\u3002" };
+  }
+  if (gateStatus === "failed" || gateStatus === "warning") {
+    return { severity: "warning", message: "\u9A8C\u6536\u9879\u5B58\u5728\u672A\u901A\u8FC7\u6216\u9884\u8B66\u3002" };
+  }
+  return null;
+}
+function priorityFor(jobs, activeCount) {
+  if (jobs.some(
+    (job) => statusText(job.loop_health) === "tripped" || job.timeout_reason === "loop_guard"
+  )) {
+    return "tripped";
+  }
+  if (jobs.some((job) => jobWarning(job) !== null)) {
+    return "warn";
+  }
+  if (activeCount > 0) {
+    return "running";
+  }
+  if (jobs.some((job) => statusText(job.status) === "completed")) {
+    return "done";
+  }
+  return "idle";
+}
+function hotspotFor(jobs) {
+  let best = null;
+  for (const job of jobs) {
+    const warning = jobWarning(job);
+    if (warning === null) {
+      continue;
+    }
+    const score = warning.severity === "critical" ? 2 : 1;
+    if (best === null || score > best.score) {
+      best = { job, ...warning, score };
+    }
+  }
+  if (best === null) {
+    return null;
+  }
+  return {
+    job_id: asString(best.job.job_id),
+    title: asString(best.job.task_title) || asString(best.job.job_id),
+    severity: best.severity,
+    message: best.message
+  };
+}
+function pulseFor(jobs, priority) {
+  const activeCount = jobs.filter((job) => statusText(job.status) === "running").length;
+  const completedCount = jobs.filter((job) => statusText(job.status) === "completed").length;
+  const hotspot2 = hotspotFor(jobs);
+  let label;
+  if (priority === "tripped") {
+    label = hotspot2 ? `\u5DF2\u7194\u65AD \xB7 ${hotspot2.title}` : "\u5F02\u5E38\u7194\u65AD";
+  } else if (priority === "warn") {
+    label = hotspot2 ? `\u9700\u5173\u6CE8 \xB7 ${hotspot2.title}` : "\u6709\u4EFB\u52A1\u9700\u8981\u5173\u6CE8";
+  } else if (priority === "running") {
+    label = `${activeCount} \u5E76\u884C\u4E2D`;
+  } else if (priority === "done") {
+    label = `\u672C\u8F6E ${completedCount} \u9879\u5DF2\u5B8C\u6210`;
+  } else {
+    label = "GeminIron \u5C31\u7EEA";
+  }
+  return {
+    tone: priority,
+    label,
+    active_count: activeCount,
+    completed_count: completedCount,
+    total_count: jobs.length,
+    hotspot: hotspot2
+  };
+}
+function nodeFromJob(job) {
+  const role = statusText(job.role);
+  const verification = isDict2(job.verification) ? job.verification : {};
+  return {
+    id: asString(job.job_id),
+    kind: role === "reviewer" ? "reviewer" : "worker",
+    title: asString(job.task_title) || asString(job.job_id),
+    executor: asString(job.executor, "unknown"),
+    status: statusText(job.status) || "unknown",
+    orb_state: asString(job.orb_state, "queued"),
+    activity: asString(job.activity_label) || asString(job.stage),
+    gate_status: asString(verification.gate_status, "unverified"),
+    checks: Array.isArray(verification.checks) ? verification.checks : [],
+    review: isDict2(verification.review) ? verification.review : null,
+    changed_files: Array.isArray(job.changed_files) ? job.changed_files.map(String) : [],
+    diff_stat: asString(job.diff_stat),
+    summary_excerpt: asString(job.summary_preview),
+    elapsed_sec: asNumber(job.elapsed_sec)
+  };
+}
+function brainNode(jobs, priority, pulse) {
+  const orbState2 = priority === "tripped" ? "failed" : priority === "warn" ? "slow_warn" : priority === "running" ? "thinking" : priority === "done" ? "completed" : "queued";
+  const status = priority === "tripped" ? "failed" : priority === "warn" ? "warning" : priority === "running" ? "running" : priority === "done" ? "completed" : "idle";
+  return {
+    id: "brain",
+    kind: "brain",
+    title: "AGY \u5927\u8111",
+    executor: "agy",
+    status,
+    orb_state: orbState2,
+    activity: priority === "running" ? "\u8C03\u5EA6\u4E2D" : pulse.label,
+    gate_status: "unverified",
+    checks: [],
+    review: null,
+    changed_files: [],
+    diff_stat: "",
+    summary_excerpt: pulse.label,
+    elapsed_sec: jobs.reduce((max, job) => Math.max(max, asNumber(job.elapsed_sec)), 0)
+  };
+}
+function topologyFor(jobsInput, batchId, priority, pulse) {
+  const jobs = [...jobsInput].sort(
+    (left, right) => asNumber(left.created_at) - asNumber(right.created_at)
+  );
+  const byId = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const id = asString(job.job_id);
+    if (id) {
+      byId.set(id, job);
+    }
+  }
+  const workerNodes = jobs.filter((job) => statusText(job.role) !== "reviewer").map(nodeFromJob);
+  const reviewerNodes = jobs.filter((job) => statusText(job.role) === "reviewer").map(nodeFromJob);
+  const nodes = [brainNode(jobs, priority, pulse), ...workerNodes, ...reviewerNodes];
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const edges = [];
+  const seenEdges = /* @__PURE__ */ new Set();
+  const addEdge = (from, to) => {
+    if (!from || !to || from === to || !nodeById.has(from) || !nodeById.has(to)) {
+      return;
+    }
+    const key = `${from}\0${to}`;
+    if (seenEdges.has(key)) {
+      return;
+    }
+    seenEdges.add(key);
+    edges.push({
+      from,
+      to,
+      state: nodeById.get(to)?.status ?? "unknown"
+    });
+  };
+  for (const job of jobs) {
+    const id = asString(job.job_id);
+    if (!id) {
+      continue;
+    }
+    const node = nodeById.get(id);
+    if (!node) {
+      continue;
+    }
+    const deps = (Array.isArray(job.depends_on) ? job.depends_on : []).map(String).filter((dep) => dep !== id && byId.has(dep));
+    if (deps.length > 0) {
+      for (const dep of deps) {
+        addEdge(dep, id);
+      }
+      continue;
+    }
+    if (node.kind === "reviewer" && workerNodes.length > 0) {
+      for (const worker of workerNodes) {
+        addEdge(worker.id, id);
+      }
+    } else {
+      addEdge("brain", id);
+    }
+  }
+  return { batch_id: batchId, nodes, edges };
+}
+function ttlState(context) {
+  const idleSec = Math.max(0, asNumber(context.idle_sec));
+  const remain = Math.max(0, CACHE_TTL_SEC - idleSec);
+  const total = asNumber(context.total_used_tokens);
+  return {
+    ttl_risk: total >= HEAVY_CONTEXT_TOKENS && remain <= TTL_WARN_SEC,
+    ttl_remaining_sec: roundHalfEven(remain, 1)
+  };
+}
+function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
+  const selected = monitor.snapshot(conversationId, window, projectRoot);
+  const fiveHour = monitor.snapshot(conversationId, "5h", projectRoot);
+  const sinceReset = monitor.snapshot(conversationId, "since_reset", projectRoot);
+  const context = isDict2(selected.context) ? selected.context : {};
+  const turnSummary = isDict2(context.turn_summary) ? context.turn_summary : {};
+  const settings = isDict2(selected.settings) ? selected.settings : {};
+  const ttl = ttlState(context);
+  const usage = compactUsage(selected);
+  const brainTokens = usage.total_tokens;
+  const localTokens = usage.local_tokens;
+  const brainTurns = isDict2(selected.usage?.gemini) ? asInt2(selected.usage.gemini.calls) : 0;
+  const localTurns = jobs.reduce((sum, job) => {
+    const telemetry = isDict2(job.telemetry) ? job.telemetry : {};
+    return sum + asInt2(telemetry.turns);
+  }, 0);
+  const combined = brainTokens + localTokens;
+  return {
+    conversation_id: selected.active_conversation_id ?? null,
+    total_tokens: asInt2(context.total_used_tokens),
+    window_limit: asInt2(context.window_limit),
+    used_pct: asNumber(context.used_pct),
+    warn_tokens: asInt2(settings.compact_warn_tokens, 15e4),
+    cache_hit_rate: asNumber(turnSummary.latest_cache_hit_rate),
+    is_latest_cold_start: Boolean(turnSummary.latest_is_cold_start),
+    idle_sec: Math.max(0, asNumber(context.idle_sec)),
+    ttl_risk: ttl.ttl_risk,
+    ttl_remaining_sec: ttl.ttl_remaining_sec,
+    buckets: Array.isArray(context.buckets) ? context.buckets : [],
+    recent_turns: Array.isArray(context.turns) ? context.turns.slice(-12) : [],
+    usage_5h: compactUsage(fiveHour),
+    usage_since_reset: compactUsage(sinceReset),
+    brain_tokens: brainTokens,
+    brain_turns: brainTurns,
+    local_tokens: localTokens,
+    local_turns: localTurns,
+    local_cost_usd: usage.local_cost_usd,
+    offload_pct: percent(localTokens, combined),
+    saved_tokens_estimate: Math.max(0, localTokens - brainTokens),
+    settings
+  };
+}
+function buildCockpitState(jobManager, contextMonitor, options = {}) {
+  const projectRoot = options.projectRoot ?? options.project_root ?? null;
+  const batchId = options.batchId ?? options.batch_id ?? null;
+  const window = options.window ?? null;
+  const conversationId = options.conversationId ?? options.conversation_id ?? null;
+  const selectedJobId = options.selectedJobId ?? options.selected_job_id ?? null;
+  const dashboard = jobManager.getDashboardState({
+    limit: options.limit ?? 40,
+    selectedJobId,
+    batchId,
+    projectRoot
+  });
+  const jobs = Array.isArray(dashboard.jobs) ? dashboard.jobs : [];
+  const activeCount = jobs.filter((job) => statusText(job.status) === "running").length;
+  const priority = priorityFor(jobs, activeCount);
+  const pulse = pulseFor(jobs, priority);
+  const activeProject = isDict2(dashboard.active_project) ? dashboard.active_project : {};
+  const resolvedRoot = typeof activeProject.project_root === "string" ? activeProject.project_root : null;
+  const resolvedName = typeof activeProject.project_name === "string" ? activeProject.project_name : null;
+  const focusBatchId = typeof dashboard.focus_batch_id === "string" ? dashboard.focus_batch_id : null;
+  return {
+    generated_at: asNumber(dashboard.generated_at, jobManager.now()),
+    project_root: resolvedRoot,
+    project_name: resolvedName,
+    delegation_granularity: asString(dashboard.delegation_granularity, "balanced"),
+    priority_state: priority,
+    pulse,
+    topology: topologyFor(jobs, focusBatchId, priority, pulse),
+    context: cockpitContext(contextMonitor, resolvedRoot, window, conversationId, jobs),
+    dashboard
+  };
+}
+function readConfig(stateDir) {
+  try {
+    const parsed = JSON.parse(fs4.readFileSync(path4.join(stateDir, "config.json"), "utf8"));
+    return isDict2(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function validPort(value) {
+  if (typeof value === "boolean" || value === null || value === void 0) {
+    return null;
+  }
+  const text2 = String(value).trim();
+  if (!/^\d+$/.test(text2)) {
+    return null;
+  }
+  const port = Number.parseInt(text2, 10);
+  return port >= 1024 && port <= 65535 ? port : null;
+}
+function resolveCockpitApiConfig(stateDir, env = process.env) {
+  const config = readConfig(stateDir);
+  const api = isDict2(config.cockpit_api) ? config.cockpit_api : {};
+  const enabled = env.GEMINIRON_COCKPIT_API === "1" || api.enabled === true;
+  const envPort = validPort(env.GEMINIRON_COCKPIT_PORT);
+  const configPort = validPort(api.port);
+  return {
+    enabled,
+    port: envPort ?? configPort ?? 0,
+    allow_null_origin: api.allow_null_origin === true
+  };
+}
+function bearerToken(header) {
+  if (!header) {
+    return null;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match ? match[1].trim() : null;
+}
+function tokensEqual(expected, received) {
+  if (received === null || expected.length < MIN_TOKEN_LENGTH) {
+    return false;
+  }
+  const left = Buffer.from(expected, "utf8");
+  const right = Buffer.from(received, "utf8");
+  if (left.length !== right.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(left, right);
+}
+function originAllowed(origin, allowNull) {
+  if (!origin) {
+    return false;
+  }
+  if (origin === "null") {
+    return allowNull;
+  }
+  return /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(origin);
+}
+var BodyTooLargeError = class extends Error {
+};
+var InvalidJsonError = class extends Error {
+};
+function readJsonBody(req) {
+  return new Promise((resolve6, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(error);
+    };
+    req.on("data", (chunk) => {
+      if (settled) {
+        return;
+      }
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > MAX_ACTION_BODY_BYTES) {
+        fail(new BodyTooLargeError("Request body exceeds 64 KB."));
+        req.resume();
+        return;
+      }
+      chunks.push(buffer);
+    });
+    req.on("end", () => {
+      if (settled) {
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        settled = true;
+        resolve6({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!isDict2(parsed)) {
+          throw new Error("JSON body must be an object.");
+        }
+        settled = true;
+        resolve6(parsed);
+      } catch {
+        fail(new InvalidJsonError("Invalid JSON body."));
+      }
+    });
+    req.on("error", (error) => fail(error));
+  });
+}
+var CockpitHttpBridge = class {
+  jobManager;
+  contextMonitor;
+  stateDir;
+  pluginRoot;
+  env;
+  config;
+  apiFile;
+  server = null;
+  token = "";
+  runtimeInfo = null;
+  starting = null;
+  constructor(managerOrOptions, monitor, options) {
+    let opts;
+    let manager;
+    let contextMonitor;
+    if (typeof managerOrOptions?.getDashboardState === "function") {
+      manager = managerOrOptions;
+      contextMonitor = monitor ?? void 0;
+      opts = options ?? {};
+    } else {
+      opts = managerOrOptions;
+      manager = opts.jobManager;
+      contextMonitor = opts.contextMonitor;
+    }
+    if (!manager) {
+      throw new Error("CockpitHttpBridge requires a JobManager.");
+    }
+    this.jobManager = manager;
+    this.stateDir = safeRealpath(opts.stateDir ?? manager.stateDir);
+    this.contextMonitor = contextMonitor ?? new ContextMonitor({ stateDir: this.stateDir });
+    this.pluginRoot = path4.resolve(opts.pluginRoot ?? manager.pluginRoot ?? PLUGIN_ROOT);
+    this.env = opts.env ?? process.env;
+    this.config = resolveCockpitApiConfig(this.stateDir, this.env);
+    this.apiFile = path4.join(this.stateDir, "cockpit-api.json");
+  }
+  get enabled() {
+    return this.config.enabled;
+  }
+  get info() {
+    return this.runtimeInfo;
+  }
+  /** Start only when opt-in is enabled; otherwise this is a no-op. */
+  start() {
+    if (!this.enabled) {
+      return Promise.resolve(null);
+    }
+    if (this.runtimeInfo !== null) {
+      return Promise.resolve(this.runtimeInfo);
+    }
+    if (this.starting !== null) {
+      return this.starting;
+    }
+    this.starting = this.startEnabled();
+    return this.starting;
+  }
+  async startEnabled() {
+    this.token = crypto.randomBytes(32).toString("hex");
+    try {
+      const previous = JSON.parse(fs4.readFileSync(this.apiFile, "utf8"));
+      const pid = Number(previous?.pid);
+      let alive = false;
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (error) {
+          alive = error.code === "EPERM";
+        }
+      }
+      if (!alive) {
+        fs4.unlinkSync(this.apiFile);
+      }
+    } catch {
+    }
+    const server = http.createServer((req, res) => {
+      void this.handleRequest(req, res).catch((error) => {
+        if (!res.headersSent) {
+          this.sendJson(req, res, 500, {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        } else {
+          res.end();
+        }
+      });
+    });
+    this.server = server;
+    try {
+      await new Promise((resolve6, reject) => {
+        const onError = (error) => {
+          server.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          resolve6();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(this.config.port, "127.0.0.1");
+      });
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("Cockpit bridge did not receive a TCP address.");
+      }
+      const runtime = {
+        url: `http://127.0.0.1:${address.port}`,
+        port: address.port,
+        token: this.token,
+        pid: process.pid,
+        started_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      fs4.mkdirSync(this.stateDir, { recursive: true });
+      this.writeApiFile(runtime);
+      this.runtimeInfo = runtime;
+      return runtime;
+    } catch (error) {
+      this.server = null;
+      try {
+        server.close();
+      } catch {
+      }
+      throw error;
+    } finally {
+      this.starting = null;
+    }
+  }
+  writeApiFile(runtime) {
+    const tempPath = path4.join(
+      this.stateDir,
+      `.cockpit-api.json.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`
+    );
+    const payload = JSON.stringify(
+      {
+        url: runtime.url,
+        port: runtime.port,
+        token: runtime.token,
+        pid: runtime.pid,
+        started_at: runtime.started_at
+      },
+      null,
+      2
+    ) + "\n";
+    try {
+      fs4.writeFileSync(tempPath, payload, { encoding: "utf8", mode: 384 });
+      fs4.renameSync(tempPath, this.apiFile);
+      fs4.chmodSync(this.apiFile, 384);
+    } catch (error) {
+      try {
+        fs4.unlinkSync(tempPath);
+      } catch {
+      }
+      throw error;
+    }
+  }
+  async stop() {
+    const server = this.server;
+    this.server = null;
+    this.runtimeInfo = null;
+    this.starting = null;
+    if (server !== null) {
+      await new Promise((resolve6) => {
+        server.close(() => resolve6());
+        server.closeAllConnections?.();
+      });
+    }
+    try {
+      const current = JSON.parse(fs4.readFileSync(this.apiFile, "utf8"));
+      if (isDict2(current) && (current.token === this.token || Number(current.pid) === process.pid)) {
+        fs4.unlinkSync(this.apiFile);
+      }
+    } catch {
+    }
+  }
+  applyCors(req, res) {
+    const origin = req.headers.origin;
+    res.setHeader("Vary", "Origin");
+    if (typeof origin === "string" && originAllowed(origin, this.config.allow_null_origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    }
+  }
+  sendJson(req, res, status, body) {
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    this.applyCors(req, res);
+    const payload = JSON.stringify(body);
+    res.statusCode = status;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", Buffer.byteLength(payload));
+    res.end(payload);
+  }
+  sendUnauthorized(req, res) {
+    if (!res.headersSent) {
+      res.setHeader("WWW-Authenticate", "Bearer");
+    }
+    this.sendJson(req, res, 401, { ok: false, error: "Unauthorized" });
+  }
+  async handleRequest(req, res) {
+    let url;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      this.sendJson(req, res, 400, { ok: false, error: "Invalid URL" });
+      return;
+    }
+    const pathname = url.pathname;
+    const protectedPath = pathname.startsWith("/api/") || pathname === "/widget.js";
+    if (req.method === "OPTIONS" && protectedPath) {
+      this.applyCors(req, res);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    if (protectedPath && !tokensEqual(this.token, bearerToken(req.headers.authorization))) {
+      this.sendUnauthorized(req, res);
+      return;
+    }
+    if (pathname === "/widget.js" && req.method === "GET") {
+      await this.serveWidget(req, res);
+      return;
+    }
+    if (pathname === "/api/health" && req.method === "GET") {
+      this.sendJson(req, res, 200, {
+        ok: true,
+        version: SERVER_VERSION,
+        package_id: PACKAGE_ID
+      });
+      return;
+    }
+    if (pathname === "/api/state" && req.method === "GET") {
+      const state = buildCockpitState(this.jobManager, this.contextMonitor, {
+        projectRoot: url.searchParams.get("project_root"),
+        batchId: url.searchParams.get("batch_id"),
+        window: url.searchParams.get("window"),
+        conversationId: url.searchParams.get("conversation_id"),
+        limit: validLimit(url.searchParams.get("limit")) ?? void 0
+      });
+      this.sendJson(req, res, 200, state);
+      return;
+    }
+    if (pathname === "/api/action" && req.method === "POST") {
+      await this.handleAction(req, res);
+      return;
+    }
+    this.sendJson(req, res, 404, { ok: false, error: "Not found" });
+  }
+  async serveWidget(req, res) {
+    const widgetPath = path4.join(this.pluginRoot, ...WIDGET_RELATIVE_PATH);
+    try {
+      const stat = fs4.statSync(widgetPath);
+      if (!stat.isFile()) {
+        this.sendJson(req, res, 404, { ok: false, error: "Not found" });
+        return;
+      }
+      const payload = await fs4.promises.readFile(widgetPath);
+      this.applyCors(req, res);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Content-Length", payload.length);
+      res.end(payload);
+    } catch {
+      this.sendJson(req, res, 404, { ok: false, error: "Not found" });
+    }
+  }
+  stateOptions(body) {
+    return {
+      projectRoot: body.project_root ?? body.projectRoot ?? null,
+      batchId: body.batch_id ?? body.batchId ?? null,
+      window: body.window ?? null,
+      conversationId: body.conversation_id ?? body.conversationId ?? null,
+      limit: validLimit(body.limit) ?? void 0,
+      selectedJobId: body.selected_job_id ?? body.selectedJobId ?? null
+    };
+  }
+  async handleAction(req, res) {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        this.sendJson(req, res, 413, { ok: false, error: error.message });
+        return;
+      }
+      if (error instanceof InvalidJsonError) {
+        this.sendJson(req, res, 400, { ok: false, error: error.message });
+        return;
+      }
+      this.sendJson(req, res, 400, { ok: false, error: "Unable to read request body" });
+      return;
+    }
+    const action = asString(body.action).trim();
+    try {
+      let result = null;
+      if (action === "set_granularity") {
+        result = this.jobManager.setDelegationGranularity(asString(body.granularity));
+      } else if (action === "cancel") {
+        const jobId = asString(body.job_id);
+        if (!jobId) {
+          throw new Error("job_id is required for cancel.");
+        }
+        result = this.jobManager.manageJob("cancel", jobId);
+      } else if (action === "get_details") {
+        const jobId = asString(body.job_id);
+        if (!jobId) {
+          throw new Error("job_id is required for get_details.");
+        }
+        result = this.jobManager.getTaskDetails(jobId, {
+          includeDiff: Boolean(body.include_diff ?? false),
+          diffMaxLines: asInt2(body.diff_max_lines, 250),
+          logTailLines: asInt2(body.log_tail_lines, 80)
+        });
+      } else if (action === "update_monitor_settings") {
+        if (!isDict2(body.settings)) {
+          throw new Error("settings must be an object.");
+        }
+        result = this.contextMonitor.updateSettings(body.settings);
+      } else if (action === "refresh") {
+        result = null;
+      } else {
+        this.sendJson(req, res, 400, {
+          ok: false,
+          error: `Unknown action: ${action || "(missing)"}`
+        });
+        return;
+      }
+      const state = buildCockpitState(
+        this.jobManager,
+        this.contextMonitor,
+        this.stateOptions(body)
+      );
+      this.sendJson(req, res, 200, {
+        ok: true,
+        action,
+        result,
+        state
+      });
+    } catch (error) {
+      this.sendJson(req, res, 400, {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+};
+function validLimit(value) {
+  if (value === null || value === void 0 || value === "") {
+    return null;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    return null;
+  }
+  return Math.max(1, Math.min(Math.trunc(parsed), 200));
+}
+
 // src/jobs.ts
-import * as fs6 from "node:fs";
+import * as fs7 from "node:fs";
 import * as os3 from "node:os";
-import * as path5 from "node:path";
+import * as path6 from "node:path";
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes as randomBytes2 } from "node:crypto";
 
 // src/git_ops.ts
 import { spawnSync } from "node:child_process";
-import * as fs4 from "node:fs";
-import * as path3 from "node:path";
+import * as fs5 from "node:fs";
+import * as path5 from "node:path";
 function runGit(cwd, args, timeout = 3e4) {
   const result = spawnSync("git", args, {
     cwd,
@@ -3316,11 +4143,11 @@ function isGitRepo(cwd) {
   return getRepoRoot(cwd) !== null;
 }
 function relativeInside(base, target) {
-  const rel = path3.relative(base, target);
+  const rel = path5.relative(base, target);
   if (rel === "") {
     return ".";
   }
-  if (rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path5.sep}`) || path5.isAbsolute(rel)) {
     return null;
   }
   return rel;
@@ -3332,13 +4159,13 @@ function createWorktree(cwd, worktreeRoot, branchName) {
   }
   const resolvedCwd = safeRealpath(cwd);
   const relSubpath = relativeInside(repoRoot, resolvedCwd) ?? ".";
-  fs4.mkdirSync(path3.dirname(worktreeRoot), { recursive: true });
+  fs5.mkdirSync(path5.dirname(worktreeRoot), { recursive: true });
   const res = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"]);
   if (res.returncode !== 0) {
     throw new Error(`git worktree add failed: ${res.stderr.trim() || res.stdout.trim()}`);
   }
-  let effectiveCwd = safeRealpath(path3.join(worktreeRoot, relSubpath));
-  if (!fs4.existsSync(effectiveCwd)) {
+  let effectiveCwd = safeRealpath(path5.join(worktreeRoot, relSubpath));
+  if (!fs5.existsSync(effectiveCwd)) {
     effectiveCwd = safeRealpath(worktreeRoot);
   }
   const dirtyCheck = runGit(repoRoot, ["status", "--porcelain"]);
@@ -3388,7 +4215,7 @@ function getDiffSummary(cwd, includeDiff = false, maxLines = 250) {
   return result;
 }
 function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
-  if (!fs4.existsSync(worktreeRoot)) {
+  if (!fs5.existsSync(worktreeRoot)) {
     return { applied: false, error: `Worktree directory not found: ${worktreeRoot}` };
   }
   const untracked = runGit(worktreeRoot, ["ls-files", "--others", "--exclude-standard"]);
@@ -3446,7 +4273,7 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
 }
 function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
   const messages = [];
-  if (fs4.existsSync(worktreeRoot)) {
+  if (fs5.existsSync(worktreeRoot)) {
     const res = runGit(repoRoot, ["worktree", "remove", "--force", worktreeRoot]);
     if (res.returncode === 0) {
       messages.push(`Removed worktree ${worktreeRoot}`);
@@ -3467,7 +4294,7 @@ function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
 }
 
 // src/stream_parser.ts
-import * as fs5 from "node:fs";
+import * as fs6 from "node:fs";
 var MAX_STEPS = 40;
 var DETAIL_LIMIT = 240;
 var MODEL_SCAN_BYTES = 64 * 1024;
@@ -3515,7 +4342,7 @@ function firstTruthy2(...values) {
   }
   return void 0;
 }
-function isDict2(value) {
+function isDict3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function toStr(value) {
@@ -3552,7 +4379,7 @@ function eventModel(event) {
   }
   if (eventType === "assistant") {
     const message = event.message;
-    if (isDict2(message) && message.model) {
+    if (isDict3(message) && message.model) {
       return message.model;
     }
   }
@@ -3565,16 +4392,16 @@ function eventModel(event) {
 function readPrefix(filePath, maxBytes) {
   let fd;
   try {
-    fd = fs5.openSync(filePath, "r");
+    fd = fs6.openSync(filePath, "r");
     const buffer = Buffer.alloc(maxBytes);
-    const read = fs5.readSync(fd, buffer, 0, maxBytes, 0);
+    const read = fs6.readSync(fd, buffer, 0, maxBytes, 0);
     return buffer.subarray(0, read).toString("utf8");
   } catch {
     return null;
   } finally {
     if (fd !== void 0) {
       try {
-        fs5.closeSync(fd);
+        fs6.closeSync(fd);
       } catch {
       }
     }
@@ -3597,7 +4424,7 @@ function extractModel(stdoutPath, executor) {
     } catch {
       continue;
     }
-    if (!isDict2(event)) {
+    if (!isDict3(event)) {
       continue;
     }
     const model = normalizeModelName(eventModel(event));
@@ -3670,7 +4497,7 @@ function summarizeActivity(status, steps, lastEvent) {
   if (normalized === "cancelled") normalized = "canceled";
   if (normalized === "timeout") normalized = "timed_out";
   if (normalized === "error") normalized = "failed";
-  const safeSteps = steps.filter(isDict2);
+  const safeSteps = steps.filter(isDict3);
   if (normalized === "completed") {
     return {
       stage: "done",
@@ -3741,7 +4568,7 @@ function eventTimestamp(event) {
   return Date.now() / 1e3;
 }
 function toolTarget(toolInput) {
-  if (!isDict2(toolInput)) {
+  if (!isDict3(toolInput)) {
     return "";
   }
   for (const key of ["command", "file_path", "path", "pattern", "query", "url"]) {
@@ -3797,7 +4624,7 @@ function codexItemFields(item, status) {
     if (Array.isArray(changes)) {
       const rendered = [];
       for (const change of changes) {
-        if (isDict2(change)) {
+        if (isDict3(change)) {
           const kind = firstTruthy2(change.kind, change.type, "change");
           const filePath = firstTruthy2(change.path, change.file, "");
           rendered.push(`${kind} ${filePath}`.trim());
@@ -3872,7 +4699,7 @@ var StreamTracker = class {
     } catch {
       return;
     }
-    if (isDict2(event)) {
+    if (isDict3(event)) {
       this.feedEvent(event);
     }
   }
@@ -3899,7 +4726,7 @@ var StreamTracker = class {
     }
     if (eventType === "item.started" || eventType === "item.completed") {
       const item = event.item;
-      if (!isDict2(item)) {
+      if (!isDict3(item)) {
         return;
       }
       const itemType = toStr(firstTruthy2(item.type, "item"));
@@ -3938,7 +4765,7 @@ var StreamTracker = class {
       this.lastEvent = "turn.failed";
       this.isError = true;
       let error = event.error;
-      if (isDict2(error)) {
+      if (isDict3(error)) {
         error = firstTruthy2(error.message, error);
       }
       if (error) {
@@ -3951,7 +4778,7 @@ var StreamTracker = class {
       this.lastEvent = "error";
       this.isError = true;
       let error = event.error;
-      if (isDict2(error)) {
+      if (isDict3(error)) {
         error = firstTruthy2(error.message, error);
       }
       const message = firstTruthy2(error, event.message, "Error");
@@ -3971,10 +4798,10 @@ var StreamTracker = class {
     }
     if (eventType === "assistant") {
       const message = event.message;
-      const content = isDict2(message) ? message.content : event.content;
+      const content = isDict3(message) ? message.content : event.content;
       const blocks = Array.isArray(content) ? content : content !== null && content !== void 0 ? [content] : [];
       blocks.forEach((block, position) => {
-        if (!isDict2(block)) {
+        if (!isDict3(block)) {
           if (typeof block === "string" && block.trim()) {
             this.lastEvent = "assistant:text";
             this.lastText = block;
@@ -4023,10 +4850,10 @@ var StreamTracker = class {
     }
     if (eventType === "user") {
       const message = event.message;
-      const content = isDict2(message) ? message.content : event.content;
+      const content = isDict3(message) ? message.content : event.content;
       const blocks = Array.isArray(content) ? content : content !== null && content !== void 0 ? [content] : [];
       for (const block of blocks) {
-        if (!isDict2(block) || block.type !== "tool_result") {
+        if (!isDict3(block) || block.type !== "tool_result") {
           continue;
         }
         const toolUseId = toStr(block.tool_use_id);
@@ -4098,11 +4925,11 @@ function parseText(raw) {
   if (parsedWhole) {
     if (Array.isArray(whole)) {
       for (const event of whole) {
-        if (isDict2(event)) {
+        if (isDict3(event)) {
           tracker.feedEvent(event);
         }
       }
-    } else if (isDict2(whole)) {
+    } else if (isDict3(whole)) {
       tracker.feedEvent(whole);
     }
   }
@@ -4113,12 +4940,12 @@ function parseText(raw) {
 }
 function parseStdout(stdoutPath, executor) {
   void executor;
-  if (!fs5.existsSync(stdoutPath)) {
+  if (!fs6.existsSync(stdoutPath)) {
     return new StreamTracker().snapshot();
   }
   let raw;
   try {
-    raw = fs5.readFileSync(stdoutPath, "utf8");
+    raw = fs6.readFileSync(stdoutPath, "utf8");
   } catch {
     return new StreamTracker().snapshot();
   }
@@ -4250,22 +5077,6 @@ function orbStatusText(state, options = {}) {
   return "Failed";
 }
 
-// src/constants.ts
-import * as os2 from "node:os";
-import * as path4 from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
-var PACKAGE_ID = "com.stn3.geminiron";
-var SERVER_NAME = "geminiron";
-var SERVER_VERSION = "0.2.0";
-var PLUGIN_ROOT = path4.resolve(path4.dirname(fileURLToPath2(import.meta.url)), "..");
-function canonicalDefaultStateDir() {
-  return path4.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
-}
-function canonicalLegacyStateDir() {
-  return path4.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors");
-}
-var DEFAULT_STATE_DIR = canonicalDefaultStateDir();
-
 // src/limits.ts
 var WALL_TIMEOUT_DEFAULT_SEC = 14400;
 var WALL_TIMEOUT_MIN_SEC = 30;
@@ -4370,18 +5181,18 @@ var SIGNAL_NUMBERS = {
   SIGUSR2: 12,
   SIGTERM: 15
 };
-function isDict3(value) {
+function isDict4(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function delayMs(ms) {
-  return new Promise((resolve5) => setTimeout(resolve5, ms));
+  return new Promise((resolve6) => setTimeout(resolve6, ms));
 }
 function expandUser2(value) {
   if (value === "~") {
     return os3.homedir();
   }
   if (value.startsWith("~/")) {
-    return path5.join(os3.homedir(), value.slice(2));
+    return path6.join(os3.homedir(), value.slice(2));
   }
   return value;
 }
@@ -4435,16 +5246,16 @@ function toReturnCode(code, signal) {
 }
 function ensureStateDir(stateDir) {
   try {
-    fs6.mkdirSync(stateDir, { recursive: true });
-    const marker = path5.join(stateDir, ".package-id");
+    fs7.mkdirSync(stateDir, { recursive: true });
+    const marker = path6.join(stateDir, ".package-id");
     let current = null;
     try {
-      current = fs6.readFileSync(marker, "utf8").trim();
+      current = fs7.readFileSync(marker, "utf8").trim();
     } catch {
       current = null;
     }
     if (current !== PACKAGE_ID) {
-      fs6.writeFileSync(marker, `${PACKAGE_ID}
+      fs7.writeFileSync(marker, `${PACKAGE_ID}
 `, "utf8");
     }
   } catch {
@@ -4478,7 +5289,7 @@ function getDelegationGranularity(stateDir, options = {}) {
     return envValue;
   }
   const pluginRoot = options.pluginRoot ?? PLUGIN_ROOT;
-  const candidates = [path5.join(pluginRoot, "config.json"), path5.join(stateDir, "config.json")];
+  const candidates = [path6.join(pluginRoot, "config.json"), path6.join(stateDir, "config.json")];
   const seen = /* @__PURE__ */ new Set();
   for (const configPath of candidates) {
     let resolved;
@@ -4493,11 +5304,11 @@ function getDelegationGranularity(stateDir, options = {}) {
     seen.add(resolved);
     let config;
     try {
-      config = JSON.parse(fs6.readFileSync(resolved, "utf8"));
+      config = JSON.parse(fs7.readFileSync(resolved, "utf8"));
     } catch {
       continue;
     }
-    if (!isDict3(config)) {
+    if (!isDict4(config)) {
       continue;
     }
     const value = normalizeDelegationGranularity(config.delegation_granularity);
@@ -4514,7 +5325,7 @@ function validateCwd(cwdStr) {
   const resolved = safeRealpath(expandUser2(cwdStr));
   let stat;
   try {
-    stat = fs6.statSync(resolved);
+    stat = fs7.statSync(resolved);
   } catch {
     throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
   }
@@ -4547,18 +5358,18 @@ function gitCommonRepoRoot(cwd) {
     return null;
   }
   let common = expandUser2(raw);
-  if (!path5.isAbsolute(common)) {
-    common = path5.join(cwd, common);
+  if (!path6.isAbsolute(common)) {
+    common = path6.join(cwd, common);
   }
   try {
     common = safeRealpath(common);
   } catch {
     return null;
   }
-  if (path5.basename(common) === ".git") {
+  if (path6.basename(common) === ".git") {
     try {
-      if (fs6.statSync(common).isDirectory()) {
-        return path5.dirname(common);
+      if (fs7.statSync(common).isDirectory()) {
+        return path6.dirname(common);
       }
     } catch {
       return null;
@@ -4567,17 +5378,17 @@ function gitCommonRepoRoot(cwd) {
   return null;
 }
 function resolveProjectIdentity(cwdPath, worktreeInput) {
-  const worktree = isDict3(worktreeInput) ? worktreeInput : {};
+  const worktree = isDict4(worktreeInput) ? worktreeInput : {};
   for (const key of ["repo_root", "repository_root"]) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path5.basename(root2) || root2];
+      return [root2, path6.basename(root2) || root2];
     }
   }
   const cwdText = cwdPath === null || cwdPath === void 0 ? "" : String(cwdPath).trim();
   const raw = cwdText ? expandUser2(cwdText) : process.cwd();
-  if (cwdText && fs6.existsSync(raw)) {
+  if (cwdText && fs7.existsSync(raw)) {
     let top = null;
     try {
       top = getRepoRoot(raw);
@@ -4588,18 +5399,18 @@ function resolveProjectIdentity(cwdPath, worktreeInput) {
       const normalized = gitCommonRepoRoot(top);
       const rootPath = normalized ?? top;
       const root2 = safeRealpath(expandUser2(rootPath));
-      return [root2, path5.basename(root2) || root2];
+      return [root2, path6.basename(root2) || root2];
     }
   }
   for (const key of ["repo_root", "repository_root", "original_cwd"]) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path5.basename(root2) || root2];
+      return [root2, path6.basename(root2) || root2];
     }
   }
   const root = safeRealpath(raw);
-  return [root, path5.basename(root) || root];
+  return [root, path6.basename(root) || root];
 }
 function inferMode(role, mode) {
   if (mode) {
@@ -4688,7 +5499,7 @@ function truncateText(text2, limit) {
 function extractClaudeResult(stdoutPath, lastMsgPath) {
   let raw = "";
   try {
-    raw = fs6.readFileSync(stdoutPath, "utf8").trim();
+    raw = fs7.readFileSync(stdoutPath, "utf8").trim();
   } catch {
     raw = "";
   }
@@ -4707,7 +5518,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
     parsedWhole = false;
   }
   if (parsedWhole) {
-    if (isDict3(whole)) {
+    if (isDict4(whole)) {
       sessionId = whole.session_id || whole.sessionId || sessionId;
       if (typeof whole.result === "string") {
         summary = whole.result;
@@ -4724,7 +5535,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
       } catch {
         continue;
       }
-      if (!isDict3(event)) {
+      if (!isDict4(event)) {
         continue;
       }
       if (typeof event.result === "string") {
@@ -4741,7 +5552,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
     summary = raw;
   }
   if (summary) {
-    fs6.writeFileSync(lastMsgPath, summary, "utf8");
+    fs7.writeFileSync(lastMsgPath, summary, "utf8");
   }
   return [sessionId, summary];
 }
@@ -4756,7 +5567,7 @@ function scanCodexJsonl(stdoutPath) {
 function readTail(filePath, lines) {
   let content;
   try {
-    content = fs6.readFileSync(filePath, "utf8");
+    content = fs7.readFileSync(filePath, "utf8");
   } catch {
     return "";
   }
@@ -4768,7 +5579,7 @@ function readTail(filePath, lines) {
 }
 function fileSize(filePath) {
   try {
-    return fs6.statSync(filePath).size;
+    return fs7.statSync(filePath).size;
   } catch {
     return 0;
   }
@@ -4876,7 +5687,7 @@ function jobTitle(meta) {
     const stdoutPath = meta.stdout_path;
     if (typeof stdoutPath === "string" && stdoutPath) {
       try {
-        prompt = fs6.readFileSync(path5.join(path5.dirname(stdoutPath), "prompt.txt"), "utf8");
+        prompt = fs7.readFileSync(path6.join(path6.dirname(stdoutPath), "prompt.txt"), "utf8");
       } catch {
         prompt = "";
       }
@@ -4892,7 +5703,7 @@ function jobTitle(meta) {
   return ROLE_TITLES[role] ?? "\u534F\u4F5C\u4EFB\u52A1";
 }
 function safeDiffSummary(cwd, includeDiff = false, maxLines = 250) {
-  if (!fs6.existsSync(cwd)) {
+  if (!fs7.existsSync(cwd)) {
     return {
       is_git_repo: false,
       changed_files: [],
@@ -4915,18 +5726,19 @@ var JobManager = class _JobManager {
   procs = /* @__PURE__ */ new Map();
   doneEvents = /* @__PURE__ */ new Map();
   finalizing = /* @__PURE__ */ new Set();
+  cockpitStateBuilder = null;
   constructor(stateDir, options = {}) {
     this.stateDir = safeRealpath(expandUser2(stateDir));
-    this.jobsDir = path5.join(this.stateDir, "jobs");
-    this.worktreesDir = path5.join(this.stateDir, "worktrees");
-    this.activeContextPath = path5.join(this.stateDir, "active_context.json");
+    this.jobsDir = path6.join(this.stateDir, "jobs");
+    this.worktreesDir = path6.join(this.stateDir, "worktrees");
+    this.activeContextPath = path6.join(this.stateDir, "active_context.json");
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
     this.clock = options.now ?? (() => Date.now() / 1e3);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
     this.env = options.env ?? process.env;
     ensureStateDir(this.stateDir);
-    fs6.mkdirSync(this.jobsDir, { recursive: true });
-    fs6.mkdirSync(this.worktreesDir, { recursive: true });
+    fs7.mkdirSync(this.jobsDir, { recursive: true });
+    fs7.mkdirSync(this.worktreesDir, { recursive: true });
   }
   /** Epoch-seconds clock (injectable). */
   now() {
@@ -4947,7 +5759,7 @@ var JobManager = class _JobManager {
     return merged;
   }
   metaPath(jobId) {
-    return path5.join(this.jobsDir, jobId, "meta.json");
+    return path6.join(this.jobsDir, jobId, "meta.json");
   }
   /** Legacy job history, only when this manager runs the canonical root. */
   legacyJobsDir() {
@@ -4955,8 +5767,8 @@ var JobManager = class _JobManager {
       if (safeRealpath(this.stateDir) !== safeRealpath(canonicalDefaultStateDir())) {
         return null;
       }
-      const legacy = path5.join(canonicalLegacyStateDir(), "jobs");
-      if (fs6.existsSync(legacy) && fs6.statSync(legacy).isDirectory() && safeRealpath(legacy) !== safeRealpath(this.jobsDir)) {
+      const legacy = path6.join(canonicalLegacyStateDir(), "jobs");
+      if (fs7.existsSync(legacy) && fs7.statSync(legacy).isDirectory() && safeRealpath(legacy) !== safeRealpath(this.jobsDir)) {
         return legacy;
       }
     } catch {
@@ -4968,9 +5780,9 @@ var JobManager = class _JobManager {
   metaSources() {
     const sources = [];
     try {
-      for (const name of fs6.readdirSync(this.jobsDir).sort()) {
-        const candidate = path5.join(this.jobsDir, name, "meta.json");
-        if (fs6.existsSync(candidate)) {
+      for (const name of fs7.readdirSync(this.jobsDir).sort()) {
+        const candidate = path6.join(this.jobsDir, name, "meta.json");
+        if (fs7.existsSync(candidate)) {
           sources.push([candidate, false]);
         }
       }
@@ -4979,9 +5791,9 @@ var JobManager = class _JobManager {
     const legacy = this.legacyJobsDir();
     if (legacy !== null) {
       try {
-        for (const name of fs6.readdirSync(legacy).sort()) {
-          const candidate = path5.join(legacy, name, "meta.json");
-          if (fs6.existsSync(candidate)) {
+        for (const name of fs7.readdirSync(legacy).sort()) {
+          const candidate = path6.join(legacy, name, "meta.json");
+          if (fs7.existsSync(candidate)) {
             sources.push([candidate, true]);
           }
         }
@@ -4992,11 +5804,11 @@ var JobManager = class _JobManager {
   }
   _save_meta(meta) {
     const withIdentity = this.ensureProjectIdentity(meta);
-    const jobDir = path5.join(this.jobsDir, String(withIdentity.job_id));
-    fs6.mkdirSync(jobDir, { recursive: true });
-    const tmp = path5.join(jobDir, "meta.json.tmp");
-    fs6.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
-    fs6.renameSync(tmp, path5.join(jobDir, "meta.json"));
+    const jobDir = path6.join(this.jobsDir, String(withIdentity.job_id));
+    fs7.mkdirSync(jobDir, { recursive: true });
+    const tmp = path6.join(jobDir, "meta.json.tmp");
+    fs7.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
+    fs7.renameSync(tmp, path6.join(jobDir, "meta.json"));
   }
   /** camelCase alias for the atomic meta writer. */
   saveMeta(meta) {
@@ -5004,35 +5816,35 @@ var JobManager = class _JobManager {
   }
   loadMeta(jobId) {
     let target = this.metaPath(jobId);
-    if (!fs6.existsSync(target)) {
+    if (!fs7.existsSync(target)) {
       const legacy = this.legacyJobsDir();
-      const legacyPath = legacy !== null ? path5.join(legacy, jobId, "meta.json") : null;
-      if (legacyPath !== null && fs6.existsSync(legacyPath) && fs6.statSync(legacyPath).isFile()) {
+      const legacyPath = legacy !== null ? path6.join(legacy, jobId, "meta.json") : null;
+      if (legacyPath !== null && fs7.existsSync(legacyPath) && fs7.statSync(legacyPath).isFile()) {
         target = legacyPath;
       } else {
         throw new Error(`Unknown job_id: ${jobId}`);
       }
     }
-    const meta = JSON.parse(fs6.readFileSync(target, "utf8"));
+    const meta = JSON.parse(fs7.readFileSync(target, "utf8"));
     return this.ensureProjectIdentity(meta);
   }
   load_meta(jobId) {
     return this.loadMeta(jobId);
   }
   ensureProjectIdentity(meta) {
-    if (!isDict3(meta)) {
+    if (!isDict4(meta)) {
       return meta;
     }
     const root = meta.project_root;
     const name = meta.project_name;
     if (typeof root === "string" && root.trim()) {
       if (typeof name !== "string" || !name.trim()) {
-        meta.project_name = path5.basename(root) || root;
+        meta.project_name = path6.basename(root) || root;
       }
       return meta;
     }
     const cwdValue = meta.original_cwd || meta.effective_cwd || "";
-    const worktree = isDict3(meta.worktree) ? meta.worktree : {};
+    const worktree = isDict4(meta.worktree) ? meta.worktree : {};
     const fallbackWorktree = { ...worktree };
     for (const key of ["repo_root", "repository_root", "original_cwd"]) {
       if (meta[key]) {
@@ -5049,11 +5861,11 @@ var JobManager = class _JobManager {
   loadActiveContext() {
     let data;
     try {
-      data = JSON.parse(fs6.readFileSync(this.activeContextPath, "utf8"));
+      data = JSON.parse(fs7.readFileSync(this.activeContextPath, "utf8"));
     } catch {
       return null;
     }
-    if (!isDict3(data)) {
+    if (!isDict4(data)) {
       return null;
     }
     const root = data.project_root;
@@ -5062,7 +5874,7 @@ var JobManager = class _JobManager {
     }
     const name = data.project_name;
     if (typeof name !== "string" || !name.trim()) {
-      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path5.basename(root) || root;
+      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path6.basename(root) || root;
     }
     return data;
   }
@@ -5076,7 +5888,7 @@ var JobManager = class _JobManager {
     const root = String(projectRoot);
     let name = projectName;
     if (!name) {
-      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path5.basename(root) || root;
+      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path6.basename(root) || root;
     }
     const payload = {
       project_root: root,
@@ -5084,17 +5896,75 @@ var JobManager = class _JobManager {
       batch_id: batchId ?? null,
       updated_at: this.clock()
     };
-    fs6.mkdirSync(this.stateDir, { recursive: true });
-    const tmp = path5.join(this.stateDir, "active_context.json.tmp");
-    fs6.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
-    fs6.renameSync(tmp, this.activeContextPath);
+    fs7.mkdirSync(this.stateDir, { recursive: true });
+    const tmp = path6.join(this.stateDir, "active_context.json.tmp");
+    fs7.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs7.renameSync(tmp, this.activeContextPath);
     return payload;
   }
   save_active_context(projectRoot, projectName, batchId) {
     return this.saveActiveContext(projectRoot, projectName, batchId);
   }
+  /**
+   * Atomically persist the task-splitting granularity into the state-dir
+   * `config.json` while preserving unrelated keys (`cockpit_api`, etc.).
+   * The value is re-read from disk after the rename so callers observe the
+   * committed value even when env overrides mask it in the dashboard.
+   */
+  setDelegationGranularity(granularity) {
+    const normalized = normalizeDelegationGranularity(granularity);
+    if (normalized === null) {
+      throw new Error(
+        `Invalid granularity '${String(granularity)}'. Expected one of ${JSON.stringify(
+          VALID_DELEGATION_GRANULARITIES
+        )}.`
+      );
+    }
+    const configPath = path6.join(this.stateDir, "config.json");
+    let existing = {};
+    try {
+      const raw = JSON.parse(fs7.readFileSync(configPath, "utf8"));
+      if (isDict4(raw)) {
+        existing = raw;
+      }
+    } catch {
+      existing = {};
+    }
+    const payload = { ...existing, delegation_granularity: normalized };
+    fs7.mkdirSync(this.stateDir, { recursive: true });
+    const tempPath = path6.join(
+      this.stateDir,
+      `.config.json.${process.pid}.${Date.now()}.${randomBytes2(4).toString("hex")}.tmp`
+    );
+    try {
+      fs7.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}
+`, "utf8");
+      fs7.renameSync(tempPath, configPath);
+    } catch (error) {
+      try {
+        fs7.unlinkSync(tempPath);
+      } catch {
+      }
+      throw error;
+    }
+    const committed = JSON.parse(fs7.readFileSync(configPath, "utf8"));
+    return normalizeDelegationGranularity(committed?.delegation_granularity) ?? normalized;
+  }
+  set_delegation_granularity(granularity) {
+    return this.setDelegationGranularity(granularity);
+  }
+  /** Register the cockpit payload builder to avoid a jobs -> bridge import cycle. */
+  setCockpitStateBuilder(builder) {
+    this.cockpitStateBuilder = builder;
+  }
+  buildCockpitState(options) {
+    if (this.cockpitStateBuilder === null) {
+      throw new Error("Cockpit state builder is not configured.");
+    }
+    return this.cockpitStateBuilder(options);
+  }
   reconcileLiveness(meta) {
-    if (!isDict3(meta) || meta.status !== "running") {
+    if (!isDict4(meta) || meta.status !== "running") {
       return meta;
     }
     const jobId = meta.job_id;
@@ -5169,14 +6039,14 @@ var JobManager = class _JobManager {
     const baseCwd = validateCwd(opts.cwd);
     const stamp = new Date(this.clock() * 1e3);
     const hhmmss = String(stamp.getHours()).padStart(2, "0") + String(stamp.getMinutes()).padStart(2, "0") + String(stamp.getSeconds()).padStart(2, "0");
-    const jobId = `${executor}-${hhmmss}-${randomBytes(3).toString("hex")}`;
-    const jobDir = path5.join(this.jobsDir, jobId);
-    fs6.mkdirSync(jobDir, { recursive: true });
+    const jobId = `${executor}-${hhmmss}-${randomBytes2(3).toString("hex")}`;
+    const jobDir = path6.join(this.jobsDir, jobId);
+    fs7.mkdirSync(jobDir, { recursive: true });
     let worktreeInfo = null;
     let effectiveCwd = baseCwd;
     if (useWorktree && !resumeSessionId) {
       const branchName = `geminiron/${jobId}`;
-      const wtRoot = path5.join(this.worktreesDir, jobId);
+      const wtRoot = path6.join(this.worktreesDir, jobId);
       worktreeInfo = createWorktree(baseCwd, wtRoot, branchName);
       effectiveCwd = String(worktreeInfo.effective_cwd);
     }
@@ -5184,7 +6054,7 @@ var JobManager = class _JobManager {
     let resolvedName;
     if (projectRoot) {
       resolvedRoot = safeRealpath(expandUser2(projectRoot));
-      resolvedName = projectName || path5.basename(resolvedRoot) || resolvedRoot;
+      resolvedName = projectName || path6.basename(resolvedRoot) || resolvedRoot;
     } else {
       [resolvedRoot, resolvedName] = resolveProjectIdentity(baseCwd, worktreeInfo);
     }
@@ -5192,10 +6062,10 @@ var JobManager = class _JobManager {
     const fullPrompt = resumeSessionId ? prompt : `${ROLE_PREAMBLES[role]}
 
 ${prompt}`;
-    const stdoutPath = path5.join(jobDir, "stdout.log");
-    const stderrPath = path5.join(jobDir, "stderr.log");
-    const lastMsgPath = path5.join(jobDir, "last_message.md");
-    fs6.writeFileSync(path5.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
+    const stdoutPath = path6.join(jobDir, "stdout.log");
+    const stderrPath = path6.join(jobDir, "stderr.log");
+    const lastMsgPath = path6.join(jobDir, "last_message.md");
+    fs7.writeFileSync(path6.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
     const [cmd, stdinText] = this.cliBuilder(
       executor,
       fullPrompt,
@@ -5260,7 +6130,7 @@ ${prompt}`;
       maxConsecutiveErrors,
       maxTurns
     );
-    const waitCommand = `node ${shellQuote(path5.join(this.pluginRoot, "dist", "wait-jobs.mjs"))} ${shellQuote(jobId)} --state-dir ${shellQuote(this.stateDir)}`;
+    const waitCommand = `node ${shellQuote(path6.join(this.pluginRoot, "dist", "wait-jobs.mjs"))} ${shellQuote(jobId)} --state-dir ${shellQuote(this.stateDir)}`;
     const resp = {
       job_id: jobId,
       status: "running",
@@ -5292,8 +6162,8 @@ ${prompt}`;
   }
   createDoneEvent(jobId) {
     let resolveFn;
-    const promise = new Promise((resolve5) => {
-      resolveFn = resolve5;
+    const promise = new Promise((resolve6) => {
+      resolveFn = resolve6;
     });
     const event = { promise, resolve: resolveFn, done: false };
     this.doneEvents.set(jobId, event);
@@ -5311,8 +6181,8 @@ ${prompt}`;
     let outFd;
     let errFd;
     try {
-      outFd = fs6.openSync(stdoutPath, "w");
-      errFd = fs6.openSync(stderrPath, "w");
+      outFd = fs7.openSync(stdoutPath, "w");
+      errFd = fs7.openSync(stderrPath, "w");
     } catch {
       try {
         const meta2 = this.loadMeta(jobId);
@@ -5331,7 +6201,7 @@ ${prompt}`;
     let loopWarningReason = null;
     let child = null;
     try {
-      const spawnResult = await new Promise((resolve5) => {
+      const spawnResult = await new Promise((resolve6) => {
         let settled = false;
         let childProcess;
         try {
@@ -5342,26 +6212,26 @@ ${prompt}`;
             detached: true
           });
         } catch (error) {
-          resolve5({ ok: false, error });
+          resolve6({ ok: false, error });
           return;
         }
         childProcess.once("spawn", () => {
           if (!settled) {
             settled = true;
-            resolve5({ ok: true, child: childProcess });
+            resolve6({ ok: true, child: childProcess });
           }
         });
         childProcess.once("error", (error) => {
           if (!settled) {
             settled = true;
-            resolve5({ ok: false, error });
+            resolve6({ ok: false, error });
           }
         });
       });
       if (!spawnResult.ok) {
         const message = spawnResult.error.code === "ENOENT" ? `Executable not found: ${spawnResult.error.message}` : `Runner error: ${spawnResult.error.message}`;
         try {
-          fs6.writeSync(errFd, Buffer.from(`${message}
+          fs7.writeSync(errFd, Buffer.from(`${message}
 `, "utf8"));
         } catch {
         }
@@ -5392,8 +6262,8 @@ ${prompt}`;
         }
         let exitInfo = null;
         let resolveExit;
-        const exitPromise = new Promise((resolve5) => {
-          resolveExit = resolve5;
+        const exitPromise = new Promise((resolve6) => {
+          resolveExit = resolve6;
         });
         child.once("exit", (code, signal) => {
           exitInfo = { code, signal };
@@ -5441,7 +6311,7 @@ ${prompt}`;
             lastLoopCheck = now;
             let currentSignature = signature;
             try {
-              const stat = fs6.statSync(stdoutPath, { bigint: true });
+              const stat = fs7.statSync(stdoutPath, { bigint: true });
               currentSignature = { size: Number(stat.size), mtimeNs: stat.mtimeNs };
             } catch {
               currentSignature = signature;
@@ -5474,32 +6344,32 @@ ${prompt}`;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       try {
-        fs6.writeSync(errFd, Buffer.from(`Runner error: ${message}
+        fs7.writeSync(errFd, Buffer.from(`Runner error: ${message}
 `, "utf8"));
       } catch {
       }
       exitCode = 1;
     } finally {
       try {
-        fs6.closeSync(outFd);
+        fs7.closeSync(outFd);
       } catch {
       }
       try {
-        fs6.closeSync(errFd);
+        fs7.closeSync(errFd);
       } catch {
       }
     }
     this.finalizing.add(jobId);
     let parsedSessionId = null;
     try {
-      if (fs6.existsSync(stdoutPath)) {
+      if (fs7.existsSync(stdoutPath)) {
         if (executor === "claude") {
           parsedSessionId = extractClaudeResult(stdoutPath, lastMsgPath)[0];
         } else {
           const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
           parsedSessionId = sessionId;
-          if (!fs6.existsSync(lastMsgPath) && fallback) {
-            fs6.writeFileSync(lastMsgPath, fallback, "utf8");
+          if (!fs7.existsSync(lastMsgPath) && fallback) {
+            fs7.writeFileSync(lastMsgPath, fallback, "utf8");
           }
         }
       }
@@ -5670,8 +6540,8 @@ ${prompt}`;
         }
       } else {
         let summaryText = "";
-        if (fs6.existsSync(lastMsgPath)) {
-          summaryText = fs6.readFileSync(lastMsgPath, "utf8").trim();
+        if (fs7.existsSync(lastMsgPath)) {
+          summaryText = fs7.readFileSync(lastMsgPath, "utf8").trim();
         } else if (meta.executor === "claude") {
           [, summaryText] = extractClaudeResult(stdoutPath, lastMsgPath);
         }
@@ -5708,7 +6578,7 @@ ${prompt}`;
       throw new Error(`Job ${jobId} has no recorded session_id; cannot resume.`);
     }
     const effCwd = String(prev.effective_cwd);
-    if (!fs6.existsSync(effCwd)) {
+    if (!fs7.existsSync(effCwd)) {
       throw new Error(`Job working directory no longer exists: ${effCwd}`);
     }
     const batchId = (opts.batchId ?? opts.batch_id) != null ? opts.batchId ?? opts.batch_id : prev.batch_id ?? null;
@@ -5749,11 +6619,11 @@ ${prompt}`;
     for (const [source, isLegacy] of this.metaSources()) {
       let raw;
       try {
-        raw = JSON.parse(fs6.readFileSync(source, "utf8"));
+        raw = JSON.parse(fs7.readFileSync(source, "utf8"));
       } catch {
         continue;
       }
-      if (!isDict3(raw) || !raw.job_id) {
+      if (!isDict4(raw) || !raw.job_id) {
         continue;
       }
       const jobId = String(raw.job_id);
@@ -5855,7 +6725,7 @@ ${prompt}`;
     );
     const stepTimestamps = [];
     for (const step of snapshot.steps) {
-      if (isDict3(step) && typeof step.timestamp === "number") {
+      if (isDict4(step) && typeof step.timestamp === "number") {
         stepTimestamps.push(step.timestamp);
       }
     }
@@ -5863,7 +6733,7 @@ ${prompt}`;
     if (activityTimestamps.length === 0) {
       for (const activityPath of [stdoutPath, stderrPath, lastMsgPath]) {
         try {
-          activityTimestamps.push(fs6.statSync(activityPath).mtimeMs / 1e3);
+          activityTimestamps.push(fs7.statSync(activityPath).mtimeMs / 1e3);
         } catch {
           continue;
         }
@@ -5901,7 +6771,7 @@ ${prompt}`;
       meta.phase ?? null,
       loopHealth
     );
-    const worktree = isDict3(meta.worktree) ? meta.worktree : {};
+    const worktree = isDict4(meta.worktree) ? meta.worktree : {};
     let worktreeStatus = meta.worktree_status;
     if (!worktreeStatus) {
       worktreeStatus = Object.keys(worktree).length > 0 ? "isolated" : "none";
@@ -5909,7 +6779,7 @@ ${prompt}`;
     let changedFiles = [];
     let changedFilesCount = 0;
     let diffStat = "";
-    if (meta.mode === "workspace_write" || isDict3(meta.worktree) && Object.keys(meta.worktree).length > 0) {
+    if (meta.mode === "workspace_write" || isDict4(meta.worktree) && Object.keys(meta.worktree).length > 0) {
       const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
       if (diffInfo.is_git_repo) {
         changedFiles = diffInfo.changed_files ?? [];
@@ -5918,8 +6788,8 @@ ${prompt}`;
       }
     }
     let summaryPreview = snapshot.last_text || "";
-    if (!summaryPreview && fs6.existsSync(lastMsgPath)) {
-      summaryPreview = fs6.readFileSync(lastMsgPath, "utf8").trim();
+    if (!summaryPreview && fs7.existsSync(lastMsgPath)) {
+      summaryPreview = fs7.readFileSync(lastMsgPath, "utf8").trim();
     }
     const finishedAt = meta.finished_at ?? null;
     const elapsed = roundHalfEven((Number(finishedAt) || this.clock()) - Number(meta.created_at ?? this.clock()), 1);
@@ -6101,17 +6971,17 @@ ${prompt}`;
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
     if (normalized !== null) {
-      return [normalized, path5.basename(normalized) || normalized];
+      return [normalized, path6.basename(normalized) || normalized];
     }
     const context = this.loadActiveContext();
     if (context !== null) {
       const root2 = _JobManager.coerceProjectRoot(context.project_root);
-      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs6.existsSync(root2));
+      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs7.existsSync(root2));
       if (contextUsable && root2 !== null) {
         if (root2 === ALL_PROJECTS_ROOT) {
           return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
         }
-        const name2 = context.project_name || path5.basename(root2) || root2;
+        const name2 = context.project_name || path6.basename(root2) || root2;
         const running = _JobManager.projectsWithRunningJobs(metas);
         if (!running.has(root2) && running.size > 0) {
           let liveRoot = null;
@@ -6130,7 +7000,7 @@ ${prompt}`;
           }
           if (liveRoot !== null) {
             const liveName = liveMetas.find((meta) => meta.project_name)?.project_name ?? null;
-            return [liveRoot, liveName || path5.basename(liveRoot) || liveRoot];
+            return [liveRoot, liveName || path6.basename(liveRoot) || liveRoot];
           }
         }
         return [root2, name2];
@@ -6159,7 +7029,7 @@ ${prompt}`;
     if (root === ALL_PROJECTS_ROOT) {
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
-    const name = latest.project_name || path5.basename(root) || root;
+    const name = latest.project_name || path6.basename(root) || root;
     return [root, name];
   }
   dashboardProjects(metas, activeProject) {
@@ -6190,7 +7060,7 @@ ${prompt}`;
       const name = root === activeRoot ? activeProject.project_name : projectMetas.find((meta) => meta.project_name)?.project_name ?? null;
       projects.push({
         project_root: root,
-        project_name: name || path5.basename(root) || root,
+        project_name: name || path6.basename(root) || root,
         running,
         total: projectMetas.length,
         updated_at: timestamps.length ? Math.max(...timestamps) : null
@@ -6345,6 +7215,44 @@ ${prompt}`;
     const projectRootOpt = options.projectRoot ?? options.project_root ?? null;
     const batchIdOpt = options.batchId ?? options.batch_id ?? null;
     const selectedJobIdOpt = options.selectedJobId ?? options.selected_job_id ?? null;
+    if (action === "get_cockpit_state") {
+      const state = this.buildCockpitState({
+        projectRoot: projectRootOpt,
+        batchId: batchIdOpt,
+        window: options.window ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null,
+        limit: options.limit ?? 40,
+        selectedJobId: selectedJobIdOpt || jobIdOpt
+      });
+      const summary2 = {
+        action,
+        surface,
+        priority_state: state.priority_state,
+        jobs: state.dashboard?.summary?.total ?? 0,
+        running: state.dashboard?.summary?.running ?? 0
+      };
+      return { _content: summary2, _structured: state };
+    }
+    if (action === "set_granularity") {
+      const granularity = this.setDelegationGranularity(String(options.granularity ?? ""));
+      const state = this.getDashboardState({
+        limit: options.limit ?? 40,
+        selectedJobId: selectedJobIdOpt || jobIdOpt,
+        batchId: batchIdOpt,
+        projectRoot: projectRootOpt
+      });
+      state.surface = surface;
+      const summary2 = {
+        action,
+        surface,
+        granularity,
+        active_project: state.active_project,
+        focus_batch_id: state.focus_batch_id,
+        jobs: state.summary.total,
+        running: state.summary.running
+      };
+      return { _content: summary2, _structured: state };
+    }
     if (action === "refresh") {
       const state = this.getDashboardState({
         limit: options.limit ?? 40,
@@ -6398,10 +7306,10 @@ ${prompt}`;
       summary = { action, job_id: jobIdOpt, status: result.status };
     } else {
       throw new Error(
-        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, or get_details.`
+        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, get_details, set_granularity, or get_cockpit_state.`
       );
     }
-    if (isDict3(result)) {
+    if (isDict4(result)) {
       result.surface = surface;
     }
     summary.surface = surface;
@@ -6419,7 +7327,7 @@ ${prompt}`;
     const lastMsgPath = String(meta.last_msg_path);
     const stdoutPath = String(meta.stdout_path);
     const stderrPath = String(meta.stderr_path);
-    let fullMsg = fs6.existsSync(lastMsgPath) ? fs6.readFileSync(lastMsgPath, "utf8").trim() : "";
+    let fullMsg = fs7.existsSync(lastMsgPath) ? fs7.readFileSync(lastMsgPath, "utf8").trim() : "";
     const [truncatedMsg, msgTruncated] = truncateText(fullMsg, 6e3);
     fullMsg = truncatedMsg;
     const analysis = analyzeStdout(stdoutPath, meta.executor ?? null);
@@ -6434,7 +7342,7 @@ ${prompt}`;
       loopWarningReason = meta.loop_warning_reason || loopWarningReason;
     }
     let diffScope = buildDiffScope([], 0, "", meta.allowed_paths ?? null);
-    if (meta.mode === "workspace_write" || isDict3(meta.worktree) && Object.keys(meta.worktree).length > 0) {
+    if (meta.mode === "workspace_write" || isDict4(meta.worktree) && Object.keys(meta.worktree).length > 0) {
       const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
       if (diffInfo.is_git_repo) {
         diffScope = buildDiffScope(
@@ -6487,7 +7395,7 @@ ${prompt}`;
       throw new Error(`Job ${jobId} is still running.`);
     }
     const wt = meta.worktree;
-    if (!isDict3(wt) || Object.keys(wt).length === 0) {
+    if (!isDict4(wt) || Object.keys(wt).length === 0) {
       throw new Error(`Job ${jobId} did not use an isolated worktree; edits are already in ${meta.effective_cwd}.`);
     }
     const wtRoot = String(wt.worktree_root);
@@ -6513,7 +7421,7 @@ ${prompt}`;
       for (const [source] of this.metaSources()) {
         let meta2;
         try {
-          meta2 = this.reconcileLiveness(JSON.parse(fs6.readFileSync(source, "utf8")));
+          meta2 = this.reconcileLiveness(JSON.parse(fs7.readFileSync(source, "utf8")));
         } catch {
           continue;
         }
@@ -6530,7 +7438,7 @@ ${prompt}`;
           session_id: meta2.session_id ?? null
         });
         try {
-          order.set(id, fs6.statSync(source).mtimeMs / 1e3);
+          order.set(id, fs7.statSync(source).mtimeMs / 1e3);
         } catch {
           order.set(id, 0);
         }
@@ -6560,7 +7468,7 @@ ${prompt}`;
     }
     if (action === "cleanup_worktree") {
       const wt = meta.worktree;
-      if (!isDict3(wt) || Object.keys(wt).length === 0) {
+      if (!isDict4(wt) || Object.keys(wt).length === 0) {
         return { job_id: jobId, cleaned: false, message: "Job has no worktree." };
       }
       if (meta.status === "running") {
@@ -6593,15 +7501,15 @@ ${prompt}`;
     for (const [source] of this.metaSources()) {
       let meta;
       try {
-        meta = JSON.parse(fs6.readFileSync(source, "utf8"));
+        meta = JSON.parse(fs7.readFileSync(source, "utf8"));
       } catch {
         continue;
       }
-      if (!isDict3(meta)) {
+      if (!isDict4(meta)) {
         continue;
       }
-      const jobDir = path5.dirname(source);
-      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path5.basename(jobDir);
+      const jobDir = path6.dirname(source);
+      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path6.basename(jobDir);
       if (seen.has(jobId)) {
         continue;
       }
@@ -6609,7 +7517,7 @@ ${prompt}`;
       let executor = typeof meta.executor === "string" && meta.executor ? meta.executor : jobId.split("-")[0];
       let telemetryData = {};
       try {
-        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path5.join(jobDir, "stdout.log");
+        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path6.join(jobDir, "stdout.log");
         telemetryData = analyzeStdout(stdoutPath, executor || null).telemetry;
       } catch {
         telemetryData = {};
@@ -6939,15 +7847,37 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_job_action",
-    description: "App-only dashboard action endpoint for job details, cancellation, and worktree operations.",
+    description: "App-only dashboard action endpoint for unified cockpit state, 0-token granularity changes, job details, cancellation, and worktree operations.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["refresh", "cancel", "cleanup_worktree", "merge_worktree", "get_details"]
+          enum: [
+            "refresh",
+            "cancel",
+            "cleanup_worktree",
+            "merge_worktree",
+            "get_details",
+            "set_granularity",
+            "get_cockpit_state"
+          ]
         },
         job_id: { type: "string" },
+        granularity: {
+          type: "string",
+          enum: ["coarse", "balanced", "fine"],
+          description: "Task-splitting granularity for set_granularity (0 Gemini tokens)."
+        },
+        window: {
+          type: "string",
+          enum: ["5h", "since_reset", "today", "7d", "all"],
+          description: "Context usage window for get_cockpit_state."
+        },
+        conversation_id: {
+          type: "string",
+          description: "Optional conversation to focus for get_cockpit_state."
+        },
         include_diff: { type: "boolean", default: true },
         cleanup: { type: "boolean", default: false },
         diff_max_lines: { type: "integer", default: 250 },
@@ -7044,11 +7974,11 @@ function injectSurfaceMeta(html, surface) {
 }
 function loadDashboardHtml(surface = "inline") {
   const override = process.env.GEMINIRON_DASHBOARD_HTML || process.env.LOCAL_EXECUTORS_DASHBOARD_HTML;
-  const htmlPath = override ? path6.resolve(expandHome(override)) : path6.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
+  const htmlPath = override ? path7.resolve(expandHome(override)) : path7.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
   let html = DASHBOARD_FALLBACK_HTML;
   try {
-    if (fs7.statSync(htmlPath).isFile()) {
-      html = fs7.readFileSync(htmlPath, "utf8");
+    if (fs8.statSync(htmlPath).isFile()) {
+      html = fs8.readFileSync(htmlPath, "utf8");
     }
   } catch {
   }
@@ -7059,7 +7989,7 @@ function expandHome(value) {
     return process.env.HOME ?? value;
   }
   if (value.startsWith("~/")) {
-    return path6.join(process.env.HOME ?? "~", value.slice(2));
+    return path7.join(process.env.HOME ?? "~", value.slice(2));
   }
   return value;
 }
@@ -7118,6 +8048,9 @@ var MCPServer = class _MCPServer {
   constructor(manager, monitor) {
     this.manager = manager;
     this.monitor = monitor ?? new ContextMonitor({ stateDir: manager.stateDir });
+    this.manager.setCockpitStateBuilder(
+      (options) => buildCockpitState(this.manager, this.monitor, options)
+    );
   }
   async handleRequest(req) {
     const reqId = req.id ?? null;
@@ -7304,9 +8237,28 @@ var MCPServer = class _MCPServer {
       return { _content: summary, _structured: state };
     }
     if (name === "app_job_action") {
+      if (args.action === "get_cockpit_state") {
+        const cockpitState = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          batchId: args.batch_id ?? null,
+          window: args.window ?? null,
+          conversationId: args.conversation_id ?? null,
+          limit: Number(args.limit ?? 40),
+          selectedJobId: args.selected_job_id ?? null
+        });
+        return {
+          _content: {
+            ok: true,
+            priority_state: cockpitState.priority_state,
+            jobs: cockpitState.dashboard.summary.total
+          },
+          _structured: cockpitState
+        };
+      }
       return this.manager.appJobAction({
         action: args.action,
         jobId: args.job_id ?? null,
+        granularity: args.granularity ?? null,
         includeDiff: Boolean(args.include_diff ?? true),
         cleanup: Boolean(args.cleanup ?? false),
         diffMaxLines: Number(args.diff_max_lines ?? 250),
@@ -7315,7 +8267,9 @@ var MCPServer = class _MCPServer {
         projectRoot: args.project_root ?? null,
         batchId: args.batch_id ?? null,
         selectedJobId: args.selected_job_id ?? null,
-        limit: Number(args.limit ?? 40)
+        limit: Number(args.limit ?? 40),
+        window: args.window ?? null,
+        conversationId: args.conversation_id ?? null
       });
     }
     if (name === "open_context_monitor") {
@@ -7351,7 +8305,7 @@ async function writeResponse(response) {
   const payload = `${JSON.stringify(response)}
 `;
   if (!process.stdout.write(payload)) {
-    await new Promise((resolve5) => process.stdout.once("drain", resolve5));
+    await new Promise((resolve6) => process.stdout.once("drain", resolve6));
   }
 }
 async function main() {
@@ -7362,6 +8316,33 @@ async function main() {
   });
   const manager = new JobManager(ensureStateDir(resolveStateDir2()));
   const server = new MCPServer(manager);
+  const bridge = new CockpitHttpBridge(manager, server.monitor);
+  let shuttingDown = false;
+  const shutdown = async (code = 0) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    try {
+      await bridge.stop();
+    } catch {
+    }
+    process.exit(code);
+  };
+  process.once("SIGINT", () => {
+    void shutdown(0);
+  });
+  process.once("SIGTERM", () => {
+    void shutdown(0);
+  });
+  if (bridge.enabled) {
+    try {
+      await bridge.start();
+    } catch (error) {
+      process.stderr.write(`[geminiron] cockpit bridge disabled: ${errorMessage(error)}
+`);
+    }
+  }
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const rawLine of rl) {
     const line = rawLine.trim();
@@ -7383,10 +8364,10 @@ async function main() {
       await writeResponse(response);
     }
   }
-  process.exit(0);
+  await shutdown(0);
 }
 function isEntrypoint() {
-  const base = path6.basename(process.argv[1] ?? "");
+  const base = path7.basename(process.argv[1] ?? "");
   return base === "server.mjs" && fileURLToPath3(import.meta.url).endsWith("server.mjs");
 }
 if (isEntrypoint()) {
