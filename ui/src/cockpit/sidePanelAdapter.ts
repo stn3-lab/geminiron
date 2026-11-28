@@ -27,13 +27,26 @@ export interface SidePanelCockpitHost {
   /** Latest normalized dashboard payload, or null before the first poll. */
   dashboard(): DashboardState | null;
   /** Project/batch/window scope used for the unified cockpit payload. */
-  scope?(): { projectRoot?: string | null; batchId?: string | null; window?: string | null };
+  scope?(): {
+    projectRoot?: string | null;
+    batchId?: string | null;
+    selectedJobId?: string | null;
+    conversationId?: string | null;
+    window?: string | null;
+    limit?: number;
+  };
+  /** Latest backend telemetry snapshot, merged with the live dashboard. */
+  cockpitState?(): CockpitState | null;
+  /** Cache a fresh `get_cockpit_state` result for the next Side Panel update. */
+  applyCockpitState?(state: CockpitState): void;
   hostCapabilities(): McpUiHostCapabilities | undefined;
   /** Re-run the side panel's own dashboard fetch after a mutating action. */
   refresh(): Promise<void> | void;
   notify(message: string, kind?: "info" | "success" | "danger"): void;
   /** Reveal the full node list instead of the cockpit (same surface). */
-  openFullPanel(target: "agent_flow" | "context_monitor"): void;
+  openFullPanel(target: "agent_flow"): void;
+  /** Re-fetch dashboard state after a sticky-bar refresh. */
+  refreshDashboard?(): Promise<void> | void;
   /** A merged, already-normalized dashboard payload, when the host pushed one. */
   applyPayload?(payload: unknown): void;
 }
@@ -76,14 +89,17 @@ function describeError(error: unknown): string {
   return typeof message === "string" ? message : "请求未成功完成";
 }
 
-/** Locally synthesize a cockpit payload from the side panel's own state. */
-export function dashboardToCockpitPayload(dashboard: DashboardState | null): unknown {
+/**
+ * Merge the dashboard into a cockpit payload. Backend telemetry always wins so
+ * a local dashboard refresh can never erase `context`, pulse, or topology.
+ */
+export function dashboardToCockpitPayload(
+  dashboard: DashboardState | null,
+  live: Record<string, unknown> | null = null,
+): unknown {
   if (!dashboard) return null;
+  if (live) return { ...live, dashboard: dashboard as unknown as Json };
   return {
-    priority_state: undefined,
-    pulse: undefined,
-    topology: undefined,
-    context: undefined,
     dashboard: dashboard as unknown as Json,
     delegation_granularity: dashboard.granularity,
   };
@@ -99,15 +115,26 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       const args: Json = {
         action: "get_cockpit_state",
         window: scope.window ?? "5h",
+        limit: scope.limit ?? 40,
       };
       if (scope.projectRoot) args.project_root = scope.projectRoot;
       if (scope.batchId) args.batch_id = scope.batchId;
+      if (scope.selectedJobId) args.selected_job_id = scope.selectedJobId;
+      if (scope.conversationId) args.conversation_id = scope.conversationId;
       const state = await this.callTool("app_job_action", args);
       if (state) {
         const record = asRecord(state);
         const cockpit = asRecord(record.cockpit_state ?? record.cockpit ?? record.state);
-        return normalizeCockpitState(Object.keys(cockpit).length ? cockpit : state);
+        const raw = Object.keys(cockpit).length ? cockpit : state;
+        const live = dashboard ? { ...asRecord(raw), dashboard } : raw;
+        const normalized = normalizeCockpitState(live);
+        this.host.applyCockpitState?.(normalized);
+        return normalized;
       }
+    }
+    const cached = this.host.cockpitState?.() ?? null;
+    if (cached) {
+      return dashboard ? normalizeCockpitState({ ...cached, dashboard }) : cached;
     }
     if (!dashboard) return null;
     return normalizeCockpitState(dashboardToCockpitPayload(dashboard));
@@ -139,6 +166,10 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     } catch {
       this.host.notify("粒度切换未生效，请稍后重试。", "info");
     }
+  }
+
+  async refreshDashboard(): Promise<void> {
+    await this.host.refreshDashboard?.();
   }
 
   async cancelJob(jobId: string): Promise<void> {
@@ -182,14 +213,22 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
   }
 
   async updateMonitorSettings(patch: Record<string, unknown>): Promise<void> {
+    const scope = this.host.scope?.() ?? {};
+    const requestArgs: Json = {
+      action: "update_settings",
+      settings: patch,
+    };
+    if (scope.projectRoot) requestArgs.project_root = scope.projectRoot;
+    if (scope.conversationId) requestArgs.conversation_id = scope.conversationId;
+    if (scope.window) requestArgs.window = scope.window;
     const result = await this.host.app.callServerTool({
       name: "app_context_monitor_action",
-      arguments: { action: "update_settings", settings: patch },
+      arguments: requestArgs,
     });
     if (result.isError) {
       const fallback = await this.host.app.callServerTool({
         name: "app_job_action",
-        arguments: { action: "update_monitor_settings", settings: patch },
+        arguments: { ...requestArgs, action: "update_monitor_settings" },
       });
       if (fallback.isError) {
         this.host.notify("当前宿主暂不支持在线修改监控设置。", "info");
@@ -248,7 +287,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     this.host.notify("请复制以下指令发送：\n" + text, "info");
   }
 
-  openFullPanel(target: "agent_flow" | "context_monitor"): void {
+  openFullPanel(target: "agent_flow"): void {
     this.host.openFullPanel(target);
   }
 }

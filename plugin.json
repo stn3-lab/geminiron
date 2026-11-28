@@ -7,6 +7,6 @@
   "suggestedPrompts": [
     "Use GeminIron to explore this repository and propose an implementation plan",
     "Build this feature across parallel Claude Code and Codex worktrees with GeminIron, then review the diff",
-    "Open the GeminIron Context & Usage monitor and suggest how to improve this plugin"
+    "Open the unified GeminIron Agent Flow side panel and suggest how to improve this plugin"
   ]
 }

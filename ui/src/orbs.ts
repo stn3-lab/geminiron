@@ -353,7 +353,9 @@ let lastTick = 0;
 let listening = false;
 
 const reducedMotion =
-  typeof window.matchMedia === "function" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
 
 function schedule(): void {
   if (frameHandle !== 0 || document.hidden || reducedMotion?.matches) return;

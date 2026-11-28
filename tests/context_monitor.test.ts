@@ -815,6 +815,29 @@ test("defaults and persistence", () => {
   });
 });
 
+test("theme setting persists and invalid values fall back to auto", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    const monitor = makeMonitor(antigravity, plugins, state);
+    assert.equal(monitor.loadSettings().theme, "auto");
+
+    const updated = monitor.updateSettings({ theme: "dark" });
+    assert.equal(updated.theme, "dark");
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(state, "monitor_settings.json"), "utf8")).theme,
+      "dark",
+    );
+
+    const reloaded = makeMonitor(antigravity, plugins, state);
+    assert.equal(reloaded.loadSettings().theme, "dark");
+
+    const light = reloaded.updateSettings({ theme: "light" });
+    assert.equal(light.theme, "light");
+    const invalid = reloaded.updateSettings({ theme: "sepia" });
+    assert.equal(invalid.theme, "light");
+  });
+});
+
 test("validation clamps out of range", () => {
   withTemp((base) => {
     const { antigravity, plugins, state } = setupDirs(base);

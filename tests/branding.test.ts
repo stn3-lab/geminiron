@@ -82,6 +82,11 @@ test("plugin manifest", () => {
   assert.ok(manifest.description.includes(PACKAGE_ID));
   assert.equal(manifest.suggestedPrompts.length, 3);
   assert.ok(manifest.suggestedPrompts.every((prompt: string) => prompt.includes("GeminIron")));
+  assert.ok(manifest.suggestedPrompts.some((prompt: string) => prompt.includes("Agent Flow")));
+  assert.ok(!JSON.stringify(manifest).includes("open_context_monitor"));
+  assert.ok(
+    !manifest.suggestedPrompts.some((prompt: string) => /Context & Usage monitor/i.test(prompt)),
+  );
 });
 
 test("logo is standalone svg", () => {
@@ -113,6 +118,13 @@ test("hooks use geminiron node guard", () => {
   const command = guard.PreToolUse[0].hooks[0].command;
   assert.equal(command, "node ./dist/hook-guard.mjs");
   assert.ok(!command.includes(".py"));
+  // AGY rejects the whole hooks file when a handler is malformed ("command
+  // hook must specify 'command'"), which silently disables PreToolUse too.
+  // Stop handlers are a flat list, not PreToolUse's matcher/hooks grouping.
+  assert.equal(guard.Stop.length, 1);
+  assert.equal(guard.Stop[0].type, "command");
+  assert.equal(guard.Stop[0].command, "node ./dist/hook-guard.mjs");
+  assert.equal(guard.Stop[0].hooks, undefined);
 });
 
 test("ui package manifest and lock", () => {
@@ -144,20 +156,17 @@ test("server name and uris", () => {
   assert.equal(server.SERVER_VERSION, "0.2.0");
   assert.equal(server.DASHBOARD_URI, "ui://geminiron/dashboard.html");
   assert.equal(server.SIDE_PANEL_URI, "ui://geminiron/side-panel.html");
-  assert.equal(server.CONTEXT_MONITOR_URI, "ui://geminiron/context-monitor.html");
+  assert.ok(!("CONTEXT_MONITOR_URI" in server));
+  assert.ok(!("CONTEXT_MONITOR_META" in server));
 });
 
-test("feature titles unchanged", () => {
+test("single unified side panel title", () => {
   assert.equal(
     server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints[0].title,
     "Agent Flow",
   );
-  const titles = new Set(
-    server.CONTEXT_MONITOR_META["com.google.antigravity/ui"].entrypoints.map(
-      (entry: Dict) => entry.title,
-    ),
-  );
-  assert.deepEqual(titles, new Set(["Context & Usage"]));
+  assert.equal(server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints.length, 1);
+  assert.equal(server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints[0].type, "aux_pane");
 });
 
 test("resources list uses geminiron uris", async () => {
@@ -169,7 +178,7 @@ test("resources list uses geminiron uris", async () => {
     const uris = new Set(resp.result.resources.map((resource: Dict) => resource.uri));
     assert.deepEqual(
       uris,
-      new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI, server.CONTEXT_MONITOR_URI]),
+      new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI]),
     );
     assert.ok([...uris].every((uri) => String(uri).startsWith("ui://geminiron/")));
   } finally {
@@ -298,7 +307,7 @@ test("worktree branch prefix", () => {
   assert.ok(!source.includes("local-exec/${jobId}"));
 });
 
-test("wait command points at running plugin", async () => {
+test("dispatch advertises no wait command", async () => {
   const dir = tmp();
   try {
     const pluginRoot = path.join(dir, "plugin");
@@ -316,10 +325,8 @@ test("wait command points at running plugin", async () => {
       prompt: "wait command",
       cwd: projectDir,
     });
-    assert.equal(
-      dispatched.wait_command,
-      `node ${path.join(pluginRoot, "dist", "wait-jobs.mjs")} ${dispatched.job_id} --state-dir ${manager.stateDir}`,
-    );
+    assert.equal(dispatched.end_your_turn, true);
+    assert.equal(dispatched.wait_command, undefined);
     await manager.waitOrPoll([dispatched.job_id], 5);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -542,7 +549,7 @@ test("publish script syncs lean runtime and node server works", () => {
       { encoding: "utf8", timeout: 30000 },
     );
     assert.equal(smoke.status, 0, smoke.stderr);
-    assert.equal(smoke.stdout.trim(), "12");
+    assert.equal(smoke.stdout.trim(), "11");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -625,6 +632,28 @@ test("no stale local-executors or python runtime commands", () => {
     "node ./dist/hook-guard.mjs",
   );
   assert.ok(!JSON.stringify(plugin).includes("local-executors"));
+});
+
+test("shipped docs and skills reference only the unified side panel", () => {
+  const surfaces = [
+    fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8"),
+    fs.readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"),
+    fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8"),
+    ...["delegate-and-review", "self-improve", "swarm-offload"].map((name) =>
+      fs.readFileSync(path.join(PLUGIN_DIR, "skills", name, "SKILL.md"), "utf8"),
+    ),
+  ];
+  for (const text of surfaces) {
+    assert.ok(!text.includes("open_context_monitor"));
+    assert.ok(!text.includes("ui://geminiron/context-monitor.html"));
+    assert.ok(!/Context & Usage (?:monitor|panel)(?: as a separate| entrypoint| side| aux)/i.test(text));
+  }
+  const readme = surfaces[0];
+  assert.match(readme, /open_side_panel/);
+  assert.match(readme, /Context & Usage/);
+  for (const window of ["5h", "since_reset", "today", "7d", "all"]) {
+    assert.ok(readme.includes(`\`${window}\``), `README must document usage window ${window}`);
+  }
 });
 
 test("hook guard denial references node waiter and keeps python whitelist", () => {

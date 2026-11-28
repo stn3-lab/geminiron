@@ -10,6 +10,7 @@ import * as readline from "node:readline";
 
 import { ContextMonitor } from "./context_monitor";
 import { buildCockpitState, CockpitHttpBridge } from "./cockpit_bridge";
+import { startNotifier, type NotifierHandle } from "./notifier";
 import {
   ALL_PROJECTS_ROOT,
   JobManager,
@@ -25,23 +26,12 @@ export const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 export { SERVER_NAME, SERVER_VERSION };
 export const DASHBOARD_URI = "ui://geminiron/dashboard.html";
 export const SIDE_PANEL_URI = "ui://geminiron/side-panel.html";
-export const CONTEXT_MONITOR_URI = "ui://geminiron/context-monitor.html";
 export const DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app";
 
 export const SIDE_PANEL_META = {
   ui: { resourceUri: SIDE_PANEL_URI },
   "com.google.antigravity/ui": {
     entrypoints: [{ type: "aux_pane", title: "Agent Flow" }],
-  },
-};
-
-export const CONTEXT_MONITOR_META = {
-  ui: { resourceUri: CONTEXT_MONITOR_URI },
-  "com.google.antigravity/ui": {
-    entrypoints: [
-      { type: "aux_pane", title: "Context & Usage" },
-      { type: "global", title: "Context & Usage" },
-    ],
   },
 };
 
@@ -315,9 +305,11 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "open_side_panel",
     description:
-      "Open the Agent Flow side panel (aux pane) focused on a project or batch. Every argument " +
-      "is optional, so the side pane's `+` menu can launch it with `{}`. Use this for a " +
-      "persistent companion view next to the chat; use open_dashboard for the inline card.",
+      "Open the unified Agent Flow side panel (aux pane) focused on a project or batch. This is " +
+      "the single Side Panel cockpit, combining the scheduling topology with live Context & Usage " +
+      "telemetry: conversations, component breakdown, alerts, per-turn cache, and historical " +
+      "cost/usage windows. Every argument is optional, so the side pane's `+` menu can launch it " +
+      "with `{}`; use open_dashboard only for the inline card.",
     inputSchema: {
       type: "object",
       properties: {
@@ -374,6 +366,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
             "get_details",
             "set_granularity",
             "get_cockpit_state",
+            "update_monitor_settings",
           ],
         },
         job_id: { type: "string" },
@@ -385,11 +378,16 @@ export const TOOL_DEFINITIONS: Dict[] = [
         window: {
           type: "string",
           enum: ["5h", "since_reset", "today", "7d", "all"],
-          description: "Context usage window for get_cockpit_state.",
+          description: "Context usage window for get_cockpit_state or update_monitor_settings.",
         },
         conversation_id: {
           type: "string",
           description: "Optional conversation to focus for get_cockpit_state.",
+        },
+        theme: {
+          type: "string",
+          enum: ["auto", "light", "dark"],
+          description: "Optional persisted monitor theme for update_monitor_settings.",
         },
         include_diff: { type: "boolean", default: true },
         cleanup: { type: "boolean", default: false },
@@ -401,6 +399,10 @@ export const TOOL_DEFINITIONS: Dict[] = [
         },
         batch_id: { type: "string" },
         selected_job_id: { type: "string" },
+        settings: {
+          type: "object",
+          description: "Partial monitor settings patch for update_monitor_settings.",
+        },
         limit: { type: "integer", default: 40 },
         surface: {
           type: "string",
@@ -414,35 +416,11 @@ export const TOOL_DEFINITIONS: Dict[] = [
     _meta: { ui: { visibility: ["model", "app"] } },
   },
   {
-    name: "open_context_monitor",
-    description:
-      "Open the Context & Usage monitor (aux pane or global entrypoint). Every argument is " +
-      "optional, so the pane's `+` menu can launch it with `{}`. Shows the live context " +
-      "breakdown, per-turn cache hit rate, alerts, and historical token usage for the active " +
-      "Antigravity conversation and Antigravity-dispatched GeminIron jobs.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        conversation_id: {
-          type: "string",
-          description: "Conversation ID to focus, or '__auto__' / omit for the most recently active.",
-        },
-        window: {
-          type: "string",
-          enum: ["5h", "since_reset", "today", "7d", "all"],
-          description: "Historical aggregation window (default since_reset).",
-        },
-        project_root: {
-          type: "string",
-          description: "Absolute workspace root used to prefer the matching conversation.",
-        },
-      },
-    },
-    _meta: CONTEXT_MONITOR_META,
-  },
-  {
     name: "app_context_monitor_action",
-    description: "App-only Context & Usage endpoint for polling and settings updates.",
+    description:
+      "App-only Context & Usage telemetry endpoint for the unified Agent Flow side panel: " +
+      "refresh and save settings with an optional conversation/window focus. It has no " +
+      "side-panel entrypoint of its own; the panel always opens through open_side_panel.",
     inputSchema: {
       type: "object",
       properties: {
@@ -457,6 +435,11 @@ export const TOOL_DEFINITIONS: Dict[] = [
           enum: ["5h", "since_reset", "today", "7d", "all"],
         },
         project_root: { type: "string" },
+        theme: {
+          type: "string",
+          enum: ["auto", "light", "dark"],
+          description: "Optional persisted monitor theme.",
+        },
         settings: {
           type: "object",
           description: "Partial settings patch for update_settings.",
@@ -498,7 +481,7 @@ function injectSurfaceMeta(html: string, surface: string): string {
 /**
  * Load the single-file MCP App bundle, with an inline fallback when absent.
  *
- * Every surface (inline, side panel, context monitor) boots from the same
+ * Both surfaces (inline and side panel) boot from the same
  * `dist/ui/dashboard.html` bundle; the surface is chosen at runtime from the
  * injected `agent-flow-surface` meta tag. `GEMINIRON_DASHBOARD_HTML` (or the
  * legacy `LOCAL_EXECUTORS_DASHBOARD_HTML`) overrides the bundle path.
@@ -649,14 +632,8 @@ export class MCPServer {
             {
               uri: SIDE_PANEL_URI,
               name: "Agent Flow Side Panel",
-              description: "Agent Flow companion view for the aux side pane.",
-              mimeType: DASHBOARD_MIME_TYPE,
-              _meta: { ui: { prefersBorder: false } },
-            },
-            {
-              uri: CONTEXT_MONITOR_URI,
-              name: "Context & Usage",
-              description: "Live context breakdown and historical token usage monitor.",
+              description:
+                "Unified Agent Flow cockpit: scheduling topology plus live Context & Usage telemetry.",
               mimeType: DASHBOARD_MIME_TYPE,
               _meta: { ui: { prefersBorder: false } },
             },
@@ -670,8 +647,6 @@ export class MCPServer {
           surface = "inline";
         } else if (uri === SIDE_PANEL_URI) {
           surface = "side_panel";
-        } else if (uri === CONTEXT_MONITOR_URI) {
-          surface = "context_monitor";
         } else {
           return MCPServer.err(reqId, -32002, `Resource not found: ${uri}`);
         }
@@ -746,6 +721,7 @@ export class MCPServer {
         maxConsecutiveErrors: args.max_consecutive_errors ?? null,
         maxTurns: args.max_turns ?? null,
         allowedPaths: args.allowed_paths ?? null,
+        originConversationId: this.manager.currentConversationId(),
       });
     }
     if (name === "wait_or_poll") {
@@ -829,6 +805,26 @@ export class MCPServer {
           _structured: cockpitState,
         };
       }
+      if (args.action === "update_monitor_settings") {
+        this.monitor.updateSettings(args.settings ?? {});
+        const cockpitState = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          batchId: args.batch_id ?? null,
+          window: args.window ?? null,
+          conversationId: args.conversation_id ?? null,
+          limit: Number(args.limit ?? 40),
+          selectedJobId: args.selected_job_id ?? null,
+        });
+        return {
+          _content: {
+            ok: true,
+            action: "update_monitor_settings",
+            priority_state: cockpitState.priority_state,
+            jobs: cockpitState.dashboard.summary.total,
+          },
+          _structured: cockpitState,
+        };
+      }
       return this.manager.appJobAction({
         action: args.action,
         jobId: args.job_id ?? null,
@@ -844,13 +840,6 @@ export class MCPServer {
         limit: Number(args.limit ?? 40),
         window: args.window ?? null,
         conversationId: args.conversation_id ?? null,
-      });
-    }
-    if (name === "open_context_monitor") {
-      return contextMonitorPayload(this.monitor, {
-        conversationId: args.conversation_id ?? null,
-        window: args.window ?? null,
-        projectRoot: args.project_root ?? null,
       });
     }
     if (name === "app_context_monitor_action") {
@@ -897,12 +886,20 @@ export async function main(): Promise<void> {
   const manager = new JobManager(ensureStateDir(resolveStateDir()));
   const server = new MCPServer(manager);
   const bridge = new CockpitHttpBridge(manager, server.monitor);
+  let notifier: NotifierHandle | null = null;
+  if (process.env.GEMINIRON_NOTIFIER_DISABLE !== "1") {
+    notifier = startNotifier({
+      stateDir: manager.stateDir,
+      log: (line) => process.stderr.write(`${line}\n`),
+    });
+  }
   let shuttingDown = false;
   const shutdown = async (code = 0): Promise<void> => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
+    notifier?.stop();
     try {
       await bridge.stop();
     } catch {

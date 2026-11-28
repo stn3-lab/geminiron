@@ -35,6 +35,9 @@ import { mountOrbs, renderOrb, updateOrb } from "./orbs";
 import type { OrbState } from "./orbs";
 import { CockpitController } from "./cockpit/cockpitView";
 import type { CockpitAdapter, CockpitState } from "./cockpit/cockpitContract";
+import { mountEmbeddedContextMonitor } from "./monitorView";
+import type { ContextMonitorView } from "./monitorView";
+import type { App } from "@modelcontextprotocol/ext-apps";
 
 export type InspectorTab = "overview" | "files" | "logs";
 
@@ -44,6 +47,7 @@ export interface SidePanelView {
   projects: ProjectInfo[];
   batches: BatchInfo[];
   activeProject: ActiveProject;
+  projectRoot?: string | null;
   batchScope: BatchScope;
   activeBatchId: string;
   granularity: Granularity;
@@ -67,6 +71,10 @@ export interface SidePanelView {
   cockpitView?: "cockpit" | "nodes";
   /** Host callback when the user toggles the sub-view. */
   onCockpitViewChange?: (view: "cockpit" | "nodes") => void;
+  /** The connected host app, used to mount the shared Context & Usage body. */
+  app?: App;
+  /** Sticky-bar refresh: re-fetch dashboard + telemetry in place. */
+  onRefresh?: () => void;
 }
 
 type Tone = "good" | "warn" | "bad" | "muted";
@@ -671,8 +679,8 @@ function shellMarkup(): string {
         </div>
       </header>
       <div class="side-body" data-side-body>
-        <div class="side-message-slot" data-side-messages></div>
         <section class="side-cockpit" data-side-cockpit aria-label="GeminIron 驾驶舱"></section>
+        <div class="side-message-slot" data-side-messages></div>
         <div class="side-view side-overview" data-side-overview>
           <section class="side-hero" data-side-hero aria-label="Thinking Orbs 拓扑">
             <svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg>
@@ -747,6 +755,11 @@ export class SidePanel {
   private readonly toggleBtn: HTMLButtonElement;
   private cockpit: CockpitController | null = null;
   private cockpitAdapter: CockpitAdapter | null = null;
+  private telemetry: ContextMonitorView | null = null;
+  private telemetryHost: HTMLElement | null = null;
+  private telemetryApp: App | null = null;
+  private telemetryProjectRoot: string | null = null;
+  private onRefresh: (() => void) | undefined;
   private currentView: "cockpit" | "nodes" = "cockpit";
   private onViewChange: ((view: "cockpit" | "nodes") => void) | undefined;
 
@@ -824,24 +837,40 @@ export class SidePanel {
   private syncCockpit(view: SidePanelView): void {
     this.onViewChange = view.onCockpitViewChange;
     this.currentView = view.cockpitView ?? this.currentView;
+    if (view.app) this.telemetryApp = view.app;
+    const projectRoot = view.projectRoot ?? view.activeProject.projectRoot ?? null;
+    if (projectRoot !== this.telemetryProjectRoot) {
+      this.telemetryProjectRoot = projectRoot;
+      this.telemetry?.setProjectRoot(projectRoot);
+      this.cockpit?.setProjectRoot(projectRoot);
+    }
+    this.onRefresh = view.onRefresh;
+    this.syncTelemetryMount();
     if (view.cockpitAdapter && view.cockpitState) {
       if (!this.cockpit || this.cockpitAdapter !== view.cockpitAdapter) {
         this.cockpit?.dispose();
+        // The old telemetry poller lives inside the old cockpit DOM; tear it
+        // down before the slot is replaced so two 2.5s pollers never coexist.
+        this.telemetry?.dispose();
+        this.telemetry = null;
+        this.telemetryHost = null;
         this.cockpitAdapter = view.cockpitAdapter;
         this.cockpitSlot.replaceChildren();
         this.cockpitSlot.hidden = false;
         this.cockpit = new CockpitController(this.cockpitSlot, {
           mode: "embedded",
           adapter: view.cockpitAdapter,
-          showFullPanel: true,
           manualPolling: true,
           pollMs: 2500,
+          projectRoot: this.telemetryProjectRoot,
           embeddedView: this.currentView,
           onToggleMode: (mode) => {
             this.currentView = mode;
             this.onViewChange?.(mode);
             this.applyCockpitView();
           },
+          mountTelemetry: (host) => this.mountTelemetry(host),
+          onRefresh: () => this.onRefresh?.(),
         });
       }
       this.cockpit.update(view.cockpitState);
@@ -854,6 +883,25 @@ export class SidePanel {
     this.toggleBtn.hidden = true;
     this.root.classList.remove("is-cockpit-only");
     this.overview.hidden = false;
+  }
+
+  /**
+   * Mount the shared Context & Usage body inside the cockpit page exactly once.
+   * The telemetry view is created lazily so a first paint before the host boots
+   * never instantiates a second poller.
+   */
+  private mountTelemetry(host: HTMLElement): void {
+    if (this.telemetry || !this.telemetryApp) return;
+    this.telemetryHost = host;
+    this.telemetry = mountEmbeddedContextMonitor(this.telemetryApp, host, this.telemetryProjectRoot);
+  }
+
+  /** Retry the telemetry mount once the host app arrives after the cockpit. */
+  private syncTelemetryMount(): void {
+    if (this.telemetry || !this.telemetryApp || !this.cockpit) return;
+    const host = this.cockpitSlot.querySelector<HTMLElement>("[data-page-monitor]");
+    if (!host || host === this.telemetryHost) return;
+    this.mountTelemetry(host);
   }
 
   private applyCockpitView(): void {
@@ -871,6 +919,9 @@ export class SidePanel {
     this.flowRouter = null;
     this.cockpit?.dispose();
     this.cockpit = null;
+    this.telemetry?.dispose();
+    this.telemetry = null;
+    this.telemetryHost = null;
   }
 
   scheduleTopology(): void {

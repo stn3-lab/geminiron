@@ -24,7 +24,7 @@ const inlineCss = {
 };
 
 /* ------------------------------------------------------------------ *
- * 1. Single-file dashboard (inline + side panel + context monitor)
+ * 1. Single-file dashboard (inline + unified side panel)
  * ------------------------------------------------------------------ */
 
 const dashboard = await build({
@@ -36,12 +36,19 @@ const dashboard = await build({
   target: "es2022",
   write: false,
   legalComments: "none",
+  // Emit Chinese labels as raw UTF-8 instead of `\uXXXX` escapes. The document
+  // is served with `<meta charset="utf-8">`, so the escapes only cost bytes —
+  // roughly 120 KiB of pure escaping overhead in the dashboard bundle.
+  charset: "utf8",
   absWorkingDir: root,
 });
 
 const javascript = dashboard.outputFiles.map((file) => file.text).join("\n");
 const stylesheet = await readFile(path.join(root, "src", "styles.css"), "utf8");
 const cockpitStylesheet = await readFile(path.join(root, "src", "cockpit", "cockpit.css"), "utf8");
+// `monitor.css` is shared by the unified Side Panel's embedded telemetry body
+// and the standalone Context & Usage widget; minify it once for both bundles.
+const monitorStylesheet = await readFile(path.join(root, "src", "monitor.css"), "utf8");
 
 // Minify CSS through esbuild so the single-file dashboard keeps headroom under
 // the 1 MiB ceiling as the cockpit grows.
@@ -56,7 +63,9 @@ async function minifyCss(text) {
   return result.outputFiles.map((file) => file.text).join("\n");
 }
 
-const minifiedStyles = await minifyCss(`${stylesheet}\n${cockpitStylesheet}`);
+const minifiedStyles = await minifyCss(
+  `${stylesheet}\n${cockpitStylesheet}\n${monitorStylesheet}`,
+);
 
 function inlineSafe(text) {
   return text.replace(/<\/(script|style)/gi, "<\\/$1");

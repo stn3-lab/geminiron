@@ -177,6 +177,7 @@ export interface MonitorSettings {
   weekly_reset_hour: number;
   custom_reset_iso: string;
   context_window_override: number;
+  theme: "auto" | "light" | "dark";
 }
 
 export interface ContextMonitorPayload {
@@ -276,6 +277,7 @@ export const DEFAULT_SETTINGS: MonitorSettings = {
   weekly_reset_hour: 6,
   custom_reset_iso: "",
   context_window_override: 0,
+  theme: "auto",
 };
 
 export const DEFAULT_TURN_SUMMARY: TurnSummary = {
@@ -721,6 +723,7 @@ function normalizeUsage(value: unknown): ContextMonitorPayload["usage"] {
 export function normalizeSettings(value: unknown): MonitorSettings {
   const settings = asRecord(value);
   const resetMode = asString(settings.reset_mode).trim().toLowerCase();
+  const theme = asString(settings.theme).trim().toLowerCase();
   return {
     compact_warn_tokens:
       asNonNegative(settings.compact_warn_tokens) || DEFAULT_SETTINGS.compact_warn_tokens,
@@ -735,6 +738,7 @@ export function normalizeSettings(value: unknown): MonitorSettings {
     ),
     custom_reset_iso: asString(settings.custom_reset_iso),
     context_window_override: asNonNegative(settings.context_window_override),
+    theme: theme === "light" || theme === "dark" ? theme : "auto",
   };
 }
 

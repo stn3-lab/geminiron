@@ -1,6 +1,4 @@
 import { App, type McpUiToolResultNotification } from "@modelcontextprotocol/ext-apps";
-// @ts-expect-error esbuild inlines CSS as text; TypeScript has no asset declaration for it.
-import cssText from "./monitor.css" with { type: "text" };
 import { escapeHtml, formatCost, formatCount, formatPercent, formatTokens } from "./format";
 import {
   BUCKET_COLOR,
@@ -31,23 +29,10 @@ import {
 } from "./monitorContract";
 
 const POLL_MS = 2500;
-const STYLE_ID = "context-monitor-style";
 const TOOL_NAME = "app_context_monitor_action";
-// Hosts only register tools whose visibility includes "model" in their server
-// registry. `open_context_monitor` is always registered (it ships the panel), and
-// it returns the same payload as a `refresh`, so it doubles as the fallback when a
-// host has `app_context_monitor_action` disabled (stale tool list, opted-out tool).
-const OPEN_TOOL_NAME = "open_context_monitor";
 
-type MonitorTab = "context" | "cache" | "usage";
 type CacheScope = "active" | "all";
 type CacheOrder = "newest" | "chrono";
-
-const TAB_LABEL: Record<MonitorTab, string> = {
-  context: "上下文",
-  cache: "每轮缓存",
-  usage: "消耗统计",
-};
 
 const DETAIL_KEYS = {
   mcp_tools: "mcp_tools",
@@ -103,17 +88,6 @@ function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return toolResultMessage(error);
-}
-
-/** True when the host refused the tool itself rather than the request it carried. */
-function isToolUnavailableError(error: unknown): boolean {
-  const message = describeError(error).toLowerCase();
-  return (
-    message.includes("permission_denied") ||
-    message.includes("is disabled") ||
-    message.includes("tool not found") ||
-    message.includes("unknown tool")
-  );
 }
 
 function pad2(value: number): string {
@@ -193,15 +167,6 @@ function iconGear(): string {
   return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/></svg>`;
 }
 
-/** One-shot CSS hook so layout never depends on evaluating media queries from script. */
-function ensureMonitorCss(): void {
-  if (document.getElementById(STYLE_ID)) return;
-  const style = document.createElement("style");
-  style.id = STYLE_ID;
-  style.textContent = cssText;
-  document.head.append(style);
-}
-
 export class ContextMonitorView {
   private readonly app: App;
   private readonly root: HTMLElement;
@@ -210,7 +175,6 @@ export class ContextMonitorView {
   private conversations: MonitorConversationItem[] = [];
   private activeId: string | null = null;
   private window: UsageWindow = "since_reset";
-  private tab: MonitorTab = "context";
   private scope: CacheScope = "active";
   private order: CacheOrder = "newest";
   private convOpen = false;
@@ -229,52 +193,81 @@ export class ContextMonitorView {
   private signature = "";
   private lastSyncAt = 0;
   private isNarrow = false;
+  /** Embedded mode (inside the unified side panel): no sticky header or shell chrome. */
+  private readonly embedded: boolean;
+  /** Per-section HTML signatures — polling only rewrites sections whose data changed. */
+  private sectionSignatures = new Map<string, string>();
+  private sectionsBuilt = false;
   private timer: number | undefined;
+  private retryTimer: number | undefined;
   private resizeObserver: ResizeObserver | null = null;
   private disposed = false;
-  private hasRendered = false;
+  private projectRoot: string | null;
   private readonly onVisibilityChange = (): void => {
     if (!document.hidden && this.connected && !this.inFlight) void this.refresh();
   };
   /** Size-sync teardown returned by the SDK; only present on host-connected mounts. */
   private stopSizeSync: (() => void) | null = null;
 
-  constructor(app: App, root: HTMLElement) {
+  constructor(
+    app: App,
+    root: HTMLElement,
+    options: { embedded?: boolean; projectRoot?: string | null } = {},
+  ) {
     this.app = app;
     this.root = root;
+    this.embedded = options.embedded ?? root.dataset.cmEmbedded === "1";
+    this.projectRoot = options.projectRoot ?? null;
   }
 
   mount(): void {
     this.activeId = null;
-    ensureMonitorCss();
-    document.body.classList.add("cm-host");
-    document.documentElement.classList.add("cm-root");
-    document.title = "Context & Usage";
-    this.isNarrow = document.documentElement.clientWidth < 720;
-    // The monitor owns the whole panel/page, so let the host grow the iframe with
-    // its content instead of Agent Flow's fixed card sizing.
-    try {
-      this.stopSizeSync = this.app.setupSizeChangedNotifications?.() ?? null;
-    } catch {
-      this.stopSizeSync = null;
+    if (!this.embedded) {
+      document.body.classList.add("cm-host");
+      document.documentElement.classList.add("cm-root");
+      document.title = "Context & Usage";
+      // The monitor owns the whole panel/page, so let the host grow the iframe with
+      // its content instead of Agent Flow's fixed card sizing.
+      try {
+        this.stopSizeSync = this.app.setupSizeChangedNotifications?.() ?? null;
+      } catch {
+        this.stopSizeSync = null;
+      }
     }
+    this.isNarrow = (this.embedded ? this.root.clientWidth : document.documentElement.clientWidth) < 620;
     this.bindEvents();
     this.observeSize();
     this.render(true);
-    this.app.ontoolinput = () => {
-      this.error = "";
-    };
-    this.app.ontoolresult = (params: McpUiToolResultNotification["params"]) => {
-      if (params.isError) return;
-      const data = normalizeContextMonitorPayload(parseToolResult(params));
-      if (data) this.apply(data, true);
-    };
+    // The unified side panel owns `ontoolresult`; only a standalone monitor
+    // surface subscribes, otherwise an embed would steal the host callback.
+    if (!this.embedded) {
+      this.app.ontoolinput = () => {
+        this.error = "";
+      };
+      this.app.ontoolresult = (params: McpUiToolResultNotification["params"]) => {
+        if (params.isError) return;
+        const data = normalizeContextMonitorPayload(parseToolResult(params));
+        if (data) this.apply(data, true);
+      };
+    }
     void this.connect();
+  }
+
+  setProjectRoot(projectRoot: string | null | undefined): void {
+    const next = projectRoot?.trim() || null;
+    if (next === this.projectRoot || this.disposed) return;
+    this.projectRoot = next;
+    this.activeId = null;
+    this.lastSyncAt = 0;
+    this.refresh();
   }
 
   dispose(): void {
     this.disposed = true;
     if (this.timer !== undefined) window.clearInterval(this.timer);
+    this.timer = undefined;
+    if (this.retryTimer !== undefined) window.clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
@@ -284,25 +277,42 @@ export class ContextMonitorView {
     document.documentElement.classList.remove("cm-root");
   }
 
+  private connectAttempts = 0;
+
   private async connect(): Promise<void> {
+    if (this.disposed) return;
     try {
-      await this.app.connect();
+      if (!this.embedded) await this.app.connect();
+      if (this.disposed) return;
       this.connected = true;
       const caps = this.app.getHostCapabilities();
       if (!caps?.serverTools) {
+        // The unified side panel mounts us while `app.connect()` may still be in
+        // flight; retry briefly before declaring the host unavailable.
+        if (this.embedded && this.connectAttempts < 40) {
+          this.connectAttempts += 1;
+          if (this.retryTimer !== undefined) window.clearTimeout(this.retryTimer);
+          this.retryTimer = window.setTimeout(() => {
+            this.retryTimer = undefined;
+            if (!this.disposed) void this.connect();
+          }, 250);
+          return;
+        }
         this.error = "宿主未开放服务端工具，实时数据不可用。";
-        this.render();
+        this.renderSections();
         return;
       }
+      this.connectAttempts = 0;
       if (!this.lastSyncAt) await this.refresh();
       this.startPolling();
     } catch (error) {
       this.error = `无法连接宿主：${describeError(error)}`;
-      this.render();
+      this.renderSections();
     }
   }
 
   private startPolling(): void {
+    if (this.disposed) return;
     if (this.timer !== undefined) window.clearInterval(this.timer);
     this.timer = window.setInterval(() => {
       if (document.hidden || this.inFlight) return;
@@ -314,10 +324,10 @@ export class ContextMonitorView {
     this.resizeObserver?.disconnect();
     this.resizeObserver = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? this.root.clientWidth;
-      const narrow = width > 0 && width < 720;
+      const narrow = width > 0 && width < 620;
       if (narrow === this.isNarrow) return;
       this.isNarrow = narrow;
-      this.render();
+      this.renderSections();
     });
     this.resizeObserver.observe(this.root);
   }
@@ -329,33 +339,17 @@ export class ContextMonitorView {
       ...extra,
     };
     if (this.activeId) args.conversation_id = this.activeId;
-    return args;
-  }
-
-  /** Arguments for `open_context_monitor`, which takes the same focus fields minus `action`. */
-  private openArgs(): Record<string, unknown> {
-    const args: Record<string, unknown> = { window: this.window };
-    if (this.activeId) args.conversation_id = this.activeId;
+    if (this.projectRoot) args.project_root = this.projectRoot;
     return args;
   }
 
   private async callRefreshTool(): Promise<unknown> {
-    try {
-      const result = await this.app.callServerTool({
-        name: TOOL_NAME,
-        arguments: this.actionArgs(),
-      });
-      if (result.isError) throw new Error(toolResultMessage(result));
-      return result;
-    } catch (error) {
-      if (!isToolUnavailableError(error)) throw error;
-      const result = await this.app.callServerTool({
-        name: OPEN_TOOL_NAME,
-        arguments: this.openArgs(),
-      });
-      if (result.isError) throw new Error(toolResultMessage(result));
-      return result;
-    }
+    const result = await this.app.callServerTool({
+      name: TOOL_NAME,
+      arguments: this.actionArgs(),
+    });
+    if (result.isError) throw new Error(toolResultMessage(result));
+    return result;
   }
 
   private async refresh(): Promise<void> {
@@ -371,7 +365,7 @@ export class ContextMonitorView {
       this.apply(next);
     } catch (error) {
       this.error = `无法刷新监控数据：${describeError(error)}`;
-      this.render();
+      this.renderSections();
     } finally {
       this.inFlight = false;
       this.manualRefresh = false;
@@ -404,7 +398,7 @@ export class ContextMonitorView {
     const signature = this.buildSignature();
     if (signature !== this.signature) {
       this.signature = signature;
-      this.render(!this.hasRendered);
+      this.renderSections();
     } else {
       this.syncTransient();
     }
@@ -436,61 +430,108 @@ export class ContextMonitorView {
     }
   }
 
+  /* ------------------------- shell / sections ------------------------- */
+
+  /**
+   * Full first paint of the telemetry body. After this, polling calls
+   * `renderSections()` which only rewrites sections whose signature changed —
+   * so expanding a row, scrolling, or switching windows never wipes the page.
+   */
   private render(initial = false): void {
     if (this.disposed) return;
-    // #app is the monitor's own scroll container (fixed-height aux pane hosts
-    // never let the document scroll), so snapshot and restore it explicitly.
-    const scroller = this.root;
-    const scrollTop = initial ? 0 : scroller.scrollTop;
-    const scrolls = initial
-      ? []
-      : [...this.root.querySelectorAll<HTMLElement>("[data-scroll-key]")].map((element) => ({
-          key: element.dataset.scrollKey ?? "",
-          top: element.scrollTop,
-        }));
-    const active = document.activeElement;
-    const focusKey =
-      active instanceof HTMLElement && this.root.contains(active) ? active.dataset.focusKey ?? "" : "";
+    this.sectionSignatures.clear();
+    this.sectionsBuilt = false;
+    this.root.innerHTML = this.shellMarkup();
+    this.syncTheme();
+    this.sectionsBuilt = true;
+    this.renderSections();
+    if (initial) this.root.scrollTop = 0;
+  }
 
-    const activePanel: MonitorTab | "wide" = this.isNarrow ? this.tab : "wide";
-    this.root.innerHTML = `
-      <div class="cm ${this.isNarrow ? "cm-narrow" : "cm-wide"}" data-active-tab="${activePanel}">
+  private shellMarkup(): string {
+    const cls = `cm${this.embedded ? " cm-embedded" : ""}${this.isNarrow ? " cm-narrow" : " cm-wide"}`;
+    const theme = this.payload.settings.theme ?? "auto";
+    // Embedded mode reuses the exact same header (conversation switcher + window
+    // pills + actions) but it flows inline instead of being sticky.
+    const header = `<div data-cm-topbar>${this.renderTopbar()}</div>
+         <div data-cm-slot="alerts"></div>
+         <div data-cm-slot="error"></div>
+         <div data-cm-slot="settings"></div>`;
+    return `
+      <div class="${cls}" data-theme="${escapeHtml(theme)}">
         <div class="cm-shell">
-          ${this.renderTopbar()}
-          ${this.renderAlertStrip()}
-          ${this.renderErrorStrip()}
-          ${this.renderSettings()}
-          ${this.isNarrow ? this.renderTabs() : ""}
+          ${header}
           <div class="cm-body">
             <div class="cm-main-grid">
               <div class="cm-col cm-col-left" data-panel="context">
-                ${this.renderContextSection()}
+                <div data-cm-slot="context"></div>
               </div>
               <div class="cm-col cm-col-right" data-panel="cache-usage">
-                ${this.renderUsageSection()}
-                ${this.renderCacheSection()}
+                <div data-cm-slot="usage"></div>
+                <div data-cm-slot="cache"></div>
               </div>
             </div>
           </div>
         </div>
-      </div>
-    `;
-    this.hasRendered = true;
-    if (!initial) {
+      </div>`;
+  }
+
+  /** Patch only the sections affected by the latest payload / interaction. */
+  private renderSections(): void {
+    if (this.disposed) return;
+    this.syncTheme();
+    if (!this.sectionsBuilt) {
+      this.render();
+      return;
+    }
+    const set = (slot: string, html: string): void => {
+      const host = this.root.querySelector<HTMLElement>(`[data-cm-slot="${slot}"]`);
+      if (!host) return;
+      const signature = `${this.isNarrow ? 1 : 0}|${html}`;
+      if (this.sectionSignatures.get(slot) === signature) return;
+      this.sectionSignatures.set(slot, signature);
+      if (host.innerHTML === html) return;
+      // Sections are patched in place, so preserve inner scrollers and the
+      // focused control instead of jumping back to the top every poll.
+      const scrolls = [...host.querySelectorAll<HTMLElement>("[data-scroll-key]")].map((element) => ({
+        key: element.dataset.scrollKey ?? "",
+        top: element.scrollTop,
+      }));
+      const active = document.activeElement;
+      const focusKey =
+        active instanceof HTMLElement && host.contains(active) ? active.dataset.focusKey ?? "" : "";
+      host.innerHTML = html;
       for (const item of scrolls) {
         if (!item.key) continue;
-        const element = this.root.querySelector<HTMLElement>(`[data-scroll-key="${CSS.escape(item.key)}"]`);
+        const element = host.querySelector<HTMLElement>(`[data-scroll-key="${CSS.escape(item.key)}"]`);
         if (element) element.scrollTop = item.top;
       }
-      if (scrollTop) scroller.scrollTop = scrollTop;
       if (focusKey) {
-        this.root
+        host
           .querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
           ?.focus({ preventScroll: true });
       }
+    };
+
+    const topbarHost = this.root.querySelector<HTMLElement>("[data-cm-topbar]");
+    if (topbarHost) {
+      const html = this.renderTopbar();
+      if (topbarHost.innerHTML !== html) topbarHost.innerHTML = html;
     }
+    set("alerts", this.renderAlertStrip());
+    set("error", this.renderErrorStrip());
+    set("settings", this.renderSettings());
+    set("context", this.renderContextSection());
+    set("usage", this.renderUsageSection());
+    set("cache", this.renderCacheSection());
     this.wireChart();
     this.syncTransient();
+  }
+
+  private syncTheme(): void {
+    const theme = this.payload.settings.theme ?? "auto";
+    const shell = this.root.querySelector<HTMLElement>(".cm");
+    if (shell && shell.dataset.theme !== theme) shell.dataset.theme = theme;
   }
 
   private renderTopbar(): string {
@@ -502,10 +543,13 @@ export class ContextMonitorView {
     const badgeClass = tone === "normal" ? "cm-badge" : `cm-badge is-${tone}`;
     const project = conversation?.project_name || context.project_name;
     const model = conversation?.model || context.model;
+    // Embedded (unified side panel) mode omits the standalone brand and uses a
+    // flex-wrap header so the conversation switcher, window pills and actions
+    // continue the same vertical flow without a second sticky topbar.
     return `
-      <header class="cm-topbar">
+      <header class="cm-topbar${this.embedded ? " cm-topbar-inline" : ""}">
         ${
-          this.isNarrow
+          this.isNarrow || this.embedded
             ? ""
             : `<div class="cm-brand">
           <span class="cm-brand-title">Context &amp; Usage</span>
@@ -524,8 +568,7 @@ export class ContextMonitorView {
         </div>
         ${this.isNarrow ? "" : this.renderWindowPills()}
         <div class="cm-actions">
-          <span class="cm-live${Date.now() - this.lastSyncAt > POLL_MS * 3 || this.error ? " is-stale" : ""}"
-            data-live title="${escapeHtml(this.lastSyncAt ? `最后更新 ${clockOf(new Date(this.lastSyncAt).toISOString())}` : "等待数据")}">
+          <span class="cm-live" data-live title="${escapeHtml(this.lastSyncAt ? `最后更新 ${clockOf(new Date(this.lastSyncAt).toISOString())}` : "等待数据")}">
             <span class="cm-live-dot" aria-hidden="true"></span>
             <span>实时</span>
           </span>
@@ -703,22 +746,6 @@ export class ContextMonitorView {
     `;
   }
 
-  private renderTabs(): string {
-    return `
-      <nav class="cm-tabs" role="tablist" aria-label="上下文监控视图">
-        ${(Object.keys(TAB_LABEL) as MonitorTab[])
-          .map(
-            (tab) => `
-          <button class="cm-tab${tab === this.tab ? " is-active" : ""}" type="button" role="tab"
-            aria-selected="${tab === this.tab ? "true" : "false"}" data-tab="${tab}"
-            data-focus-key="tab-${tab}">${TAB_LABEL[tab]}</button>
-        `,
-          )
-          .join("")}
-      </nav>
-    `;
-  }
-
   private activeConversation(): MonitorConversationItem | null {
     return this.conversations.find((item) => item.id === this.activeId) ?? null;
   }
@@ -736,24 +763,32 @@ export class ContextMonitorView {
   /* ---------------- context breakdown ---------------- */
 
   private renderContextSection(): string {
+    // Embedded in the unified Side Panel, the cockpit's ContextLedger already
+    // renders the V2.1 meter (5-segment stack + warn line + TTL), the 12-turn
+    // heartbeat and the savings ledger above. Skip the duplicate header and
+    // progress bar here and continue straight into the component breakdown.
+    const heading = this.embedded
+      ? `<div class="cm-section-head"><span class="cm-section-title">上下文构成</span><span class="cm-section-note">按条目展开定位占用大户</span></div>`
+      : `<div class="cm-usage-head">${this.renderUsageHeader()}</div>${this.renderProgressBar()}`;
     if (!this.payload.context.buckets.length && !this.lastSyncAt) {
       return `
         <section class="cm-section" data-section="context">
-          <div class="cm-usage-head">${this.renderUsageHeader()}</div>
-          ${this.renderProgressBar()}
+          ${heading}
           <div class="cm-empty">等待上下文数据…</div>
         </section>
       `;
     }
     return `
       <section class="cm-section" data-section="context" aria-label="上下文用量">
-        <div class="cm-usage-head">${this.renderUsageHeader()}</div>
-        ${this.renderProgressBar()}
+        ${heading}
+        <div class="cm-rows-header">
+          <span>组件</span><span>Tokens</span><span>占比</span>
+        </div>
         ${this.renderActiveRows()}
         <hr class="cm-divider">
         ${this.renderSecondaryRows()}
         ${this.renderDisclosures()}
-        ${this.renderRecentStrip()}
+        ${this.embedded ? "" : this.renderRecentStrip()}
       </section>
     `;
   }
@@ -1499,6 +1534,17 @@ export class ContextMonitorView {
     `;
   }
 
+  /** Smooth-scroll to a telemetry section (used by the "查看全部" link). */
+  private scrollToSection(panel: string): void {
+    const selector =
+      panel === "cache"
+        ? '[data-cm-slot="cache"]'
+        : panel === "usage"
+          ? '[data-cm-slot="usage"]'
+          : '[data-cm-slot="context"]';
+    this.root.querySelector<HTMLElement>(selector)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
   /* ---------------- interaction ---------------- */
 
   private bindEvents(): void {
@@ -1509,14 +1555,14 @@ export class ContextMonitorView {
 
       if (within("[data-toggle-conv]")) {
         this.convOpen = !this.convOpen;
-        this.render();
+        this.renderSections();
         return;
       }
       const conversation = within("[data-select-conversation]");
       if (conversation?.dataset.selectConversation) {
         this.convOpen = false;
         this.activeId = conversation.dataset.selectConversation;
-        this.render();
+        this.renderSections();
         void this.refresh();
         return;
       }
@@ -1524,7 +1570,7 @@ export class ContextMonitorView {
         const conversationTarget = within("[data-inspect-conversation]");
         if (conversationTarget?.dataset.inspectConversation) {
           this.activeId = conversationTarget.dataset.inspectConversation;
-          this.render();
+          this.renderSections();
           void this.refresh();
         }
         return;
@@ -1540,7 +1586,7 @@ export class ContextMonitorView {
         this.settingsStatus = "";
         this.settingsStatusKind = "idle";
         if (this.settingsOpen) this.draft = { ...this.payload.settings };
-        this.render();
+        this.renderSections();
         return;
       }
       const windowButton = within("[data-window]");
@@ -1548,33 +1594,20 @@ export class ContextMonitorView {
         const next = USAGE_WINDOWS.find((window) => window === windowButton.dataset.window);
         if (next && next !== this.window) {
           this.window = next;
-          this.render();
+          this.renderSections();
           void this.refresh();
         }
         return;
       }
-      const tabButton = within("[data-tab]");
-      if (tabButton?.dataset.tab) {
-        const tab = tabButton.dataset.tab;
-        if (tab === "context" || tab === "cache" || tab === "usage") {
-          this.tab = tab;
-          this.render();
-        }
-        return;
-      }
-      if (within("[data-goto-tab]")) {
-        const goto = within("[data-goto-tab]");
-        const tab = goto?.dataset.gotoTab;
-        if (tab === "context" || tab === "cache" || tab === "usage") {
-          this.tab = tab;
-          this.render();
-        }
+      const goto = within("[data-goto-tab]");
+      if (goto?.dataset.gotoTab) {
+        this.scrollToSection(goto.dataset.gotoTab);
         return;
       }
       const jump = within("[data-jump-detail]");
       if (jump?.dataset.jumpDetail) {
         this.expanded.add(jump.dataset.jumpDetail);
-        this.render();
+        this.renderSections();
         const body = this.root.querySelector<HTMLElement>(`#cm-detail-${CSS.escape(jump.dataset.jumpDetail)}`);
         body?.scrollIntoView({ block: "nearest", behavior: "smooth" });
         body?.classList.add("cm-detail-flash");
@@ -1586,33 +1619,33 @@ export class ContextMonitorView {
         const key = disclosure.dataset.toggleDetail;
         if (this.expanded.has(key)) this.expanded.delete(key);
         else this.expanded.add(key);
-        this.render();
+        this.renderSections();
         return;
       }
       const scopeButton = within("[data-scope]");
       if (scopeButton?.dataset.scope) {
         this.scope = scopeButton.dataset.scope === "all" ? "all" : "active";
-        this.render();
+        this.renderSections();
         return;
       }
       const orderButton = within("[data-order]");
       if (orderButton?.dataset.order) {
         this.order = orderButton.dataset.order === "chrono" ? "chrono" : "newest";
-        this.render();
+        this.renderSections();
         return;
       }
       const preset = within("[data-compact-preset]");
       if (preset?.dataset.compactPreset) {
         this.draft.compact_warn_tokens = Number(preset.dataset.compactPreset) * 1000;
         this.draftDirty = true;
-        this.render();
+        this.renderSections();
         return;
       }
       const resetMode = within("[data-reset-mode]");
       if (resetMode?.dataset.resetMode) {
         this.draft.reset_mode = resetMode.dataset.resetMode === "custom" ? "custom" : "weekly";
         this.draftDirty = true;
-        this.render();
+        this.renderSections();
         return;
       }
       if (within("[data-save-settings]")) {
@@ -1624,12 +1657,12 @@ export class ContextMonitorView {
         this.draftDirty = false;
         this.settingsStatus = "";
         this.settingsStatusKind = "idle";
-        this.render();
+        this.renderSections();
         return;
       }
       if (this.convOpen && !target.closest(".cm-conv-picker")) {
         this.convOpen = false;
-        this.render();
+        this.renderSections();
       }
     });
 
@@ -1656,7 +1689,7 @@ export class ContextMonitorView {
         }
         if (changed) {
           event.preventDefault();
-          this.render();
+          this.renderSections();
         }
       }
     });
@@ -1698,7 +1731,7 @@ export class ContextMonitorView {
     this.savingSettings = true;
     this.settingsStatus = "正在保存…";
     this.settingsStatusKind = "idle";
-    this.render();
+    this.renderSections();
     try {
       const result = await this.app.callServerTool({
         name: TOOL_NAME,
@@ -1713,13 +1746,13 @@ export class ContextMonitorView {
         this.apply(payload);
       } else {
         this.payload = { ...this.payload, settings: { ...this.draft } };
-        this.render();
+        this.renderSections();
       }
       await this.refresh();
     } catch (error) {
       this.settingsStatus = `保存失败：${describeError(error)}`;
       this.settingsStatusKind = "err";
-      this.render();
+      this.renderSections();
     } finally {
       this.savingSettings = false;
     }
@@ -1768,6 +1801,22 @@ function formatIdle(seconds: number): string {
 
 export function mountContextMonitor(app: App, root: HTMLElement): ContextMonitorView {
   const view = new ContextMonitorView(app, root);
+  view.mount();
+  return view;
+}
+
+/**
+ * Mount the telemetry body inline inside the unified side panel. The host app
+ * is already connected, so the view skips `app.connect()` and never claims
+ * `ontoolresult`; it polls `app_context_monitor_action` on its own cadence and
+ * patches sections in place.
+ */
+export function mountEmbeddedContextMonitor(
+  app: App,
+  root: HTMLElement,
+  projectRoot?: string | null,
+): ContextMonitorView {
+  const view = new ContextMonitorView(app, root, { embedded: true, projectRoot });
   view.mount();
   return view;
 }

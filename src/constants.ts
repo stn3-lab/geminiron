@@ -7,6 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { safeRealpath } from "./utils";
+
 export const PACKAGE_ID = "com.stn3.geminiron";
 export const PLUGIN_ID = "geminiron";
 export const DISPLAY_NAME = "GeminIron";
@@ -32,6 +34,24 @@ export function canonicalLegacyCacheDir(): string {
 
 export const DEFAULT_STATE_DIR = canonicalDefaultStateDir();
 
+/** File the PreToolUse hook rewrites with the conversation that just called a tool. */
+export function conversationBindingPath(stateDir: string = DEFAULT_STATE_DIR): string {
+  return path.join(stateDir, "active_conversation.json");
+}
+
+/**
+ * Per-conversation record written by the AGY `Stop` hook.
+ *
+ * `fullyIdle` is Antigravity's own answer to "is this conversation actually
+ * done?", which is far more reliable than guessing from transcript mtime.
+ */
+export function conversationIdlePath(
+  conversationId: string,
+  stateDir: string = DEFAULT_STATE_DIR,
+): string {
+  return path.join(stateDir, "conversation_state", `${conversationId}.json`);
+}
+
 /**
  * Resolve the first non-empty value between two environment variable names.
  *
@@ -52,14 +72,14 @@ export function resolveEnv(primary: string, legacy?: string | null): string | nu
 }
 
 /** Resolve the persisted state directory, honouring legacy overrides. */
-export function resolveStateDir(): string {
+export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
   for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
-    const value = process.env[key];
+    const value = env[key];
     if (value && !value.includes("${")) {
       const expanded = value.startsWith("~")
         ? path.join(os.homedir(), value.slice(1).replace(/^[/\\]/, ""))
         : value;
-      return path.resolve(expanded);
+      return safeRealpath(path.resolve(expanded));
     }
   }
   return canonicalDefaultStateDir();

@@ -960,7 +960,7 @@ test("side panel resource injects surface meta", async () => {
     const uris = new Set(listing.result.resources.map((resource: Dict) => resource.uri));
     assert.deepEqual(
       uris,
-      new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI, server.CONTEXT_MONITOR_URI]),
+      new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI]),
     );
   } finally {
     if (saved === undefined) {

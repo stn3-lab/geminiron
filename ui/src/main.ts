@@ -57,8 +57,6 @@ import type { InspectorTab, SidePanelView } from "./sidePanel";
 import { normalizeCockpitState } from "./cockpit/cockpitContract";
 import type { CockpitState } from "./cockpit/cockpitContract";
 import { SidePanelCockpitAdapter, dashboardToCockpitPayload } from "./cockpit/sidePanelAdapter";
-import { mountContextMonitor } from "./monitorView";
-import type { ContextMonitorView } from "./monitorView";
 import {
   mountOrbs,
   normalizeOrbState,
@@ -72,8 +70,7 @@ import type { OrbStage, OrbState } from "./orbs";
 
 type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
 type DashboardToolName = "app_get_dashboard_state" | "open_dashboard" | "app_job_action_refresh";
-/** `context_monitor` is a separate tool surface served by the same single-file bundle. */
-type AppSurface = Surface | "context_monitor";
+type AppSurface = Surface;
 
 interface ViewSnapshot {
   scrollX: number;
@@ -134,10 +131,14 @@ const state = {
   batchPinned: false,
   projectPinned: false,
   selectedJobId: "",
+  conversationId: "",
   autoRefresh: true,
   polling: false,
+  cockpitPolling: false,
+  cockpitState: null as CockpitState | null,
   pollTool: "app_job_action_refresh" as DashboardToolName,
   pollTimer: undefined as number | undefined,
+  cockpitPollTimer: undefined as number | undefined,
   connected: false,
   busyActions: new Set<string>(),
   armedAction: null as string | null,
@@ -152,7 +153,6 @@ const state = {
 
 let flowRouter: FlowRouter | null = null;
 let sidePanel: SidePanel | null = null;
-let contextMonitor: ContextMonitorView | null = null;
 let sidePanelCockpit: SidePanelCockpitAdapter | null = null;
 let renderedSurface: AppSurface | null = null;
 let previousView: ViewSnapshot | null = null;
@@ -233,14 +233,12 @@ function basename(path: string): string {
 function readInitialSurface(): AppSurface {
   const meta = document.querySelector('meta[name="agent-flow-surface"]')?.getAttribute("content");
   const surface = asString(meta).trim().toLowerCase();
-  if (surface === "side_panel") return "side_panel";
-  if (surface === "context_monitor") return "context_monitor";
-  return "inline";
+  return surface === "side_panel" ? "side_panel" : "inline";
 }
 
 function normalizeSurface(value: unknown): AppSurface | null {
   const surface = asString(value).trim().toLowerCase();
-  if (surface === "inline" || surface === "side_panel" || surface === "context_monitor") return surface;
+  if (surface === "inline" || surface === "side_panel") return surface;
   return null;
 }
 
@@ -998,6 +996,12 @@ function visibleJobs(): Job[] {
   return jobs.filter((job) => job.batchId === state.activeBatchId);
 }
 
+/** Resolve the batch filter used by backend dashboard and telemetry requests. */
+function activeBatchScopeId(): string | null {
+  if (state.batchScope === "all" || !state.activeBatchId) return null;
+  return state.activeBatchId;
+}
+
 function selectedJob(): Job | null {
   const jobs = state.dashboard?.jobs ?? [];
   const found = jobs.find((job) => job.id === state.selectedJobId);
@@ -1641,32 +1645,36 @@ function cockpitAdapter(): SidePanelCockpitAdapter {
       dashboard: () => state.dashboard,
       scope: () => ({
         projectRoot: state.activeProject.projectRoot,
-        batchId: state.batchPinned ? state.activeBatchId : null,
-        window: null,
+        batchId: activeBatchScopeId(),
+        selectedJobId: state.selectedJobId,
+        conversationId: state.conversationId,
+        window: "5h",
+        limit: 40,
       }),
+      cockpitState: () => state.cockpitState,
+      applyCockpitState: (next) => {
+        state.cockpitState = next;
+        if (next.context.conversationId) state.conversationId = next.context.conversationId;
+      },
       hostCapabilities: () => state.hostCapabilities,
-      refresh: () => fetchDashboard({ manual: true }),
+      refresh: () => refreshTelemetryAndDashboard(),
       notify: (message, kind) => setNotice(message, kind ?? "info"),
-      openFullPanel: (target) => {
-        if (target === "context_monitor") {
-          void app.callServerTool({ name: "open_context_monitor", arguments: { project_root: state.activeProject.projectRoot ?? undefined } });
-          return;
-        }
+      openFullPanel: () => {
         state.cockpitView = "nodes";
         state.sideDetailOpen = false;
         refreshView();
       },
+      refreshDashboard: () => refreshTelemetryAndDashboard(),
       applyPayload: (payload) => commitDashboard(payload, true),
     });
   }
   return sidePanelCockpit;
 }
 
-/** Normalize the dashboard into cockpit state without an extra host round-trip. */
+/** Normalize local dashboard state while preserving the latest backend telemetry. */
 function cockpitStateFromDashboard(): CockpitState {
-  const payload = dashboardToCockpitPayload(state.dashboard);
-  const raw = state.dashboard && payload ? { ...(payload as Record<string, unknown>), dashboard: state.dashboard } : null;
-  return normalizeCockpitState(raw);
+  if (state.cockpitState) return state.cockpitState;
+  return normalizeCockpitState(dashboardToCockpitPayload(state.dashboard));
 }
 
 function sidePanelView(): SidePanelView {
@@ -1676,6 +1684,7 @@ function sidePanelView(): SidePanelView {
     projects: state.projects,
     batches: scopedBatches(),
     activeProject: state.activeProject,
+    projectRoot: state.activeProject.projectRoot,
     batchScope: state.batchScope,
     activeBatchId: state.activeBatchId,
     granularity: state.dashboard?.granularity ?? "balanced",
@@ -1691,12 +1700,16 @@ function sidePanelView(): SidePanelView {
     notice: state.notice,
     noticeKind: state.noticeKind,
     toolError: state.toolError,
-    cockpitState: state.dashboard ? cockpitStateFromDashboard() : null,
+    cockpitState: state.dashboard || state.cockpitState ? cockpitStateFromDashboard() : null,
     cockpitAdapter: cockpitAdapter(),
     cockpitView: state.cockpitView,
     onCockpitViewChange: (view) => {
       state.cockpitView = view;
       refreshView();
+    },
+    app,
+    onRefresh: () => {
+      void refreshTelemetryAndDashboard();
     },
   };
 }
@@ -1710,19 +1723,12 @@ function render(): void {
   flowRouter = null;
   sidePanel?.dispose();
   sidePanel = null;
-  contextMonitor?.dispose();
-  contextMonitor = null;
   mountedNodes = new Map();
   topologyKey = "";
   drawerJobId = "";
   bannerHtml = "";
   renderedSurface = state.surface;
   root.innerHTML = "";
-  if (state.surface === "context_monitor") {
-    root.classList.remove("drawer-open");
-    contextMonitor = mountContextMonitor(app, root);
-    return;
-  }
   if (state.surface === "side_panel") {
     root.classList.remove("drawer-open");
     sidePanel = new SidePanel(root);
@@ -1748,7 +1754,6 @@ function refreshView(): void {
     render();
     return;
   }
-  if (state.surface === "context_monitor") return;
   if (state.surface === "side_panel") {
     if (!sidePanel) {
       render();
@@ -1783,6 +1788,15 @@ function setNotice(text: string, kind: "info" | "success" | "danger" = "info"): 
       refreshView();
     }
   }, 4500);
+}
+
+function applyHostTheme(value?: unknown): void {
+  const theme = asString(value ?? app.getHostContext()?.theme).trim().toLowerCase();
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.dataset.theme = theme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
 }
 
 function dashboardSignature(value: unknown): string {
@@ -1873,6 +1887,16 @@ function mergeProjects(projects: readonly ProjectInfo[]): void {
   );
 }
 
+/** Switch project scope and drop telemetry that belongs to the previous conversation. */
+function applyActiveProject(next: ActiveProject): void {
+  const changed = next.projectRoot !== state.activeProject.projectRoot;
+  state.activeProject = next;
+  if (changed) {
+    state.conversationId = "";
+    state.cockpitState = null;
+  }
+}
+
 function commitDashboard(value: unknown, fromHost = false): void {
   const signature = dashboardSignature(value);
   const dashboard = normalizeDashboard(value);
@@ -1888,7 +1912,7 @@ function commitDashboard(value: unknown, fromHost = false): void {
   state.dashboard = dashboard;
   state.lastDashboardSignature = signature;
   if (dashboard.activeProject.projectRoot && (!state.projectPinned || fromHost)) {
-    state.activeProject = dashboard.activeProject;
+    applyActiveProject(dashboard.activeProject);
   }
   mergeProjects([...dashboard.projects, ...deriveProjects(dashboard.jobs)]);
 
@@ -1953,7 +1977,7 @@ async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean;
   try {
     const args: Json = { limit: 80 };
     if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
-    else if (state.batchPinned && state.activeBatchId) args.batch_id = state.activeBatchId;
+    else if (state.activeBatchId) args.batch_id = state.activeBatchId;
     if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
     if (tool === "app_job_action_refresh") {
       args.action = "refresh";
@@ -2003,11 +2027,73 @@ async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void>
   }
 }
 
+function cockpitRequestArgs(): Json {
+  const args: Json = {
+    action: "get_cockpit_state",
+    window: "5h",
+    limit: 40,
+  };
+  if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+  const batchId = activeBatchScopeId();
+  if (batchId) args.batch_id = batchId;
+  if (state.selectedJobId) args.selected_job_id = state.selectedJobId;
+  if (state.conversationId) args.conversation_id = state.conversationId;
+  return args;
+}
+
+/** Fetch and cache the real cockpit snapshot, keeping the live dashboard attached. */
+async function fetchCockpitState(): Promise<CockpitState | null> {
+  if (!state.connected || !state.hostCapabilities?.serverTools) return state.cockpitState;
+  if (state.cockpitPolling) return state.cockpitState;
+  state.cockpitPolling = true;
+  try {
+    const result = await app.callServerTool({
+      name: "app_job_action",
+      arguments: cockpitRequestArgs(),
+    });
+    if (result.isError) return state.cockpitState;
+    const payload = asRecord(parseToolResult(result));
+    const raw = asRecord(first(payload.cockpit_state, payload.cockpit, payload.state, payload));
+    if (Object.keys(raw).length === 0) return state.cockpitState;
+    const normalized = normalizeCockpitState(
+      state.dashboard ? { ...raw, dashboard: state.dashboard } : raw,
+    );
+    state.cockpitState = normalized;
+    if (normalized.context.conversationId) {
+      state.conversationId = normalized.context.conversationId;
+    }
+    return normalized;
+  } catch {
+    return state.cockpitState;
+  } finally {
+    state.cockpitPolling = false;
+  }
+}
+
+async function refreshTelemetryAndDashboard(): Promise<void> {
+  await fetchDashboard({ manual: true });
+  await fetchCockpitState();
+  refreshView();
+  schedulePolling();
+}
+
 function schedulePolling(): void {
   if (state.pollTimer) window.clearInterval(state.pollTimer);
   const shouldPoll =
     state.autoRefresh && visibleJobs().some((job) => statusKind(job.status) === "running");
   state.pollTimer = shouldPoll ? window.setInterval(() => void pollTick(), POLL_MS) : undefined;
+}
+
+function scheduleCockpitPolling(): void {
+  if (state.cockpitPollTimer) window.clearInterval(state.cockpitPollTimer);
+  const shouldPoll =
+    state.autoRefresh &&
+    state.surface === "side_panel" &&
+    state.connected &&
+    Boolean(state.hostCapabilities?.serverTools);
+  state.cockpitPollTimer = shouldPoll
+    ? window.setInterval(() => void cockpitPollTick(), POLL_MS)
+    : undefined;
 }
 
 /** Poll only while the focused batch still has work; terminal batches stop the timer. */
@@ -2018,6 +2104,12 @@ async function pollTick(): Promise<void> {
   }
   await fetchDashboard();
   schedulePolling();
+}
+
+async function cockpitPollTick(): Promise<void> {
+  if (!state.autoRefresh || document.hidden) return;
+  const next = await fetchCockpitState();
+  if (next) refreshView();
 }
 
 function disarmAction(refresh = true): void {
@@ -2161,8 +2253,7 @@ root.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-refresh-now]")) {
-    refreshView();
-    void fetchDashboard({ manual: true }).then(() => schedulePolling());
+    void refreshTelemetryAndDashboard();
     return;
   }
   if (target.closest("[data-close-drawer]")) {
@@ -2224,16 +2315,16 @@ root.addEventListener("change", (event) => {
   if (target.matches("[data-project-select]")) {
     const rootPath = target.value;
     const label = target.selectedOptions[0]?.text.split(" · ")[0] ?? rootPath;
-    state.activeProject = {
+    applyActiveProject({
       projectRoot: rootPath,
       projectName: rootPath === ALL_PROJECTS ? "全部项目" : label,
-    };
+    });
     state.projectPinned = true;
     state.batchPinned = false;
     state.batchScope = "current";
     state.activeBatchId = "";
     state.sideDetailOpen = false;
-    void fetchDashboard({ manual: true }).then(() => schedulePolling());
+    void refreshTelemetryAndDashboard();
     return;
   }
   if (target.matches("[data-batch-select]")) {
@@ -2246,7 +2337,7 @@ root.addEventListener("change", (event) => {
     }
     state.batchPinned = true;
     state.sideDetailOpen = false;
-    void fetchDashboard({ manual: true }).then(() => schedulePolling());
+    void refreshTelemetryAndDashboard();
   }
 });
 
@@ -2293,7 +2384,6 @@ function looksLikeDashboard(value: unknown): boolean {
 
 async function boot(): Promise<void> {
   render();
-  if (state.surface === "context_monitor") return;
   app.ontoolinput = () => {
     state.toolError = "";
   };
@@ -2305,6 +2395,7 @@ async function boot(): Promise<void> {
   app.ontoolcancelled = () => {
     state.toolError = "";
   };
+  app.onhostcontextchanged = (context) => applyHostTheme(context.theme);
   try {
     await app.connect();
   } catch (error) {
@@ -2314,10 +2405,14 @@ async function boot(): Promise<void> {
   }
   state.connected = true;
   state.hostCapabilities = app.getHostCapabilities();
+  applyHostTheme();
   render();
   if (state.hostCapabilities?.serverTools) {
     await fetchDashboard();
+    await fetchCockpitState();
+    refreshView();
     schedulePolling();
+    scheduleCockpitPolling();
   }
   window.setInterval(tick, 1000);
 }

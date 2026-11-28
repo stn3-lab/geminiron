@@ -22,7 +22,6 @@ export type CockpitGranularity = "coarse" | "balanced" | "fine";
 export type CockpitTone = "run" | "pass" | "warn" | "fail" | "queued" | "verify";
 export type CockpitGateStatus = "pass" | "fail" | "warn" | "pending" | "missing";
 export type CockpitReviewStatus = "none" | "pending" | "approved" | "rejected";
-export type CockpitTab = "tasks" | "context";
 export type CockpitUsageWindow = "5h" | "reset";
 
 export interface CockpitGate {
@@ -182,7 +181,7 @@ export interface CockpitAdapter {
   updateMonitorSettings(patch: Record<string, unknown>): Promise<void>;
   openFileDiff?(path: string): Promise<void>;
   prefillOrSendPrompt?(text: string): Promise<void>;
-  openFullPanel?(target: "agent_flow" | "context_monitor"): void;
+  openFullPanel?(target: "agent_flow"): void;
 }
 
 /* ------------------------------------------------------------------ *
@@ -236,6 +235,12 @@ function pct(value: unknown): number | null {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** Accept an already-percentage 0..100 value without rescaling; clamp to 0..100. */
+function pct100(value: unknown): number | null {
+  const raw = num(value);
+  return raw === null ? null : clamp(raw, 0, 100);
 }
 
 function firstText(...values: unknown[]): string {
@@ -891,7 +896,7 @@ function readSegments(context: Json, tokens: number, windowLimit: number): Cockp
     const key = segmentKey(str(pick(bucket, "key")), str(pick(bucket, "label")));
     if (!key) continue;
     const bucketTokens = num(pick(bucket, "tokens")) ?? 0;
-    const pctValue = pct(pick(bucket, "pct")) ?? (windowLimit > 0 ? (bucketTokens / windowLimit) * 100 : 0);
+    const pctValue = pct100(pick(bucket, "pct")) ?? (windowLimit > 0 ? (bucketTokens / windowLimit) * 100 : 0);
     items.push({ key, label: SEGMENT_LABELS[key], pct: pctValue, tokens: bucketTokens });
   }
   const legacy = rec(pick(context, "segments", "segs"));
@@ -991,14 +996,30 @@ function compactCheckpoint(context: Json): number | null {
 
 function normalizeContext(contextRaw: unknown, source: Json, jobs: readonly JobView[]): CockpitContext {
   const context = rec(contextRaw);
+  const settings = rec(pick(context, "settings"));
   const windowLimit = Math.max(1, num(pick(context, "window_limit", "windowLimit", "context_window", "contextWindow")) ?? 1_000_000);
   const tokens = Math.max(
     0,
     num(pick(context, "total_tokens", "totalTokens", "total_used_tokens", "totalUsedTokens", "used_tokens", "usedTokens", "tokens")) ?? 0,
   );
-  const usedPct = clamp(pct(pick(context, "used_pct", "usedPct")) ?? (tokens / windowLimit) * 100, 0, 100);
-  const warnLine = Math.max(1, num(pick(context, "warn_line", "warnLine", "compact_warn_tokens", "compactWarnTokens")) ?? 150_000);
-  const reservePct = clamp(pct(pick(context, "autocompact_buffer_pct", "autocompactBufferPct", "reserve_pct", "reservePct")) ?? 5, 0, 40);
+  const usedPct = pct100(pick(context, "used_pct", "usedPct")) ?? clamp((tokens / windowLimit) * 100, 0, 100);
+  const warnLine = Math.max(
+    1,
+    num(
+      pick(
+        context,
+        "warn_tokens",
+        "warnTokens",
+        "warn_line",
+        "warnLine",
+        "compact_warn_tokens",
+        "compactWarnTokens",
+      ),
+    ) ??
+      num(pick(settings, "compact_warn_tokens", "compactWarnTokens")) ??
+      150_000,
+  );
+  const reservePct = clamp(pct100(pick(context, "autocompact_buffer_pct", "autocompactBufferPct", "reserve_pct", "reservePct")) ?? 5, 0, 40);
   const turnSummary = rec(pick(context, "turn_summary", "turnSummary"));
   const cacheHitRaw =
     pct(pick(context, "cache_hit_rate", "cacheHitRate")) ??
@@ -1045,7 +1066,7 @@ function normalizeContext(contextRaw: unknown, source: Json, jobs: readonly JobV
     turnSource: sessionTurns.length > 0 ? "session" : fallbackTurns.length > 0 ? "executors" : "none",
     compactAt: turns === sessionTurns ? compactCheckpoint(context) : null,
     compactionCount: Math.max(0, num(pick(context, "compaction_count", "compactionCount")) ?? 0),
-    settings: rec(pick(context, "settings")),
+    settings,
   };
 }
 
@@ -1076,8 +1097,8 @@ function normalizeLedger(source: Json, jobs: readonly JobView[], context: Cockpi
     num(pick(rec(contextRaw.turn_summary), "all_turns", "allTurns")) ??
     null;
   const offloadPct =
-    num(pick(ledger, "offload_pct", "offloadPct")) ??
-    num(pick(contextRaw, "offload_pct", "offloadPct")) ??
+    pct(pick(ledger, "offload_pct", "offloadPct")) ??
+    pct(pick(contextRaw, "offload_pct", "offloadPct")) ??
     null;
   const savedTokens =
     num(pick(ledger, "saved_tokens_estimate", "savedTokensEstimate", "saved_tokens", "savedTokens")) ??

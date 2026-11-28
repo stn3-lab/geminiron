@@ -89,8 +89,18 @@ export interface CockpitContext {
   ttl_remaining_sec: number;
   buckets: Dict[];
   recent_turns: Dict[];
+  turns: Dict[];
+  turn_summary: Dict;
+  deferred: Dict[];
+  details: Dict;
+  conversations: Dict[];
+  alerts: Dict[];
   usage_5h: CockpitUsageSummary;
   usage_since_reset: CockpitUsageSummary;
+  usage_windows: Record<string, CockpitUsageSummary>;
+  usage_window: string;
+  usage_window_label: string;
+  usage_window_start_iso: string;
   brain_tokens: number;
   brain_turns: number;
   local_tokens: number;
@@ -443,8 +453,20 @@ function cockpitContext(
   jobs: Dict[],
 ): CockpitContext {
   const selected = monitor.snapshot(conversationId, window, projectRoot) as Dict;
-  const fiveHour = monitor.snapshot(conversationId, "5h", projectRoot) as Dict;
-  const sinceReset = monitor.snapshot(conversationId, "since_reset", projectRoot) as Dict;
+  const usageWindows: Record<string, CockpitUsageSummary> = {};
+  for (const key of ["5h", "since_reset", "today", "7d", "all"] as const) {
+    const snapshot =
+      selected.window === key
+        ? selected
+        : (monitor.snapshot(conversationId, key, projectRoot) as Dict);
+    usageWindows[key] = compactUsage(snapshot);
+  }
+  const fiveHour = selected.window === "5h"
+    ? selected
+    : (monitor.snapshot(conversationId, "5h", projectRoot) as Dict);
+  const sinceReset = selected.window === "since_reset"
+    ? selected
+    : (monitor.snapshot(conversationId, "since_reset", projectRoot) as Dict);
   const context = isDict(selected.context) ? selected.context : {};
   const turnSummary = isDict(context.turn_summary) ? context.turn_summary : {};
   const settings = isDict(selected.settings) ? selected.settings : {};
@@ -472,8 +494,18 @@ function cockpitContext(
     ttl_remaining_sec: ttl.ttl_remaining_sec,
     buckets: Array.isArray(context.buckets) ? context.buckets : [],
     recent_turns: Array.isArray(context.turns) ? context.turns.slice(-12) : [],
+    turns: Array.isArray(context.turns) ? context.turns : [],
+    turn_summary: turnSummary,
+    deferred: Array.isArray(context.deferred) ? context.deferred : [],
+    details: isDict(context.details) ? context.details : {},
+    conversations: Array.isArray(selected.conversations) ? selected.conversations : [],
+    alerts: Array.isArray(selected.alerts) ? selected.alerts : [],
     usage_5h: compactUsage(fiveHour),
     usage_since_reset: compactUsage(sinceReset),
+    usage_windows: usageWindows,
+    usage_window: asString(selected.window, "since_reset"),
+    usage_window_label: asString(selected.window_label),
+    usage_window_start_iso: asString(selected.window_start_iso),
     brain_tokens: brainTokens,
     brain_turns: brainTurns,
     local_tokens: localTokens,

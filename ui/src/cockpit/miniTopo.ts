@@ -17,9 +17,14 @@ import type { OrbState, OrbVendor } from "../orbs";
 import type { CockpitAdapter, CockpitNode, CockpitState } from "./cockpitContract";
 
 const ORB_SIZE = 32;
+const ORB_SIZE_COMPACT = 26;
+/** Ultra-compact active canvas height (px) in the embedded side panel. */
+const CANVAS_HEIGHT_COMPACT = 148;
+const CANVAS_HEIGHT_COMPACT_EXPANDED = 176;
+const CANVAS_HEIGHT_FULL = 208;
 /** Column centers as a fraction of the canvas width: brain · workers · review. */
 const TOPO_COLS = [0.16, 0.5, 0.84] as const;
-const ORB_ANCHOR_GAP = 22;
+const ORB_ANCHOR_GAP = 18;
 
 interface NodeRefs {
   button: HTMLButtonElement;
@@ -37,6 +42,8 @@ export interface MiniTopoOptions {
   compact?: boolean;
   /** Render the progress row; off when the host already owns a footer. */
   showFooter?: boolean;
+  /** Auto-select (and reveal) a tripped / warn node when nothing is selected. */
+  autoFocusHotspot?: boolean;
 }
 
 function esc(value: string): string {
@@ -60,11 +67,18 @@ export class MiniTopology {
   private readonly root: HTMLElement;
   private readonly adapter: CockpitAdapter | undefined;
   private readonly onOpenFull: (() => void) | undefined;
+  private readonly compact: boolean;
+  private readonly autoFocusHotspot: boolean;
+  private readonly orbSize: number;
 
   private readonly canvasEl: HTMLElement;
   private readonly svg: SVGSVGElement;
   private readonly idleEl: HTMLElement;
   private readonly idleCanvas: HTMLCanvasElement;
+  private readonly standbyEl: HTMLElement;
+  private readonly standbyText: HTMLElement;
+  private readonly standbyOrb: HTMLCanvasElement;
+  private readonly standbyToggle: HTMLButtonElement;
   private readonly card: HTMLElement;
   private readonly cardTitle: HTMLElement;
   private readonly cardPill: HTMLElement;
@@ -89,20 +103,37 @@ export class MiniTopology {
   private resizeObserver: ResizeObserver | null = null;
   private frame = 0;
   private disposed = false;
+  /** Idle standby strip collapsed by user (or auto) — expands on demand. */
+  private standbyExpanded = false;
+  /** Last auto-highlighted node id, so a manual close is not instantly undone. */
+  private autoFocusKey = "";
 
   constructor(root: HTMLElement, options: MiniTopoOptions = {}) {
     this.root = root;
     this.adapter = options.adapter;
     this.onOpenFull = options.onOpenFull;
+    this.compact = Boolean(options.compact);
+    this.autoFocusHotspot = options.autoFocusHotspot ?? this.compact;
+    this.orbSize = this.compact ? ORB_SIZE_COMPACT : ORB_SIZE;
     root.classList.add("gi-topo");
     if (options.compact) root.classList.add("is-compact");
     root.innerHTML = `
+      <div class="gi-topo-standby" data-topo-standby hidden>
+        <span class="gi-standby-orb-wrap" aria-hidden="true">
+          <canvas class="gi-standby-orb" width="28" height="28" data-orb data-standby-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-size="28"></canvas>
+        </span>
+        <span class="gi-standby-copy">
+          <span class="gi-standby-title" data-standby-title>待命 · 就绪调度</span>
+          <span class="gi-standby-sub" data-standby-sub>等待需求</span>
+        </span>
+        <button class="gi-standby-toggle" type="button" data-standby-toggle aria-expanded="false" title="展开拓扑画布">⌄</button>
+      </div>
       <div class="gi-topo-canvas" data-topo-canvas tabindex="0" role="group" aria-label="调度拓扑">
         <svg class="gi-topo-svg" aria-hidden="true"></svg>
         <div class="gi-topo-idle" data-topo-idle hidden>
           <span class="gi-orb-node is-static is-quiet">
-            <span class="orb" style="--orb-size:44px" aria-hidden="true">
-              <canvas class="orb-canvas" data-orb data-idle-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-key="topo:idle" data-orb-size="44"></canvas>
+            <span class="orb" style="--orb-size:${this.orbSize + 12}px" aria-hidden="true">
+              <canvas class="orb-canvas" data-orb data-idle-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-key="topo:idle" data-orb-size="${this.orbSize + 12}"></canvas>
             </span>
             <span class="gi-orb-name">AGY 大脑</span>
             <span class="gi-orb-cap is-cap">随时待命 · 提出需求后自动拆解并派发执行器</span>
@@ -131,6 +162,10 @@ export class MiniTopology {
     this.svg = root.querySelector<SVGSVGElement>(".gi-topo-svg")!;
     this.idleEl = root.querySelector<HTMLElement>("[data-topo-idle]")!;
     this.idleCanvas = root.querySelector<HTMLCanvasElement>("[data-idle-orb]")!;
+    this.standbyEl = root.querySelector<HTMLElement>("[data-topo-standby]")!;
+    this.standbyText = root.querySelector<HTMLElement>("[data-standby-sub]")!;
+    this.standbyOrb = root.querySelector<HTMLCanvasElement>("[data-standby-orb]")!;
+    this.standbyToggle = root.querySelector<HTMLButtonElement>("[data-standby-toggle]")!;
     this.card = root.querySelector<HTMLElement>("[data-topo-card]")!;
     this.cardTitle = root.querySelector<HTMLElement>("[data-card-title]")!;
     this.cardPill = root.querySelector<HTMLElement>("[data-card-pill]")!;
@@ -143,6 +178,13 @@ export class MiniTopology {
 
     this.canvasEl.addEventListener("click", (event) => this.onCanvasClick(event));
     this.card.addEventListener("click", (event) => void this.onCardClick(event));
+    this.standbyToggle.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.standbyExpanded = !this.standbyExpanded;
+      if (this.state) this.update(this.state);
+      else this.relayout();
+    });
     this.root.addEventListener("click", (event) => {
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
@@ -181,6 +223,8 @@ export class MiniTopology {
   mountIdle(): void {
     mountOrbs(this.idleEl);
     updateOrb(this.idleCanvas, { orbState: "queued", vendor: "agy" });
+    mountOrbs(this.standbyEl);
+    updateOrb(this.standbyOrb, { orbState: "queued", vendor: "agy" });
   }
 
   dispose(): void {
@@ -203,6 +247,25 @@ export class MiniTopology {
     if (this.logOpen && !this.selected) this.logOpen = null;
 
     const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
+    // Idle auto-collapse: only the *session* lifecycle drives it, never a
+    // leftover failure state. `done` still shows the finished topology.
+    const standby = idle && state.lifecycle === "idle";
+    const collapsed = standby && !this.standbyExpanded;
+    this.root.classList.toggle("is-standby", standby);
+    this.root.classList.toggle("is-standby-collapsed", collapsed);
+    this.standbyEl.hidden = !standby;
+    this.canvasEl.hidden = collapsed;
+    this.standbyToggle.setAttribute("aria-expanded", String(this.standbyExpanded));
+    this.standbyToggle.title = this.standbyExpanded ? "收起为待命条" : "展开拓扑画布";
+    if (standby) {
+      const brain = nodes[0];
+      updateOrb(this.standbyOrb, { orbState: brain?.orbState ?? "queued", vendor: brain?.vendor ?? "agy" });
+      const sub = this.standbyExpanded
+        ? "画布已展开 · 当前无活跃任务"
+        : state.progress || "待命 · 就绪调度";
+      if (this.standbyText.textContent !== sub) this.standbyText.textContent = sub;
+    }
+
     this.canvasEl.classList.toggle("is-idle", idle);
     this.canvasEl.classList.toggle("is-narrow", this.canvasEl.clientWidth < 380);
     if (idle) {
@@ -216,11 +279,37 @@ export class MiniTopology {
       this.idleEl.hidden = true;
     }
 
+    this.syncAutoFocus(nodes);
     this.syncNodes(nodes);
+    // Card first: the compact canvas height depends on whether the inspector is
+    // open (it sits directly below), so layout must see the final card state.
+    this.syncCard();
     this.layoutNodes(nodes);
     this.scheduleEdges();
-    this.syncCard();
     this.syncProgress(state);
+  }
+
+  /**
+   * Automatically reveal the problem child: when the batch is tripped/warned and
+   * the user has not picked a node, expand the matching tripped → warn node so
+   * the compact canvas still surfaces what needs attention.
+   */
+  private syncAutoFocus(nodes: readonly CockpitNode[]): void {
+    if (!this.autoFocusHotspot || this.selected) return;
+    const target =
+      nodes.find((node) => node.tone === "fail" && node.jobId) ??
+      nodes.find((node) => node.tone === "warn" && node.jobId) ??
+      null;
+    if (!target) {
+      this.autoFocusKey = "";
+      return;
+    }
+    if (this.autoFocusKey === target.id) return; // user closed it manually
+    this.autoFocusKey = target.id;
+    this.selected = target.id;
+    this.logOpen = null;
+    this.summaryOpen = null;
+    this.cardSignature = "";
   }
 
   private syncNodes(nodes: readonly CockpitNode[]): void {
@@ -242,9 +331,9 @@ export class MiniTopology {
         button.type = "button";
         button.className = "gi-orb-node";
         button.dataset.orbNode = node.id;
-        button.style.setProperty("--orb-size", `${ORB_SIZE}px`);
+        button.style.setProperty("--orb-size", `${this.orbSize}px`);
         button.setAttribute("aria-label", `${node.title} · ${node.pill}`);
-        button.innerHTML = `${renderOrb({ state: safeState(node.orbState), vendor: node.vendor as OrbVendor, size: ORB_SIZE, key: `topo:${node.id}` })}<span class="gi-orb-name"></span><span class="gi-orb-cap"></span>`;
+        button.innerHTML = `${renderOrb({ state: safeState(node.orbState), vendor: node.vendor as OrbVendor, size: this.orbSize, key: `topo:${node.id}` })}<span class="gi-orb-name"></span><span class="gi-orb-cap"></span>`;
         this.canvasEl.appendChild(button);
         const canvas = button.querySelector<HTMLCanvasElement>("canvas[data-orb]")!;
         const name = button.querySelector<HTMLElement>(".gi-orb-name")!;
@@ -273,7 +362,13 @@ export class MiniTopology {
   }
 
   private layoutNodes(nodes: readonly CockpitNode[]): void {
-    const height = nodes.length > 1 ? 208 : 216;
+    const height = this.compact
+      ? this.card.hidden
+        ? CANVAS_HEIGHT_COMPACT
+        : CANVAS_HEIGHT_COMPACT_EXPANDED
+      : nodes.length > 1
+        ? CANVAS_HEIGHT_FULL
+        : 216;
     const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
     if (idle) return;
     const byCol = new Map<number, CockpitNode[]>();
@@ -287,7 +382,7 @@ export class MiniTopology {
       list.forEach((node, index) => {
         const refs = this.nodeRefs.get(node.id);
         if (!refs) return;
-        const yPct = list.length === 1 ? 0.46 : 0.25 + index * (0.47 / (list.length - 1));
+        const yPct = list.length === 1 ? 0.5 : 0.28 + index * (0.44 / (list.length - 1));
         // Width-relative x: the canvas can be resized (side panel → wide drawer)
         // without a stale pixel column bunching everything to the left.
         refs.button.style.left = `${(xPct * 100).toFixed(2)}%`;
@@ -374,7 +469,10 @@ export class MiniTopology {
 
   private syncCard(): void {
     const node = this.nodeById(this.selected);
-    this.card.hidden = node === null;
+    // While the idle standby strip is collapsed, the one-line strip is the whole
+    // topology section; re-expanding restores any prior selection.
+    const collapsed = this.root.classList.contains("is-standby-collapsed");
+    this.card.hidden = node === null || collapsed;
     if (!node) {
       this.cardSignature = "";
       return;
@@ -514,6 +612,8 @@ export class MiniTopology {
     if (act === "close-card") {
       this.selected = null;
       this.logOpen = null;
+      // `autoFocusKey` still holds this node, so the next poll will not
+      // immediately re-open the card the user just dismissed.
       this.syncNodes(this.state?.nodes ?? []);
       this.syncCard();
       return;

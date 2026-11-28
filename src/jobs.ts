@@ -11,9 +11,16 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
 import * as git_ops from "./git_ops";
+import { inferOutcomeFromLog, logQuietSec } from "./outcome";
 import * as stream_parser from "./stream_parser";
 import * as telemetry from "./telemetry";
-import { PLUGIN_ROOT, PACKAGE_ID, canonicalDefaultStateDir, canonicalLegacyStateDir } from "./constants";
+import {
+  PLUGIN_ROOT,
+  PACKAGE_ID,
+  canonicalDefaultStateDir,
+  canonicalLegacyStateDir,
+  conversationBindingPath,
+} from "./constants";
 import {
   WALL_TIMEOUT_DEFAULT_SEC,
   WALL_TIMEOUT_MIN_SEC,
@@ -32,6 +39,7 @@ import {
   parseIsoTimestamp,
   roundHalfEven,
   safeRealpath,
+  terminateProcessGroup as terminatePidGroup,
 } from "./utils";
 
 type Dict = Record<string, any>;
@@ -63,6 +71,10 @@ export const IDLE_POLL_INTERVAL_SEC = 1.0;
 export const OUTPUT_HEARTBEAT_INTERVAL_SEC = 15.0;
 export const IDLE_STATE_WARN_SEC = 180;
 export const IDLE_STATE_STALL_SEC = 900;
+// A worker that just exited may still be flushing its last JSONL event. Wait
+// for stdout.log to settle before reading a verdict from it, otherwise a
+// finished job gets recorded as `interrupted` and the orchestrator redoes it.
+export const ORPHAN_LOG_SETTLE_SEC = 3;
 export const LOOP_CHECK_INTERVAL_SEC = 10.0;
 
 export const BLOCKED_ROOTS = ["/", "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/Library", "/Applications"];
@@ -129,6 +141,10 @@ function cpSlice(text: string, start: number, end?: number): string {
 }
 
 const FLOAT_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** How long a hook-written conversation binding stays authoritative. */
+const CONVERSATION_BINDING_TTL_SEC = 2 * 60 * 60;
 
 /** Python `float(value)` / `datetime.fromisoformat(value)` dual parse. */
 export function parseTimestamp(value: unknown): number | null {
@@ -800,6 +816,8 @@ export interface DispatchTaskOptions {
   max_turns?: number | null;
   allowedPaths?: string[] | null;
   allowed_paths?: string[] | null;
+  originConversationId?: string | null;
+  origin_conversation_id?: string | null;
 }
 
 export interface ResumeTaskOptions {
@@ -869,6 +887,7 @@ export class JobManager {
   readonly jobsDir: string;
   readonly worktreesDir: string;
   readonly activeContextPath: string;
+  readonly conversationBindingPath: string;
   readonly pluginRoot: string;
 
   private readonly clock: () => number;
@@ -884,6 +903,7 @@ export class JobManager {
     this.jobsDir = path.join(this.stateDir, "jobs");
     this.worktreesDir = path.join(this.stateDir, "worktrees");
     this.activeContextPath = path.join(this.stateDir, "active_context.json");
+    this.conversationBindingPath = conversationBindingPath(this.stateDir);
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
     this.clock = options.now ?? (() => Date.now() / 1000);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
@@ -896,6 +916,35 @@ export class JobManager {
   /** Epoch-seconds clock (injectable). */
   now(): number {
     return this.clock();
+  }
+
+  /**
+   * Conversation that most recently invoked a GeminIron tool.
+   *
+   * Antigravity's MCP transport does not tell the server which conversation a
+   * `tools/call` came from, but every PreToolUse hook payload carries
+   * `conversationId`. The guard writes it here, so a dispatch can record where
+   * to deliver the completion wake-up.
+   */
+  currentConversationId(): string | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.conversationBindingPath, "utf8"));
+      if (!isDict(raw)) {
+        return null;
+      }
+      const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
+      const at = typeof raw.at === "number" ? raw.at : 0;
+      if (!id || !UUID_RE.test(id)) {
+        return null;
+      }
+      // A stale binding from an abandoned session must not receive wake-ups.
+      if (this.clock() - at > CONVERSATION_BINDING_TTL_SEC) {
+        return null;
+      }
+      return id;
+    } catch {
+      return null;
+    }
   }
 
   private childEnv(): NodeJS.ProcessEnv {
@@ -1173,7 +1222,23 @@ export class JobManager {
     if (this.procs.has(jobId) || this.finalizing.has(jobId)) {
       return latest;
     }
+    // The pid being gone is not proof of a crash: the worker can exit a moment
+    // before `finalize` runs, and a stale `CLOCK_SKEW`-free exit would otherwise
+    // be reported as `interrupted`. Ask the log first, and only decide once it
+    // has stopped changing.
+    const quietSec = logQuietSec(path.join(this.jobsDir, jobId), this.clock());
+    if (quietSec !== null && quietSec < ORPHAN_LOG_SETTLE_SEC) {
+      return latest;
+    }
+    const inferred = inferOutcomeFromLog(
+      path.join(this.jobsDir, jobId),
+      typeof latest.executor === "string" ? latest.executor : null,
+    );
     latest.status = "interrupted";
+    if (inferred) {
+      latest.status = inferred.status;
+      latest.exit_code = inferred.exitCode;
+    }
     if (!latest.finished_at) {
       latest.finished_at = this.clock();
     }
@@ -1230,6 +1295,8 @@ export class JobManager {
     );
     const maxTurns = normalizeMaxTurns(opts.maxTurns ?? opts.max_turns);
     const allowedPaths = normalizeAllowedPaths(opts.allowedPaths ?? opts.allowed_paths);
+    const originConversationId =
+      opts.originConversationId ?? opts.origin_conversation_id ?? null;
     const normalizedDependsOn = (opts.dependsOn ?? opts.depends_on ?? []).map((item) => String(item));
     const resumeSessionId = opts.resumeSessionId ?? opts.resume_session_id ?? null;
     const useWorktree = Boolean(opts.useWorktree ?? opts.use_worktree);
@@ -1310,6 +1377,7 @@ export class JobManager {
       max_consecutive_errors: maxConsecutiveErrors,
       max_turns: maxTurns,
       allowed_paths: allowedPaths,
+      origin_conversation_id: originConversationId,
       loop_health: "ok",
       loop_warning_reason: null,
       last_output_at: null,
@@ -1344,7 +1412,6 @@ export class JobManager {
       maxTurns,
     );
 
-    const waitCommand = `node ${shellQuote(path.join(this.pluginRoot, "dist", "wait-jobs.mjs"))} ${shellQuote(jobId)} --state-dir ${shellQuote(this.stateDir)}`;
     const resp: Dict = {
       job_id: jobId,
       status: "running",
@@ -1353,7 +1420,10 @@ export class JobManager {
       mode: resolvedMode,
       effective_cwd: effectiveCwd,
       log_dir: jobDir,
-      wait_command: waitCommand,
+      end_your_turn: true,
+      next_step:
+        "End this turn now. GeminIron wakes this conversation automatically when " +
+        "the job reaches a terminal state; do not schedule, poll, or wait for progress.",
     };
     if (batchId) {
       resp.batch_id = batchId;
@@ -1735,38 +1805,10 @@ export class JobManager {
   }
 
   private async terminateProcessGroup(child: ChildProcess): Promise<void> {
-    const pid = child.pid;
-    if (!pid || pid <= 0) {
+    if (!child.pid || child.pid <= 0) {
       return;
     }
-    if (process.platform === "win32") {
-      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
-      return;
-    }
-
-    const signal = (sig: NodeJS.Signals): void => {
-      try {
-        process.kill(-pid, sig);
-      } catch {
-        try {
-          process.kill(pid, sig);
-        } catch {
-          // already gone
-        }
-      }
-    };
-
-    signal("SIGTERM");
-    const deadline = Date.now() + 1000;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null || child.signalCode !== null || !isPidAlive(pid)) {
-        return;
-      }
-      await delayMs(50);
-    }
-    if (child.exitCode === null && child.signalCode === null) {
-      signal("SIGKILL");
-    }
+    await terminatePidGroup(child.pid);
   }
 
   private async waitForExit(child: ChildProcess, timeoutMs: number): Promise<number> {
@@ -2928,6 +2970,14 @@ export class JobManager {
       }
       if (proc && proc.exitCode === null && proc.signalCode === null) {
         void this.terminateProcessGroup(proc);
+      } else if (canceled) {
+        // No handle here means the server restarted mid-job; the worker pid in
+        // meta.json still points at the detached executor. Without this, cancel
+        // only flipped meta.json and left the executor spending quota unseen.
+        const pid = Number(latest.pid);
+        if (Number.isInteger(pid) && pid > 0) {
+          void terminatePidGroup(pid);
+        }
       }
       return { job_id: jobId, status: canceled ? "canceled" : latest.status };
     }

@@ -313,8 +313,18 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
       "ttl_remaining_sec",
       "buckets",
       "recent_turns",
+      "turns",
+      "turn_summary",
+      "deferred",
+      "details",
+      "conversations",
+      "alerts",
       "usage_5h",
       "usage_since_reset",
+      "usage_windows",
+      "usage_window",
+      "usage_window_label",
+      "usage_window_start_iso",
       "brain_tokens",
       "brain_turns",
       "local_tokens",
@@ -326,6 +336,14 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
     ]) {
       assert.ok(key in state.context, `missing context.${key}`);
     }
+    assert.deepEqual(Object.keys(state.context.usage_windows).sort(), [
+      "5h",
+      "7d",
+      "all",
+      "since_reset",
+      "today",
+    ]);
+    assert.equal(state.context.usage_window, "since_reset");
     assert.equal(state.delegation_granularity, "balanced");
     assert.equal(state.priority_state, "done");
     assert.deepEqual(Object.keys(state.pulse), [
@@ -618,6 +636,57 @@ test("brain vs local offload savings and usage windows are calculated", () => {
     assert.equal(state.context.usage_since_reset.local_tokens, 30_000);
     assert.ok(state.context.recent_turns.length <= 12);
     assert.ok(Array.isArray(state.context.buckets));
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
+test("project_root scoping selects the new project conversation after clearing conversationId", () => {
+  const fixture = setup();
+  const projectA = fixture.project;
+  const projectB = path.join(fixture.base, "project-b");
+  try {
+    fs.mkdirSync(projectB, { recursive: true });
+    writeTranscript(fixture.antigravity, "conv-a", [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date(NOW_MS - 20_000).toISOString(),
+        content: `Editing file://${projectA}/src/app.ts`,
+      },
+      modelStep(1, NOW_MS - 20_000, 120_000, 20_000),
+    ]);
+    writeTranscript(fixture.antigravity, "conv-b", [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date(NOW_MS - 60_000).toISOString(),
+        content: `Editing file://${projectB}/src/app.ts`,
+      },
+      modelStep(1, NOW_MS - 60_000, 80_000, 16_000),
+    ]);
+
+    const before = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: projectA,
+      conversationId: "conv-a",
+      window: "5h",
+    });
+    assert.equal(before.project_root, safeRealpath(projectA));
+    assert.equal(before.context.conversation_id, "conv-a");
+
+    // The UI clears conversationId when switching projects, so scoping must fall
+    // back to the project's own conversation instead of the previous one.
+    const after = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: projectB,
+      conversationId: "",
+      window: "5h",
+    });
+    assert.equal(after.project_root, safeRealpath(projectB));
+    assert.equal(after.context.conversation_id, "conv-b");
   } finally {
     cleanup(fixture.base);
   }

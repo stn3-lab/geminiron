@@ -1,22 +1,31 @@
 /**
  * Reusable cockpit controller.
  *
- * Two display modes share the same contract, adapter and tab bodies:
+ * Both display modes render the SAME tab-less vertical page:
  *
- * - `drawer`     — the standalone `<geminiron-cockpit>` micro-widget: a fixed
- *                  30px L1 capsule plus an upward L2 drawer.
- * - `embedded`  — docked into the official Agent Flow side panel: a compact
- *                  status header plus inline tab bodies.
+ *   1. sticky pulse bar      — orb pulse · CTX% + cache% + TTL · 粒度 · ⇄ · ⚙
+ *   2. orb topology          — ultra-compact canvas, auto-collapsing to a
+ *                              one-line standby strip while the session is idle
+ *   3. one compact node card — opened by clicking an orb (or auto-opened on a
+ *                              tripped / warned node)
+ *   4. context & usage       — V2.1 context meter, 12-turn heartbeat, savings
+ *                              ledger, then the full telemetry body below
  *
- * Interaction state (open tab, selected node, expanded log tail, usage window)
- * lives on this controller, so polling updates never reset what the user is
- * reading.
+ * - `drawer`    — the standalone `<geminiron-cockpit>` micro-widget: a fixed
+ *                 30px L1 bar plus the upward L2 page.
+ * - `embedded`  — docked into the official Agent Flow side panel as one
+ *                 continuous scroller (no tab switching).
+ *
+ * The page scrolls as a unit; only the pulse bar stays pinned. Interaction
+ * state (selected node, expanded log tail, usage window, expanded telemetry
+ * rows) lives here, so a 2.5s poll patches values and never wipes the page or
+ * resets scroll.
  */
 
 import { escapeHtml } from "../format";
 import { mountOrbs, updateOrb } from "../orbs";
 import type { OrbState } from "../orbs";
-import type { CockpitAdapter, CockpitGranularity, CockpitState, CockpitTab } from "./cockpitContract";
+import type { CockpitAdapter, CockpitGranularity, CockpitState } from "./cockpitContract";
 import { ContextLedger } from "./contextLedger";
 import { MiniTopology } from "./miniTopo";
 
@@ -27,7 +36,7 @@ export interface CockpitControllerOptions {
   adapter: CockpitAdapter;
   /** Standalone drawer only: whether the L1 bar starts expanded. */
   startOpen?: boolean;
-  /** Show the L3 jump button (`↗`). Embedded mode defaults it to true. */
+  /** Show the L3 jump button (`↗`). Defaults to drawer-only. */
   showFullPanel?: boolean;
   /** Label for the L3 button, used in the `title` attribute. */
   fullPanelLabel?: string;
@@ -41,6 +50,16 @@ export interface CockpitControllerOptions {
   onToggleMode?: (mode: "cockpit" | "nodes") => void;
   /** Current embedded sub-view. */
   embeddedView?: "cockpit" | "nodes";
+  /**
+   * Rendered below the ContextLedger in the same vertical flow. The embedded
+   * side panel passes the shared context-monitor view here so the whole page
+   * is one continuous scroll.
+   */
+  mountTelemetry?: (host: HTMLElement) => void;
+  /** Sticky-bar refresh: re-fetch dashboard + telemetry without a remount. */
+  onRefresh?: () => void;
+  /** Active project scope for the embedded telemetry body. */
+  projectRoot?: string | null;
 }
 
 const GRAN_LABEL: Record<CockpitGranularity, string> = { coarse: "粗", balanced: "均衡", fine: "细" };
@@ -63,7 +82,7 @@ const ORB_STATE_FOR: Record<string, OrbState> = {
 function formatLeft(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   if (total <= 0) return "⏱ 已过期";
-  return `⏱ 剩 ${Math.floor(total / 60)}m${String(total % 60).padStart(2, "0")}s`;
+  return `⏱ ${Math.floor(total / 60)}m${String(total % 60).padStart(2, "0")}s`;
 }
 
 export class CockpitController {
@@ -73,13 +92,13 @@ export class CockpitController {
   private readonly mode: CockpitMode;
 
   private state: CockpitState | null = null;
-  private tab: CockpitTab | null;
   private open: boolean;
   private granularity: CockpitGranularity = "balanced";
   private granMenuOpen = false;
   private settingsOpen = false;
   private embeddedView: "cockpit" | "nodes";
   private lastLifecycle = "";
+  private themeToggling = false;
 
   private pollTimer: number | undefined;
   private slowTimer: number | undefined;
@@ -114,14 +133,14 @@ export class CockpitController {
   private drawer!: HTMLElement;
   private drawerBody!: HTMLElement;
   private drawerFooter!: HTMLElement;
-  private tabTasksBtn!: HTMLButtonElement;
-  private tabContextBtn!: HTMLButtonElement;
   private settings!: HTMLElement;
   private gearBtn!: HTMLButtonElement;
   private scopeEl!: HTMLElement;
   private toast!: HTMLElement;
   private fullBtn!: HTMLButtonElement;
   private toggleBtn: HTMLButtonElement | null = null;
+  private telemetryHost: HTMLElement | null = null;
+  private telemetryMounted = false;
 
   private topo: MiniTopology | null = null;
   private ledger: ContextLedger | null = null;
@@ -135,8 +154,10 @@ export class CockpitController {
     this.options = options;
     this.adapter = options.adapter;
     this.mode = options.mode;
-    this.tab = options.mode === "embedded" || options.startOpen ? "tasks" : null;
-    this.open = Boolean(options.startOpen);
+    if (options.projectRoot) this.root.dataset.projectRoot = options.projectRoot;
+    // Embedded mode shows the page by default; the drawer starts collapsed
+    // unless the host asks for an initially open L2.
+    this.open = options.mode === "embedded" || Boolean(options.startOpen);
     this.embeddedView = options.embeddedView ?? "cockpit";
     this.build();
     this.bind();
@@ -182,16 +203,19 @@ export class CockpitController {
                 </button>
                 <div class="gi-gran-menu" data-gran-menu hidden></div>
               </div>
-              <button class="gi-icon-btn" type="button" data-toggle-view title="切换驾驶舱与完整节点列表">⇄</button>
+              <button class="gi-icon-btn" type="button" data-toggle-view title="切换驾驶舱与完整节点列表" aria-pressed="false">⇄</button>
+              <button class="gi-icon-btn" type="button" data-refresh title="立即刷新">↻</button>
+              <button class="gi-gear" type="button" data-gear title="快捷设置">⚙</button>
               <button class="gi-icon-btn" type="button" data-full title="在完整 Agent Flow 中查看">↗</button>
             </div>
           </div>
-          <div class="gi-tabs" role="tablist">
-            <button class="gi-tab" type="button" role="tab" data-tab-tasks>调度拓扑</button>
-            <button class="gi-tab" type="button" role="tab" data-tab-context>上下文与省 Token 账本</button>
-            <button class="gi-gear" type="button" data-gear title="快捷设置">⚙</button>
+          <div class="gi-page" data-drawer-body>
+            <div class="gi-page-topo" data-page-topo></div>
+            <div class="gi-page-telemetry" data-page-telemetry>
+              <div class="gi-page-ledger" data-page-ledger></div>
+              <div class="gi-page-monitor" data-page-monitor></div>
+            </div>
           </div>
-          <div class="gi-inline-body" data-drawer-body></div>
           <div class="gi-inline-foot" data-drawer-footer></div>
           <div class="gi-settings" data-settings hidden></div>
         </div>
@@ -201,9 +225,8 @@ export class CockpitController {
         <div class="gi-dock">
           <div class="gi-drawer" data-drawer hidden>
             <div class="gi-drawer-head">
-              <div class="gi-tabs" role="tablist">
-                <button class="gi-tab" type="button" role="tab" data-tab-tasks>调度拓扑</button>
-                <button class="gi-tab" type="button" role="tab" data-tab-context>上下文与省 Token 账本</button>
+              <div class="gi-head-left">
+                <span class="gi-drawer-title">GeminIron · 调度拓扑与上下文</span>
               </div>
               <div class="gi-head-right">
                 <span class="mono gi-scope" data-scope></span>
@@ -212,7 +235,13 @@ export class CockpitController {
               </div>
               <div class="gi-settings" data-settings hidden></div>
             </div>
-            <div class="gi-drawer-body" data-drawer-body></div>
+            <div class="gi-drawer-body" data-drawer-body>
+              <div class="gi-page-topo" data-page-topo></div>
+              <div class="gi-page-telemetry" data-page-telemetry>
+                <div class="gi-page-ledger" data-page-ledger></div>
+                <div class="gi-page-monitor" data-page-monitor></div>
+              </div>
+            </div>
             <div class="gi-drawer-foot" data-drawer-footer></div>
           </div>
           <div class="gi-bar" data-bar>
@@ -242,6 +271,7 @@ export class CockpitController {
                 </button>
                 <div class="gi-gran-menu" data-gran-menu hidden></div>
               </div>
+              <button class="gi-gear" type="button" data-gear title="快捷设置">⚙</button>
               <button class="gi-icon-btn" type="button" data-full title="打开完整 Agent Flow">↗</button>
             </div>
           </div>
@@ -268,16 +298,16 @@ export class CockpitController {
     this.granMenu = q<HTMLElement>("[data-gran-menu]");
     this.drawerBody = q<HTMLElement>("[data-drawer-body]");
     this.drawerFooter = q<HTMLElement>("[data-drawer-footer]");
-    this.tabTasksBtn = q<HTMLButtonElement>("[data-tab-tasks]");
-    this.tabContextBtn = q<HTMLButtonElement>("[data-tab-context]");
     this.settings = q<HTMLElement>("[data-settings]");
     this.gearBtn = q<HTMLButtonElement>("[data-gear]");
-    this.scopeEl = q<HTMLElement>("[data-scope]");
+    this.scopeEl = root.querySelector<HTMLElement>("[data-scope]") ?? document.createElement("span");
     this.toast = q<HTMLElement>("[data-toast]");
     this.fullBtn = q<HTMLButtonElement>("[data-full]");
-    this.drawer = root.querySelector<HTMLElement>("[data-drawer]") ?? q<HTMLElement>(".gi-inline-body");
+    this.drawer = root.querySelector<HTMLElement>("[data-drawer]") ?? q<HTMLElement>(".gi-embedded-shell");
     this.toggleBtn = root.querySelector<HTMLButtonElement>("[data-toggle-view]");
+    this.telemetryHost = root.querySelector<HTMLElement>("[data-page-monitor]");
     if (this.options.fullPanelLabel) this.fullBtn.title = this.options.fullPanelLabel;
+    this.fullBtn.hidden = !(this.options.showFullPanel ?? this.mode === "drawer");
 
     this.granMenu.innerHTML = (["coarse", "balanced", "fine"] as CockpitGranularity[])
       .map(
@@ -286,23 +316,33 @@ export class CockpitController {
       )
       .join("");
     this.settings.innerHTML = settingsMarkup();
+    // Mount the two live sections once; polling only patches them.
+    this.ensureTopoHost();
+    this.ensureLedgerHost();
+    this.mountTelemetry();
     mountOrbs(root);
   }
 
   /* ---------------------------- events ---------------------------- */
 
   private bind(): void {
-    this.pulseEl.addEventListener("click", () => this.toggleTab("tasks"));
+    this.pulseEl.addEventListener("click", () => {
+      if (this.mode === "embedded") {
+        this.scrollToTopo();
+        return;
+      }
+      this.toggleDrawer();
+    });
     this.pulseEl.addEventListener("mouseenter", () => this.showPulseTip());
     this.pulseEl.addEventListener("mouseleave", () => this.hidePulseTip());
-    this.gaugeEl.addEventListener("click", () => this.toggleTab("context"));
+    this.gaugeEl.addEventListener("click", () => this.scrollToTelemetry());
     this.cacheDotEl.addEventListener("click", (event) => {
       event.stopPropagation();
-      this.toggleTab("context");
+      this.scrollToTelemetry();
     });
     this.ttlEl.addEventListener("click", (event) => {
       event.stopPropagation();
-      this.toggleTab("context");
+      this.scrollToTelemetry();
     });
     this.quickEl.addEventListener("click", () => void this.quickAction());
     this.granEl.addEventListener("click", (event) => {
@@ -317,8 +357,6 @@ export class CockpitController {
       if (!option?.dataset.granOpt) return;
       void this.setGranularity(option.dataset.granOpt as CockpitGranularity);
     });
-    this.tabTasksBtn.addEventListener("click", () => this.setTab("tasks"));
-    this.tabContextBtn.addEventListener("click", () => this.setTab("context"));
     this.gearBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       this.settingsOpen = !this.settingsOpen;
@@ -326,13 +364,19 @@ export class CockpitController {
       this.gearBtn.classList.toggle("is-open", this.settingsOpen);
     });
     this.settings.addEventListener("click", (event) => void this.onSettingsClick(event));
+    this.root.querySelector<HTMLButtonElement>("[data-refresh]")?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.root.classList.add("is-refreshing");
+      window.setTimeout(() => this.root.classList.remove("is-refreshing"), 700);
+      this.options.onRefresh?.();
+      void this.refresh();
+    });
     this.root.querySelector<HTMLElement>("[data-close]")?.addEventListener("click", () => this.closeDrawer());
     this.fullBtn.addEventListener("click", () => this.openFullPanel());
     this.toggleBtn?.addEventListener("click", () => {
       const next = this.embeddedView === "cockpit" ? "nodes" : "cockpit";
       this.embeddedView = next;
       this.options.onToggleMode?.(next);
-      this.root.classList.toggle("is-nodes", next === "nodes");
       this.toggleBtn?.setAttribute("aria-pressed", String(next === "nodes"));
     });
     this.root.addEventListener("keydown", (event) => this.handleKey(event));
@@ -370,13 +414,7 @@ export class CockpitController {
     if (mod && event.shiftKey) {
       if (event.key === "g" || event.key === "G") {
         event.preventDefault();
-        if (this.open) this.closeDrawer();
-        else this.toggleTab(this.smartTab());
-        return;
-      }
-      if (event.code === "Digit1" || event.code === "Digit2") {
-        event.preventDefault();
-        this.openTab(event.code === "Digit1" ? "tasks" : "context");
+        this.toggleDrawer();
         return;
       }
       if (event.code === "Period" || event.key === "." || event.key === ">") {
@@ -398,14 +436,12 @@ export class CockpitController {
         this.granMenu.hidden = true;
         return;
       }
-      if (this.open && (this.tab === "tasks" || this.tab === "context")) {
-        this.closeDrawer();
-      }
+      if (this.open) this.closeDrawer();
     }
   };
 
   private handleKey(event: KeyboardEvent): void {
-    if (this.tab !== "tasks" || !this.topo) return;
+    if (!this.topo) return;
     if (this.topo.handleKey(event)) event.stopPropagation();
   }
 
@@ -431,7 +467,7 @@ export class CockpitController {
     try {
       const next = await this.adapter.fetchState();
       if (next) this.update(next);
-      else this.update({ degraded: true, lifecycle: "idle", pulseText: "○ GeminIron 连接中…", pulseTip: "", granularity: this.granularity, projectName: "", progress: "", nodes: [], edges: [], hotspot: null, context: emptyContext(), ledger: emptyLedger(), usage: { fiveHour: { tokens: 0, cost: null }, sinceReset: { tokens: 0, cost: null } } });
+      else this.update(emptyState());
     } catch {
       this.markDegraded();
     } finally {
@@ -452,10 +488,28 @@ export class CockpitController {
     if (this.destroyed) return;
     this.state = state;
     this.granularity = state.granularity;
+    this.syncTheme(state);
     this.renderBar(state);
-    this.renderTabs();
     this.renderBody(state);
     this.maybeGleam(state);
+  }
+
+  /** Restore a persisted `auto | light | dark` choice without fighting an in-flight toggle. */
+  private syncTheme(state: CockpitState): void {
+    if (this.themeToggling) return;
+    const value = state.context.settings?.theme;
+    const theme = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (theme === "light" || theme === "dark") {
+      this.root.dataset.theme = theme;
+    } else {
+      delete this.root.dataset.theme;
+    }
+    const switchEl = this.settings?.querySelector<HTMLElement>('[data-setting="theme"]');
+    if (switchEl) {
+      const on = theme === "dark";
+      switchEl.setAttribute("aria-checked", String(on));
+      switchEl.classList.toggle("is-on", on);
+    }
   }
 
   private renderBar(state: CockpitState): void {
@@ -463,7 +517,7 @@ export class CockpitController {
     this.bar.classList.toggle("is-coexist", false);
     this.bar.classList.toggle("is-flowing", state.lifecycle === "running");
     this.pulseEl.dataset.tone = state.lifecycle;
-    this.pulseEl.className = `gi-pill gi-pulse is-${state.lifecycle}${this.open && this.tab === "tasks" ? " is-open" : ""}`;
+    this.pulseEl.className = `gi-pill gi-pulse is-${state.lifecycle}`;
     if (this.pulseTextEl.textContent !== state.pulseText) this.pulseTextEl.textContent = state.pulseText;
     updateOrb(this.pulseOrb, {
       orbState: ORB_STATE_FOR[state.lifecycle] ?? "queued",
@@ -472,11 +526,11 @@ export class CockpitController {
 
     const context = state.context;
     const tone = context.tokens >= context.warnLine ? "bad" : context.cacheHit !== null && context.cacheHit < 60 ? "bad" : context.cacheHit !== null && context.cacheHit < 80 ? "warn" : "";
-    this.gaugeEl.className = `gi-pill mono gi-center${tone ? ` is-${tone}` : ""}${this.open && this.tab === "context" ? " is-open" : ""}`;
+    this.gaugeEl.className = `gi-pill mono gi-center${tone ? ` is-${tone}` : ""}`;
     setText(this.ctxLabelEl, `CTX ${Math.round(context.usedPct)}%`);
     setText(this.cacheLabelEl, `缓存 ${context.cacheHit === null ? "—" : `${Math.round(context.cacheHit)}%`}`);
-    setText(this.narrowCacheEl, `· ${context.cacheHit === null ? "—" : `${Math.round(context.cacheHit)}%`}`);
-    const filled = Math.max(1, Math.round((context.usedPct / 100) * 8));
+    setText(this.narrowCacheEl, `缓存 ${context.cacheHit === null ? "—" : `${Math.round(context.cacheHit)}%`}`);
+    const filled = Math.max(0, Math.min(8, Math.round((context.usedPct / 100) * 8)));
     const bars = Array.from({ length: 8 }, (_, index) => {
       const on = index < filled;
       return `<i class="${on ? "on" : ""}${on && tone ? ` ${tone}` : ""}"></i>`;
@@ -502,54 +556,42 @@ export class CockpitController {
     this.root.classList.toggle("is-embedded-nodes", this.embeddedView === "nodes");
   }
 
-  private renderTabs(): void {
-    const count = this.state?.nodes.filter((node) => node.col === 1).length ?? 0;
-    setText(this.tabTasksBtn, `调度拓扑${count ? ` (${count})` : ""}`);
-    this.tabTasksBtn.classList.toggle("is-active", this.tab === "tasks");
-    this.tabContextBtn.classList.toggle("is-active", this.tab === "context");
-  }
-
   private renderBody(state: CockpitState): void {
     if (this.mode === "drawer") {
-      const open = this.open && this.tab !== null;
-      this.drawer.hidden = !open;
-      if (!open) return;
+      this.drawer.hidden = !this.open;
+      if (!this.open) return;
     } else if (this.embeddedView === "nodes") {
       return;
     }
-    const tab = this.tab ?? "tasks";
-    // In embedded mode the `.is-embedded-nodes` class (not `hidden`) governs
-    // visibility, so the body must always be un-hidden before patching it.
+    // Embedded mode visibility is driven by `.is-embedded-nodes`, not `hidden`.
     if (this.mode === "embedded") this.drawer.hidden = false;
-    const host = tab === "tasks" ? this.ensureTopoHost() : this.ensureLedgerHost();
-    if (tab === "tasks") {
-      this.topo?.update(state);
-      if (this.ledgerHost) this.ledgerHost.hidden = true;
-      host.hidden = false;
-      this.drawerFooter.classList.add("gi-topo-footer");
-      setText(this.drawerFooter, state.progress);
-    if (this.mode === "embedded") {
-      this.drawerFooter.innerHTML = `<span>${escapeHtml(state.progress)}</span><button class="gi-btn quiet" type="button" data-open-full>在 Agent Flow 展开全图 ↗</button>`;
-    }
-    } else {
-      this.ledger?.update(state);
-      if (this.topoHost) this.topoHost.hidden = true;
-      host.hidden = false;
-      this.drawerFooter.classList.remove("gi-topo-footer");
-      this.drawerFooter.innerHTML = "";
+    this.topo?.update(state);
+    this.ledger?.update(state);
+    if (this.mode === "embedded" && this.drawerFooter) {
+      const progress = state.progress || "待命 · 就绪调度";
+      const html = `<span>${escapeHtml(progress)}</span><button class="gi-btn quiet" type="button" data-open-full>在 Agent Flow 展开全图 ↗</button>`;
+      if (this.drawerFooter.innerHTML !== html) this.drawerFooter.innerHTML = html;
+    } else if (this.drawerFooter) {
+      const html = `<span>${escapeHtml(state.progress || "待命 · 就绪调度")}</span><button class="gi-btn quiet" type="button" data-open-full>打开完整 Agent Flow ↗</button>`;
+      if (this.drawerFooter.innerHTML !== html) this.drawerFooter.innerHTML = html;
     }
   }
 
   private ensureTopoHost(): HTMLElement {
     if (this.topoHost) return this.topoHost;
-    const host = document.createElement("div");
-    host.className = "gi-topo-host";
-    this.drawerBody.appendChild(host);
+    const root = this.root;
+    let host = root.querySelector<HTMLElement>("[data-page-topo]");
+    if (!host) {
+      host = document.createElement("div");
+      host.dataset.pageTopo = "";
+      this.drawerBody.prepend(host);
+    }
     this.topoHost = host;
     this.topo = new MiniTopology(host, {
       adapter: this.adapter,
       compact: this.mode === "embedded",
-      showFooter: this.mode !== "embedded",
+      showFooter: false,
+      autoFocusHotspot: true,
       onOpenFull: () => this.openFullPanel(),
     });
     return host;
@@ -557,17 +599,41 @@ export class CockpitController {
 
   private ensureLedgerHost(): HTMLElement {
     if (this.ledgerHost) return this.ledgerHost;
-    const host = document.createElement("div");
-    host.className = "gi-ledger-host";
-    this.drawerBody.appendChild(host);
+    let host = this.root.querySelector<HTMLElement>("[data-page-ledger]");
+    if (!host) {
+      host = document.createElement("div");
+      host.dataset.pageLedger = "";
+      this.telemetryHost?.prepend(host);
+    }
     this.ledgerHost = host;
     this.ledger = new ContextLedger(host, {
       adapter: this.adapter,
       compact: this.mode === "embedded",
       notify: (message) => this.showToast(message),
-      onOpenUsage: () => this.adapter.openFullPanel?.("context_monitor"),
+      onOpenUsage: this.mode === "drawer" ? () => this.openFullPanel() : undefined,
     });
     return host;
+  }
+
+  /** Mount the host-supplied full telemetry body exactly once. */
+  private mountTelemetry(): void {
+    if (this.telemetryMounted || !this.telemetryHost) return;
+    if (!this.options.mountTelemetry) return;
+    this.telemetryMounted = true;
+    this.options.mountTelemetry(this.telemetryHost);
+  }
+
+  /** Embedded hosts can (re)mount telemetry after the DOM is ready. */
+  refreshTelemetryMount(): void {
+    this.mountTelemetry();
+  }
+
+  private scrollToTopo(): void {
+    this.topoHost?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  private scrollToTelemetry(): void {
+    this.telemetryHost?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
   private maybeGleam(state: CockpitState): void {
@@ -654,7 +720,14 @@ export class CockpitController {
         } else if (key === "ttl") {
           await this.adapter.updateMonitorSettings({ ttl_countdown: on });
         } else if (key === "theme") {
-          await this.adapter.updateMonitorSettings({ theme: on ? "dark" : "light" });
+          const theme = on ? "dark" : "light";
+          this.root.dataset.theme = theme;
+          this.themeToggling = true;
+          try {
+            await this.adapter.updateMonitorSettings({ theme });
+          } finally {
+            this.themeToggling = false;
+          }
         }
       } catch {
         this.showToast("设置同步失败，请重试。");
@@ -686,52 +759,31 @@ export class CockpitController {
     this.showToast("当前宿主未开放完整面板。");
   }
 
+  /** Re-scope the embedded telemetry body after the active project switches. */
+  setProjectRoot(projectRoot: string | null | undefined): void {
+    if (this.destroyed) return;
+    if (projectRoot) this.root.dataset.projectRoot = projectRoot;
+    else delete this.root.dataset.projectRoot;
+  }
+
   /* --------------------------- drawer ----------------------------- */
 
-  private smartTab(): CockpitTab {
-    if (!this.state) return "tasks";
-    return this.state.lifecycle === "idle" && !this.state.context.ttlRisk ? "context" : "tasks";
+  private toggleDrawer(): void {
+    if (this.open) this.closeDrawer();
+    else this.openDrawer();
   }
 
-  private toggleTab(tab: CockpitTab): void {
-    if (this.mode === "embedded") {
-      if (this.embeddedView === "nodes") {
-        this.embeddedView = "cockpit";
-        this.root.classList.toggle("is-embedded-nodes", false);
-        this.toggleBtn?.setAttribute("aria-pressed", "false");
-      }
-      this.tab = tab;
-      this.renderTabs();
-      if (this.state) this.renderBody(this.state);
-      return;
-    }
-    if (this.open && this.tab === tab) this.closeDrawer();
-    else this.openTab(tab);
-  }
-
-  private openTab(tab: CockpitTab): void {
-    this.tab = tab;
+  private openDrawer(): void {
     this.open = true;
-    this.renderTabs();
     if (this.state) {
       this.renderBar(this.state);
       this.renderBody(this.state);
     }
-    if (tab === "tasks") {
-      window.setTimeout(() => this.topo?.focusCanvas(), 0);
-    }
-  }
-
-  private setTab(tab: CockpitTab): void {
-    if (this.tab === tab) return;
-    this.tab = tab;
-    this.renderTabs();
-    if (this.state) this.renderBody(this.state);
+    window.setTimeout(() => this.topo?.focusCanvas(), 0);
   }
 
   private closeDrawer(): void {
     this.open = false;
-    this.tab = null;
     this.settingsOpen = false;
     this.settings.hidden = true;
     this.gearBtn.classList.remove("is-open");
@@ -739,7 +791,6 @@ export class CockpitController {
     this.granMenu.hidden = true;
     this.drawer.hidden = true;
     if (this.state) this.renderBar(this.state);
-    this.renderTabs();
   }
 
   /* --------------------------- feedback --------------------------- */
@@ -770,11 +821,7 @@ export class CockpitController {
     this.toggleBtn?.setAttribute("aria-pressed", String(view === "nodes"));
     this.root.classList.toggle("is-nodes", view === "nodes");
     this.root.classList.toggle("is-embedded-nodes", view === "nodes");
-    if (view === "nodes") {
-      this.tab = null;
-    } else if (this.state) {
-      this.openTab("tasks");
-    }
+    if (view === "cockpit" && this.state) this.renderBody(this.state);
   }
 
   dispose(): void {

@@ -220,3 +220,341 @@ test("denies chained node waiter that also reads a log", () => {
 test("denies node script that is not the waiter and reads a log", () => {
   assertDenied(payload("run_command", { CommandLine: "node tools/cat.js jobs/x/stderr.log" }));
 });
+
+// ---------------------------------------------------------------------------
+// Schedule-polling guard and wait_or_poll de-duplication
+//
+// A schedule wake-up replays the whole conversation, so using the built-in
+// timer as a poll loop dominated Gemini quota usage in real sessions. The guard
+// rejects polling-intent prompts only, and limits wait_or_poll to one call per
+// job set per window.
+// ---------------------------------------------------------------------------
+
+function pollStatePath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-poll-guard-"));
+  return path.join(dir, "polls.json");
+}
+
+/**
+ * A state dir with one running job.
+ *
+ * The schedule guard only fires while real work is in flight: with nothing
+ * running there is nothing to poll, and blocking there would also kill genuine
+ * reminders that merely mention a job.
+ */
+function stateWithRunningJob(): Record<string, string> {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-state-"));
+  const jobDir = path.join(stateDir, "jobs", "claude-010423-064c21");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "meta.json"),
+    JSON.stringify({ job_id: "claude-010423-064c21", status: "running" }),
+  );
+  return { PLUGIN_DATA: stateDir };
+}
+
+function lockPayload(tool: string, args: Record<string, unknown>): Record<string, unknown> {
+  return {
+    toolCall: { id: "call_01", name: tool, args },
+    hookEventName: "PreToolUse",
+  };
+}
+
+function waitOrPollCall(jobIds: string[]): Record<string, unknown> {
+  return lockPayload("call_mcp_tool", {
+    ServerName: "geminiron_geminiron_bridge",
+    ToolName: "wait_or_poll",
+    Arguments: JSON.stringify({ job_ids: jobIds, wait_seconds: 15 }),
+  });
+}
+
+test("denies schedule prompt that polls a job via wait_or_poll", () => {
+  const env = stateWithRunningJob();
+  const output = assertDenied(
+    payload("schedule", {
+      DurationSeconds: "150",
+      Prompt: "Check Wave 3 review job claude-010423-064c21 via wait_or_poll and publish.",
+    }),
+    env,
+  );
+  assert.ok(String(output.reason).includes("wake this conversation"));
+});
+
+test("denies schedule prompt that only names a job id", () => {
+  const env = stateWithRunningJob();
+  assertDenied(
+    payload("schedule", {
+      DurationSeconds: 90,
+      Prompt: "Check completion of README animation integration & publish job claude-143132-43c75a",
+    }),
+    env,
+  );
+});
+
+test("denies schedule prompt that polls or watches a job by plain wording", () => {
+  const env = stateWithRunningJob();
+  for (const prompt of [
+    "Poll the two v2 parallel worktree jobs",
+    "Watch the export jobs and report back",
+    "Check status of geminiron job and continue the workflow.",
+    "Once completed, merge the worktree and publish.",
+    "Check app_get_dashboard_state for stat3-v2-visual-polish; once running==0, dispatch triage.",
+  ]) {
+    assertDenied(payload("schedule", { DurationSeconds: 120, Prompt: prompt }), env);
+  }
+});
+
+test("denies schedule prompt that calls get_task_details", () => {
+  const env = stateWithRunningJob();
+  assertDenied(
+    payload("schedule", {
+      DurationSeconds: 60,
+      Prompt: "Check status of geminiron job claude-013720-579cee via get_task_details.",
+    }),
+    env,
+  );
+});
+
+test("allows schedule prompt for a genuine timed reminder", () => {
+  assertAllowed(
+    payload("schedule", {
+      DurationSeconds: 3600,
+      Prompt: "Remind me to drink water and stretch.",
+    }),
+  );
+  assertAllowed(
+    payload("schedule", {
+      DurationSeconds: 1800,
+      Prompt: "Every Monday summarize my open pull requests.",
+    }),
+  );
+});
+
+test("schedule guard survives a differently shaped prompt field", () => {
+  const env = stateWithRunningJob();
+  assertDenied(
+    lockPayload("Schedule", { durationSeconds: 90, prompt: "Poll claude-101010-abcdef via wait_or_poll" }),
+    env,
+  );
+});
+
+test("schedule polling is allowed when nothing is running", () => {
+  // No running jobs means the prompt cannot be a poll loop; genuine reminders
+  // and cron reports that merely mention a job must still work.
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-state-idle-"));
+  assertAllowed(
+    payload("schedule", {
+      DurationSeconds: 90,
+      Prompt: "Check completion of job claude-143132-43c75a",
+    }),
+    { PLUGIN_DATA: stateDir },
+  );
+});
+
+test("allows the first wait_or_poll call for a job set", () => {
+  const state = pollStatePath();
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef"]), { GEMINIRON_POLL_GUARD_STATE: state });
+});
+
+test("denies the second wait_or_poll call for the same job set", () => {
+  const state = pollStatePath();
+  const env = { GEMINIRON_POLL_GUARD_STATE: state };
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef"]), env);
+  const output = assertDenied(waitOrPollCall(["claude-101010-abcdef"]), env);
+  assert.ok(String(output.reason).includes("wait-jobs.mjs"));
+});
+
+test("wait_or_poll signature is order and case insensitive", () => {
+  const state = pollStatePath();
+  const env = { GEMINIRON_POLL_GUARD_STATE: state };
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef", "codex-202020-fedcba"]), env);
+  assertDenied(waitOrPollCall(["CODEX-202020-FEDCBA", "claude-101010-abcdef"]), env);
+});
+
+test("wait_or_poll for a different job set is allowed", () => {
+  const state = pollStatePath();
+  const env = { GEMINIRON_POLL_GUARD_STATE: state };
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef"]), env);
+  assertAllowed(waitOrPollCall(["codex-303030-abcdef"]), env);
+});
+
+test("wait_or_poll guard honours its disable switch", () => {
+  const state = pollStatePath();
+  const env = { GEMINIRON_POLL_GUARD_STATE: state, GEMINIRON_POLL_GUARD_DISABLE: "1" };
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef"]), env);
+  assertAllowed(waitOrPollCall(["claude-101010-abcdef"]), env);
+});
+
+test("other MCP tools are not treated as wait_or_poll", () => {
+  const state = pollStatePath();
+  const env = { GEMINIRON_POLL_GUARD_STATE: state };
+  const dispatch = lockPayload("call_mcp_tool", {
+    ServerName: "geminiron_geminiron_bridge",
+    ToolName: "dispatch_task",
+    Arguments: JSON.stringify({ executor: "codex", prompt: "do work" }),
+  });
+  assertAllowed(dispatch, env);
+  assertAllowed(dispatch, env);
+});
+
+function readBinding(stateDir: string): string | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, "active_conversation.json"), "utf8"));
+    return typeof raw.conversation_id === "string" ? raw.conversation_id : null;
+  } catch {
+    return null;
+  }
+}
+
+test("only GeminIron MCP calls claim the completion wake-up target", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-bind-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const dispatchCall = {
+    ...lockPayload("call_mcp_tool", {
+      ServerName: "geminiron_geminiron_bridge",
+      ToolName: "dispatch_task",
+      Arguments: JSON.stringify({ executor: "codex", prompt: "do work" }),
+    }),
+    conversationId: "22222222-2222-4222-8222-222222222222",
+  };
+
+  // An unrelated tool call from a different conversation must not bind.
+  assertAllowed(
+    {
+      ...payload("read_file", { Path: "/srv/work/example-project/notes.md" }),
+      conversationId: "11111111-1111-4111-8111-111111111111",
+    },
+    env,
+  );
+  assert.equal(readBinding(stateDir), null);
+
+  assertAllowed(dispatchCall, env);
+  assert.equal(readBinding(stateDir), "22222222-2222-4222-8222-222222222222");
+
+  // A later unrelated call in another conversation must not steal the binding.
+  assertAllowed(
+    {
+      ...payload("read_file", { Path: "/srv/work/example-project/notes.md" }),
+      conversationId: "33333333-3333-4333-8333-333333333333",
+    },
+    env,
+  );
+  assert.equal(readBinding(stateDir), "22222222-2222-4222-8222-222222222222");
+});
+
+function readStopState(stateDir: string, conversationId: string): Record<string, any> | null {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(stateDir, "conversation_state", `${conversationId}.json`), "utf8"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function detailsCall(jobId: string): Record<string, any> {
+  return lockPayload("call_mcp_tool", {
+    ServerName: "geminiron_geminiron_bridge",
+    ToolName: "get_task_details",
+    Arguments: JSON.stringify({ job_id: jobId, log_tail_lines: 20 }),
+  });
+}
+
+function writeJobMeta(stateDir: string, jobId: string, status: string): void {
+  const dir = path.join(stateDir, "jobs", jobId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({ job_id: jobId, status }));
+}
+
+test("repeated get_task_details on a running job is throttled", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-detail-"));
+  const env = { PLUGIN_DATA: stateDir, GEMINIRON_POLL_GUARD_STATE: pollStatePath() };
+  const jobId = "codex-101010-aa11";
+  writeJobMeta(stateDir, jobId, "running");
+
+  assertAllowed(detailsCall(jobId), env);
+  const second = assertDenied(detailsCall(jobId), env);
+  assert.match(String(second.reason), /still running/);
+});
+
+test("get_task_details on a finished job is never throttled", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-detail-"));
+  const env = { PLUGIN_DATA: stateDir, GEMINIRON_POLL_GUARD_STATE: pollStatePath() };
+  const jobId = "codex-101010-bb22";
+  writeJobMeta(stateDir, jobId, "completed");
+
+  assertAllowed(detailsCall(jobId), env);
+  assertAllowed(detailsCall(jobId), env);
+});
+
+/**
+ * AGY double-encodes MCP arguments: `ToolName` arrives as the JSON string
+ * literal `"get_task_details"`. Comparing the raw text against a bare tool name
+ * never matched, so the throttle silently did nothing in production.
+ */
+test("get_task_details throttle recognises a JSON-quoted ToolName", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-detail-"));
+  const env = { PLUGIN_DATA: stateDir, GEMINIRON_POLL_GUARD_STATE: pollStatePath() };
+  const jobId = "codex-101010-cc33";
+  writeJobMeta(stateDir, jobId, "running");
+  const quoted = lockPayload("call_mcp_tool", {
+    ServerName: '"geminiron_geminiron_bridge"',
+    ToolName: '"get_task_details"',
+    Arguments: JSON.stringify({ job_id: jobId, log_tail_lines: 20 }),
+  });
+
+  assertAllowed(quoted, env);
+  const denied = assertDenied(quoted, env);
+  assert.match(String(denied.reason), /still running/);
+});
+
+test("quoted wait_or_poll ToolName is also throttled", () => {
+  const running = stateWithRunningJob();
+  const env: Record<string, string> = {
+    ...running,
+    GEMINIRON_POLL_GUARD_STATE: pollStatePath(),
+  };
+  const call = lockPayload("call_mcp_tool", {
+    ServerName: '"geminiron_geminiron_bridge"',
+    ToolName: '"wait_or_poll"',
+    Arguments: JSON.stringify({ job_ids: ["claude-010423-064c21"] }),
+  });
+  assertAllowed(call, env);
+  assertDenied(call, env);
+});
+
+test("Stop hook records AGY's own fullyIdle verdict per conversation", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-stop-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const conversationId = "44444444-4444-4444-8444-444444444444";
+
+  assertAllowed(
+    {
+      hookEventName: "Stop",
+      conversationId,
+      executionNum: 3,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    },
+    env,
+  );
+  const idle = readStopState(stateDir, conversationId);
+  assert.equal(idle?.fully_idle, true);
+  assert.equal(idle?.term, "NO_TOOL_CALL");
+
+  assertAllowed(
+    {
+      hookEventName: "Stop",
+      conversationId,
+      executionNum: 4,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: false,
+    },
+    env,
+  );
+  assert.equal(readStopState(stateDir, conversationId)?.fully_idle, false);
+
+  // A Stop hook never denies; it must only inform the notifier.
+  assert.equal(readStopState(stateDir, "55555555-5555-4555-8555-555555555555"), null);
+});

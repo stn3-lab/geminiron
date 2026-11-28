@@ -1,5 +1,6 @@
 /**
- * Tab 2 — `上下文与省 Token 账本`.
+ * Context & Usage ledger — the V2.1 meter, 12-turn heartbeat and savings cards
+ * that sit directly above the full telemetry body on the unified page.
  *
  * Renders the session context microscope, the 12-turn cache heartbeat, the TTL
  * pre-expiry countdown, and the dual-column token-savings ledger. Everything is
@@ -297,7 +298,7 @@ export class ContextLedger {
 
   private renderFooter(state: CockpitState): void {
     const bucket = this.usageWindow === "reset" ? state.usage.sinceReset : state.usage.fiveHour;
-    const signature = [this.usageWindow, bucket.tokens, bucket.cost].join("|");
+    const signature = [this.usageWindow, bucket.tokens, bucket.cost, this.onOpenUsage ? "usage" : "inline"].join("|");
     if (signature === this.footerSignature) return;
     this.footerSignature = signature;
     this.footer.innerHTML = `
@@ -306,7 +307,7 @@ export class ContextLedger {
         <button type="button" data-uw="reset"${this.usageWindow === "reset" ? ' class="is-active"' : ""}>自重置</button>
       </div>
       <span class="gi-usage-num mono">${formatK(bucket.tokens)} tok · ${formatMoney(bucket.cost)}</span>
-      <button class="gi-link" type="button" data-act="open-usage">查看完整历史 ↗</button>`;
+      ${this.onOpenUsage ? `<button class="gi-link" type="button" data-act="open-usage">查看完整历史 ↗</button>` : ""}`;
   }
 
   /* ---------------------------- events ---------------------------- */

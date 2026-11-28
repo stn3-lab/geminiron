@@ -41,6 +41,7 @@ export const DEFAULT_SETTINGS: MonitorSettings = {
   weekly_reset_hour: 6,
   custom_reset_iso: "",
   context_window_override: 0,
+  theme: "auto",
 };
 
 export const SETTINGS_BOUNDS = {
@@ -748,6 +749,10 @@ export class ContextMonitor {
     const custom = raw.custom_reset_iso;
     if (typeof custom === "string") {
       merged.custom_reset_iso = custom.trim();
+    }
+    const theme = raw.theme;
+    if (theme === "auto" || theme === "light" || theme === "dark") {
+      merged.theme = theme;
     }
     return merged as MonitorSettings;
   }

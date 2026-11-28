@@ -49,8 +49,50 @@
   color-scheme: light;
 }
 
+.gi-cockpit[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+.gi-cockpit[data-theme="light"] {
+  --gi-canvas: var(--color-background-primary, #ffffff);
+  --gi-pill: var(--color-background-secondary, #f3f3f6);
+  --gi-pill-hover: var(--color-background-tertiary, #eaeaf0);
+  --gi-surface-raised: var(--color-background-secondary, #f7f7fa);
+  --gi-surface-overlay: var(--color-background-elevated, #ffffff);
+  --gi-surface-control: var(--color-background-tertiary, #eeeef3);
+  --gi-border: var(--color-border-primary, rgba(20, 20, 28, 0.1));
+  --gi-border-strong: var(--color-border-secondary, rgba(20, 20, 28, 0.18));
+  --gi-dot: color-mix(in srgb, var(--color-text-primary, #1b1b1f) 5%, transparent);
+  --gi-ink: var(--color-text-primary, #1b1b1f);
+  --gi-ink-soft: var(--color-text-secondary, #55555f);
+  --gi-ink-faint: var(--color-text-tertiary, #85858f);
+  --gi-line: var(--color-border-secondary, rgba(20, 20, 28, 0.08));
+  --gi-reserve: color-mix(in srgb, var(--color-text-primary, #1b1b1f) 13%, transparent);
+  --gi-shadow-drawer: 0 -14px 36px rgba(15, 15, 25, 0.13), 0 0 0 1px var(--gi-border-strong);
+  --gi-shadow-pop: 0 12px 30px rgba(15, 15, 25, 0.16), 0 0 0 1px var(--gi-border-strong);
+}
+
+.gi-cockpit[data-theme="dark"] {
+  --gi-canvas: var(--color-background-primary, #0c0c0f);
+  --gi-pill: var(--color-background-secondary, #141417);
+  --gi-pill-hover: var(--color-background-tertiary, #1a1a1f);
+  --gi-surface-raised: var(--color-background-secondary, #121215);
+  --gi-surface-overlay: var(--color-background-elevated, #0d0d10);
+  --gi-surface-control: var(--color-background-tertiary, #17171b);
+  --gi-border: var(--color-border-primary, rgba(255, 255, 255, 0.08));
+  --gi-border-strong: var(--color-border-secondary, rgba(255, 255, 255, 0.16));
+  --gi-dot: color-mix(in srgb, var(--color-text-primary, #ffffff) 5%, transparent);
+  --gi-ink: var(--color-text-primary, #ededf0);
+  --gi-ink-soft: var(--color-text-secondary, #a3a3ad);
+  --gi-ink-faint: var(--color-text-tertiary, #6b6b76);
+  --gi-line: var(--color-border-secondary, rgba(255, 255, 255, 0.07));
+  --gi-reserve: color-mix(in srgb, var(--color-text-primary, #ffffff) 11%, transparent);
+  --gi-shadow-drawer: 0 -18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--gi-border-strong);
+  --gi-shadow-pop: 0 14px 34px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--gi-border-strong);
+}
+
 @media (prefers-color-scheme: light) {
-  .gi-cockpit:not([data-theme="dark"]) {
+  .gi-cockpit:not([data-theme="dark"]):not([data-theme="light"]) {
     --gi-canvas: var(--color-background-primary, #ffffff);
     --gi-pill: var(--color-background-secondary, #f3f3f6);
     --gi-pill-hover: var(--color-background-tertiary, #eaeaf0);
@@ -122,6 +164,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.gi-group:nth-child(2) {
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -209,7 +256,8 @@
 }
 
 .gi-center {
-  max-width: 300px;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -337,6 +385,16 @@
   color: var(--gi-ink);
 }
 
+.gi-cockpit.is-refreshing [data-refresh] {
+  animation: gi-spin 0.7s linear;
+}
+
+@keyframes gi-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .gi-gran-wrap {
   position: relative;
 }
@@ -448,11 +506,26 @@
   color: var(--gi-ink);
 }
 
-.gi-drawer-head,
-.gi-tabs {
+.gi-drawer-head {
   display: flex;
   align-items: center;
   gap: 3px;
+}
+
+.gi-head-left {
+  min-width: 0;
+  flex: 1;
+}
+
+.gi-drawer-title {
+  display: block;
+  overflow: hidden;
+  color: var(--gi-ink-soft);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: -0.005em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gi-drawer-head {
@@ -464,27 +537,6 @@
   gap: 10px;
   border-bottom: 1px solid var(--gi-line);
   background: color-mix(in srgb, var(--gi-pill) 45%, var(--gi-surface-overlay));
-}
-
-.gi-tab {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 7px;
-  color: var(--gi-ink-faint);
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  transition: all 140ms var(--gi-ease);
-}
-
-.gi-tab:hover {
-  color: var(--gi-ink-soft);
-}
-
-.gi-tab.is-active {
-  background: var(--gi-surface-control);
-  color: var(--gi-ink);
-  box-shadow: 0 0 0 1px var(--gi-border);
 }
 
 .gi-head-right {
@@ -523,8 +575,8 @@
   color: var(--gi-ink);
 }
 
-.gi-drawer-body,
-.gi-inline-body {
+/* Drawer mode owns its own internal scroller; the embedded page scrolls as a unit. */
+.gi-drawer-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -535,9 +587,12 @@
   scrollbar-width: thin;
 }
 
-.gi-drawer-foot,
-.gi-inline-foot {
+.gi-drawer-foot {
   flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   padding: 8px 12px;
   border-top: 1px solid var(--gi-line);
   background: color-mix(in srgb, var(--gi-pill) 34%, var(--gi-surface-overlay));
@@ -545,8 +600,20 @@
 
 .gi-drawer-foot { font-size: 10px; color: var(--gi-ink-faint); }
 
+.gi-drawer-foot > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gi-drawer-foot .gi-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 /* ---------------------------------------------------------- *
- * Embedded: the side panel docks the same cockpit inline
+ * Embedded: the side panel docks the same vertical page inline
  * ---------------------------------------------------------- */
 
 .gi-cockpit.is-embedded {
@@ -555,27 +622,59 @@
 }
 
 .gi-embedded-shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  border: 1px solid var(--gi-line);
+  border: 0;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--gi-surface-raised) 82%, transparent);
-  overflow: hidden;
+  background: transparent;
+  overflow: visible;
 }
 
-.gi-cockpit.is-embedded .gi-tabs {
-  flex: none;
-  padding: 4px 8px 0;
+/* The pulse bar is the ONE sticky element: it pins while the page scrolls. */
+.gi-cockpit.is-embedded .gi-bar.is-embedded {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 34px;
+  padding: 0 2px;
+  border-bottom: 1px solid var(--gi-line);
+  background: color-mix(in srgb, var(--gi-canvas) 88%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.gi-page {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 0 4px;
+}
+
+.gi-page-topo {
+  min-width: 0;
+}
+
+.gi-page-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+
+.gi-page-ledger {
+  min-width: 0;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
   border-bottom: 1px solid var(--gi-line);
 }
 
-.gi-cockpit.is-embedded .gi-inline-body {
-  max-height: 520px;
-  padding: 8px 10px 10px;
+.gi-page-monitor {
+  min-width: 0;
 }
 
-.gi-cockpit.is-embedded .gi-inline-body:empty {
+.gi-page-monitor:empty {
   display: none;
 }
 
@@ -583,18 +682,19 @@
   display: none;
 }
 
-.gi-cockpit.is-embedded .gi-tab.is-active {
-  background: color-mix(in srgb, var(--gi-accent) 12%, transparent);
-  color: var(--gi-ink);
-  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--gi-accent) 55%, transparent);
+.gi-cockpit.is-embedded .gi-inline-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 2px 8px;
+  border-top: 1px solid var(--gi-line);
+  font-size: 10px;
+  color: var(--gi-ink-faint);
 }
 
-.gi-cockpit.is-embedded .gi-gear {
-  margin-left: auto;
-}
-
-/* When the host shows the full node list, collapse the cockpit body away. */
-.gi-cockpit.is-embedded-nodes .gi-inline-body,
+/* When the host shows the full node list, collapse the page away. */
+.gi-cockpit.is-embedded-nodes .gi-page,
 .gi-cockpit.is-embedded-nodes .gi-inline-foot {
   display: none;
 }
@@ -722,7 +822,7 @@
 }
 
 /* ---------------------------------------------------------- *
- * Tab 1 · mini orb topology
+ * Orb topology · ultra-compact canvas + idle standby strip
  * ---------------------------------------------------------- */
 
 .gi-topo {
@@ -748,12 +848,97 @@
   height: 216px;
 }
 
+/* Standby strip: one line (~40px) replacing the canvas while the session idles. */
+.gi-topo-standby {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 8px;
+  border: 1px solid var(--gi-line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--gi-canvas) 40%, var(--gi-surface-raised));
+}
+
+.gi-standby-orb-wrap {
+  display: inline-flex;
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+
+.gi-standby-orb {
+  display: block;
+  width: 28px;
+  height: 28px;
+}
+
+.gi-standby-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.gi-standby-title {
+  color: var(--gi-ink);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.gi-standby-sub {
+  overflow: hidden;
+  color: var(--gi-ink-faint);
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gi-standby-toggle {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--gi-ink-faint);
+  font-size: 12px;
+  line-height: 1;
+  transition: background 130ms var(--gi-ease), color 130ms var(--gi-ease);
+}
+
+.gi-standby-toggle:hover {
+  background: var(--gi-pill-hover);
+  color: var(--gi-ink);
+}
+
+.gi-cockpit.is-embedded .gi-topo-standby {
+  min-height: 42px;
+  padding: 3px 9px;
+}
+
+/* Expanded idle canvas (user peeked): keep the standby strip above it. */
+.gi-topo.is-standby.is-standby-collapsed .gi-topo-canvas {
+  display: none;
+}
+
 .gi-topo-canvas:focus-visible {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--gi-accent) 55%, transparent);
 }
 
+/* Ultra-compact active canvas in the unified side panel (~148px). */
 .gi-cockpit.is-embedded .gi-topo-canvas {
-  height: 196px;
+  height: 148px;
+  border-radius: 10px;
+}
+
+.gi-cockpit.is-embedded .gi-topo-canvas.is-idle {
+  height: 156px;
+}
+
+.gi-cockpit.is-embedded .gi-orb-node {
+  gap: 2px;
+  padding: 3px 2px;
 }
 
 .gi-topo-svg {
@@ -875,6 +1060,18 @@ canvas.gi-orb-16 {
   display: none;
 }
 
+.gi-cockpit.is-embedded .gi-orb-name {
+  max-width: 84px;
+  overflow: hidden;
+  font-size: 9.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+
+.gi-cockpit.is-embedded .gi-orb-node {
+  border-radius: 8px;
+}
+
 .gi-topo-canvas.is-narrow .gi-orb-cap {
   display: none;
 }
@@ -904,7 +1101,13 @@ canvas.gi-orb-16 {
   color: var(--gi-ink-faint);
 }
 
-/* node card */
+/* node card — one compact inspector directly under the canvas */
+.gi-cockpit.is-embedded .gi-topo-card {
+  gap: 5px;
+  padding: 7px 9px 8px;
+  border-radius: 9px;
+}
+
 .gi-topo-card {
   display: flex;
   flex-direction: column;
@@ -1151,7 +1354,7 @@ canvas.gi-orb-16 {
 }
 
 /* ---------------------------------------------------------- *
- * Tab 2 · context & savings ledger
+ * Context & savings ledger (always visible, above the telemetry body)
  * ---------------------------------------------------------- */
 
 .gi-ledger {
@@ -1490,8 +1693,8 @@ canvas.gi-orb-16 {
 .gi-cockpit.is-narrow .gi-mini-gauge { display: none; }
 .gi-cockpit.is-narrow .gi-wide { display: none; }
 .gi-cockpit.is-narrow .gi-narrow-cache { display: inline; }
-.gi-cockpit.is-narrow .gi-pulse { max-width: 190px; }
-.gi-cockpit.is-narrow .gi-center { max-width: 170px; }
+.gi-cockpit.is-narrow .gi-bar > .gi-group:first-child { display: none; }
+.gi-cockpit.is-narrow .gi-center { max-width: none; }
 .gi-cockpit.is-narrow .gi-orb-cap { display: none; }
 .gi-cockpit.is-narrow .gi-scope { display: none; }
 .gi-cockpit.is-narrow .gi-spark-legend { flex-wrap: wrap; gap: 4px 10px; }
@@ -1502,6 +1705,8 @@ canvas.gi-orb-16 {
   .gi-cockpit .gi-mini-gauge { display: none; }
   .gi-cockpit .gi-wide { display: none; }
   .gi-cockpit .gi-narrow-cache { display: inline; }
+  .gi-cockpit .gi-bar > .gi-group:first-child { display: none; }
+  .gi-cockpit .gi-center { max-width: none; }
   .gi-cockpit .gi-orb-cap { display: none; }
   .gi-cockpit .gi-scope { display: none; }
 }
@@ -1562,19 +1767,6 @@ canvas.gi-orb-16 {
   position: static;
   transform: none;
   pointer-events: auto;
-}
-
-.gi-cockpit.is-embedded .gi-inline-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 10px;
-  color: var(--gi-ink-faint);
-}
-
-.gi-cockpit.is-embedded .gi-inline-foot:empty {
-  display: none;
 }
 
 /* Coexist mode: smoothly collapse the duplicate center fuel gauge. */

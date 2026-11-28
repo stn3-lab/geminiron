@@ -16,6 +16,7 @@ import * as jobs from "../src/jobs";
 import * as git_ops from "../src/git_ops";
 import * as stream_parser from "../src/stream_parser";
 import * as server from "../src/server";
+import { ContextMonitor } from "../src/context_monitor";
 import { safeRealpath } from "../src/utils";
 
 type Dict = Record<string, any>;
@@ -468,6 +469,28 @@ test("get cockpit state action returns unified payload", async () => {
     assert.equal(state.priority_state, "done");
     assert.equal(state.topology.nodes[0].id, "brain");
     assert.ok(state.topology.nodes.some((node: Dict) => node.id === job.job_id));
+    for (const key of [
+      "conversations",
+      "alerts",
+      "details",
+      "turns",
+      "turn_summary",
+      "usage_5h",
+      "usage_since_reset",
+      "usage_windows",
+      "usage_window",
+      "usage_window_label",
+      "settings",
+    ]) {
+      assert.ok(key in state.context, `missing context.${key}`);
+    }
+    assert.deepEqual(Object.keys(state.context.usage_windows).sort(), [
+      "5h",
+      "7d",
+      "all",
+      "since_reset",
+      "today",
+    ]);
     const summary = JSON.parse(resp.result.content[0].text);
     assert.deepEqual(summary, {
       ok: true,
@@ -476,6 +499,107 @@ test("get cockpit state action returns unified payload", async () => {
     });
   } finally {
     cleanup(stateDir, projectDir);
+  }
+});
+
+test("app context monitor action refreshes and saves settings in the unified payload", async () => {
+  const stateDir = tmp();
+  const configDir = tmp();
+  const antigravityDir = tmp();
+  try {
+    const conversationId = "conv-unified";
+    const transcript = path.join(
+      antigravityDir,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    writeFile(
+      transcript,
+      jsonl(
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-11-29T03:00:00.000Z",
+          model: "gemini-4-hydrogen-tiered-high",
+          input_tokens: 1000,
+          cache_read_tokens: 9000,
+          output_tokens: 200,
+          content: "Unified side panel.",
+        },
+      ) + "\n",
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      pluginRoot: configDir,
+      env: { ANTIGRAVITY_DIR: antigravityDir },
+    });
+    const monitor = new ContextMonitor({
+      stateDir,
+      antigravityDir,
+      pluginsDir: configDir,
+    });
+    const srv = new server.MCPServer(manager, monitor);
+    const refresh = response(
+      await callTool(srv, "app_context_monitor_action", {
+        action: "refresh",
+        conversation_id: conversationId,
+        window: "today",
+      }),
+    );
+    assert.equal(refresh.result.isError, false);
+    const refreshState = refresh.result.structuredContent;
+    assert.equal(refreshState.surface, "context_monitor");
+    assert.equal(refreshState.active_conversation_id, conversationId);
+    assert.equal(refreshState.window, "today");
+    assert.equal(refreshState.conversations[0].id, conversationId);
+    assert.equal(refreshState.context.details.mcp_tools.total_count, 0);
+    assert.ok(Array.isArray(refreshState.context.turns));
+    assert.deepEqual(Object.keys(refreshState.usage).sort(), [
+      "executors",
+      "gemini",
+    ]);
+    assert.equal(refreshState.alerts.length, 0);
+
+    const cockpitResp = response(
+      await callTool(srv, "app_job_action", {
+        action: "get_cockpit_state",
+        conversation_id: conversationId,
+        window: "today",
+      }),
+    );
+    assert.equal(cockpitResp.result.isError, false);
+    assert.deepEqual(Object.keys(cockpitResp.result.structuredContent.context.usage_windows).sort(), [
+      "5h",
+      "7d",
+      "all",
+      "since_reset",
+      "today",
+    ]);
+
+    const update = response(
+      await callTool(srv, "app_context_monitor_action", {
+        action: "update_settings",
+        settings: { compact_warn_tokens: 234_000, theme: "light" },
+        conversation_id: conversationId,
+        window: "7d",
+      }),
+    );
+    assert.equal(update.result.isError, false);
+    const updateState = update.result.structuredContent;
+    assert.equal(updateState.settings.compact_warn_tokens, 234_000);
+    assert.equal(updateState.settings.theme, "light");
+    assert.equal(updateState.window, "7d");
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "monitor_settings.json"), "utf8"),
+    );
+    assert.equal(persisted.compact_warn_tokens, 234_000);
+    assert.equal(persisted.theme, "light");
+  } finally {
+    cleanup(stateDir, configDir, antigravityDir);
   }
 });
 
@@ -902,12 +1026,12 @@ test("mcp handshake and tools list", async () => {
       "get_task_details",
       "manage_job",
       "merge_worktree",
-      "open_context_monitor",
       "open_dashboard",
       "open_side_panel",
       "resume_task",
       "wait_or_poll",
     ]);
+    assert.ok(!("open_context_monitor" in toolsByName));
     assert.deepEqual(toolsByName.open_dashboard._meta, {
       ui: { resourceUri: server.DASHBOARD_URI },
     });
@@ -919,7 +1043,6 @@ test("mcp handshake and tools list", async () => {
       { type: "aux_pane", title: "Agent Flow" },
     ]);
     assert.deepEqual(toolsByName.open_side_panel.inputSchema.required ?? [], []);
-    assert.deepEqual(toolsByName.open_context_monitor._meta, server.CONTEXT_MONITOR_META);
     assert.deepEqual(toolsByName.app_get_dashboard_state._meta, {
       ui: { visibility: ["model", "app"] },
     });
@@ -929,6 +1052,11 @@ test("mcp handshake and tools list", async () => {
     assert.deepEqual(toolsByName.app_context_monitor_action._meta, {
       ui: { visibility: ["model", "app"] },
     });
+    assert.ok(
+      !("com.google.antigravity/ui" in toolsByName.app_context_monitor_action._meta),
+    );
+    assert.ok(!("entrypoints" in toolsByName.app_context_monitor_action._meta.ui));
+    assert.ok(!("resourceUri" in toolsByName.app_context_monitor_action._meta.ui));
     const dispatchProps = toolsByName.dispatch_task.inputSchema.properties;
     for (const key of ["task_title", "batch_id", "phase", "depends_on", "assignment_reason"]) {
       assert.ok(key in dispatchProps);
@@ -990,7 +1118,7 @@ test("resources list and read", async () => {
     assert.deepEqual(resource._meta, { ui: { prefersBorder: false } });
     assert.deepEqual(
       listResp.result.resources.map((item: Dict) => item.uri),
-      [server.DASHBOARD_URI, server.SIDE_PANEL_URI, server.CONTEXT_MONITOR_URI],
+      [server.DASHBOARD_URI, server.SIDE_PANEL_URI],
     );
 
     const readResp = await withEnvAsync({ GEMINIRON_DASHBOARD_HTML: htmlPath }, () =>
@@ -1073,17 +1201,15 @@ test("side panel resource injects surface meta and legacy override", async () =>
       assert.ok(
         inline.result.contents[0].text.includes('<head><meta name="agent-flow-surface" content="inline">'),
       );
-      const monitor = response(
+      const removed = response(
         await srv.handleRequest({
           jsonrpc: "2.0",
           id: 3,
           method: "resources/read",
-          params: { uri: server.CONTEXT_MONITOR_URI },
+          params: { uri: "ui://geminiron/context-monitor.html" },
         }),
       );
-      assert.ok(
-        monitor.result.contents[0].text.includes('content="context_monitor"'),
-      );
+      assert.equal(removed.error.code, -32002);
     });
   } finally {
     cleanup(stateDir, uiDir);
@@ -1113,7 +1239,8 @@ test("async dispatch and poll with fake cli", async () => {
     );
     const dispData = content(dispResp);
     assert.equal(dispData.status, "running");
-    assert.ok(dispData.wait_command.includes("wait-jobs.mjs"));
+    assert.equal(dispData.end_your_turn, true);
+    assert.equal(dispData.wait_command, undefined);
 
     const polled = await manager.waitOrPoll([dispData.job_id], 5);
     assert.equal(polled.length, 1);
@@ -1631,6 +1758,60 @@ test("orphaned running job is reconciled as interrupted", async () => {
   }
 });
 
+test("liveness reads a finished turn from the log instead of guessing interrupted", async () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const dead = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    await new Promise<void>((resolve) => dead.once("exit", () => resolve()));
+    const deadPid = dead.pid!;
+    const jobId = "codex-finished";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    // A worker that exits cleanly can be observed by the manager a beat before
+    // `finalize` stamps meta.json. The log already says the turn completed.
+    fs.writeFileSync(
+      path.join(jobDir, "stdout.log"),
+      `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done" } })}\n` +
+        `${JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10 } })}\n`,
+    );
+    const settled = Date.now() / 1000 - 60;
+    fs.utimesSync(path.join(jobDir, "stdout.log"), settled, settled);
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "read_only",
+      status: "running",
+      pid: deadPid,
+      created_at: Date.now() / 1000 - 120,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      effective_cwd: stateDir,
+      stdout_path: path.join(jobDir, "stdout.log"),
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+    });
+    await waitFor(() => {
+      try {
+        process.kill(deadPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const job = manager.getDashboardState({ batchId: "__all__" }).jobs.find(
+      (item: Dict) => item.job_id === jobId,
+    );
+    assert.equal(job.status, "completed");
+    assert.equal(job.exit_code, 0);
+    assert.equal(manager.loadMeta(jobId).status, "completed");
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
 test("liveness ignores jobs without pid and live pids", async () => {
   const stateDir = tmp();
   try {
@@ -1692,7 +1873,8 @@ test("timeout defaults clamps and zero idle disable", async () => {
     assert.equal(defaultMeta.timeout_sec, 14400);
     assert.equal(defaultMeta.idle_timeout_sec, 1080);
     assert.ok(fs.statSync(defaultJob.log_dir).isDirectory());
-    assert.ok(defaultJob.wait_command.includes("wait-jobs.mjs"));
+    assert.equal(defaultJob.wait_command, undefined);
+    assert.equal(defaultJob.end_your_turn, true);
     assert.equal(manager.loadMeta(disabledJob.job_id).idle_timeout_sec, 0);
     await manager.waitOrPoll([defaultJob.job_id, disabledJob.job_id], 5);
   } finally {
@@ -1972,6 +2154,65 @@ test("cancel while spawn waits for lock is not lost", async () => {
     assert.equal(meta.status, "canceled");
     assert.notEqual(meta.exit_code, null);
   } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
+test("cancel after a server restart kills the detached worker pid", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const jobId = "codex-detached";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "workspace_write",
+      status: "running",
+      created_at: Date.now() / 1000,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      original_cwd: projectDir,
+      effective_cwd: projectDir,
+      worktree: null,
+      worktree_status: "none",
+      stdout_path: path.join(jobDir, "stdout.log"),
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+      pid: child.pid,
+    });
+
+    assert.notEqual(child.pid, undefined);
+    const result = manager.manageJob("cancel", jobId);
+    assert.equal(result.status, "canceled");
+
+    const deadline = Date.now() + 5000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(child.pid as number, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, "detached worker should be gone after cancel");
+  } finally {
+    try {
+      if (child.pid) process.kill(child.pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
     cleanup(stateDir, projectDir);
   }
 });
@@ -2572,8 +2813,8 @@ test("stdio end-to-end initialize tools resources ping", async () => {
     const responses = lines.map((line) => JSON.parse(line));
     assert.equal(responses[0].result.protocolVersion, "2025-06-18");
     assert.equal(responses[0].result.serverInfo.name, "geminiron");
-    assert.equal(responses[1].result.tools.length, 12);
-    assert.equal(responses[2].result.resources.length, 3);
+    assert.equal(responses[1].result.tools.length, 11);
+    assert.equal(responses[2].result.resources.length, 2);
     assert.deepEqual(responses[3].result, {});
     assert.ok(lines.every((line: string) => line.startsWith("{") && line.endsWith("}")));
   } finally {

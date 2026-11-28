@@ -23,10 +23,8 @@ GeminIron is the execution backbone: AGY is the product lead, planner, dispatche
    - `dispatch_task(executor="claude", role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")`
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
 3. Call `open_side_panel(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow** switches to and isolates the current project while the user watches progress in the always-visible side panel. This is the **default** surface; every argument is optional, so `{}` works from the side pane `+` menu and refreshes stay in Side Panel mode via `app_job_action(surface="side_panel")`. Use the workspace/project root, not a subdirectory; pass `project_root="__all__"` only for an explicit cross-project view. Do **not** call `open_dashboard` (inline card) by default — it gets folded into `Worked for xxm`, unmounts on conversation switch, and duplicates across turns. Only use `open_dashboard` when the user explicitly asks for an inline snapshot in chat.
-4. Start the Zero-Token Background Waiter and end the turn immediately:
-   `run_command("node ~/.gemini/config/plugins/geminiron/dist/wait-jobs.mjs <job_id ...>", WaitMsBeforeAsync=500)`
-   It blocks in the background with 0 wakeups and 0 tokens; do not dump raw output into the chat.
-5. When the waiter returns, read the explorer summary and synthesize it into a short product-level plan and align with the user before implementation.
+4. End the turn immediately. GeminIron wakes this conversation itself when the job finishes; there is nothing to wait on, schedule, or poll. Keep talking to the user in the meantime if they ask something — a completion never pre-empts an active answer.
+5. When the completion message arrives, read the explorer summary from it and synthesize a short product-level plan, then align with the user before implementation.
 
 ## Task-Splitting Granularity
 
@@ -58,14 +56,12 @@ Also:
 - Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and whenever state changes, so the always-visible side panel never shows another project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit user request for an in-chat snapshot.
 - The `hooks.json` PreToolUse guard denies raw executor log reads and direct edits to `.py`/`.ts`/config files outside `~/.gemini/antigravity/brain/`. If it blocks you, delegate the edit or write to the artifact directory; do not bypass unless `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is genuinely required.
 
-## Phase 3: Wait and Translate
+## Phase 3: Go Idle and Translate
 
-1. After every `dispatch_task`, run the Zero-Token Background Waiter and end the turn:
-   `run_command("node ~/.gemini/config/plugins/geminiron/dist/wait-jobs.mjs <job_id ...>", WaitMsBeforeAsync=500)`
-   It blocks in the background, costs 0 wakeups and 0 tokens, and returns when every listed job finishes.
-2. Never use `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded tail.
+1. After every `dispatch_task`, **end the turn**. The dispatch response carries `end_your_turn: true`; GeminIron's notifier watches the job with pure filesystem reads and injects one short message into this conversation when it reaches a terminal state. Five parallel jobs in one batch still produce a single wake-up.
+2. Do not use `schedule` + `wait_or_poll` polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly. If the user asks for progress, call `get_task_details(job_id=..., log_tail_lines=...)` once. The PreToolUse guard blocks `schedule` poll prompts while jobs run and a second `wait_or_poll` for the same job set within 15 minutes.
 3. Translate state into product language using the dashboard fields (`activity_label`, `stage_progress`, `idle_sec`, `timeout_reason`, `loop_health`).
-4. Tell the user what is happening and what decision is needed, never the raw command, log, job ID, or worktree mechanics.
+4. While jobs run you are free to answer questions, refine the plan, or dispatch independent work. Tell the user what is happening and what decision is needed, never the raw command, log, job ID, or worktree mechanics.
 
 ## Phase 4: Review and Iterate
 
