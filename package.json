@@ -1,0 +1,22 @@
+{
+  "name": "com.stn3.geminiron",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "GeminIron (com.stn3.geminiron) Antigravity MCP server and Node runtime.",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:ui": "npm --prefix ui run build",
+    "build:all": "npm run build:ui && npm run build",
+    "typecheck": "tsc --noEmit && npm --prefix ui run typecheck",
+    "test": "node scripts/build.mjs --tests && node --test .test-dist/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}

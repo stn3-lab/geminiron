@@ -1,0 +1,940 @@
+// Parse Claude Code stream-json and Codex --json output into dashboard steps.
+//
+// 1:1 port of `server/stream_parser.py`. The vendor/model/orb display helpers
+// ported from `server/jobs.py` live here too because they are pure parsing/
+// presentation concerns and jobs.ts does not exist yet in Wave 1.
+
+import * as fs from "node:fs";
+import { parseIsoTimestamp, pyString, pyStringify } from "./utils";
+
+type Dict = Record<string, any>;
+
+export const MAX_STEPS = 40;
+export const DETAIL_LIMIT = 240;
+export const MODEL_SCAN_BYTES = 64 * 1024;
+const MODEL_PREFIXES = ["auto/", "group/"];
+const MODEL_SUFFIX_RE = /\[[0-9]+[mM]\]$/;
+const SHELL_WRAPPER_RE = /^(?:\/usr)?\/bin\/(?:zsh|bash|sh)\s+-lc\s+([\s\S]*)$/;
+const THINKING_TOOL_RE = /\b(?:Read|Glob|Grep)\b/i;
+const VERIFY_KEYWORDS = ["unittest", "pytest", "test", "tsc", "typecheck", "lint", "build"];
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  preparing: "准备环境中…",
+  thinking: "梳理方案与代码…",
+  working: "编写实现中…",
+  verifying: "验证检查中…",
+  done: "已完成",
+};
+
+const BLOCKED_LABELS: Record<string, string> = {
+  failed: "遇到阻塞",
+  timed_out: "执行超时",
+  canceled: "已取消",
+  interrupted: "已中断",
+};
+
+export interface ActivitySummary {
+  stage: string;
+  activity_label: string;
+  stage_progress: number;
+}
+
+/** Python truthiness (empty dict/list/str/0 are falsy; NaN is truthy). */
+function isPyTruthy(value: unknown): boolean {
+  if (value === null || value === undefined || value === false) {
+    return false;
+  }
+  if (typeof value === "number") {
+    return value !== 0;
+  }
+  if (typeof value === "string") {
+    return value.length > 0;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0;
+  }
+  if (typeof value === "object") {
+    return Object.keys(value as Record<string, unknown>).length > 0;
+  }
+  return true;
+}
+
+/** Python `a or b or c`. */
+function firstTruthy(...values: unknown[]): unknown {
+  for (const value of values) {
+    if (isPyTruthy(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function isDict(value: unknown): value is Dict {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Python `str(value or "")`. */
+function toStr(value: unknown): string {
+  return String(isPyTruthy(value) ? value : "");
+}
+
+function pyTitle(text: string): string {
+  return text.replace(/[A-Za-z]+/g, (word) => word[0].toUpperCase() + word.slice(1).toLowerCase());
+}
+
+export function normalizeModelName(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  let text = value.trim();
+  if (!text) {
+    return null;
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const prefix of MODEL_PREFIXES) {
+      if (text.startsWith(prefix)) {
+        text = text.slice(prefix.length).trim();
+        changed = true;
+      }
+    }
+  }
+  text = text.replace(MODEL_SUFFIX_RE, "").trim();
+  return text || null;
+}
+
+function eventModel(event: Dict): unknown {
+  const eventType = event.type;
+  if (eventType === "system" && event.subtype === "init") {
+    return event.model;
+  }
+  if (eventType === "assistant") {
+    const message = event.message;
+    if (isDict(message) && message.model) {
+      return message.model;
+    }
+  }
+  const model = event.model;
+  if (typeof model === "string" && model.trim()) {
+    return model;
+  }
+  return null;
+}
+
+function readPrefix(filePath: string, maxBytes: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(maxBytes);
+    const read = fs.readSync(fd, buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** Read the first 64 KB of a stdout log and return the running model name. */
+export function extractModel(stdoutPath: string, executor?: string | null): string | null {
+  void executor; // Parsing is executor-agnostic; events self-describe their model.
+  const raw = readPrefix(stdoutPath, MODEL_SCAN_BYTES);
+  if (raw === null) {
+    return null;
+  }
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) {
+      continue;
+    }
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isDict(event)) {
+      continue;
+    }
+    const model = normalizeModelName(eventModel(event));
+    if (model) {
+      return model;
+    }
+  }
+  return null;
+}
+
+function stepKind(step: Dict): string {
+  return toStr(firstTruthy(step.kind, step.type)).trim().toLowerCase();
+}
+
+function stepLabel(step: Dict): string {
+  return toStr(firstTruthy(step.label, step.title, step.name));
+}
+
+function stepText(step: Dict): string {
+  return `${stepLabel(step)} ${toStr(firstTruthy(step.detail))}`.trim().toLowerCase();
+}
+
+function isPreparingStep(step: Dict): boolean {
+  const kind = stepKind(step);
+  if (["system", "init", "session", "startup"].includes(kind)) {
+    return true;
+  }
+  if (kind === "turn") {
+    const status = toStr(firstTruthy(step.status)).trim().toLowerCase();
+    return (
+      stepLabel(step).toLowerCase().includes("started") ||
+      ["in_progress", "pending", "active", "running"].includes(status)
+    );
+  }
+  return false;
+}
+
+function isThinkingStep(step: Dict): boolean {
+  const kind = stepKind(step);
+  if (["thinking", "reasoning", "analysis"].includes(kind)) {
+    return true;
+  }
+  if (["tool_use", "tool", "tool_call"].includes(kind)) {
+    return THINKING_TOOL_RE.test(stepLabel(step));
+  }
+  return false;
+}
+
+function isVerifyingStep(step: Dict): boolean {
+  const text = stepText(step);
+  return VERIFY_KEYWORDS.some((keyword) => text.includes(keyword));
+}
+
+function runningStage(steps: Dict[]): string {
+  if (steps.length === 0 || steps.every((step) => isPreparingStep(step))) {
+    return "preparing";
+  }
+  const latest = steps[steps.length - 1];
+  if (isThinkingStep(latest)) {
+    return "thinking";
+  }
+  if (isVerifyingStep(latest)) {
+    return "verifying";
+  }
+  return "working";
+}
+
+function stageProgressForSteps(steps: Dict[]): number {
+  const stage = runningStage(steps);
+  if (stage === "preparing") {
+    return 1;
+  }
+  if (stage === "verifying") {
+    return 3;
+  }
+  return 2;
+}
+
+/** Translate raw executor state into a compact, product-friendly activity summary. */
+export function summarizeActivity(
+  status: string | null | undefined,
+  steps: Dict[],
+  lastEvent?: string | null,
+): ActivitySummary {
+  void lastEvent; // Reserved for future event-specific nuance; stage is step-driven.
+  let normalized = toStr(status).trim().toLowerCase().replace(/-/g, "_");
+  if (normalized === "cancelled") normalized = "canceled";
+  if (normalized === "timeout") normalized = "timed_out";
+  if (normalized === "error") normalized = "failed";
+
+  const safeSteps = steps.filter(isDict);
+
+  if (normalized === "completed") {
+    return {
+      stage: "done",
+      activity_label: ACTIVITY_LABELS.done,
+      stage_progress: 4,
+    };
+  }
+
+  if (normalized in BLOCKED_LABELS || normalized === "blocked") {
+    return {
+      stage: "blocked",
+      activity_label: BLOCKED_LABELS[normalized] ?? "遇到阻塞",
+      stage_progress: stageProgressForSteps(safeSteps),
+    };
+  }
+
+  if (["queued", "pending", "starting", "created"].includes(normalized)) {
+    return {
+      stage: "preparing",
+      activity_label: ACTIVITY_LABELS.preparing,
+      stage_progress: 1,
+    };
+  }
+
+  const stage = runningStage(safeSteps);
+  return {
+    stage,
+    activity_label: ACTIVITY_LABELS[stage],
+    stage_progress: stageProgressForSteps(safeSteps),
+  };
+}
+
+function clip(text: string, limit = DETAIL_LIMIT): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= limit) {
+    return trimmed;
+  }
+  if (limit <= 3) {
+    return trimmed.slice(0, limit);
+  }
+  return `${trimmed.slice(0, limit - 3)}...`;
+}
+
+function oneLine(value: unknown, limit = 120): string {
+  const text = pyString(value).split(/\s+/).filter(Boolean).join(" ");
+  return clip(text, limit);
+}
+
+/** Display shell commands without Codex's `/bin/zsh -lc` wrapper. */
+export function unwrapCommand(command: unknown): string {
+  const text = pyString(command).trim();
+  const match = SHELL_WRAPPER_RE.exec(text);
+  if (!match) {
+    return text;
+  }
+  let payload = (match[1] ?? "").trim();
+  if (payload.length >= 2 && payload[0] === payload[payload.length - 1] && ["'", '"'].includes(payload[0])) {
+    payload = payload.slice(1, -1);
+  }
+  return payload.trim();
+}
+
+function eventTimestamp(event: Dict): number {
+  for (const key of ["timestamp", "created_at", "time"]) {
+    const value = event[key];
+    if (typeof value === "number" && !Number.isNaN(value)) {
+      return value;
+    }
+    if (typeof value === "string" && value.trim()) {
+      const parsed = parseIsoTimestamp(value.trim());
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+  return Date.now() / 1000;
+}
+
+function toolTarget(toolInput: unknown): string {
+  if (!isDict(toolInput)) {
+    return "";
+  }
+  for (const key of ["command", "file_path", "path", "pattern", "query", "url"]) {
+    const value = toolInput[key];
+    if (typeof value === "string" && value.trim()) {
+      const target = key === "command" ? unwrapCommand(value) : value;
+      return oneLine(target, 80);
+    }
+  }
+  return "";
+}
+
+function itemStatus(eventType: string, item: Dict): string {
+  const status = toStr(firstTruthy(item.status)).toLowerCase();
+  if (["failed", "error", "cancelled", "canceled"].includes(status)) {
+    return "failed";
+  }
+  if (item.type === "command_execution") {
+    const exitCode = item.exit_code;
+    if (
+      eventType === "item.completed" &&
+      typeof exitCode === "number" &&
+      Number.isInteger(exitCode) &&
+      exitCode !== 0
+    ) {
+      return "failed";
+    }
+  }
+  if (["completed", "complete", "success", "succeeded"].includes(status)) {
+    return "completed";
+  }
+  if (eventType === "item.completed") {
+    return "completed";
+  }
+  return "in_progress";
+}
+
+function codexItemFields(item: Dict, status: string): [string, string, string] {
+  const itemType = toStr(firstTruthy(item.type, "item"));
+  if (itemType === "reasoning") {
+    const detail = pyString(firstTruthy(item.text, item.reasoning, item.summary));
+    return ["reasoning", "Reasoning", detail];
+  }
+  if (itemType === "agent_message") {
+    const detail = pyString(firstTruthy(item.text, item.message));
+    return ["agent_message", "Message", detail];
+  }
+  if (itemType === "command_execution") {
+    const command = unwrapCommand(item.command);
+    let detail = command;
+    const exitCode = item.exit_code;
+    if (status === "completed" && exitCode !== null && exitCode !== undefined) {
+      detail = `${command} (exit ${exitCode})`;
+    }
+    return ["command_execution", `Command: ${oneLine(command, 100)}`, detail];
+  }
+  if (itemType === "file_change") {
+    const changes = item.changes;
+    let detail: string;
+    if (Array.isArray(changes)) {
+      const rendered: string[] = [];
+      for (const change of changes) {
+        if (isDict(change)) {
+          const kind = firstTruthy(change.kind, change.type, "change");
+          const filePath = firstTruthy(change.path, change.file, "");
+          rendered.push(`${kind} ${filePath}`.trim());
+        } else {
+          rendered.push(pyString(change));
+        }
+      }
+      detail = rendered.join("\n");
+    } else {
+      detail = pyString(firstTruthy(changes, item.path));
+    }
+    return ["file_change", "File change", detail];
+  }
+  if (itemType === "mcp_tool_call") {
+    const server = firstTruthy(item.server, item.server_name, "");
+    const tool = firstTruthy(item.tool, item.tool_name, "");
+    const label = [String(server), String(tool)].filter(Boolean).join(".") || "tool";
+    const detail = pyString(item.arguments);
+    return ["mcp_tool_call", `MCP: ${oneLine(label, 100)}`, detail];
+  }
+  const detail = pyString(firstTruthy(item.text, item.message, item.error, item));
+  const label = oneLine(pyTitle(itemType.replace(/_/g, " ")), 100);
+  return [itemType, label, detail];
+}
+
+export interface Step extends Dict {
+  index: number;
+  kind: string;
+  label: string;
+  status: string;
+  detail: string;
+  timestamp: number;
+}
+
+export interface Snapshot {
+  steps: Step[];
+  steps_total: number;
+  current_step: string | null;
+  session_id: string | null;
+  last_event: string | null;
+  last_text: string;
+  is_error: boolean;
+}
+
+/** Incrementally consume CLI stream events and expose a bounded step snapshot. */
+export class StreamTracker {
+  private steps: Step[] = [];
+  private stepsTotal = 0;
+  private toolSteps = new Map<string, Step>();
+  private toolDetails = new Map<string, string>();
+  private codexItems = new Map<string, Step>();
+  private claudeBlocks = new Map<string, Step>();
+  sessionId: string | null = null;
+  lastEvent: string | null = null;
+  lastText = "";
+  isError = false;
+  sawEvent = false;
+
+  private addStep(kind: string, label: string, status: string, detail: unknown, timestamp: number): Step {
+    const step: Step = {
+      index: this.stepsTotal,
+      kind,
+      label: oneLine(label, DETAIL_LIMIT),
+      status,
+      detail: clip(pyString(detail)),
+      timestamp,
+    };
+    this.stepsTotal += 1;
+    this.steps.push(step);
+    if (this.steps.length > MAX_STEPS) {
+      this.steps.shift();
+    }
+    return step;
+  }
+
+  private updateStep(
+    step: Step,
+    options: { status?: string | null; detail?: unknown; timestamp?: number | null },
+  ): void {
+    if (options.status !== null && options.status !== undefined) {
+      step.status = options.status;
+    }
+    if (options.detail !== null && options.detail !== undefined) {
+      step.detail = clip(pyString(options.detail));
+    }
+    if (options.timestamp !== null && options.timestamp !== undefined) {
+      step.timestamp = options.timestamp;
+    }
+  }
+
+  feedLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) {
+      return;
+    }
+    let event: unknown;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (isDict(event)) {
+      this.feedEvent(event);
+    }
+  }
+
+  feedEvent(event: Dict): void {
+    this.sawEvent = true;
+    const eventType = event.type;
+    const subtype = event.subtype;
+    const timestamp = eventTimestamp(event);
+
+    const sessionId = firstTruthy(event.session_id, event.sessionId, event.thread_id);
+    if (typeof sessionId === "string") {
+      this.sessionId = sessionId;
+    }
+
+    if (eventType === "thread.started") {
+      this.lastEvent = "thread.started";
+      if (typeof event.thread_id === "string") {
+        this.sessionId = event.thread_id;
+      }
+      return;
+    }
+
+    if (eventType === "turn.started") {
+      this.lastEvent = "turn.started";
+      this.addStep("turn", "Turn started", "in_progress", "", timestamp);
+      return;
+    }
+
+    if (eventType === "item.started" || eventType === "item.completed") {
+      const item = event.item;
+      if (!isDict(item)) {
+        return;
+      }
+      const itemType = toStr(firstTruthy(item.type, "item"));
+      this.lastEvent = `${eventType}:${itemType}`;
+      const itemId = toStr(item.id);
+      const status = itemStatus(String(eventType), item);
+      const [kind, label, detail] = codexItemFields(item, status);
+
+      let step = itemId ? this.codexItems.get(itemId) : undefined;
+      if (!step) {
+        step = this.addStep(kind, label, status, detail, timestamp);
+        if (itemId) {
+          this.codexItems.set(itemId, step);
+        }
+      } else {
+        this.updateStep(step, { status, detail, timestamp });
+        step.kind = kind;
+        step.label = oneLine(label, DETAIL_LIMIT);
+      }
+
+      if (itemType === "agent_message") {
+        const text = firstTruthy(item.text, item.message);
+        if (typeof text === "string" && text.trim()) {
+          this.lastText = text;
+        }
+      }
+      if (status === "failed") {
+        // Python kept a no-op branch here; preserved for structural parity.
+        void firstTruthy(item.error, item.message);
+      }
+      return;
+    }
+
+    if (eventType === "turn.completed") {
+      this.lastEvent = "turn.completed";
+      this.addStep("turn", "Turn completed", "completed", "", timestamp);
+      return;
+    }
+
+    if (eventType === "turn.failed") {
+      this.lastEvent = "turn.failed";
+      this.isError = true;
+      let error = event.error;
+      if (isDict(error)) {
+        error = firstTruthy(error.message, error);
+      }
+      if (error) {
+        this.lastText = pyString(error);
+      }
+      this.addStep("error", "Turn failed", "failed", error || "Turn failed", timestamp);
+      return;
+    }
+
+    if (eventType === "error") {
+      this.lastEvent = "error";
+      this.isError = true;
+      let error = event.error;
+      if (isDict(error)) {
+        error = firstTruthy(error.message, error);
+      }
+      const message = firstTruthy(error, event.message, "Error");
+      if (typeof message === "string") {
+        this.lastText = message;
+      }
+      this.addStep("error", "Error", "failed", message, timestamp);
+      return;
+    }
+
+    if (eventType === "system") {
+      this.lastEvent = subtype ? `system:${subtype}` : "system";
+      if (subtype === "init") {
+        const detail = firstTruthy(event.model, event.cwd, "");
+        this.addStep("system", "Session initialized", "completed", detail, timestamp);
+      }
+      return;
+    }
+
+    if (eventType === "assistant") {
+      const message = event.message;
+      const content = isDict(message) ? message.content : event.content;
+      const blocks = Array.isArray(content) ? content : content !== null && content !== undefined ? [content] : [];
+      blocks.forEach((block, position) => {
+        if (!isDict(block)) {
+          if (typeof block === "string" && block.trim()) {
+            this.lastEvent = "assistant:text";
+            this.lastText = block;
+            this.addStep("text", "Assistant message", "completed", block, timestamp);
+          }
+          return;
+        }
+        const blockType = toStr(firstTruthy(block.type, "text"));
+        const blockId = toStr(block.id);
+        if (blockType === "thinking") {
+          const text = firstTruthy(block.thinking, block.text, "");
+          this.lastEvent = "assistant:thinking";
+          this.addStep("thinking", "Thinking", "completed", text, timestamp);
+        } else if (blockType === "tool_use") {
+          const toolName = toStr(firstTruthy(block.name, "tool"));
+          const toolId = String(
+            firstTruthy(block.id, blockId, `claude-tool-${this.stepsTotal}-${position}`),
+          );
+          const toolInput = block.input;
+          const target = toolTarget(toolInput);
+          const label = `Tool: ${toolName}${target ? ` (${target})` : ""}`;
+          const detail = toolInput;
+          let step = this.toolSteps.get(toolId);
+          if (!step) {
+            step = this.addStep("tool_use", label, "in_progress", detail, timestamp);
+            this.toolSteps.set(toolId, step);
+            this.toolDetails.set(toolId, clip(pyString(detail)));
+          } else {
+            this.updateStep(step, { detail, timestamp });
+            step.label = oneLine(label, DETAIL_LIMIT);
+          }
+          this.lastEvent = "assistant:tool_use";
+        } else if (blockType === "text") {
+          const text = toStr(block.text);
+          this.lastEvent = "assistant:text";
+          if (text.trim()) {
+            this.lastText = text;
+          }
+          this.addStep("text", "Assistant message", "completed", text, timestamp);
+        } else {
+          this.lastEvent = `assistant:${blockType}`;
+          this.addStep(blockType, oneLine(pyTitle(blockType.replace(/_/g, " "))), "completed", block, timestamp);
+        }
+      });
+      return;
+    }
+
+    if (eventType === "user") {
+      const message = event.message;
+      const content = isDict(message) ? message.content : event.content;
+      const blocks = Array.isArray(content) ? content : content !== null && content !== undefined ? [content] : [];
+      for (const block of blocks) {
+        if (!isDict(block) || block.type !== "tool_result") {
+          continue;
+        }
+        const toolUseId = toStr(block.tool_use_id);
+        const isError = Boolean(block.is_error);
+        const resultText = block.content;
+        const status = isError ? "failed" : "completed";
+        const step = this.toolSteps.get(toolUseId);
+        if (step) {
+          const prefix = this.toolDetails.get(toolUseId) ?? "";
+          const combined = prefix ? `${prefix} | result: ${pyString(resultText)}` : resultText;
+          this.updateStep(step, { status, detail: combined, timestamp });
+        } else {
+          this.addStep("tool_result", "Tool result", status, resultText, timestamp);
+        }
+        this.lastEvent = "user:tool_result";
+      }
+      return;
+    }
+
+    if (
+      eventType === "result" ||
+      (typeof event.result === "string" && eventType !== "item.started" && eventType !== "item.completed")
+    ) {
+      this.lastEvent = "result";
+      const resultText = event.result;
+      if (typeof resultText === "string") {
+        this.lastText = resultText;
+      }
+      this.isError =
+        Boolean(event.is_error) ||
+        ["error", "error_during_execution", "error_max_turns"].includes(toStr(subtype));
+      const status = this.isError ? "failed" : "completed";
+      let detail: unknown = typeof resultText === "string" ? resultText : event.error;
+      if (!detail) {
+        const errors = event.errors;
+        detail = errors ? pyString(errors) : "";
+      }
+      this.addStep("result", "Result", status, detail, timestamp);
+      return;
+    }
+
+    if (typeof eventType === "string") {
+      this.lastEvent = eventType;
+    }
+  }
+
+  snapshot(): Snapshot {
+    const steps = this.steps.map((step) => ({ ...step }));
+    const currentStep = steps.length ? steps[steps.length - 1].label : null;
+    return {
+      steps,
+      steps_total: this.stepsTotal,
+      current_step: currentStep,
+      session_id: this.sessionId,
+      last_event: this.lastEvent,
+      last_text: this.lastText,
+      is_error: this.isError,
+    };
+  }
+}
+
+/** Parse a complete stdout log, including pretty-printed single JSON results. */
+export function parseText(raw: string): Snapshot {
+  const tracker = new StreamTracker();
+  const stripped = raw.trim();
+  if (!stripped) {
+    return tracker.snapshot();
+  }
+
+  let whole: unknown;
+  let parsedWhole = true;
+  try {
+    whole = JSON.parse(stripped);
+  } catch {
+    parsedWhole = false;
+    for (const line of stripped.split(/\r?\n/)) {
+      tracker.feedLine(line);
+    }
+  }
+
+  if (parsedWhole) {
+    if (Array.isArray(whole)) {
+      for (const event of whole) {
+        if (isDict(event)) {
+          tracker.feedEvent(event);
+        }
+      }
+    } else if (isDict(whole)) {
+      tracker.feedEvent(whole);
+    }
+  }
+
+  if (!tracker.sawEvent) {
+    tracker.lastText = stripped;
+  }
+  return tracker.snapshot();
+}
+
+/** Read and parse a job stdout log. The executor hint is accepted for parity. */
+export function parseStdout(stdoutPath: string, executor?: string | null): Snapshot {
+  void executor;
+  if (!fs.existsSync(stdoutPath)) {
+    return new StreamTracker().snapshot();
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(stdoutPath, "utf8");
+  } catch {
+    return new StreamTracker().snapshot();
+  }
+  return parseText(raw);
+}
+
+// ---------------------------------------------------------------------------
+// Model/vendor/orb display helpers (ported from jobs.py for Wave 1)
+// ---------------------------------------------------------------------------
+
+const ORB_THINKING_STAGES = new Set(["explore", "plan", "thinking", "searching", "reading"]);
+const ORB_VERIFYING_STAGES = new Set(["verify", "review", "testing"]);
+const ORB_QUEUED_STATUSES = new Set(["pending", "queued", "starting", "created"]);
+const ORB_FAILED_STATUSES = new Set([
+  "failed",
+  "error",
+  "timed_out",
+  "timeout",
+  "interrupted",
+  "canceled",
+  "cancelled",
+  "blocked",
+]);
+const ORB_SEARCH_STAGES = new Set(["searching", "reading", "explore"]);
+
+/** Map an executor identifier to the model vendor. */
+export function vendor(executor?: string | null): string {
+  const normalized = toStr(executor).trim().toLowerCase();
+  if (normalized === "claude") return "anthropic";
+  if (normalized === "codex") return "openai";
+  if (normalized === "agy" || normalized === "gemini") return "google";
+  return "other";
+}
+
+/** Infer the model provider from the resolved model name, falling back to vendor. */
+export function modelProvider(resolvedModel?: string | null, vendorName = "other"): string {
+  const model = toStr(resolvedModel).trim().toLowerCase();
+  if (model.includes("deepseek")) return "deepseek";
+  if (model.includes("claude")) return "anthropic";
+  if (["gpt", "o1", "o3", "o4", "codex"].some((marker) => model.includes(marker))) return "openai";
+  if (model.includes("gemini")) return "google";
+  return vendorName;
+}
+
+export interface OrbOptions {
+  idleState?: string | null;
+  stage?: string | null;
+  phase?: string | null;
+  role?: string | null;
+  loopHealth?: string | null;
+  status?: string | null;
+  idleSec?: number | null;
+}
+
+/** Collapse raw job signals into an explicit Agent Flow orb state. */
+export function orbState(status: string | null | undefined, options: OrbOptions = {}): string {
+  const normalized = toStr(status).trim().toLowerCase().replace(/-/g, "_");
+  const { idleState = null, stage = null, phase = null, role = null, loopHealth = null } = options;
+  if (loopHealth === "tripped") {
+    return "failed";
+  }
+  if (normalized === "completed") {
+    return "completed";
+  }
+  if (ORB_FAILED_STATUSES.has(normalized)) {
+    return "failed";
+  }
+  if (ORB_QUEUED_STATUSES.has(normalized)) {
+    return "queued";
+  }
+  if (normalized !== "running") {
+    return "queued";
+  }
+
+  if (loopHealth === "warning") {
+    return "slow_warn";
+  }
+  if (idleState === "warn") {
+    return "slow_warn";
+  }
+  if (idleState === "stalled") {
+    return "stalled";
+  }
+
+  const markers = new Set([toStr(stage).trim().toLowerCase(), toStr(phase).trim().toLowerCase()]);
+  const normalizedRole = toStr(role).trim().toLowerCase();
+  if (hasIntersection(markers, ORB_THINKING_STAGES) || normalizedRole === "explorer") {
+    return "thinking";
+  }
+  if (
+    hasIntersection(markers, ORB_VERIFYING_STAGES) ||
+    normalizedRole === "reviewer" ||
+    normalizedRole === "tester"
+  ) {
+    return "verifying";
+  }
+  return "executing";
+}
+
+function hasIntersection(left: Set<string>, right: Set<string>): boolean {
+  for (const value of left) {
+    if (right.has(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function durationLabel(seconds?: number | null): string {
+  const total = Math.trunc(Math.max(0, Number(seconds ?? 0)));
+  if (total >= 3600) return `${Math.floor(total / 3600)}h`;
+  if (total >= 60) return `${Math.floor(total / 60)}m`;
+  return `${total}s`;
+}
+
+/** Produce a crisp, human-facing label for an orb state. */
+export function orbStatusText(state: string, options: OrbOptions = {}): string {
+  const { status = null, idleSec = null, stage = null, phase = null, loopHealth = null } = options;
+  if (loopHealth === "tripped") {
+    return "循环熔断";
+  }
+  if (state === "queued") {
+    return "Queued";
+  }
+  if (state === "slow_warn") {
+    if (loopHealth === "warning") {
+      return "循环预警";
+    }
+    return `Slow · ${durationLabel(idleSec)}`;
+  }
+  if (state === "stalled") {
+    return `Stalled · ${durationLabel(idleSec)}`;
+  }
+  if (state === "thinking") {
+    const markers = new Set([toStr(stage).trim().toLowerCase(), toStr(phase).trim().toLowerCase()]);
+    if (hasIntersection(markers, ORB_SEARCH_STAGES)) {
+      return "Searching...";
+    }
+    return "Reasoning...";
+  }
+  if (state === "verifying") {
+    return "Verifying...";
+  }
+  if (state === "executing") {
+    return "Editing...";
+  }
+  if (state === "completed") {
+    return "Done";
+  }
+
+  const normalized = toStr(status).trim().toLowerCase().replace(/-/g, "_");
+  if (normalized === "timed_out" || normalized === "timeout") {
+    return "Timed Out";
+  }
+  if (normalized === "canceled" || normalized === "cancelled") {
+    return "Canceled";
+  }
+  if (normalized === "interrupted") {
+    return "Interrupted";
+  }
+  return "Failed";
+}
+
+// Keep the type exported for downstream modules/tests that need the JSON shape.
+export type { Dict };

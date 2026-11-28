@@ -4,7 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const outPath = path.resolve(root, "..", "server", "ui", "dashboard.html");
+// Wave 1 dual-writes the bundle: `dist/` is the new Node runtime home, while
+// `server/ui/` keeps the Python bridge working until the Wave 3 cutover.
+const outPaths = [
+  path.resolve(root, "..", "dist", "ui", "dashboard.html"),
+  path.resolve(root, "..", "server", "ui", "dashboard.html"),
+];
 
 const result = await build({
   entryPoints: ["src/main.ts"],
@@ -41,21 +46,26 @@ const html = `<!doctype html>
 </html>
 `;
 
-await mkdir(path.dirname(outPath), { recursive: true });
-await writeFile(outPath, html, "utf8");
-
-const bytes = (await stat(outPath)).size;
 const externalScript = /<script\b[^>]*\bsrc\s*=\s*["']?https?:\/\//i;
 const externalStyle = /<link\b[^>]*\bhref\s*=\s*["']?https?:\/\//i;
 const problems = [];
 
+for (const outPath of outPaths) {
+  await mkdir(path.dirname(outPath), { recursive: true });
+  await writeFile(outPath, html, "utf8");
+
+  const bytes = (await stat(outPath)).size;
+  const relative = path.relative(path.resolve(root, ".."), outPath);
+  if (bytes >= 1024 * 1024) problems.push(`${relative} is ${bytes} bytes (must be below 1 MiB)`);
+  console.log(`Built ${relative}: ${bytes} bytes.`);
+}
+
 if (externalScript.test(html)) problems.push("external http(s) script tag");
 if (externalStyle.test(html)) problems.push("external http(s) stylesheet link");
-if (bytes >= 1024 * 1024) problems.push(`output is ${bytes} bytes (must be below 1 MiB)`);
 
 if (problems.length) {
   for (const problem of problems) console.error(`VALIDATION ERROR: ${problem}`);
   process.exitCode = 1;
 } else {
-  console.log(`Built server/ui/dashboard.html: ${bytes} bytes, no external scripts/styles, below 1 MiB.`);
+  console.log("Dashboard bundle has no external scripts/styles and stays below 1 MiB.");
 }
