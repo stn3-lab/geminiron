@@ -1157,3 +1157,19 @@ test("auto selection tracks a brand-new active conversation without project path
     assert.equal(payload.active_conversation_id, "conv-fresh-chat");
   });
 });
+
+test("usage payload exposes 35-day calendar cells and executor uncached/model breakdown", () => {
+  withTemp((base) => {
+    const monitor = usageFixture(base);
+    const snap = monitor.snapshot(null, "7d", null) as Dict;
+    const daily: Dict[] = snap.usage.gemini.daily;
+    assert.equal(daily.length, 35);
+    assert.ok(daily.every((cell) => typeof cell.date_key === "string" && cell.weekday >= 0 && cell.weekday <= 6));
+    const totalDailyCalls = daily.reduce((sum, cell) => sum + Number(cell.calls || 0), 0);
+    assert.ok(totalDailyCalls > 0);
+    const exec = snap.usage.executors;
+    assert.ok(typeof exec.uncached_input_tokens === "number");
+    assert.ok(Array.isArray(exec.by_model));
+    assert.ok(exec.by_executor.every((row: Dict) => typeof row.input_tokens === "number" && typeof row.uncached_input_tokens === "number"));
+  });
+});

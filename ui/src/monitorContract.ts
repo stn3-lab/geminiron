@@ -160,12 +160,43 @@ export interface UsageTimelineBucket {
   calls: number;
 }
 
+export interface DailyCalendarCell {
+  date_key: string;
+  label: string;
+  weekday: number;
+  uncached_input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  cold_start_tokens: number;
+  cold_start_count: number;
+  calls: number;
+  executor_tokens: number;
+  executor_uncached_tokens: number;
+}
+
 export interface ExecutorUsageRow {
   executor: string;
   jobs: number;
+  input_tokens: number;
+  uncached_input_tokens: number;
+  cache_creation_tokens: number;
   total_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
+  cache_hit_rate: number;
+  cost_usd: number;
+}
+
+export interface ExecutorModelUsageRow {
+  model: string;
+  executor: string;
+  jobs: number;
+  input_tokens: number;
+  uncached_input_tokens: number;
+  cache_creation_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
   cache_hit_rate: number;
   cost_usd: number;
 }
@@ -205,16 +236,20 @@ export interface ContextMonitorPayload {
       by_model: UsageModelRow[];
       by_conversation: UsageConversationRow[];
       timeline: UsageTimelineBucket[];
+      daily: DailyCalendarCell[];
     };
     executors: {
       total_jobs: number;
       offloaded_total_tokens: number;
       input_tokens: number;
+      uncached_input_tokens: number;
+      cache_creation_tokens: number;
       cached_input_tokens: number;
       output_tokens: number;
       cache_hit_rate: number;
       cost_usd: number;
       by_executor: ExecutorUsageRow[];
+      by_model: ExecutorModelUsageRow[];
     };
   };
   settings: MonitorSettings;
@@ -670,26 +705,95 @@ function normalizeUsage(value: unknown): ContextMonitorPayload["usage"] {
       };
     })
     .filter((bucket): bucket is UsageTimelineBucket => bucket !== null);
+  const daily = asArray(gemini.daily)
+    .map((entry, index): DailyCalendarCell | null => {
+      const cell = asRecord(entry);
+      const dateKey = asString(cell.date_key);
+      if (!dateKey && Object.keys(cell).length === 0) return null;
+      return {
+        date_key: dateKey || String(index),
+        label: asString(cell.label, dateKey || String(index)),
+        weekday: Math.min(6, Math.max(0, Math.round(asNumber(cell.weekday, 0)))),
+        uncached_input_tokens: asNonNegative(cell.uncached_input_tokens),
+        cached_input_tokens: asNonNegative(cell.cached_input_tokens),
+        output_tokens: asNonNegative(cell.output_tokens),
+        cold_start_tokens: asNonNegative(cell.cold_start_tokens),
+        cold_start_count: Math.round(asNonNegative(cell.cold_start_count)),
+        calls: Math.round(asNonNegative(cell.calls)),
+        executor_tokens: asNonNegative(cell.executor_tokens),
+        executor_uncached_tokens: asNonNegative(cell.executor_uncached_tokens),
+      };
+    })
+    .filter((cell): cell is DailyCalendarCell => cell !== null);
   const byExecutor = asArray(executors.by_executor)
     .map((entry): ExecutorUsageRow | null => {
       const row = asRecord(entry);
       const executor = asString(row.executor);
       if (!executor) return null;
+      const totalTokens = asNonNegative(row.total_tokens);
+      const cached = asNonNegative(row.cached_input_tokens);
+      const output = asNonNegative(row.output_tokens);
+      const creation = asNonNegative(row.cache_creation_tokens);
+      const inputTokens = asNonNegative(row.input_tokens) || Math.max(cached, totalTokens - output);
+      const uncached =
+        row.uncached_input_tokens !== undefined
+          ? asNonNegative(row.uncached_input_tokens)
+          : Math.max(0, inputTokens - cached - creation);
       return {
         executor,
         jobs: Math.round(asNonNegative(row.jobs)),
-        total_tokens: asNonNegative(row.total_tokens),
-        cached_input_tokens: asNonNegative(row.cached_input_tokens),
-        output_tokens: asNonNegative(row.output_tokens),
+        input_tokens: inputTokens,
+        uncached_input_tokens: uncached,
+        cache_creation_tokens: creation,
+        total_tokens: totalTokens,
+        cached_input_tokens: cached,
+        output_tokens: output,
         cache_hit_rate: betterRate(row.cache_hit_rate),
         cost_usd: asNonNegative(row.cost_usd),
       };
     })
     .filter((row): row is ExecutorUsageRow => row !== null);
+  const byExecutorModel = asArray(executors.by_model)
+    .map((entry): ExecutorModelUsageRow | null => {
+      const row = asRecord(entry);
+      const model = asString(row.model);
+      const executor = asString(row.executor);
+      if (!model) return null;
+      const totalTokens = asNonNegative(row.total_tokens);
+      const cached = asNonNegative(row.cached_input_tokens);
+      const output = asNonNegative(row.output_tokens);
+      const creation = asNonNegative(row.cache_creation_tokens);
+      const inputTokens = asNonNegative(row.input_tokens) || Math.max(cached, totalTokens - output);
+      const uncached =
+        row.uncached_input_tokens !== undefined
+          ? asNonNegative(row.uncached_input_tokens)
+          : Math.max(0, inputTokens - cached - creation);
+      return {
+        model,
+        executor,
+        jobs: Math.round(asNonNegative(row.jobs)),
+        input_tokens: inputTokens,
+        uncached_input_tokens: uncached,
+        cache_creation_tokens: creation,
+        cached_input_tokens: cached,
+        output_tokens: output,
+        total_tokens: totalTokens,
+        cache_hit_rate: betterRate(row.cache_hit_rate),
+        cost_usd: asNonNegative(row.cost_usd),
+      };
+    })
+    .filter((row): row is ExecutorModelUsageRow => row !== null);
 
   const uncached = asNonNegative(gemini.uncached_input_tokens);
   const cached = asNonNegative(gemini.cached_input_tokens);
   const promptTotal = asNonNegative(gemini.total_prompt_tokens) || uncached + cached;
+  const execInput = asNonNegative(executors.input_tokens);
+  const execCached = asNonNegative(executors.cached_input_tokens);
+  const execCreation = asNonNegative(executors.cache_creation_tokens);
+  const execUncached =
+    executors.uncached_input_tokens !== undefined
+      ? asNonNegative(executors.uncached_input_tokens)
+      : Math.max(0, execInput - execCached - execCreation);
   return {
     gemini: {
       calls: Math.round(asNonNegative(gemini.calls)),
@@ -705,17 +809,21 @@ function normalizeUsage(value: unknown): ContextMonitorPayload["usage"] {
       by_model: byModel,
       by_conversation: byConversation,
       timeline,
+      daily,
     },
     executors: {
       total_jobs: Math.round(asNonNegative(executors.total_jobs)) || byExecutor.reduce((sum, row) => sum + row.jobs, 0),
       offloaded_total_tokens:
         asNonNegative(executors.offloaded_total_tokens) || byExecutor.reduce((sum, row) => sum + row.total_tokens, 0),
-      input_tokens: asNonNegative(executors.input_tokens),
-      cached_input_tokens: asNonNegative(executors.cached_input_tokens),
+      input_tokens: execInput,
+      uncached_input_tokens: execUncached,
+      cache_creation_tokens: execCreation,
+      cached_input_tokens: execCached,
       output_tokens: asNonNegative(executors.output_tokens),
       cache_hit_rate: betterRate(executors.cache_hit_rate),
       cost_usd: asNonNegative(executors.cost_usd),
       by_executor: byExecutor,
+      by_model: byExecutorModel,
     },
   };
 }
@@ -794,16 +902,20 @@ export function emptyMonitorPayload(window: UsageWindow = "since_reset"): Contex
         by_model: [],
         by_conversation: [],
         timeline: [],
+        daily: [],
       },
       executors: {
         total_jobs: 0,
         offloaded_total_tokens: 0,
         input_tokens: 0,
+        uncached_input_tokens: 0,
+        cache_creation_tokens: 0,
         cached_input_tokens: 0,
         output_tokens: 0,
         cache_hit_rate: 0,
         cost_usd: 0,
         by_executor: [],
+        by_model: [],
       },
     },
     settings: { ...DEFAULT_SETTINGS },

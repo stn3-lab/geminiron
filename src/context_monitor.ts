@@ -2069,6 +2069,7 @@ export class ContextMonitor {
       jobs.push({
         job_id: text(meta.job_id) || jobName,
         executor,
+        model: text(meta.resolved_model) || text(meta.model) || text(meta.requested_model),
         project_root: text(meta.project_root) || null,
         project_name: text(meta.project_name),
         status: text(meta.status),
@@ -2271,6 +2272,7 @@ export class ContextMonitor {
     const hourly =
       ["5h", "today", "since_reset"].includes(windowKey) && span <= 72 * 3600_000;
     const timeline = ContextMonitor._buildTimeline(timelineRecords, start, end, hourly);
+    const daily = ContextMonitor._buildDailyCalendar(conversations, jobs, end);
 
     return {
       gemini: {
@@ -2287,9 +2289,74 @@ export class ContextMonitor {
         by_model: modelRows,
         by_conversation: byConversation.slice(0, 20),
         timeline,
+        daily,
       },
       executors: ContextMonitor._executorUsage(jobs, start, end),
     };
+  }
+
+  private static _buildDailyCalendar(
+    conversations: Dict[],
+    jobs: Dict[],
+    end: Date,
+    daysCount = 35,
+  ): Dict[] {
+    const endDay = new Date(end);
+    endDay.setHours(0, 0, 0, 0);
+    const startDay = new Date(endDay);
+    startDay.setDate(startDay.getDate() - (daysCount - 1));
+    const map = new Map<string, Dict>();
+    for (let offset = 0; offset < daysCount; offset += 1) {
+      const day = new Date(startDay);
+      day.setDate(day.getDate() + offset);
+      const key = formatLocalDateKey(day);
+      map.set(key, {
+        date_key: key,
+        label: formatMonthDay(day),
+        weekday: (day.getDay() + 6) % 7,
+        uncached_input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        cold_start_tokens: 0,
+        cold_start_count: 0,
+        calls: 0,
+        executor_tokens: 0,
+        executor_uncached_tokens: 0,
+      });
+    }
+    for (const conversation of conversations) {
+      for (const turn of conversation.turns) {
+        const dt: Date | null = turn.dt;
+        if (!(dt instanceof Date)) continue;
+        const day = new Date(dt);
+        day.setHours(0, 0, 0, 0);
+        const bucket = map.get(formatLocalDateKey(day));
+        if (!bucket) continue;
+        bucket.calls += 1;
+        bucket.uncached_input_tokens += turn.input_tokens;
+        bucket.cached_input_tokens += turn.cache_read_tokens;
+        bucket.output_tokens += turn.output_tokens;
+        if (turn.kind === "turn" && turn.is_cold_start) {
+          bucket.cold_start_count += 1;
+          bucket.cold_start_tokens += turn.input_tokens;
+        }
+      }
+    }
+    for (const job of jobs) {
+      if (typeof job.start_epoch !== "number" || !Number.isFinite(job.start_epoch)) continue;
+      const day = new Date(job.start_epoch * 1000);
+      day.setHours(0, 0, 0, 0);
+      const bucket = map.get(formatLocalDateKey(day));
+      if (!bucket) continue;
+      const tele = isRecord(job.telemetry) ? job.telemetry : {};
+      const jobIn = asInt(tele.input_tokens);
+      const jobCached = asInt(tele.cached_input_tokens);
+      const jobOut = asInt(tele.output_tokens);
+      const jobTotal = asInt(tele.total_tokens) || jobIn + jobOut;
+      bucket.executor_tokens += jobTotal;
+      bucket.executor_uncached_tokens += Math.max(0, jobIn - jobCached);
+    }
+    return [...map.values()];
   }
 
   private static _buildTimeline(
@@ -2388,20 +2455,27 @@ export class ContextMonitor {
 
     let inputTokens = 0;
     let cachedTokens = 0;
+    let creationTokens = 0;
+    let uncachedTokens = 0;
     let outputTokens = 0;
     let totalTokens = 0;
     let cost = 0;
     let hasCost = false;
     const byExecutor = new Map<string, Dict>();
+    const byModel = new Map<string, Dict>();
 
     for (const job of selected) {
       const tele = isRecord(job.telemetry) ? job.telemetry : {};
       const jobInput = asInt(tele.input_tokens);
       const jobCached = asInt(tele.cached_input_tokens);
+      const jobCreation = asInt(tele.cache_creation_tokens);
+      const jobUncached = Math.max(0, jobInput - jobCached - jobCreation);
       const jobOutput = asInt(tele.output_tokens);
       const jobTotal = asInt(tele.total_tokens) || jobInput + jobOutput;
       inputTokens += jobInput;
       cachedTokens += jobCached;
+      creationTokens += jobCreation;
+      uncachedTokens += jobUncached;
       outputTokens += jobOutput;
       totalTokens += jobTotal;
       const jobCost = tele.cost_usd;
@@ -2418,6 +2492,8 @@ export class ContextMonitor {
           executor,
           jobs: 0,
           input_tokens: 0,
+          uncached_input_tokens: 0,
+          cache_creation_tokens: 0,
           total_tokens: 0,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -2427,17 +2503,51 @@ export class ContextMonitor {
       }
       entry.jobs += 1;
       entry.input_tokens += jobInput;
+      entry.uncached_input_tokens += jobUncached;
+      entry.cache_creation_tokens += jobCreation;
       entry.total_tokens += jobTotal;
       entry.cached_input_tokens += jobCached;
       entry.output_tokens += jobOutput;
       if (hasJobCost) {
         entry.cost_usd += jobCost;
       }
+
+      const modelName = text(job.model) || text(tele.model) || executor;
+      const modelKey = `${executor}:${modelName}`;
+      let modelEntry = byModel.get(modelKey);
+      if (!modelEntry) {
+        modelEntry = {
+          model: modelName,
+          executor,
+          jobs: 0,
+          input_tokens: 0,
+          uncached_input_tokens: 0,
+          cache_creation_tokens: 0,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          cost_usd: 0,
+        };
+        byModel.set(modelKey, modelEntry);
+      }
+      modelEntry.jobs += 1;
+      modelEntry.input_tokens += jobInput;
+      modelEntry.uncached_input_tokens += jobUncached;
+      modelEntry.cache_creation_tokens += jobCreation;
+      modelEntry.cached_input_tokens += jobCached;
+      modelEntry.output_tokens += jobOutput;
+      modelEntry.total_tokens += jobTotal;
+      if (hasJobCost) {
+        modelEntry.cost_usd += jobCost;
+      }
     }
 
     const executors = [...byExecutor.values()].map((entry) => ({
       executor: entry.executor,
       jobs: entry.jobs,
+      input_tokens: entry.input_tokens,
+      uncached_input_tokens: entry.uncached_input_tokens,
+      cache_creation_tokens: entry.cache_creation_tokens,
       total_tokens: entry.total_tokens,
       cached_input_tokens: entry.cached_input_tokens,
       output_tokens: entry.output_tokens,
@@ -2446,15 +2556,33 @@ export class ContextMonitor {
     }));
     executors.sort((left, right) => right.total_tokens - left.total_tokens);
 
+    const executorModels = [...byModel.values()].map((entry) => ({
+      model: entry.model,
+      executor: entry.executor,
+      jobs: entry.jobs,
+      input_tokens: entry.input_tokens,
+      uncached_input_tokens: entry.uncached_input_tokens,
+      cache_creation_tokens: entry.cache_creation_tokens,
+      cached_input_tokens: entry.cached_input_tokens,
+      output_tokens: entry.output_tokens,
+      total_tokens: entry.total_tokens,
+      cache_hit_rate: rate(entry.cached_input_tokens, entry.input_tokens),
+      cost_usd: roundHalfEven(entry.cost_usd, 2),
+    }));
+    executorModels.sort((left, right) => right.total_tokens - left.total_tokens);
+
     return {
       total_jobs: selected.length,
       offloaded_total_tokens: totalTokens,
       input_tokens: inputTokens,
+      uncached_input_tokens: uncachedTokens,
+      cache_creation_tokens: creationTokens,
       cached_input_tokens: cachedTokens,
       output_tokens: outputTokens,
       cache_hit_rate: rate(cachedTokens, inputTokens),
       cost_usd: hasCost ? roundHalfEven(cost, 2) : 0,
       by_executor: executors,
+      by_model: executorModels,
     };
   }
 

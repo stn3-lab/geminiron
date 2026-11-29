@@ -18,9 +18,12 @@ import {
   type ContextBucket,
   type ContextDeferredItem,
   type ContextMonitorPayload,
+  type DailyCalendarCell,
+  type ExecutorModelUsageRow,
   type McpServerDetail,
   type MemoryFileDetail,
   type ModelTier,
+  type MonitorAlert,
   type MonitorConversationItem,
   type MonitorSettings,
   type SkillDetail,
@@ -186,6 +189,16 @@ function iconGear(): string {
   return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/></svg>`;
 }
 
+function alertIconSvg(id: string): string {
+  if (id.includes("ttl") || id.includes("cache")) {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.2 1.4"/></svg>`;
+  }
+  if (id.includes("cold")) {
+    return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8 4.4 8.6h3.5l-1.1 5.6 4.8-6.8H8.1z"/></svg>`;
+  }
+  return `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 1.8 13.2h12.4z"/><path d="M8 6.4v3.4M8 11.4v.5"/></svg>`;
+}
+
 export class ContextMonitorView {
   private readonly app: App;
   private readonly root: HTMLElement;
@@ -198,6 +211,7 @@ export class ContextMonitorView {
   private window: UsageWindow = "since_reset";
   private scope: CacheScope = "active";
   private order: CacheOrder = "newest";
+  private trendMode: "auto" | "timeline" | "heatmap" = "auto";
   private convOpen = false;
   private usageOpen = false;
   private cacheOpen = false;
@@ -679,27 +693,9 @@ export class ContextMonitorView {
   }
 
   private renderAlertStrip(): string {
-    const alerts = this.payload.alerts;
-    if (!alerts.length) return "";
-    const critical = alerts.some((alert) => alert.severity === "critical");
-    return `
-      <div class="cm-alert-strip${critical ? " is-critical" : ""}">
-        ${alerts
-          .map(
-            (alert) => `
-          <div class="cm-alert is-${alert.severity}">
-            <span class="cm-alert-dot" aria-hidden="true"></span>
-            <div class="cm-alert-body">
-              <span class="cm-alert-title">${escapeHtml(alert.title)}</span>
-              ${alert.detail ? `<span class="cm-alert-detail"> ${escapeHtml(alert.detail)}</span>` : ""}
-              ${alert.action_hint ? `<span class="cm-alert-hint">${escapeHtml(alert.action_hint)}</span>` : ""}
-            </div>
-          </div>
-        `,
-          )
-          .join("")}
-      </div>
-    `;
+    // Alerts render silently inside the Context header as colored icon badges
+    // with hover/focus popovers instead of intrusive banners.
+    return "";
   }
 
   private renderSettings(): string {
@@ -858,16 +854,44 @@ export class ContextMonitorView {
 
   private renderUsageHeader(): string {
     const context = this.payload.context;
-    const tone = usageTone(context.used_pct);
+    const alerts = this.payload.alerts;
+    let tone = usageTone(context.used_pct);
+    if (alerts.some((a) => a.severity === "critical")) tone = "critical";
+    else if (tone === "normal" && alerts.some((a) => a.severity === "warning")) tone = "warn";
     const usedClass = tone === "normal" ? "cm-used" : `cm-used is-${tone}`;
     const usedPctLabel = context.used_pct >= 10
       ? Math.round(context.used_pct).toString()
       : context.used_pct.toFixed(1).replace(/\.0$/, "");
+    const alertBadges = alerts.length ? this.renderAlertIcons(alerts) : "";
     return `
       <div class="cm-usage-line">
-        <span class="${usedClass}">${usedPctLabel}%<small> used</small></span>
+        <span class="cm-usage-left">
+          <span class="${usedClass}">${usedPctLabel}%<small> used</small></span>
+          ${alertBadges}
+        </span>
         <span class="cm-capacity">${preciseTokens(context.total_used_tokens)} / ${preciseTokens(context.window_limit)}</span>
       </div>
+    `;
+  }
+
+  private renderAlertIcons(alerts: MonitorAlert[]): string {
+    return `
+      <span class="cm-ctx-alerts">
+        ${alerts
+          .map(
+            (alert) => `
+          <span class="cm-ctx-alert-chip is-${alert.severity}" tabindex="0" role="note" aria-label="${escapeHtml(alert.title)}">
+            ${alertIconSvg(alert.id)}
+            <span class="cm-ctx-alert-pop" role="tooltip">
+              <span class="cm-ctx-alert-pop-title">${escapeHtml(alert.title)}</span>
+              ${alert.detail ? `<span class="cm-ctx-alert-pop-desc">${escapeHtml(alert.detail)}</span>` : ""}
+              ${alert.action_hint ? `<span class="cm-ctx-alert-pop-hint">${escapeHtml(alert.action_hint)}</span>` : ""}
+            </span>
+          </span>
+        `,
+          )
+          .join("")}
+      </span>
     `;
   }
 
@@ -1320,52 +1344,175 @@ export class ContextMonitorView {
 
   /* ---------------- usage section ---------------- */
 
+  private effectiveTrendMode(): "timeline" | "heatmap" {
+    if (this.trendMode !== "auto") return this.trendMode;
+    return this.window === "7d" || this.window === "all" ? "heatmap" : "timeline";
+  }
+
+  private renderRatioCard(spec: {
+    title: string;
+    badge?: string;
+    badgeTone?: "good" | "warn" | "bad" | "neutral";
+    totalTokens: number;
+    subtitle: string;
+    segments: Array<{ key: string; label: string; tokens: number; color: string; hint?: string }>;
+    footerHtml?: string;
+    emptyText?: string;
+  }): string {
+    const total = Math.max(0, spec.totalTokens);
+    const barSegs =
+      total > 0
+        ? spec.segments
+            .filter((seg) => seg.tokens > 0)
+            .map((seg) => {
+              const pct = (seg.tokens / total) * 100;
+              return `<span class="cm-progress-seg" style="width:${pct.toFixed(3)}%;background:${seg.color}"
+                title="${escapeHtml(`${seg.label} · ${formatTokens(seg.tokens)} (${pct.toFixed(1)}%)`)}"></span>`;
+            })
+            .join("")
+        : `<span class="cm-progress-seg" style="width:100%;background:${TRACK_COLOR}"></span>`;
+
+    const rowsHtml =
+      total > 0
+        ? spec.segments
+            .filter((seg) => seg.tokens > 0)
+            .map((seg) => {
+              const pct = (seg.tokens / total) * 100;
+              return `
+                <div class="cm-ratio-row" title="${escapeHtml(seg.hint || `${seg.label} · ${formatCount(seg.tokens)} tokens`)}">
+                  <span class="cm-ratio-label">
+                    <span class="cm-swatch" style="--swatch:${seg.color}"></span>
+                    <span class="cm-ratio-name">${escapeHtml(seg.label)}</span>
+                    ${seg.hint ? `<span class="cm-ratio-note">${escapeHtml(seg.hint)}</span>` : ""}
+                  </span>
+                  <span class="cm-ratio-val">${preciseTokens(seg.tokens)}</span>
+                  <span class="cm-ratio-pct">${pctText(pct, 1)}</span>
+                </div>`;
+            })
+            .join("")
+        : `<div class="cm-ratio-empty">${escapeHtml(spec.emptyText || "本窗口暂无记录")}</div>`;
+
+    const badgeCls =
+      spec.badgeTone && spec.badgeTone !== "neutral" ? `cm-ov-badge is-${spec.badgeTone}` : "cm-ov-badge";
+    return `
+      <div class="cm-overview-block">
+        <div class="cm-ov-head">
+          <span class="cm-ov-title-group">
+            <span class="cm-ov-title">${escapeHtml(spec.title)}</span>
+            ${spec.badge ? `<span class="${badgeCls}">${escapeHtml(spec.badge)}</span>` : ""}
+          </span>
+          <span class="cm-ov-total">
+            <strong>${preciseTokens(total)}</strong>
+            ${spec.subtitle ? `<span class="cm-ov-sub">${escapeHtml(spec.subtitle)}</span>` : ""}
+          </span>
+        </div>
+        <div class="cm-progress cm-ov-bar" role="img" aria-label="${escapeHtml(spec.title)} 占比分布">${barSegs}</div>
+        <div class="cm-ratio-rows">${rowsHtml}</div>
+        ${spec.footerHtml || ""}
+      </div>
+    `;
+  }
+
+  private renderEngineOverviews(): string {
+    const { gemini, executors } = this.payload.usage;
+    const avgRate = gemini.cache_hit_rate;
+    const hitToneVal: "good" | "warn" | "bad" = avgRate >= 0.8 ? "good" : avgRate >= 0.4 ? "warn" : "bad";
+    const coldTokens = Math.min(gemini.uncached_input_tokens, gemini.cold_start_tokens);
+    const normalUncached = Math.max(0, gemini.uncached_input_tokens - coldTokens);
+    const geminiTotal = gemini.cached_input_tokens + gemini.uncached_input_tokens + gemini.output_tokens || gemini.total_tokens;
+
+    const geminiCard = this.renderRatioCard({
+      title: "Gemini 主脑",
+      badge: `${formatPercent(avgRate, 0)} 命中`,
+      badgeTone: geminiTotal > 0 ? hitToneVal : "neutral",
+      totalTokens: geminiTotal,
+      subtitle: gemini.calls > 0 ? `${formatCount(gemini.calls)} 次 · 净新 ${preciseTokens(gemini.uncached_input_tokens + gemini.output_tokens)}` : "",
+      emptyText: "本窗口暂无主脑调用",
+      segments: [
+        { key: "cached", label: "缓存命中", tokens: gemini.cached_input_tokens, color: "#71717a", hint: "前缀复用" },
+        { key: "fresh", label: "常规新输入", tokens: normalUncached, color: "#3b82f6" },
+        {
+          key: "cold",
+          label: "冷启动重灌",
+          tokens: coldTokens,
+          color: "#f59e0b",
+          hint: gemini.cold_start_count ? `${formatCount(gemini.cold_start_count)} 次` : undefined,
+        },
+        { key: "output", label: "模型输出", tokens: gemini.output_tokens, color: "#10b981" },
+      ],
+    });
+
+    const execTotal =
+      executors.cached_input_tokens + executors.uncached_input_tokens + executors.cache_creation_tokens + executors.output_tokens ||
+      executors.offloaded_total_tokens;
+    const execHitTone: "good" | "warn" | "bad" | "neutral" =
+      executors.total_jobs === 0 ? "neutral" : executors.cache_hit_rate >= 0.8 ? "good" : executors.cache_hit_rate >= 0.4 ? "warn" : "bad";
+    const execFooter = executors.by_executor.length
+      ? `<div class="cm-exec-chips">${executors.by_executor
+          .map(
+            (row) => `
+          <span class="cm-exec-chip" title="${escapeHtml(
+            `${row.executor}: 输入 ${formatTokens(row.input_tokens)} · 缓存 ${formatTokens(row.cached_input_tokens)} · 输出 ${formatTokens(row.output_tokens)}`,
+          )}">
+            <strong>${escapeHtml(row.executor)}</strong>
+            <span>${formatCount(row.jobs)} 任务 · ${preciseTokens(row.total_tokens)} · 命中 ${formatPercent(row.cache_hit_rate, 0)}${
+              row.cost_usd > 0 ? ` · ${formatCost(row.cost_usd)}` : ""
+            }</span>
+          </span>`,
+          )
+          .join("")}</div>`
+      : "";
+
+    const execCard = this.renderRatioCard({
+      title: "子 Agent 分流",
+      badge: executors.total_jobs > 0 ? `${formatCount(executors.total_jobs)} 任务 · ${formatPercent(executors.cache_hit_rate, 0)} 命中` : "未使用",
+      badgeTone: execHitTone,
+      totalTokens: execTotal,
+      subtitle: executors.total_jobs > 0 ? (executors.cost_usd > 0 ? formatCost(executors.cost_usd) : "CLI 额度") : "",
+      emptyText: "本窗口未使用 Claude / Codex 子 Agent",
+      segments: [
+        { key: "cached", label: "缓存命中", tokens: executors.cached_input_tokens, color: "#71717a" },
+        { key: "uncached", label: "新输入", tokens: executors.uncached_input_tokens, color: "#8b5cf6" },
+        { key: "creation", label: "缓存写入", tokens: executors.cache_creation_tokens, color: "#38bdf8" },
+        { key: "output", label: "模型输出", tokens: executors.output_tokens, color: "#10b981" },
+      ],
+      footerHtml: execFooter,
+    });
+
+    return `<div class="cm-overviews">${geminiCard}${execCard}</div>`;
+  }
+
   private renderUsageSection(): string {
     const usage = this.payload.usage;
     const gemini = usage.gemini;
     const executors = usage.executors;
     const avgRate = gemini.cache_hit_rate;
-    const rateTone = avgRate >= 0.8 ? " cm-tone-good" : avgRate >= 0.4 ? " cm-tone-warn" : " cm-tone-bad";
     const windowLabel = this.payload.window_label || WINDOW_PILL_LABEL[this.window];
+    const geminiNet = gemini.uncached_input_tokens + gemini.output_tokens;
+    const coldBadge =
+      gemini.cold_start_count > 0
+        ? `<span class="cm-cold-pill" title="${escapeHtml(`本窗口触发 ${formatCount(gemini.cold_start_count)} 次冷启动 · 重灌 ${preciseTokens(gemini.cold_start_tokens)}`)}">⚡${formatCount(gemini.cold_start_count)}</span>`
+        : "";
+    const briefText =
+      executors.total_jobs > 0
+        ? `主脑 ${preciseTokens(geminiNet)} · 分流 ${preciseTokens(executors.offloaded_total_tokens)}`
+        : `主脑 ${preciseTokens(geminiNet)} · 命中 ${formatPercent(avgRate, 0)}`;
+
     const body = `
-        ${
-          this.payload.window_label
-            ? `<div class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
-                this.payload.window_start_iso
-                  ? `<span class="cm-dot-sep" aria-hidden="true"></span><span>${clockOf(this.payload.window_start_iso)} 起</span>`
-                  : ""
-              }</div>`
-            : ""
-        }
-        ${this.isNarrow || this.embedded ? `<div class="cm-scope-row" style="margin-top:4px">${this.renderWindowPillsInline()}</div>` : ""}
-        <div class="cm-kpis">
-          <div class="cm-kpi">
-            <span class="cm-kpi-label">Gemini 净新增</span>
-            <span class="cm-kpi-value">${preciseTokens(gemini.uncached_input_tokens)}</span>
-            <span class="cm-kpi-sub">${formatCount(gemini.calls)} 次调用 · 主额度驱动</span>
-          </div>
-          <div class="cm-kpi">
-            <span class="cm-kpi-label">缓存命中率</span>
-            <span class="cm-kpi-value${rateTone}">${formatPercent(avgRate, 1)}</span>
-            <span class="cm-kpi-sub">命中 ${preciseTokens(gemini.cached_input_tokens)}</span>
-          </div>
-          <div class="cm-kpi">
-            <span class="cm-kpi-label">冷启动重灌</span>
-            <span class="cm-kpi-value${gemini.cold_start_count ? " cm-tone-warn" : ""}">${preciseTokens(
-              gemini.cold_start_tokens,
-            )}</span>
-            <span class="cm-kpi-sub">${formatCount(gemini.cold_start_count)} 次冷启动</span>
-          </div>
-          <div class="cm-kpi">
-            <span class="cm-kpi-label">本地执行器分流</span>
-            <span class="cm-kpi-value">${preciseTokens(executors.offloaded_total_tokens)}</span>
-            <span class="cm-kpi-sub">${formatCount(executors.total_jobs)} 个任务 · ${formatCost(executors.cost_usd)}</span>
-          </div>
+        <div class="cm-usage-controls">
+          ${this.isNarrow || this.embedded ? this.renderWindowPillsInline() : ""}
+          ${
+            this.payload.window_label
+              ? `<span class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
+                  this.payload.window_start_iso ? ` · ${clockOf(this.payload.window_start_iso)} 起` : ""
+                }</span>`
+              : ""
+          }
         </div>
-        ${this.renderTimeline()}
+        ${this.renderEngineOverviews()}
+        ${this.renderTrendSection()}
         ${this.renderModelSplit()}
-        ${this.renderLeaderboard()}
-        ${this.renderExecutors()}`;
+        ${this.renderLeaderboard()}`;
 
     if (this.embedded) {
       return `
@@ -1374,7 +1521,7 @@ export class ContextMonitorView {
             <button class="cm-disclosure-toggle cm-usage-toggle" type="button" data-toggle-usage aria-expanded="${this.usageOpen ? "true" : "false"}">
               <span class="cm-caret${this.usageOpen ? " is-open" : ""}" aria-hidden="true">›</span>
               <span class="cm-disclosure-label">额度去向</span>
-              <span class="cm-usage-brief">净新 ${preciseTokens(gemini.uncached_input_tokens)} · 冷启动 ${formatCount(gemini.cold_start_count)} · 命中 ${formatPercent(avgRate, 0)}</span>
+              <span class="cm-usage-brief">${escapeHtml(briefText)}${coldBadge}</span>
             </button>
             <button class="cm-icon-btn${this.settingsOpen ? " is-active" : ""}" type="button" data-toggle-settings
               aria-label="监控设置" aria-expanded="${this.settingsOpen ? "true" : "false"}"
@@ -1385,11 +1532,11 @@ export class ContextMonitorView {
     }
 
     return `
-      <section class="cm-section cm-right-section" data-section="usage" aria-label="历史消耗统计">
+      <section class="cm-section cm-right-section" data-section="usage" aria-label="额度去向统计">
         <div class="cm-section-head">
-          <span class="cm-section-title">历史消耗统计</span>
+          <span class="cm-section-title">额度去向</span>
           <span class="cm-section-note">${escapeHtml(windowLabel)}${
-            this.isNarrow ? "" : ` · ${formatCount(gemini.calls)} 次调用`
+            this.isNarrow ? "" : ` · ${formatCount(gemini.calls)} 次主脑 · ${formatCount(executors.total_jobs)} 子任务`
           }</span>
         </div>
         ${body}
@@ -1405,6 +1552,104 @@ export class ContextMonitorView {
       `,
     ).join("");
     return `<div class="cm-window-pills" role="group" aria-label="统计窗口" style="display:flex">${pills}</div>`;
+  }
+
+  private renderTrendSection(): string {
+    const mode = this.effectiveTrendMode();
+    return `
+      <div class="cm-trend-block">
+        <div class="cm-section-head">
+          <span class="cm-section-title">用量趋势</span>
+          <div class="cm-seg" role="group" aria-label="趋势视图切换">
+            <button class="cm-seg-btn${mode === "timeline" ? " is-active" : ""}" type="button"
+              data-trend-mode="timeline" aria-pressed="${mode === "timeline" ? "true" : "false"}">时段柱图</button>
+            <button class="cm-seg-btn${mode === "heatmap" ? " is-active" : ""}" type="button"
+              data-trend-mode="heatmap" aria-pressed="${mode === "heatmap" ? "true" : "false"}">日历热图</button>
+          </div>
+        </div>
+        ${mode === "heatmap" ? this.renderCalendarHeatmap() : this.renderTimeline()}
+      </div>
+    `;
+  }
+
+  private renderCalendarHeatmap(): string {
+    const cells: DailyCalendarCell[] = this.payload.usage.gemini.daily;
+    if (!cells.length) {
+      return `<div class="cm-empty">暂无按日历史记录</div>`;
+    }
+    const ordered = cells.slice(-35);
+    const leadingEmpty = ordered[0] ? ordered[0].weekday : 0;
+    const netOf = (cell: DailyCalendarCell): number =>
+      cell.uncached_input_tokens + cell.output_tokens + cell.executor_uncached_tokens;
+    const nonZero = ordered.map(netOf).filter((v) => v > 0);
+    const maxNet = nonZero.length ? Math.max(...nonZero) : 0;
+
+    const levelFor = (cell: DailyCalendarCell): number => {
+      const val = netOf(cell);
+      if (val <= 0 || maxNet <= 0) return 0;
+      const ratio = val / maxNet;
+      if (ratio >= 0.75) return 4;
+      if (ratio >= 0.45) return 3;
+      if (ratio >= 0.18) return 2;
+      return 1;
+    };
+
+    const todayKey = ordered[ordered.length - 1]?.date_key ?? "";
+    const blanks = Array.from({ length: leadingEmpty }, () => `<span class="cm-hm-cell is-pad" aria-hidden="true"></span>`).join("");
+    const daySquares = ordered
+      .map((cell) => {
+        const lv = levelFor(cell);
+        const dayNum = Number(cell.date_key.split("-")[2] || 0) || "";
+        const net = netOf(cell);
+        const weekdayName = WEEKDAY_LABEL[cell.weekday] ?? "";
+        const tipLines = [
+          `${cell.date_key} (${weekdayName})`,
+          `主脑净新 ${formatTokens(cell.uncached_input_tokens + cell.output_tokens)}`,
+          `缓存命中 ${formatTokens(cell.cached_input_tokens)}`,
+          `冷启动 ${formatCount(cell.cold_start_count)} 次 (${formatTokens(cell.cold_start_tokens)})`,
+        ];
+        if (cell.executor_tokens > 0) {
+          tipLines.push(`子Agent分流 ${formatTokens(cell.executor_tokens)}`);
+        }
+        const coldDot = cell.cold_start_count >= 3 ? `<span class="cm-hm-cold" aria-hidden="true"></span>` : "";
+        const isToday = cell.date_key === todayKey;
+        return `
+          <button class="cm-hm-cell is-lv${lv}${isToday ? " is-today" : ""}" type="button"
+            data-tip="${escapeHtml(tipLines.join("\n"))}"
+            aria-label="${escapeHtml(`${cell.label} 净新 ${preciseTokens(net)}`)}">
+            <span class="cm-hm-num">${dayNum}</span>${coldDot}
+          </button>`;
+      })
+      .join("");
+
+    const rangeLabel = ordered.length
+      ? `${ordered[0].label} — ${ordered[ordered.length - 1].label}`
+      : "";
+
+    return `
+      <div class="cm-chart-wrap cm-hm-wrap" data-chart>
+        <div class="cm-hm-weekdays" aria-hidden="true">
+          <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+        </div>
+        <div class="cm-hm-grid" role="grid" aria-label="近 35 天每日消耗日历热力图">
+          ${blanks}${daySquares}
+        </div>
+        <div class="cm-tooltip" data-chart-tip role="status"></div>
+        <div class="cm-hm-foot">
+          <span class="cm-hm-range">${escapeHtml(rangeLabel)} · 共 35 天</span>
+          <span class="cm-hm-scale">
+            <span>少</span>
+            <i class="cm-hm-dot is-lv0"></i>
+            <i class="cm-hm-dot is-lv1"></i>
+            <i class="cm-hm-dot is-lv2"></i>
+            <i class="cm-hm-dot is-lv3"></i>
+            <i class="cm-hm-dot is-lv4"></i>
+            <span>多</span>
+            <span class="cm-hm-cold-legend"><i class="cm-hm-cold"></i>冷启动多</span>
+          </span>
+        </div>
+      </div>
+    `;
   }
 
   private renderTimeline(): string {
@@ -1451,13 +1696,13 @@ export class ContextMonitorView {
           yCursor = y;
         };
         pushSegment(uncached, "#3b82f6");
-        pushSegment(cached, "#94a3b8");
+        pushSegment(cached, "#71717a");
         pushSegment(output, "#10b981");
         if (cold > 0) {
           segments.push(
             `<rect class="cm-chart-bar" x="${x.toFixed(2)}" y="${(height - cold).toFixed(2)}" width="${barWidth.toFixed(
               2,
-            )}" height="2" rx="1" fill="#eab308"/>`,
+            )}" height="2" rx="1" fill="#f59e0b"/>`,
           );
         }
         return `
@@ -1480,10 +1725,10 @@ export class ContextMonitorView {
           .map((label) => `<span>${escapeHtml(label)}</span>`)
           .join("")}</div>
         <div class="cm-chart-legend">
-          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#94a3b8"></span>缓存命中</span>
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#71717a"></span>缓存命中</span>
           <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#3b82f6"></span>净新增</span>
           <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#10b981"></span>输出</span>
-          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#eab308"></span>冷启动</span>
+          <span class="cm-chart-legend-item"><span class="cm-chart-swatch" style="background:#f59e0b"></span>冷启动</span>
           <span class="cm-chart-avg">峰值 ${formatTokens(max)}</span>
         </div>
       </div>
@@ -1491,29 +1736,86 @@ export class ContextMonitorView {
   }
 
   private renderModelSplit(): string {
-    const rows = this.payload.usage.gemini.by_model;
-    if (!rows.length) return "";
-    const max = Math.max(1, ...rows.map((row) => row.uncached_input_tokens + row.cached_input_tokens));
-    const body = rows
-      .map((row) => {
-        const cachedPct = (row.cached_input_tokens / max) * 100;
-        const uncachedPct = (row.uncached_input_tokens / max) * 100;
+    interface UnifiedModelRow {
+      model: string;
+      tag: string;
+      tagClass: string;
+      calls: number;
+      callUnit: string;
+      cached: number;
+      uncached: number;
+      output: number;
+      total: number;
+      hitRate: number;
+      costUsd: number;
+    }
+    const items: UnifiedModelRow[] = [];
+    for (const row of this.payload.usage.gemini.by_model) {
+      const total = row.cached_input_tokens + row.uncached_input_tokens + row.output_tokens;
+      items.push({
+        model: row.model || MODEL_TIER_LABEL[row.tier],
+        tag: row.tier !== "other" ? MODEL_TIER_LABEL[row.tier] : "Gemini",
+        tagClass: `cm-tier is-${row.tier}`,
+        calls: row.calls,
+        callUnit: "×",
+        cached: row.cached_input_tokens,
+        uncached: row.uncached_input_tokens,
+        output: row.output_tokens,
+        total,
+        hitRate: row.cache_hit_rate,
+        costUsd: 0,
+      });
+    }
+    const execModels: ExecutorModelUsageRow[] = this.payload.usage.executors.by_model;
+    for (const row of execModels) {
+      const total = row.total_tokens || row.cached_input_tokens + row.uncached_input_tokens + row.output_tokens;
+      items.push({
+        model: row.model,
+        tag: row.executor,
+        tagClass: "cm-tier is-exec",
+        calls: row.jobs,
+        callUnit: " jobs",
+        cached: row.cached_input_tokens,
+        uncached: row.uncached_input_tokens + row.cache_creation_tokens,
+        output: row.output_tokens,
+        total,
+        hitRate: row.cache_hit_rate,
+        costUsd: row.cost_usd,
+      });
+    }
+    if (!items.length) return "";
+    items.sort((a, b) => b.total - a.total);
+    const max = Math.max(1, ...items.map((item) => item.total));
+
+    const body = items
+      .map((item) => {
+        const cachedPct = (item.cached / max) * 100;
+        const uncachedPct = (item.uncached / max) * 100;
+        const outputPct = (item.output / max) * 100;
+        const tip = [
+          `${item.model} (${item.tag})`,
+          `缓存命中 ${formatTokens(item.cached)}`,
+          `新输入 ${formatTokens(item.uncached)}`,
+          `输出 ${formatTokens(item.output)}`,
+          `命中率 ${formatPercent(item.hitRate, 1)}`,
+          item.costUsd > 0 ? `估算费用 ${formatCost(item.costUsd)}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
         return `
-          <div class="cm-model-row">
-            <span class="cm-model-name">${MODEL_TIER_LABEL[row.tier]}
-              <span class="cm-model-calls">${formatCount(row.calls)}×</span>
+          <div class="cm-model-row" title="${escapeHtml(tip)}">
+            <span class="cm-model-id">
+              <span class="cm-model-name-text mono">${escapeHtml(item.model)}</span>
+              <span class="${item.tagClass}">${escapeHtml(item.tag)}</span>
             </span>
-            <span class="cm-split-bar" role="img" aria-label="${escapeHtml(
-              `${MODEL_TIER_LABEL[row.tier]} 缓存 ${formatTokens(row.cached_input_tokens)}，净新增 ${formatTokens(
-                row.uncached_input_tokens,
-              )}`,
-            )}">
+            <span class="cm-split-bar" role="img" aria-label="${escapeHtml(tip)}">
               <span class="cm-split-cached" style="width:${cachedPct}%"></span>
               <span class="cm-split-uncached" style="width:${uncachedPct}%"></span>
+              <span class="cm-split-output" style="width:${outputPct}%"></span>
             </span>
-            <span class="cm-model-meta"><strong>${formatPercent(row.cache_hit_rate, 0)}</strong> · ${formatTokens(
-              row.uncached_input_tokens + row.cached_input_tokens,
-            )}</span>
+            <span class="cm-model-meta"><strong>${formatPercent(item.hitRate, 0)}</strong> · ${preciseTokens(
+              item.total,
+            )} · ${formatCount(item.calls)}${item.callUnit}</span>
           </div>
         `;
       })
@@ -1521,8 +1823,8 @@ export class ContextMonitorView {
     return `
       <hr class="cm-divider">
       <div class="cm-section-head">
-        <span class="cm-section-title">模型分层</span>
-        <span class="cm-section-note">灰=缓存 · 蓝=净新增</span>
+        <span class="cm-section-title">按模型分布</span>
+        <span class="cm-section-note">具体模型 · 灰缓存 / 蓝输入 / 绿输出</span>
       </div>
       <div class="cm-model-list">${body}</div>
     `;
@@ -1531,23 +1833,30 @@ export class ContextMonitorView {
   private renderLeaderboard(): string {
     const rows = this.payload.usage.gemini.by_conversation.slice(0, 5);
     if (!rows.length) return "";
+    const totalWindowNet = Math.max(
+      1,
+      this.payload.usage.gemini.uncached_input_tokens + this.payload.usage.gemini.output_tokens,
+    );
     const body = rows
       .map((row, index) => {
         const selected = row.conversation_id === this.activeId;
-        const uncached = row.uncached_input_tokens;
+        const net = row.uncached_input_tokens + row.output_tokens;
+        const sharePct = Math.min(100, Math.round((net / totalWindowNet) * 100));
         const total = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
         return `
           <button class="cm-board-row" type="button" data-inspect-conversation="${escapeHtml(row.conversation_id)}"
-            title="点击切换对话 · 净新增 ${formatTokens(uncached)} / 总量 ${formatTokens(total)}"${selected ? ' style="background:var(--cm-selected)"' : ""}>
+            title="点击切到该对话查 Context · 净新 ${formatTokens(net)} (占本窗 ${sharePct}%) / 总量 ${formatTokens(total)}"${selected ? ' style="background:var(--cm-selected)"' : ""}>
             <span class="cm-board-rank">${index + 1}</span>
             <span class="cm-board-main">
               <span class="cm-board-title">${escapeHtml(row.title)}</span>
               <span class="cm-board-meta">${escapeHtml(
-                [row.project_name, `${formatCount(row.calls)} 次`, `命中 ${formatPercent(row.cache_hit_rate, 0)}`].filter(Boolean).join(" · "),
+                [row.project_name, `占本窗 ${sharePct}%`, `${formatCount(row.calls)} 次`, `命中 ${formatPercent(row.cache_hit_rate, 0)}`]
+                  .filter(Boolean)
+                  .join(" · "),
               )}</span>
             </span>
-            <span class="cm-board-tokens">${preciseTokens(uncached)}
-              <small>${row.cold_start_count ? `⚡ ${formatCount(row.cold_start_count)}` : " "}</small>
+            <span class="cm-board-tokens">${preciseTokens(net)}
+              <small>${row.cold_start_count ? `⚡${formatCount(row.cold_start_count)}` : " "}</small>
             </span>
           </button>
         `;
@@ -1556,46 +1865,10 @@ export class ContextMonitorView {
     return `
       <hr class="cm-divider">
       <div class="cm-section-head">
-        <span class="cm-section-title">主额度净新增排行</span>
-        <span class="cm-section-note">按净新输入排序 · 点击查看</span>
+        <span class="cm-section-title">最耗额度对话 Top 5</span>
+        <span class="cm-section-note">净新消耗占比 · 点击直达 Context</span>
       </div>
       <div class="cm-board">${body}</div>
-    `;
-  }
-
-  private renderExecutors(): string {
-    const executors = this.payload.usage.executors;
-    const rows = executors.by_executor
-      .map((row) => {
-        const max = Math.max(1, row.total_tokens);
-        const cachedPct = (row.cached_input_tokens / max) * 100;
-        return `
-          <div class="cm-exec-row">
-            <span class="cm-exec-name">${escapeHtml(row.executor)}</span>
-            <span class="cm-split-bar" role="img" aria-label="${escapeHtml(
-              `${row.executor} 缓存 ${formatTokens(row.cached_input_tokens)} / 总计 ${formatTokens(row.total_tokens)}`,
-            )}">
-              <span class="cm-split-cached" style="width:${cachedPct}%"></span>
-            </span>
-            <span class="cm-exec-meta">${formatCount(row.jobs)} jobs · ${formatTokens(row.total_tokens)} · ${formatCost(
-              row.cost_usd,
-            )}</span>
-          </div>
-        `;
-      })
-      .join("");
-    return `
-      <hr class="cm-divider">
-      <div class="cm-exec-head">
-        <span class="cm-exec-title">GeminIron <span class="cm-exec-badge">Claude + Codex</span></span>
-        <span class="cm-exec-stats">
-          <span><strong>${formatCount(executors.total_jobs)}</strong> jobs</span>
-          <span><strong>${formatTokens(executors.offloaded_total_tokens)}</strong> 分流</span>
-          <span><strong>${formatPercent(executors.cache_hit_rate, 0)}</strong> 命中</span>
-          <span><strong>${formatCost(executors.cost_usd)}</strong> 估算</span>
-        </span>
-      </div>
-      ${rows ? `<div class="cm-exec-list">${rows}</div>` : '<div class="cm-empty">暂无本地执行器分流记录</div>'}
     `;
   }
 
@@ -1715,6 +1988,13 @@ export class ContextMonitorView {
       const orderButton = within("[data-order]");
       if (orderButton?.dataset.order) {
         this.order = orderButton.dataset.order === "chrono" ? "chrono" : "newest";
+        this.renderSections();
+        return;
+      }
+      const trendBtn = within("[data-trend-mode]");
+      if (trendBtn?.dataset.trendMode) {
+        const nextMode = trendBtn.dataset.trendMode === "heatmap" ? "heatmap" : "timeline";
+        this.trendMode = nextMode;
         this.renderSections();
         return;
       }
@@ -1846,7 +2126,7 @@ export class ContextMonitorView {
     const wrap = this.root.querySelector<HTMLElement>("[data-chart]");
     const tooltip = wrap?.querySelector<HTMLElement>("[data-chart-tip]");
     if (!wrap || !tooltip) return;
-    wrap.querySelectorAll<SVGGElement>("[data-tip]").forEach((group) => {
+    wrap.querySelectorAll<HTMLElement | SVGGElement>("[data-tip]").forEach((group) => {
       const show = (): void => {
         const text = group.dataset.tip ?? "";
         const [title, ...rest] = text.split("\n");
@@ -1869,8 +2149,10 @@ export class ContextMonitorView {
         tooltip.classList.add("is-visible");
       };
       group.addEventListener("mouseenter", show);
+      group.addEventListener("focus", show);
       group.addEventListener("mousemove", show);
       group.addEventListener("mouseleave", () => tooltip.classList.remove("is-visible"));
+      group.addEventListener("blur", () => tooltip.classList.remove("is-visible"));
     });
   }
 }
