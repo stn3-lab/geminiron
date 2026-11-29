@@ -14,7 +14,12 @@
 import { escapeHtml as _escape } from "../format";
 import { mountOrbs, renderOrb, updateOrb } from "../orbs";
 import type { OrbState, OrbVendor } from "../orbs";
-import type { CockpitAdapter, CockpitNode, CockpitState } from "./cockpitContract";
+import {
+  standaloneReadinessHint,
+  type CockpitAdapter,
+  type CockpitNode,
+  type CockpitState,
+} from "./cockpitContract";
 
 const ORB_SIZE = 32;
 const ORB_SIZE_COMPACT = 28;
@@ -268,7 +273,7 @@ export class MiniTopology {
       updateOrb(this.standbyOrb, { orbState: brain?.orbState ?? "queued", vendor: brain?.vendor ?? "agy" });
       const sub = this.standbyExpanded
         ? "画布已展开 · 当前无活跃任务"
-        : state.progress || "待命 · 就绪调度";
+        : standaloneReadinessHint(state) || state.progress || "待命 · 就绪调度";
       if (this.standbyText.textContent !== sub) this.standbyText.textContent = sub;
     }
 

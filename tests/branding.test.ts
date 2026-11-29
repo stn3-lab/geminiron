@@ -1,7 +1,7 @@
 // Port of tests/test_branding.py adapted for the pure TypeScript/Node runtime.
 //
 // Verifies manifests, MCP/stdio commands, bundle imports, publish end-to-end,
-// legacy env fallbacks, and that no Python runtime remains.
+// portable state overrides, and that no Python runtime or stale migration code remains.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -229,15 +229,39 @@ test("no python runtime source remains", () => {
   assert.deepEqual(pytest, []);
 });
 
+test("no legacy local-executors or hardcoded /Users/<username> paths remain", () => {
+  const roots = ["src", "scripts", "rules", "skills", "dist"].map((name) =>
+    path.join(PLUGIN_DIR, name),
+  );
+  const files = [
+    ...roots.flatMap((root) => walkFiles(root)),
+    ...["README.md", "package.json", "plugin.json", "mcp_config.json", "hooks.json", "ui/package.json"].map(
+      (name) => path.join(PLUGIN_DIR, name),
+    ),
+  ];
+  for (const file of files) {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const relative = path.relative(PLUGIN_DIR, file);
+    assert.doesNotMatch(text, /local[ _-]?executors/i, relative);
+    assert.doesNotMatch(text, /LOCAL_EXECUTORS_/, relative);
+    assert.doesNotMatch(text, /\/Users\/[A-Za-z0-9._-]+/, relative);
+  }
+});
+
 // ---------------------------------------------------------------------------
-// Legacy env fallbacks
+// Canonical environment overrides
 // ---------------------------------------------------------------------------
 
-test("state dir legacy override", () => {
+test("state dir honours GEMINIRON_STATE_DIR", () => {
   const dir = tmp();
   try {
     withEnv(
-      { PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: dir },
+      { PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: dir },
       () => assert.equal(server.resolveStateDir(), fs.realpathSync(dir)),
     );
   } finally {
@@ -245,59 +269,35 @@ test("state dir legacy override", () => {
   }
 });
 
-test("primary env wins over legacy", () => {
+test("PLUGIN_DATA wins over GEMINIRON_STATE_DIR", () => {
   const primary = tmp();
-  const legacy = tmp();
+  const secondary = tmp();
   try {
     withEnv(
-      { PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: primary, LOCAL_EXECUTORS_STATE_DIR: legacy },
+      { PLUGIN_DATA: primary, GEMINIRON_STATE_DIR: secondary },
       () => assert.equal(server.resolveStateDir(), fs.realpathSync(primary)),
     );
   } finally {
     fs.rmSync(primary, { recursive: true, force: true });
-    fs.rmSync(legacy, { recursive: true, force: true });
+    fs.rmSync(secondary, { recursive: true, force: true });
   }
 });
 
-test("dashboard html legacy override", () => {
+test("dashboard html honours GEMINIRON_DASHBOARD_HTML", () => {
   const dir = tmp();
   try {
-    const bundle = path.join(dir, "legacy.html");
-    fs.writeFileSync(bundle, "<html><head></head><body>legacy bundle</body></html>", "utf8");
+    const bundle = path.join(dir, "override.html");
+    fs.writeFileSync(bundle, "<html><head></head><body>override bundle</body></html>", "utf8");
     withEnv(
-      { GEMINIRON_DASHBOARD_HTML: "", LOCAL_EXECUTORS_DASHBOARD_HTML: bundle },
+      { GEMINIRON_DASHBOARD_HTML: bundle },
       () => {
         const html = server.loadDashboardHtml("inline");
-        assert.ok(html.includes("legacy bundle"));
+        assert.ok(html.includes("override bundle"));
         assert.ok(html.includes('content="inline"'));
       },
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("granularity legacy fallback", () => {
-  const stateDir = tmp();
-  const pluginDir = tmp();
-  try {
-    assert.equal(
-      jobs.getDelegationGranularity(stateDir, {
-        pluginRoot: pluginDir,
-        env: { GEMINIRON_GRANULARITY: "", LOCAL_EXECUTORS_GRANULARITY: "fine" },
-      }),
-      "fine",
-    );
-    assert.equal(
-      jobs.getDelegationGranularity(stateDir, {
-        pluginRoot: pluginDir,
-        env: { GEMINIRON_GRANULARITY: "coarse", LOCAL_EXECUTORS_GRANULARITY: "fine" },
-      }),
-      "coarse",
-    );
-  } finally {
-    fs.rmSync(stateDir, { recursive: true, force: true });
-    fs.rmSync(pluginDir, { recursive: true, force: true });
   }
 });
 
@@ -350,34 +350,29 @@ test("ensure state dir writes package id", () => {
 
 test("context monitor default state dir", () => {
   withEnv(
-    { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: "" },
+    { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: "" },
     () => {
       const fresh = new context_monitor.ContextMonitor({
         antigravityDir: "/tmp/agy-brand-test",
         pluginsDir: "/tmp/agy-brand-plugins",
       });
       assert.equal(fresh.stateDir, "/tmp/agy-brand-test/plugin_data/geminiron");
-      assert.equal(
-        (fresh as any)._legacyStateDir,
-        "/tmp/agy-brand-test/plugin_data/local-executors",
-      );
     },
   );
 });
 
-test("context monitor env fallbacks", () => {
+test("context monitor honours GEMINIRON_STATE_DIR", () => {
   const dir = tmp();
   try {
-    const legacy = path.join(dir, "legacy");
+    const custom = path.join(dir, "custom-state");
     withEnv(
-      { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: legacy },
+      { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: custom },
       () => {
         const monitor = new context_monitor.ContextMonitor({
           antigravityDir: path.join(dir, "agy"),
           pluginsDir: path.join(dir, "plugins"),
         });
-        assert.equal(monitor.stateDir, legacy);
-        assert.equal((monitor as any)._legacyStateDir, null);
+        assert.equal(monitor.stateDir, custom);
       },
     );
   } finally {
@@ -385,7 +380,7 @@ test("context monitor env fallbacks", () => {
   }
 });
 
-function seedLegacyJob(root: string, jobId: string, tokens: number, created = 1_700_000_000): void {
+function seedMonitorJob(root: string, jobId: string, tokens: number, created = 1_700_000_000): void {
   const jobDir = path.join(root, "jobs", jobId);
   fs.mkdirSync(jobDir, { recursive: true });
   fs.writeFileSync(
@@ -406,20 +401,20 @@ function seedLegacyJob(root: string, jobId: string, tokens: number, created = 1_
   );
 }
 
-test("legacy jobs merged only for default state dir", () => {
+test("context monitor scans only its configured job directory", () => {
   const dir = tmp();
   try {
     const agy = path.join(dir, "antigravity");
     const plugins = path.join(dir, "plugins");
     const primary = path.join(agy, "plugin_data", "geminiron");
-    const legacy = path.join(agy, "plugin_data", "local-executors");
+    const other = path.join(dir, "other-state");
     fs.mkdirSync(path.join(primary, "jobs"), { recursive: true });
-    fs.mkdirSync(path.join(legacy, "jobs"), { recursive: true });
-    seedLegacyJob(primary, "new-job", 1000);
-    seedLegacyJob(legacy, "old-job", 2000);
-    seedLegacyJob(legacy, "new-job", 999_999);
+    fs.mkdirSync(path.join(other, "jobs"), { recursive: true });
+    seedMonitorJob(primary, "new-job", 1000);
+    seedMonitorJob(other, "old-job", 2000);
+    seedMonitorJob(other, "new-job", 999_999);
     withEnv(
-      { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: "" },
+      { PLUGIN_DATA: "", GEMINIRON_STATE_DIR: "" },
       () => {
         const monitor = new context_monitor.ContextMonitor({
           antigravityDir: agy,
@@ -429,7 +424,7 @@ test("legacy jobs merged only for default state dir", () => {
         const seen = Object.fromEntries(
           (monitor as any)._scanJobs().map((job: Dict) => [job.job_id, job]),
         );
-        assert.deepEqual(new Set(Object.keys(seen)), new Set(["new-job", "old-job"]));
+        assert.deepEqual(new Set(Object.keys(seen)), new Set(["new-job"]));
         assert.equal(seen["new-job"].telemetry.total_tokens, 1000);
       },
     );
@@ -443,8 +438,8 @@ test("explicit state dir stays isolated", () => {
   try {
     const agy = path.join(dir, "antigravity");
     const plugins = path.join(dir, "plugins");
-    const legacy = path.join(agy, "plugin_data", "local-executors");
-    seedLegacyJob(legacy, "old-job", 1, 1);
+    const other = path.join(dir, "other-state");
+    seedMonitorJob(other, "old-job", 1, 1);
     const explicit = path.join(dir, "custom-state");
     fs.mkdirSync(path.join(explicit, "jobs"), { recursive: true });
     const monitor = new context_monitor.ContextMonitor({
@@ -452,7 +447,6 @@ test("explicit state dir stays isolated", () => {
       pluginsDir: plugins,
       stateDir: explicit,
     });
-    assert.equal((monitor as any)._legacyStateDir, null);
     assert.deepEqual((monitor as any)._scanJobs(), []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -555,16 +549,16 @@ test("publish script syncs lean runtime and node server works", () => {
   }
 });
 
-test("publish migrates legacy state copy-only", () => {
+test("publish creates a clean canonical state dir without importing old history", () => {
   const dir = tmp();
   const target = path.join(dir, "plugin");
   const home = path.join(dir, "home");
-  const legacyState = path.join(home, ".gemini", "antigravity", "plugin_data", "local-executors");
+  const oldState = path.join(home, ".gemini", "antigravity", "plugin_data", "old-install");
   const stateDir = path.join(home, ".gemini", "antigravity", "plugin_data", "geminiron");
   try {
-    fs.mkdirSync(path.join(legacyState, "jobs", "old-job"), { recursive: true });
-    fs.writeFileSync(path.join(legacyState, "jobs", "old-job", "meta.json"), "{\"job_id\":\"old-job\"}\n");
-    fs.writeFileSync(path.join(legacyState, "active_context.json"), "{\"project_root\":\"/x\"}\n");
+    fs.mkdirSync(path.join(oldState, "jobs", "old-job"), { recursive: true });
+    fs.writeFileSync(path.join(oldState, "jobs", "old-job", "meta.json"), "{\"job_id\":\"old-job\"}\n");
+    fs.writeFileSync(path.join(oldState, "active_context.json"), "{\"project_root\":\"/x\"}\n");
     const result = spawnSync(path.join(PLUGIN_DIR, "scripts", "publish.sh"), ["--skip-tests", target], {
       cwd: PLUGIN_DIR,
       encoding: "utf8",
@@ -577,15 +571,13 @@ test("publish migrates legacy state copy-only", () => {
       timeout: 120000,
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(
-      fs.readFileSync(path.join(stateDir, "jobs", "old-job", "meta.json"), "utf8"),
-      "{\"job_id\":\"old-job\"}\n",
-    );
-    assert.equal(fs.readFileSync(path.join(stateDir, "active_context.json"), "utf8"), "{\"project_root\":\"/x\"}\n");
-    assert.ok(fs.existsSync(path.join(legacyState, "jobs", "old-job", "meta.json")));
-    assert.ok(fs.existsSync(path.join(stateDir, ".migrated_from_local_executors")));
-    assert.ok(!fs.existsSync(path.join(stateDir, "worktrees")));
-    // Second publish is idempotent and keeps the copy.
+    assert.equal(fs.readFileSync(path.join(stateDir, ".package-id"), "utf8").trim(), PACKAGE_ID);
+    assert.ok(!fs.existsSync(path.join(stateDir, "jobs", "old-job", "meta.json")));
+    assert.ok(!fs.existsSync(path.join(stateDir, "active_context.json")));
+    for (const marker of fs.readdirSync(stateDir)) {
+      assert.ok(!marker.includes("migrated"), marker);
+    }
+    // A second publish is idempotent and still leaves old history untouched.
     const second = spawnSync(path.join(PLUGIN_DIR, "scripts", "publish.sh"), ["--skip-tests", target], {
       cwd: PLUGIN_DIR,
       encoding: "utf8",
@@ -599,7 +591,7 @@ test("publish migrates legacy state copy-only", () => {
     });
     assert.equal(second.status, 0, second.stderr);
     assert.equal(
-      fs.readFileSync(path.join(stateDir, "jobs", "old-job", "meta.json"), "utf8"),
+      fs.readFileSync(path.join(oldState, "jobs", "old-job", "meta.json"), "utf8"),
       "{\"job_id\":\"old-job\"}\n",
     );
   } finally {
@@ -607,10 +599,9 @@ test("publish migrates legacy state copy-only", () => {
   }
 });
 
-test("no stale local-executors or python runtime commands", () => {
+test("no python runtime commands remain in shipped configuration", () => {
   const config = loadJson("mcp_config.json");
   const hooks = loadJson("hooks.json");
-  const plugin = loadJson("plugin.json");
   const surfaces = [
     fs.readFileSync(path.join(PLUGIN_DIR, "mcp_config.json"), "utf8"),
     fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"),
@@ -631,7 +622,6 @@ test("no stale local-executors or python runtime commands", () => {
     hooks["geminiron-agy-guard"].PreToolUse[0].hooks[0].command,
     "node ./dist/hook-guard.mjs",
   );
-  assert.ok(!JSON.stringify(plugin).includes("local-executors"));
 });
 
 test("shipped docs and skills reference only the unified side panel", () => {

@@ -6,14 +6,14 @@
 
 <p align="center">Iron-clad local Claude Code &amp; Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context &amp; Usage telemetry for Antigravity.</p>
 
-GeminIron is the product-facing control room for an Antigravity plugin that delegates local coding work to **Claude Code** (`claude -p`) and **Codex CLI** (`codex exec`), including setups backed by DeepSeek Flash v4.1.
+GeminIron is the product-facing control room for an Antigravity plugin that can delegate local coding work to **Claude Code** (`claude -p`) and **Codex CLI** (`codex exec`), including setups backed by DeepSeek Flash v4.1.
 
-AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. Every code edit, UI build, and test run is delegated to a local executor through the `geminiron_bridge` MCP server (Antigravity namespace `geminiron_geminiron_bridge`).
+AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. Quick, coherent single-repository fixes can be executed directly to preserve Gemini's hot prefix cache; heavier, parallel, worktree-based, quota-offload, or cross-model review work goes to a local executor through the `geminiron_bridge` MCP server (Antigravity namespace `geminiron_geminiron_bridge`).
 
 ## The Two Operating Principles
 
 1. **Product-only chat (甲方 ↔ 调度器)**: Chat is for product design, decisions, tradeoffs, and outcome-level progress. Internal noise such as shell commands, test counts, build logs, Git worktree mechanics, and raw job IDs stays out of the conversation unless the user asks for technical detail.
-2. **Strict delegate-by-default**: AGY only designs, plans, dispatches, reviews, and coordinates publishing. All implementation, UI work, and verification runs go to `codex` / `claude` via `dispatch_task`, even small targeted fixes. The only exceptions are MCP bridge emergency recovery and an explicit user request for direct work.
+2. **Delegation-fit**: Execute quick, coherent edits in one repository directly in AGY so its ~5-minute hot prefix cache stays warm. Delegate heavy implementation, parallel worktree tasks, quota offloading to Codex/Claude, cross-model review, and long verification runs through `dispatch_task`. This is the default and keeps small fixes fast without paying a full context replay.
 
 Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_side_panel(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in the always-visible **Agent Flow** side panel, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
 
@@ -25,7 +25,7 @@ The side-panel `+` menu has exactly one GeminIron entrypoint: **Agent Flow** (`o
 
 ## Task-Splitting Granularity
 
-Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs—not mechanically by expected duration or turn count. Set the mode with `GEMINIRON_GRANULARITY` (legacy alias: `LOCAL_EXECUTORS_GRANULARITY`) or `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory:
+Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs—not mechanically by expected duration or turn count. Set the mode with `GEMINIRON_GRANULARITY` or `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory:
 
 - `coarse`: Use one strong executor end-to-end for tightly coupled work.
 - `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
@@ -37,7 +37,7 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
 
 - `src/` + `dist/`: Zero-runtime-dependency TypeScript/Node.js (>= 18) stdio MCP server (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only).
   - Async background job execution (`dispatch_task`) plus a zero-token completion notifier (`src/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch when the work finishes.
-  - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse hard guard (`geminiron-agy-guard`) against raw-log reads and direct AGY code edits, plus a `Stop` hook that records AGY's own `fullyIdle` verdict so completion wake-ups never land mid-turn.
+  - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse guard (`geminiron-agy-guard`) against raw-log reads and poll loops, plus a `Stop` hook that records AGY's own `fullyIdle` verdict so completion wake-ups never land mid-turn. Direct AGY edits are allowed by default; set `GEMINIRON_STRICT_DELEGATE=1` to deny them.
   - Streaming step tracking for Claude `stream-json` and Codex `--json` output.
   - Human-friendly activity translation: `stage`, `activity_label`, and `stage_progress`.
   - Heartbeat and liveness fields: `last_activity_at`, `idle_sec`, and `timeout_reason`.
@@ -48,18 +48,18 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
   - On-demand bounded diff/log inspection (`get_task_details`).
   - `src/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity transcripts and dispatched jobs.
 - `dist/ui/dashboard.html`: single-file MCP App bundle shared by both surfaces (inline and side panel), built from `ui/`.
-- `rules/AGENTS.md`: Product-first chat and strict-delegation rules.
+- `rules/AGENTS.md`: Product-first chat and delegation-fit rules.
 - `skills/`:
   - `delegate-and-review`: Product direction -> Explore -> Dispatch -> Review -> Merge workflow.
   - `swarm-offload`: Offloading pattern when running `/swarm`.
   - `self-improve`: Safely evolving this plugin in isolated worktrees.
 
-## State, Data, and Migration
+## State and Data
 
-- Default state dir: `~/.gemini/antigravity/plugin_data/geminiron` (respects `PLUGIN_DATA`, then `GEMINIRON_STATE_DIR`, then legacy `LOCAL_EXECUTORS_STATE_DIR`).
+- Default state dir: `~/.gemini/antigravity/plugin_data/geminiron` (respects `PLUGIN_DATA`, then `GEMINIRON_STATE_DIR`).
 - The state dir carries a `.package-id` file containing `com.stn3.geminiron`.
-- `scripts/publish.sh` performs an idempotent **copy-only** migration from `~/.gemini/antigravity/plugin_data/local-executors`: `jobs/`, `active_context.json`, `monitor_settings.json`, and `config.json` are copied (explicitly excluding `worktrees/`), and `.migrated_from_local_executors` is stamped with an ISO timestamp. The legacy directory is never modified or deleted.
-- Context & Usage telemetry merges legacy job history by `job_id` only when running from the default state root; explicit state dirs stay fully isolated.
+- `scripts/publish.sh` creates the canonical state directory and stamps `.package-id`; it never copies or mutates history from older state roots.
+- Explicit state directories stay fully isolated. Context & Usage reads only `<state_dir>/jobs/*/meta.json`.
 
 ## Agent Flow Dashboard
 
@@ -69,7 +69,11 @@ Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project` and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint). If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` (legacy: `LOCAL_EXECUTORS_DASHBOARD_HTML`) to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project`, `capabilities` (`claude`, `codex`, `agentapi`), and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint). If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` to override the HTML path during development.
+
+### Standalone Mode
+
+The MCP server, Agent Flow dashboard, and Context & Usage monitor run without Claude Code, Codex CLI, or AgentAPI. When neither `claude` nor `codex` is on `PATH`, the idle Agent Flow standby strip shows a calm hint (`仅上下文监控 · 未检测到 claude / codex CLI`) while the 1:1 Context card, history, and telemetry remain fully functional. Dispatching to a missing executor fails before any job state is created and returns an installation hint. AgentAPI is only needed for automatic completion wake-ups; manual waiting and the dashboard still work without it.
 
 ### Cockpit Mode
 
@@ -139,16 +143,14 @@ Cancelling a job also works across a restart: if this process holds no `ChildPro
 
 `hooks.json` registers a `PreToolUse` hook (`node ./dist/hook-guard.mjs`, id `geminiron-agy-guard`) for the read, edit, run, `schedule`, and `call_mcp_tool` tool sets. It returns `{"decision":"deny"}` when AGY tries to:
 
-- read `jobs/<id>/stdout.log` or `stderr.log` directly under either `plugin_data/geminiron/` or the legacy `plugin_data/local-executors/`, or reference either path from any `run_command` that is not a direct, un-chained `node .../dist/wait-jobs.mjs` invocation;
-- edit or write code/config files (`.py`, `.ts`, `.tsx`, `.js`, `.css`, `.json`, `.yaml`, `.sh`, and similar) outside `~/.gemini/antigravity/brain/`.
+- read `jobs/<id>/stdout.log` or `stderr.log` directly, or reference such a path from any `run_command` that is not a direct, un-chained `node .../dist/wait-jobs.mjs` invocation;
+- edit or write code/config files outside `~/.gemini/antigravity/brain/` **only when `GEMINIRON_STRICT_DELEGATE=1` is enabled**; direct edits are allowed by default to preserve the hot prefix cache.
 - use the built-in `schedule` timer as a job poller while jobs are running (prompts naming a job id, `wait_or_poll`, `get_task_details`, or "check/watch/monitor the jobs"), or call `wait_or_poll` more than once for the same job set within 15 minutes. Timed reminders and cron reports are not polling and pass through.
 - re-read `get_task_details` for the *same* job while it is still `running` (3-minute cooldown). This is the loop that shows up as "一直调用 get_task_details" and costs a full context replay each time. Details for a finished job are always allowed.
 
-The hook also repairs a `run_command` whose `Cwd` still points at a deleted workspace (for example the pre-rename `.../stn3/local-executors`). Antigravity pins the workspace at conversation creation, so a long-lived conversation keeps sending that stale path to every command; the guard rewrites it to `GEMINIRON_REPO_ROOT` (default `/Users/san/Project/stn3/geminiron`) instead of letting the command fail and the model fall back to polling.
-
 The same hook records `conversationId` into `<state>/active_conversation.json`, which is how a dispatch learns where to deliver its completion wake-up. Only GeminIron MCP calls (`ServerName` matching the bridge, or one of this plugin's tool names) may update that binding — otherwise a tool call in any other open conversation would silently re-route completions to the wrong chat.
 
-Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads, and the edit bypass is `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`). Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
+Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads. Strict edit denial is opt-in with `GEMINIRON_STRICT_DELEGATE=1`; while strict mode is active, `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) bypasses the edit rule. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
 
 The same `hook-guard.mjs` is also registered for AGY's `Stop` event. It writes no model-visible output; it only persists `{fully_idle, terminationReason}` per conversation so the notifier can tell "turn really ended" from "no transcript writes for 8 seconds". Without that distinction a wake-up could be injected while the orchestrator was still finishing its own turn, which forced an extra re-plan. `Stop` handlers are a **flat** list (`[{type, command, timeout}]`), unlike `PreToolUse`'s `matcher` + `hooks` grouping; using the grouped shape makes AGY reject the whole file (`command hook must specify 'command'`) and silently drop the `PreToolUse` guard too, so the branding test asserts the flat shape.
 
@@ -189,7 +191,7 @@ npm test                                   # run the complete node:test suite
 ./scripts/publish.sh --build-ui            # rebuild the ui/ bundle, run tests, sync
 ```
 
-`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with its `.package-id` and copy-only legacy migration.
+`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`.
 
 Node.js **>= 18** is required. If `node` is not on `PATH`, use Antigravity's built-in Node; `dist/*.mjs` has zero runtime npm dependencies.
 

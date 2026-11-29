@@ -69,7 +69,7 @@ export function parseTimestamp(value: unknown): number | null {
 
 /**
  * Resolve state roots. An explicit `--state-dir` is authoritative and never
- * falls back to ambient/legacy/cache roots.
+ * falls back to ambient roots.
  */
 export function stateRoots(
   explicitStateDir: string | null | undefined,
@@ -86,10 +86,7 @@ export function stateRoots(
   const candidates = [
     env.PLUGIN_DATA,
     env.GEMINIRON_STATE_DIR,
-    env.LOCAL_EXECUTORS_STATE_DIR,
     path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron"),
-    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors"),
-    path.join(os.homedir(), ".cache", "local-executors"),
   ];
   const roots: string[] = [];
   const seen = new Set<string>();

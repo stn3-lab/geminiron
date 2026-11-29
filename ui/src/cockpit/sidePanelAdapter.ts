@@ -102,6 +102,7 @@ export function dashboardToCockpitPayload(
   return {
     dashboard: dashboard as unknown as Json,
     delegation_granularity: dashboard.granularity,
+    ...(dashboard.capabilities ? { capabilities: dashboard.capabilities } : {}),
   };
 }
 

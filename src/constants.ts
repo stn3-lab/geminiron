@@ -22,16 +22,6 @@ export function canonicalDefaultStateDir(): string {
   return path.resolve(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
 }
 
-/** State root of the pre-rebrand `local-executors` install. */
-export function canonicalLegacyStateDir(): string {
-  return path.resolve(os.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors");
-}
-
-/** Cache root used by the legacy `wait_jobs` helper. */
-export function canonicalLegacyCacheDir(): string {
-  return path.resolve(os.homedir(), ".cache", "local-executors");
-}
-
 export const DEFAULT_STATE_DIR = canonicalDefaultStateDir();
 
 /** File the PreToolUse hook rewrites with the conversation that just called a tool. */
@@ -55,13 +45,12 @@ export function conversationIdlePath(
 /**
  * Resolve the first non-empty value between two environment variable names.
  *
- * `resolveEnv("GEMINIRON_GRANULARITY", "LOCAL_EXECUTORS_GRANULARITY")` prefers the
- * rebranded variable and falls back to the legacy one, matching the Python
- * `os.environ.get(primary) or os.environ.get(legacy)` idiom. Values that still
- * contain an unexpanded `${...}` placeholder are ignored, as in server.py.
+ * `resolveEnv("GEMINIRON_GRANULARITY", "GEMINIRON_GRANULARITY_FALLBACK")`
+ * prefers the primary variable and may consult an optional fallback. Values
+ * that still contain an unexpanded `${...}` placeholder are ignored.
  */
-export function resolveEnv(primary: string, legacy?: string | null): string | null {
-  for (const key of [primary, legacy]) {
+export function resolveEnv(primary: string, fallback?: string | null): string | null {
+  for (const key of [primary, fallback]) {
     if (!key) continue;
     const value = process.env[key];
     if (value && !value.includes("${")) {
@@ -71,9 +60,9 @@ export function resolveEnv(primary: string, legacy?: string | null): string | nu
   return null;
 }
 
-/** Resolve the persisted state directory, honouring legacy overrides. */
+/** Resolve the persisted state directory, honouring explicit overrides. */
 export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
       const expanded = value.startsWith("~")

@@ -455,7 +455,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
   },
 ];
 
-/** Resolve the persisted state directory, honouring legacy overrides. */
+/** Resolve the persisted state directory, honouring explicit overrides. */
 export function resolveStateDir(): string {
   return resolveJobStateDir(process.env);
 }
@@ -483,12 +483,11 @@ function injectSurfaceMeta(html: string, surface: string): string {
  *
  * Both surfaces (inline and side panel) boot from the same
  * `dist/ui/dashboard.html` bundle; the surface is chosen at runtime from the
- * injected `agent-flow-surface` meta tag. `GEMINIRON_DASHBOARD_HTML` (or the
- * legacy `LOCAL_EXECUTORS_DASHBOARD_HTML`) overrides the bundle path.
+ * injected `agent-flow-surface` meta tag. `GEMINIRON_DASHBOARD_HTML` overrides
+ * the bundle path.
  */
 export function loadDashboardHtml(surface: string = "inline"): string {
-  const override =
-    process.env.GEMINIRON_DASHBOARD_HTML || process.env.LOCAL_EXECUTORS_DASHBOARD_HTML;
+  const override = process.env.GEMINIRON_DASHBOARD_HTML;
   const htmlPath = override
     ? path.resolve(expandHome(override))
     : path.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");

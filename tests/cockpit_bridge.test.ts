@@ -293,6 +293,7 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
       "generated_at",
       "project_root",
       "project_name",
+      "capabilities",
       "delegation_granularity",
       "priority_state",
       "pulse",
@@ -345,6 +346,8 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
     ]);
     assert.equal(state.context.usage_window, "since_reset");
     assert.equal(state.delegation_granularity, "balanced");
+    assert.equal(state.capabilities.claude, false);
+    assert.equal(state.capabilities.codex, false);
     assert.equal(state.priority_state, "done");
     assert.deepEqual(Object.keys(state.pulse), [
       "tone",
@@ -358,6 +361,27 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
     assert.equal(state.project_root, safeRealpath(fixture.project));
     assert.ok(!JSON.stringify(state).includes("待合并"));
     assert.ok(!JSON.stringify(state).includes("ready_to_merge"));
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
+test("cockpit capabilities reflect the selected host environment", () => {
+  const fixture = setup();
+  try {
+    const manager = new jobs.JobManager(fixture.state, {
+      pluginRoot: fixture.plugins,
+      now: () => NOW_SEC,
+      env: {},
+      probeCapabilities: () => ({ claude: true, codex: false, agentapi: true }),
+    });
+    const state = buildCockpitState(manager, fixture.monitor);
+    assert.deepEqual(state.capabilities, { claude: true, codex: false, agentapi: true });
+    assert.deepEqual(manager.getDashboardState().capabilities, {
+      claude: true,
+      codex: false,
+      agentapi: true,
+    });
   } finally {
     cleanup(fixture.base);
   }

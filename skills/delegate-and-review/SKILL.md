@@ -8,7 +8,7 @@ description: >-
 
 # Product-First Delegation Workflow
 
-GeminIron is the execution backbone: AGY is the product lead, planner, dispatcher, and reviewer. Executors do every edit, build, and test run.
+GeminIron is the execution backbone: AGY is the product lead, planner, dispatcher, and reviewer. Quick coherent single-repo fixes can stay in AGY to preserve the hot prefix cache; heavy, parallel, quota-offload, and cross-model review work belongs in an executor.
 
 ## Phase 0: Product Direction
 
@@ -28,7 +28,7 @@ GeminIron is the execution backbone: AGY is the product lead, planner, dispatche
 
 ## Task-Splitting Granularity
 
-Choose task boundaries by **natural problem boundaries**—architecture, file domain, or the explore/implement/review handoffs—not by expected duration or turn count. Read the active mode from `GEMINIRON_GRANULARITY` (legacy alias `LOCAL_EXECUTORS_GRANULARITY`), then `config.json`, or the dashboard's `delegation_granularity` field. The default is `balanced`.
+Choose task boundaries by **natural problem boundaries**—architecture, file domain, or the explore/implement/review handoffs—not by expected duration or turn count. Read the active mode from `GEMINIRON_GRANULARITY`, then `config.json`, or the dashboard's `delegation_granularity` field. The default is `balanced`.
 
 - `coarse`: Use one strong executor end-to-end for tightly coupled work.
 - `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
@@ -36,7 +36,7 @@ Choose task boundaries by **natural problem boundaries**—architecture, file do
 
 ## Phase 2: Dispatch Execution
 
-Delegate **all** code edits, UI builds, and test runs, even small targeted fixes. AGY never edits files or runs tests directly.
+Use **Delegation-Fit**: execute quick, coherent single-repository edits directly in AGY to keep Gemini's ~5-minute hot prefix cache warm. Delegate heavy or multi-file implementation, parallel worktree tasks, long test/build loops, quota offloading, and cross-model review through `dispatch_task`.
 
 Every dispatch must include:
 
@@ -54,7 +54,7 @@ Also:
 - Pass `allowed_paths=["server", "tests"]` when the task must stay inside a file domain; out-of-scope changes turn the `diff_scope` check and the verification gate to `warning`.
 - Every job payload includes `telemetry` (tokens, cache hit rate, turns, errors, cost) and `verification` (`gate_status`, `tests`/`typecheck`/`build`/`lint`/`diff_scope`, `diff_scope`, `review`). The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
 - Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and whenever state changes, so the always-visible side panel never shows another project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit user request for an in-chat snapshot.
-- The `hooks.json` PreToolUse guard denies raw executor log reads and direct edits to `.py`/`.ts`/config files outside `~/.gemini/antigravity/brain/`. If it blocks you, delegate the edit or write to the artifact directory; do not bypass unless `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is genuinely required.
+- The `hooks.json` PreToolUse guard always denies raw executor log reads. Direct edits to code/config files are allowed by default; when `GEMINIRON_STRICT_DELEGATE=1` is set they are denied outside `~/.gemini/antigravity/brain/`, and `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is the strict-mode bypass.
 
 ## Phase 3: Go Idle and Translate
 
@@ -76,9 +76,9 @@ Also:
 
 1. For worktree jobs, call `merge_worktree(job_id=..., cleanup=true)` after review.
 2. Use `get_task_details(..., include_diff=true)` only when a specific hunk must be inspected.
-3. Delegate the final verification run; do not run it yourself.
+3. For delegated work, let the executor complete the final verification run; quick coherent fixes executed directly can be verified in the same AGY turn.
 4. Report the product outcome, directly observed verification result, changed files in user terms, and any remaining risk. Do not expose raw `job_id`s or execution logs unless asked.
 
 ## Emergency Exception
 
-Direct work is allowed only for MCP bridge emergency recovery or when the user explicitly asks AGY to act directly. State the reason, fix only the emergency, and return to strict delegation.
+Direct work is allowed for quick coherent fixes, MCP bridge emergency recovery, or an explicit user request. Keep direct work narrow so the hot cache stays useful, and return to delegation for heavy or parallel work. Strict edit denial is opt-in with `GEMINIRON_STRICT_DELEGATE=1`.

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import * as fs10 from "node:fs";
-import * as path9 from "node:path";
+import * as fs11 from "node:fs";
+import * as path10 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import * as readline from "node:readline";
 
@@ -313,17 +313,17 @@ function readBounded(filePath, maxBytes = MAX_SCAN_BYTES) {
     }
   }
 }
-function analyzeStdout(path10, executor) {
-  const signature = fileStatSig(path10);
+function analyzeStdout(path11, executor) {
+  const signature = fileStatSig(path11);
   if (!signature) {
     return emptyAnalysis();
   }
-  const key = String(path10);
+  const key = String(path11);
   const cached = CACHE.get(key);
   if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
     return cached.analysis;
   }
-  const text2 = readBounded(path10);
+  const text2 = readBounded(path11);
   let analysis;
   if (executor === "claude") {
     analysis = parseClaude(text2);
@@ -335,8 +335,8 @@ function analyzeStdout(path10, executor) {
   CACHE.set(key, { size: signature.size, mtimeNs: signature.mtimeNs, analysis });
   return analysis;
 }
-function readTelemetry(path10, executor) {
-  return { ...analyzeStdout(path10, executor).telemetry };
+function readTelemetry(path11, executor) {
+  return { ...analyzeStdout(path11, executor).telemetry };
 }
 function isDict(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -827,12 +827,12 @@ function diffScopePaths(changedFiles) {
   }
   return paths;
 }
-function matchesPrefix(path10, prefix) {
+function matchesPrefix(path11, prefix) {
   const cleaned = prefix.trim().replace(/^\/+|\/+$/g, "");
   if (!cleaned || cleaned === ".") {
     return true;
   }
-  return path10 === cleaned || path10.startsWith(`${cleaned}/`);
+  return path11 === cleaned || path11.startsWith(`${cleaned}/`);
 }
 function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const paths = diffScopePaths(changedFiles ?? []);
@@ -850,9 +850,9 @@ function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const outside = [];
   const prefixes = (allowedPaths ?? []).filter((p) => typeof p === "string" && p.trim());
   if (prefixes.length > 0) {
-    for (const path10 of paths) {
-      if (!prefixes.some((prefix) => matchesPrefix(path10, prefix))) {
-        outside.push(path10);
+    for (const path11 of paths) {
+      if (!prefixes.some((prefix) => matchesPrefix(path11, prefix))) {
+        outside.push(path11);
       }
     }
   }
@@ -1615,7 +1615,6 @@ var ContextMonitor = class _ContextMonitor {
   antigravityDir;
   pluginsDir;
   stateDir;
-  _legacyStateDir;
   _clock;
   _analyzeStdout;
   _transcriptCache = /* @__PURE__ */ new Map();
@@ -1664,12 +1663,10 @@ var ContextMonitor = class _ContextMonitor {
           managerState,
           process.env.PLUGIN_DATA,
           process.env.GEMINIRON_STATE_DIR,
-          process.env.LOCAL_EXECUTORS_STATE_DIR,
           defaultStateDir
         )
       )
     );
-    this._legacyStateDir = safeRealpath(this.stateDir) === safeRealpath(defaultStateDir) ? path2.join(this.antigravityDir, "plugin_data", "local-executors") : null;
     const clockFn = options.clock ?? options.now ?? nowLocal;
     this._clock = () => {
       const value = clockFn();
@@ -1927,9 +1924,9 @@ var ContextMonitor = class _ContextMonitor {
       const conversationId = path2.basename(path2.dirname(path2.dirname(path2.dirname(target))));
       const annotationPath = path2.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
       const annotationSig = statSignature(annotationPath);
-      const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
+      const cacheKey2 = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
       const cachedConv = this._convCache.get(target);
-      if (cachedConv && cachedConv.key === cacheKey) {
+      if (cachedConv && cachedConv.key === cacheKey2) {
         conversations.push(cachedConv.data);
         continue;
       }
@@ -1940,7 +1937,7 @@ var ContextMonitor = class _ContextMonitor {
       }
       const conversation = this._buildConversation(conversationId, target, steps, jobRoots);
       if (conversation !== null) {
-        this._convCache.set(target, { key: cacheKey, data: conversation });
+        this._convCache.set(target, { key: cacheKey2, data: conversation });
         conversations.push(conversation);
       }
     }
@@ -2944,21 +2941,7 @@ var ContextMonitor = class _ContextMonitor {
     return jobs;
   }
   _scanJobs() {
-    const jobs = this._scanJobsDir(path2.join(this.stateDir, "jobs"));
-    if (this._legacyStateDir !== null) {
-      const legacyJobsDir = path2.join(this._legacyStateDir, "jobs");
-      if (isDir(legacyJobsDir)) {
-        const seen = new Set(jobs.map((job) => job.job_id));
-        for (const job of this._scanJobsDir(legacyJobsDir)) {
-          if (seen.has(job.job_id)) {
-            continue;
-          }
-          seen.add(job.job_id);
-          jobs.push(job);
-        }
-      }
-    }
-    return jobs;
+    return this._scanJobsDir(path2.join(this.stateDir, "jobs"));
   }
   // -- usage -------------------------------------------------------------
   static _weeklyReset(now, weekday, hour) {
@@ -3447,30 +3430,119 @@ var ContextMonitor = class _ContextMonitor {
 
 // src/cockpit_bridge.ts
 import * as crypto from "node:crypto";
-import * as fs4 from "node:fs";
+import * as fs5 from "node:fs";
 import * as http from "node:http";
-import * as path4 from "node:path";
+import * as path5 from "node:path";
 
-// src/constants.ts
+// src/capabilities.ts
+import * as fs4 from "node:fs";
 import * as os2 from "node:os";
 import * as path3 from "node:path";
+var DEFAULT_CACHE_TTL_MS = 3e4;
+var defaultCache = /* @__PURE__ */ new Map();
+function envValue(env, ...keys) {
+  for (const key of keys) {
+    const value = env[key];
+    if (typeof value === "string" && value) {
+      return value;
+    }
+  }
+  return "";
+}
+function homeDirFor(env, platform) {
+  return envValue(env, "HOME", "USERPROFILE") || os2.homedir();
+}
+function isExecutableFile(filePath) {
+  try {
+    if (!fs4.statSync(filePath).isFile()) {
+      return false;
+    }
+    fs4.accessSync(filePath, fs4.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function executableNames(command, platform) {
+  if (platform !== "win32") {
+    return [command];
+  }
+  return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
+}
+function findExecutable(command, env, platform = process.platform) {
+  const pathValue = envValue(env, "PATH", "Path", "path");
+  if (!pathValue) {
+    return null;
+  }
+  const pathApi = platform === "win32" ? path3.win32 : path3.posix;
+  const delimiter = platform === "win32" ? ";" : ":";
+  for (const rawDir of pathValue.split(delimiter)) {
+    const dir = rawDir.trim();
+    if (!dir) {
+      continue;
+    }
+    for (const name of executableNames(command, platform)) {
+      const candidate = pathApi.join(dir, name);
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+function hasAgentapi(env, platform, homeDir) {
+  const pathApi = platform === "win32" ? path3.win32 : path3.posix;
+  const bundled = pathApi.join(homeDir, ".gemini", "antigravity", "bin");
+  for (const name of executableNames("agentapi", platform)) {
+    if (isExecutableFile(pathApi.join(bundled, name))) {
+      return true;
+    }
+  }
+  return findExecutable("agentapi", env, platform) !== null;
+}
+function cacheKey(env, platform, homeDir) {
+  const pathValue = envValue(env, "PATH", "Path", "path");
+  return `${platform}\0${homeDir}\0${pathValue}`;
+}
+function probeEnvironmentCapabilities(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? homeDirFor(env, platform);
+  const cache = options.cache ?? defaultCache;
+  const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  const key = cacheKey(env, platform, homeDir);
+  const at = now();
+  const cached = cache.get(key);
+  if (cached && at - cached.at >= 0 && at - cached.at < ttlMs) {
+    return { ...cached.value };
+  }
+  const value = {
+    claude: findExecutable("claude", env, platform) !== null,
+    codex: findExecutable("codex", env, platform) !== null,
+    agentapi: hasAgentapi(env, platform, homeDir)
+  };
+  cache.set(key, { at, value });
+  return { ...value };
+}
+
+// src/constants.ts
+import * as os3 from "node:os";
+import * as path4 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var PACKAGE_ID = "com.stn3.geminiron";
 var SERVER_NAME = "geminiron";
 var SERVER_VERSION = "0.2.0";
-var PLUGIN_ROOT = path3.resolve(path3.dirname(fileURLToPath2(import.meta.url)), "..");
+var PLUGIN_ROOT = path4.resolve(path4.dirname(fileURLToPath2(import.meta.url)), "..");
 function canonicalDefaultStateDir() {
-  return path3.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
-}
-function canonicalLegacyStateDir() {
-  return path3.resolve(os2.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors");
+  return path4.resolve(os3.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
 }
 var DEFAULT_STATE_DIR = canonicalDefaultStateDir();
 function conversationBindingPath(stateDir = DEFAULT_STATE_DIR) {
-  return path3.join(stateDir, "active_conversation.json");
+  return path4.join(stateDir, "active_conversation.json");
 }
 function conversationIdlePath(conversationId, stateDir = DEFAULT_STATE_DIR) {
-  return path3.join(stateDir, "conversation_state", `${conversationId}.json`);
+  return path4.join(stateDir, "conversation_state", `${conversationId}.json`);
 }
 
 // src/cockpit_bridge.ts
@@ -3811,10 +3883,16 @@ function buildCockpitState(jobManager, contextMonitor, options = {}) {
   const resolvedRoot = typeof activeProject.project_root === "string" ? activeProject.project_root : null;
   const resolvedName = typeof activeProject.project_name === "string" ? activeProject.project_name : null;
   const focusBatchId = typeof dashboard.focus_batch_id === "string" ? dashboard.focus_batch_id : null;
+  const dashboardCapabilities = isDict2(dashboard.capabilities) ? {
+    claude: dashboard.capabilities.claude === true,
+    codex: dashboard.capabilities.codex === true,
+    agentapi: dashboard.capabilities.agentapi === true
+  } : probeEnvironmentCapabilities();
   return {
     generated_at: asNumber(dashboard.generated_at, jobManager.now()),
     project_root: resolvedRoot,
     project_name: resolvedName,
+    capabilities: dashboardCapabilities,
     delegation_granularity: asString(dashboard.delegation_granularity, "balanced"),
     priority_state: priority,
     pulse,
@@ -3825,7 +3903,7 @@ function buildCockpitState(jobManager, contextMonitor, options = {}) {
 }
 function readConfig(stateDir) {
   try {
-    const parsed = JSON.parse(fs4.readFileSync(path4.join(stateDir, "config.json"), "utf8"));
+    const parsed = JSON.parse(fs5.readFileSync(path5.join(stateDir, "config.json"), "utf8"));
     return isDict2(parsed) ? parsed : {};
   } catch {
     return {};
@@ -3965,10 +4043,10 @@ var CockpitHttpBridge = class {
     this.jobManager = manager;
     this.stateDir = safeRealpath(opts.stateDir ?? manager.stateDir);
     this.contextMonitor = contextMonitor ?? new ContextMonitor({ stateDir: this.stateDir });
-    this.pluginRoot = path4.resolve(opts.pluginRoot ?? manager.pluginRoot ?? PLUGIN_ROOT);
+    this.pluginRoot = path5.resolve(opts.pluginRoot ?? manager.pluginRoot ?? PLUGIN_ROOT);
     this.env = opts.env ?? process.env;
     this.config = resolveCockpitApiConfig(this.stateDir, this.env);
-    this.apiFile = path4.join(this.stateDir, "cockpit-api.json");
+    this.apiFile = path5.join(this.stateDir, "cockpit-api.json");
   }
   get enabled() {
     return this.config.enabled;
@@ -3993,7 +4071,7 @@ var CockpitHttpBridge = class {
   async startEnabled() {
     this.token = crypto.randomBytes(32).toString("hex");
     try {
-      const previous = JSON.parse(fs4.readFileSync(this.apiFile, "utf8"));
+      const previous = JSON.parse(fs5.readFileSync(this.apiFile, "utf8"));
       const pid = Number(previous?.pid);
       let alive = false;
       if (Number.isInteger(pid) && pid > 0) {
@@ -4005,7 +4083,7 @@ var CockpitHttpBridge = class {
         }
       }
       if (!alive) {
-        fs4.unlinkSync(this.apiFile);
+        fs5.unlinkSync(this.apiFile);
       }
     } catch {
     }
@@ -4047,7 +4125,7 @@ var CockpitHttpBridge = class {
         pid: process.pid,
         started_at: (/* @__PURE__ */ new Date()).toISOString()
       };
-      fs4.mkdirSync(this.stateDir, { recursive: true });
+      fs5.mkdirSync(this.stateDir, { recursive: true });
       this.writeApiFile(runtime);
       this.runtimeInfo = runtime;
       return runtime;
@@ -4063,7 +4141,7 @@ var CockpitHttpBridge = class {
     }
   }
   writeApiFile(runtime) {
-    const tempPath = path4.join(
+    const tempPath = path5.join(
       this.stateDir,
       `.cockpit-api.json.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`
     );
@@ -4079,12 +4157,12 @@ var CockpitHttpBridge = class {
       2
     ) + "\n";
     try {
-      fs4.writeFileSync(tempPath, payload, { encoding: "utf8", mode: 384 });
-      fs4.renameSync(tempPath, this.apiFile);
-      fs4.chmodSync(this.apiFile, 384);
+      fs5.writeFileSync(tempPath, payload, { encoding: "utf8", mode: 384 });
+      fs5.renameSync(tempPath, this.apiFile);
+      fs5.chmodSync(this.apiFile, 384);
     } catch (error) {
       try {
-        fs4.unlinkSync(tempPath);
+        fs5.unlinkSync(tempPath);
       } catch {
       }
       throw error;
@@ -4102,9 +4180,9 @@ var CockpitHttpBridge = class {
       });
     }
     try {
-      const current = JSON.parse(fs4.readFileSync(this.apiFile, "utf8"));
+      const current = JSON.parse(fs5.readFileSync(this.apiFile, "utf8"));
       if (isDict2(current) && (current.token === this.token || Number(current.pid) === process.pid)) {
-        fs4.unlinkSync(this.apiFile);
+        fs5.unlinkSync(this.apiFile);
       }
     } catch {
     }
@@ -4186,14 +4264,14 @@ var CockpitHttpBridge = class {
     this.sendJson(req, res, 404, { ok: false, error: "Not found" });
   }
   async serveWidget(req, res) {
-    const widgetPath = path4.join(this.pluginRoot, ...WIDGET_RELATIVE_PATH);
+    const widgetPath = path5.join(this.pluginRoot, ...WIDGET_RELATIVE_PATH);
     try {
-      const stat = fs4.statSync(widgetPath);
+      const stat = fs5.statSync(widgetPath);
       if (!stat.isFile()) {
         this.sendJson(req, res, 404, { ok: false, error: "Not found" });
         return;
       }
-      const payload = await fs4.promises.readFile(widgetPath);
+      const payload = await fs5.promises.readFile(widgetPath);
       this.applyCors(req, res);
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/javascript; charset=utf-8");
@@ -4295,22 +4373,22 @@ function validLimit(value) {
 }
 
 // src/notifier.ts
-import * as fs9 from "node:fs";
-import * as os4 from "node:os";
-import * as path8 from "node:path";
+import * as fs10 from "node:fs";
+import * as os5 from "node:os";
+import * as path9 from "node:path";
 import { spawn as spawn2 } from "node:child_process";
 
 // src/jobs.ts
-import * as fs8 from "node:fs";
-import * as os3 from "node:os";
-import * as path7 from "node:path";
+import * as fs9 from "node:fs";
+import * as os4 from "node:os";
+import * as path8 from "node:path";
 import { spawn, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes as randomBytes2 } from "node:crypto";
 
 // src/git_ops.ts
 import { spawnSync as spawnSync2 } from "node:child_process";
-import * as fs5 from "node:fs";
-import * as path5 from "node:path";
+import * as fs6 from "node:fs";
+import * as path6 from "node:path";
 function runGit(cwd, args, timeout = 3e4) {
   const result = spawnSync2("git", args, {
     cwd,
@@ -4346,11 +4424,11 @@ function isGitRepo(cwd) {
   return getRepoRoot(cwd) !== null;
 }
 function relativeInside(base, target) {
-  const rel = path5.relative(base, target);
+  const rel = path6.relative(base, target);
   if (rel === "") {
     return ".";
   }
-  if (rel === ".." || rel.startsWith(`..${path5.sep}`) || path5.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path6.sep}`) || path6.isAbsolute(rel)) {
     return null;
   }
   return rel;
@@ -4362,13 +4440,13 @@ function createWorktree(cwd, worktreeRoot, branchName) {
   }
   const resolvedCwd = safeRealpath(cwd);
   const relSubpath = relativeInside(repoRoot, resolvedCwd) ?? ".";
-  fs5.mkdirSync(path5.dirname(worktreeRoot), { recursive: true });
+  fs6.mkdirSync(path6.dirname(worktreeRoot), { recursive: true });
   const res = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"]);
   if (res.returncode !== 0) {
     throw new Error(`git worktree add failed: ${res.stderr.trim() || res.stdout.trim()}`);
   }
-  let effectiveCwd = safeRealpath(path5.join(worktreeRoot, relSubpath));
-  if (!fs5.existsSync(effectiveCwd)) {
+  let effectiveCwd = safeRealpath(path6.join(worktreeRoot, relSubpath));
+  if (!fs6.existsSync(effectiveCwd)) {
     effectiveCwd = safeRealpath(worktreeRoot);
   }
   const dirtyCheck = runGit(repoRoot, ["status", "--porcelain"]);
@@ -4418,7 +4496,7 @@ function getDiffSummary(cwd, includeDiff = false, maxLines = 250) {
   return result;
 }
 function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
-  if (!fs5.existsSync(worktreeRoot)) {
+  if (!fs6.existsSync(worktreeRoot)) {
     return { applied: false, error: `Worktree directory not found: ${worktreeRoot}` };
   }
   const untracked = runGit(worktreeRoot, ["ls-files", "--others", "--exclude-standard"]);
@@ -4476,7 +4554,7 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
 }
 function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
   const messages = [];
-  if (fs5.existsSync(worktreeRoot)) {
+  if (fs6.existsSync(worktreeRoot)) {
     const res = runGit(repoRoot, ["worktree", "remove", "--force", worktreeRoot]);
     if (res.returncode === 0) {
       messages.push(`Removed worktree ${worktreeRoot}`);
@@ -4497,22 +4575,22 @@ function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
 }
 
 // src/outcome.ts
-import * as fs6 from "node:fs";
-import * as path6 from "node:path";
+import * as fs7 from "node:fs";
+import * as path7 from "node:path";
 function isDict3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function readLogTail(filePath, maxBytes = 96 * 1024) {
   try {
-    const stat = fs6.statSync(filePath);
+    const stat = fs7.statSync(filePath);
     const start = Math.max(0, stat.size - maxBytes);
-    const fd = fs6.openSync(filePath, "r");
+    const fd = fs7.openSync(filePath, "r");
     try {
       const buffer = Buffer.alloc(stat.size - start);
-      fs6.readSync(fd, buffer, 0, buffer.length, start);
+      fs7.readSync(fd, buffer, 0, buffer.length, start);
       return buffer.toString("utf8");
     } finally {
-      fs6.closeSync(fd);
+      fs7.closeSync(fd);
     }
   } catch {
     return "";
@@ -4532,7 +4610,7 @@ function lastAssistantText(event) {
   return null;
 }
 function inferOutcomeFromLog(jobDir, executor) {
-  const text2 = readLogTail(path6.join(jobDir, "stdout.log"));
+  const text2 = readLogTail(path7.join(jobDir, "stdout.log"));
   if (!text2.trim()) {
     return null;
   }
@@ -4581,10 +4659,10 @@ function inferOutcomeFromLog(jobDir, executor) {
   return null;
   function finish(outcome) {
     if (summary) {
-      const target = path6.join(jobDir, "last_message.md");
+      const target = path7.join(jobDir, "last_message.md");
       try {
-        if (!fs6.existsSync(target) || fs6.statSync(target).size === 0) {
-          fs6.writeFileSync(target, summary, "utf8");
+        if (!fs7.existsSync(target) || fs7.statSync(target).size === 0) {
+          fs7.writeFileSync(target, summary, "utf8");
         }
       } catch {
       }
@@ -4594,14 +4672,14 @@ function inferOutcomeFromLog(jobDir, executor) {
 }
 function logQuietSec(jobDir, nowSec) {
   try {
-    return nowSec - fs6.statSync(path6.join(jobDir, "stdout.log")).mtimeMs / 1e3;
+    return nowSec - fs7.statSync(path7.join(jobDir, "stdout.log")).mtimeMs / 1e3;
   } catch {
     return null;
   }
 }
 
 // src/stream_parser.ts
-import * as fs7 from "node:fs";
+import * as fs8 from "node:fs";
 var MAX_STEPS = 40;
 var DETAIL_LIMIT = 240;
 var MODEL_SCAN_BYTES = 64 * 1024;
@@ -4699,16 +4777,16 @@ function eventModel(event) {
 function readPrefix(filePath, maxBytes) {
   let fd;
   try {
-    fd = fs7.openSync(filePath, "r");
+    fd = fs8.openSync(filePath, "r");
     const buffer = Buffer.alloc(maxBytes);
-    const read = fs7.readSync(fd, buffer, 0, maxBytes, 0);
+    const read = fs8.readSync(fd, buffer, 0, maxBytes, 0);
     return buffer.subarray(0, read).toString("utf8");
   } catch {
     return null;
   } finally {
     if (fd !== void 0) {
       try {
-        fs7.closeSync(fd);
+        fs8.closeSync(fd);
       } catch {
       }
     }
@@ -5247,12 +5325,12 @@ function parseText(raw) {
 }
 function parseStdout(stdoutPath, executor) {
   void executor;
-  if (!fs7.existsSync(stdoutPath)) {
+  if (!fs8.existsSync(stdoutPath)) {
     return new StreamTracker().snapshot();
   }
   let raw;
   try {
-    raw = fs7.readFileSync(stdoutPath, "utf8");
+    raw = fs8.readFileSync(stdoutPath, "utf8");
   } catch {
     return new StreamTracker().snapshot();
   }
@@ -5497,10 +5575,10 @@ function delayMs(ms) {
 }
 function expandUser2(value) {
   if (value === "~") {
-    return os3.homedir();
+    return os4.homedir();
   }
   if (value.startsWith("~/")) {
-    return path7.join(os3.homedir(), value.slice(2));
+    return path8.join(os4.homedir(), value.slice(2));
   }
   return value;
 }
@@ -5547,16 +5625,16 @@ function toReturnCode(code, signal) {
 }
 function ensureStateDir(stateDir) {
   try {
-    fs8.mkdirSync(stateDir, { recursive: true });
-    const marker = path7.join(stateDir, ".package-id");
+    fs9.mkdirSync(stateDir, { recursive: true });
+    const marker = path8.join(stateDir, ".package-id");
     let current = null;
     try {
-      current = fs8.readFileSync(marker, "utf8").trim();
+      current = fs9.readFileSync(marker, "utf8").trim();
     } catch {
       current = null;
     }
     if (current !== PACKAGE_ID) {
-      fs8.writeFileSync(marker, `${PACKAGE_ID}
+      fs9.writeFileSync(marker, `${PACKAGE_ID}
 `, "utf8");
     }
   } catch {
@@ -5564,7 +5642,7 @@ function ensureStateDir(stateDir) {
   return stateDir;
 }
 function resolveStateDir(env = process.env) {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
       return safeRealpath(expandUser2(value));
@@ -5583,14 +5661,12 @@ function normalizeDelegationGranularity(value) {
 }
 function getDelegationGranularity(stateDir, options = {}) {
   const env = options.env ?? process.env;
-  const envValue = normalizeDelegationGranularity(
-    env.GEMINIRON_GRANULARITY || env.LOCAL_EXECUTORS_GRANULARITY
-  );
-  if (envValue) {
-    return envValue;
+  const envValue2 = normalizeDelegationGranularity(env.GEMINIRON_GRANULARITY);
+  if (envValue2) {
+    return envValue2;
   }
   const pluginRoot = options.pluginRoot ?? PLUGIN_ROOT;
-  const candidates = [path7.join(pluginRoot, "config.json"), path7.join(stateDir, "config.json")];
+  const candidates = [path8.join(pluginRoot, "config.json"), path8.join(stateDir, "config.json")];
   const seen = /* @__PURE__ */ new Set();
   for (const configPath of candidates) {
     let resolved;
@@ -5605,7 +5681,7 @@ function getDelegationGranularity(stateDir, options = {}) {
     seen.add(resolved);
     let config;
     try {
-      config = JSON.parse(fs8.readFileSync(resolved, "utf8"));
+      config = JSON.parse(fs9.readFileSync(resolved, "utf8"));
     } catch {
       continue;
     }
@@ -5626,7 +5702,7 @@ function validateCwd(cwdStr) {
   const resolved = safeRealpath(expandUser2(cwdStr));
   let stat;
   try {
-    stat = fs8.statSync(resolved);
+    stat = fs9.statSync(resolved);
   } catch {
     throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
   }
@@ -5634,7 +5710,7 @@ function validateCwd(cwdStr) {
     throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
   }
   const blocked = new Set(BLOCKED_ROOTS.map((root) => safeRealpath(root)));
-  const home = safeRealpath(os3.homedir());
+  const home = safeRealpath(os4.homedir());
   if (blocked.has(resolved) || resolved === home) {
     throw new Error(`Refusing to run executor directly in protected root directory: ${resolved}`);
   }
@@ -5659,18 +5735,18 @@ function gitCommonRepoRoot(cwd) {
     return null;
   }
   let common = expandUser2(raw);
-  if (!path7.isAbsolute(common)) {
-    common = path7.join(cwd, common);
+  if (!path8.isAbsolute(common)) {
+    common = path8.join(cwd, common);
   }
   try {
     common = safeRealpath(common);
   } catch {
     return null;
   }
-  if (path7.basename(common) === ".git") {
+  if (path8.basename(common) === ".git") {
     try {
-      if (fs8.statSync(common).isDirectory()) {
-        return path7.dirname(common);
+      if (fs9.statSync(common).isDirectory()) {
+        return path8.dirname(common);
       }
     } catch {
       return null;
@@ -5684,12 +5760,12 @@ function resolveProjectIdentity(cwdPath, worktreeInput) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path7.basename(root2) || root2];
+      return [root2, path8.basename(root2) || root2];
     }
   }
   const cwdText = cwdPath === null || cwdPath === void 0 ? "" : String(cwdPath).trim();
   const raw = cwdText ? expandUser2(cwdText) : process.cwd();
-  if (cwdText && fs8.existsSync(raw)) {
+  if (cwdText && fs9.existsSync(raw)) {
     let top = null;
     try {
       top = getRepoRoot(raw);
@@ -5700,18 +5776,18 @@ function resolveProjectIdentity(cwdPath, worktreeInput) {
       const normalized = gitCommonRepoRoot(top);
       const rootPath = normalized ?? top;
       const root2 = safeRealpath(expandUser2(rootPath));
-      return [root2, path7.basename(root2) || root2];
+      return [root2, path8.basename(root2) || root2];
     }
   }
   for (const key of ["repo_root", "repository_root", "original_cwd"]) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path7.basename(root2) || root2];
+      return [root2, path8.basename(root2) || root2];
     }
   }
   const root = safeRealpath(raw);
-  return [root, path7.basename(root) || root];
+  return [root, path8.basename(root) || root];
 }
 function inferMode(role, mode) {
   if (mode) {
@@ -5787,6 +5863,12 @@ ${prompt}` : prompt;
   }
   throw new Error(`Unsupported executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
 }
+function missingExecutorMessage(executor) {
+  const label = executor === "claude" ? "Claude Code" : "Codex";
+  const command = executor === "claude" ? "claude" : "codex";
+  const install = executor === "claude" ? "npm install -g @anthropic-ai/claude-code" : "npm install -g @openai/codex";
+  return `Cannot start ${label} jobs because the \`${command}\` CLI was not found on PATH. Install it (for example: ${install}), then restart Antigravity. GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs.`;
+}
 function truncateText(text2, limit) {
   if (cpLength(text2) <= limit) {
     return [text2, false];
@@ -5800,7 +5882,7 @@ function truncateText(text2, limit) {
 function extractClaudeResult(stdoutPath, lastMsgPath) {
   let raw = "";
   try {
-    raw = fs8.readFileSync(stdoutPath, "utf8").trim();
+    raw = fs9.readFileSync(stdoutPath, "utf8").trim();
   } catch {
     raw = "";
   }
@@ -5853,7 +5935,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
     summary = raw;
   }
   if (summary) {
-    fs8.writeFileSync(lastMsgPath, summary, "utf8");
+    fs9.writeFileSync(lastMsgPath, summary, "utf8");
   }
   return [sessionId, summary];
 }
@@ -5868,7 +5950,7 @@ function scanCodexJsonl(stdoutPath) {
 function readTail(filePath, lines) {
   let content;
   try {
-    content = fs8.readFileSync(filePath, "utf8");
+    content = fs9.readFileSync(filePath, "utf8");
   } catch {
     return "";
   }
@@ -5880,7 +5962,7 @@ function readTail(filePath, lines) {
 }
 function fileSize(filePath) {
   try {
-    return fs8.statSync(filePath).size;
+    return fs9.statSync(filePath).size;
   } catch {
     return 0;
   }
@@ -5988,7 +6070,7 @@ function jobTitle(meta) {
     const stdoutPath = meta.stdout_path;
     if (typeof stdoutPath === "string" && stdoutPath) {
       try {
-        prompt = fs8.readFileSync(path7.join(path7.dirname(stdoutPath), "prompt.txt"), "utf8");
+        prompt = fs9.readFileSync(path8.join(path8.dirname(stdoutPath), "prompt.txt"), "utf8");
       } catch {
         prompt = "";
       }
@@ -6004,7 +6086,7 @@ function jobTitle(meta) {
   return ROLE_TITLES[role] ?? "\u534F\u4F5C\u4EFB\u52A1";
 }
 function safeDiffSummary(cwd, includeDiff = false, maxLines = 250) {
-  if (!fs8.existsSync(cwd)) {
+  if (!fs9.existsSync(cwd)) {
     return {
       is_git_repo: false,
       changed_files: [],
@@ -6024,6 +6106,8 @@ var JobManager = class _JobManager {
   pluginRoot;
   clock;
   cliBuilder;
+  usesDefaultCliBuilder;
+  capabilityProbe;
   env;
   procs = /* @__PURE__ */ new Map();
   doneEvents = /* @__PURE__ */ new Map();
@@ -6031,21 +6115,27 @@ var JobManager = class _JobManager {
   cockpitStateBuilder = null;
   constructor(stateDir, options = {}) {
     this.stateDir = safeRealpath(expandUser2(stateDir));
-    this.jobsDir = path7.join(this.stateDir, "jobs");
-    this.worktreesDir = path7.join(this.stateDir, "worktrees");
-    this.activeContextPath = path7.join(this.stateDir, "active_context.json");
+    this.jobsDir = path8.join(this.stateDir, "jobs");
+    this.worktreesDir = path8.join(this.stateDir, "worktrees");
+    this.activeContextPath = path8.join(this.stateDir, "active_context.json");
     this.conversationBindingPath = conversationBindingPath(this.stateDir);
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
     this.clock = options.now ?? (() => Date.now() / 1e3);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
+    this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
+    this.capabilityProbe = options.probeCapabilities ?? probeEnvironmentCapabilities;
     this.env = options.env ?? process.env;
     ensureStateDir(this.stateDir);
-    fs8.mkdirSync(this.jobsDir, { recursive: true });
-    fs8.mkdirSync(this.worktreesDir, { recursive: true });
+    fs9.mkdirSync(this.jobsDir, { recursive: true });
+    fs9.mkdirSync(this.worktreesDir, { recursive: true });
   }
   /** Epoch-seconds clock (injectable). */
   now() {
     return this.clock();
+  }
+  /** Best-effort external CLI availability for the dashboard and dispatch. */
+  capabilities() {
+    return this.capabilityProbe({ env: this.env });
   }
   /**
    * Conversation that most recently invoked a GeminIron tool.
@@ -6057,7 +6147,7 @@ var JobManager = class _JobManager {
    */
   currentConversationId() {
     try {
-      const raw = JSON.parse(fs8.readFileSync(this.conversationBindingPath, "utf8"));
+      const raw = JSON.parse(fs9.readFileSync(this.conversationBindingPath, "utf8"));
       if (!isDict5(raw)) {
         return null;
       }
@@ -6089,73 +6179,40 @@ var JobManager = class _JobManager {
     return merged;
   }
   metaPath(jobId) {
-    return path7.join(this.jobsDir, jobId, "meta.json");
+    return path8.join(this.jobsDir, jobId, "meta.json");
   }
-  /** Legacy job history, only when this manager runs the canonical root. */
-  legacyJobsDir() {
-    try {
-      if (safeRealpath(this.stateDir) !== safeRealpath(canonicalDefaultStateDir())) {
-        return null;
-      }
-      const legacy = path7.join(canonicalLegacyStateDir(), "jobs");
-      if (fs8.existsSync(legacy) && fs8.statSync(legacy).isDirectory() && safeRealpath(legacy) !== safeRealpath(this.jobsDir)) {
-        return legacy;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  /** Return `[metaPath, isLegacy]` pairs, current state dir first. */
+  /** Return meta paths from this manager's state dir, newest names last. */
   metaSources() {
     const sources = [];
     try {
-      for (const name of fs8.readdirSync(this.jobsDir).sort()) {
-        const candidate = path7.join(this.jobsDir, name, "meta.json");
-        if (fs8.existsSync(candidate)) {
-          sources.push([candidate, false]);
+      for (const name of fs9.readdirSync(this.jobsDir).sort()) {
+        const candidate = path8.join(this.jobsDir, name, "meta.json");
+        if (fs9.existsSync(candidate)) {
+          sources.push(candidate);
         }
       }
     } catch {
-    }
-    const legacy = this.legacyJobsDir();
-    if (legacy !== null) {
-      try {
-        for (const name of fs8.readdirSync(legacy).sort()) {
-          const candidate = path7.join(legacy, name, "meta.json");
-          if (fs8.existsSync(candidate)) {
-            sources.push([candidate, true]);
-          }
-        }
-      } catch {
-      }
     }
     return sources;
   }
   _save_meta(meta) {
     const withIdentity = this.ensureProjectIdentity(meta);
-    const jobDir = path7.join(this.jobsDir, String(withIdentity.job_id));
-    fs8.mkdirSync(jobDir, { recursive: true });
-    const tmp = path7.join(jobDir, "meta.json.tmp");
-    fs8.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
-    fs8.renameSync(tmp, path7.join(jobDir, "meta.json"));
+    const jobDir = path8.join(this.jobsDir, String(withIdentity.job_id));
+    fs9.mkdirSync(jobDir, { recursive: true });
+    const tmp = path8.join(jobDir, "meta.json.tmp");
+    fs9.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
+    fs9.renameSync(tmp, path8.join(jobDir, "meta.json"));
   }
   /** camelCase alias for the atomic meta writer. */
   saveMeta(meta) {
     this._save_meta(meta);
   }
   loadMeta(jobId) {
-    let target = this.metaPath(jobId);
-    if (!fs8.existsSync(target)) {
-      const legacy = this.legacyJobsDir();
-      const legacyPath = legacy !== null ? path7.join(legacy, jobId, "meta.json") : null;
-      if (legacyPath !== null && fs8.existsSync(legacyPath) && fs8.statSync(legacyPath).isFile()) {
-        target = legacyPath;
-      } else {
-        throw new Error(`Unknown job_id: ${jobId}`);
-      }
+    const target = this.metaPath(jobId);
+    if (!fs9.existsSync(target)) {
+      throw new Error(`Unknown job_id: ${jobId}`);
     }
-    const meta = JSON.parse(fs8.readFileSync(target, "utf8"));
+    const meta = JSON.parse(fs9.readFileSync(target, "utf8"));
     return this.ensureProjectIdentity(meta);
   }
   load_meta(jobId) {
@@ -6169,7 +6226,7 @@ var JobManager = class _JobManager {
     const name = meta.project_name;
     if (typeof root === "string" && root.trim()) {
       if (typeof name !== "string" || !name.trim()) {
-        meta.project_name = path7.basename(root) || root;
+        meta.project_name = path8.basename(root) || root;
       }
       return meta;
     }
@@ -6191,7 +6248,7 @@ var JobManager = class _JobManager {
   loadActiveContext() {
     let data;
     try {
-      data = JSON.parse(fs8.readFileSync(this.activeContextPath, "utf8"));
+      data = JSON.parse(fs9.readFileSync(this.activeContextPath, "utf8"));
     } catch {
       return null;
     }
@@ -6204,7 +6261,7 @@ var JobManager = class _JobManager {
     }
     const name = data.project_name;
     if (typeof name !== "string" || !name.trim()) {
-      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path7.basename(root) || root;
+      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path8.basename(root) || root;
     }
     return data;
   }
@@ -6218,7 +6275,7 @@ var JobManager = class _JobManager {
     const root = String(projectRoot);
     let name = projectName;
     if (!name) {
-      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path7.basename(root) || root;
+      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path8.basename(root) || root;
     }
     const payload = {
       project_root: root,
@@ -6226,10 +6283,10 @@ var JobManager = class _JobManager {
       batch_id: batchId ?? null,
       updated_at: this.clock()
     };
-    fs8.mkdirSync(this.stateDir, { recursive: true });
-    const tmp = path7.join(this.stateDir, "active_context.json.tmp");
-    fs8.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
-    fs8.renameSync(tmp, this.activeContextPath);
+    fs9.mkdirSync(this.stateDir, { recursive: true });
+    const tmp = path8.join(this.stateDir, "active_context.json.tmp");
+    fs9.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs9.renameSync(tmp, this.activeContextPath);
     return payload;
   }
   save_active_context(projectRoot, projectName, batchId) {
@@ -6250,10 +6307,10 @@ var JobManager = class _JobManager {
         )}.`
       );
     }
-    const configPath = path7.join(this.stateDir, "config.json");
+    const configPath = path8.join(this.stateDir, "config.json");
     let existing = {};
     try {
-      const raw = JSON.parse(fs8.readFileSync(configPath, "utf8"));
+      const raw = JSON.parse(fs9.readFileSync(configPath, "utf8"));
       if (isDict5(raw)) {
         existing = raw;
       }
@@ -6261,23 +6318,23 @@ var JobManager = class _JobManager {
       existing = {};
     }
     const payload = { ...existing, delegation_granularity: normalized };
-    fs8.mkdirSync(this.stateDir, { recursive: true });
-    const tempPath = path7.join(
+    fs9.mkdirSync(this.stateDir, { recursive: true });
+    const tempPath = path8.join(
       this.stateDir,
       `.config.json.${process.pid}.${Date.now()}.${randomBytes2(4).toString("hex")}.tmp`
     );
     try {
-      fs8.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}
+      fs9.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}
 `, "utf8");
-      fs8.renameSync(tempPath, configPath);
+      fs9.renameSync(tempPath, configPath);
     } catch (error) {
       try {
-        fs8.unlinkSync(tempPath);
+        fs9.unlinkSync(tempPath);
       } catch {
       }
       throw error;
     }
-    const committed = JSON.parse(fs8.readFileSync(configPath, "utf8"));
+    const committed = JSON.parse(fs9.readFileSync(configPath, "utf8"));
     return normalizeDelegationGranularity(committed?.delegation_granularity) ?? normalized;
   }
   set_delegation_granularity(granularity) {
@@ -6320,12 +6377,12 @@ var JobManager = class _JobManager {
     if (this.procs.has(jobId) || this.finalizing.has(jobId)) {
       return latest;
     }
-    const quietSec = logQuietSec(path7.join(this.jobsDir, jobId), this.clock());
+    const quietSec = logQuietSec(path8.join(this.jobsDir, jobId), this.clock());
     if (quietSec !== null && quietSec < ORPHAN_LOG_SETTLE_SEC) {
       return latest;
     }
     const inferred = inferOutcomeFromLog(
-      path7.join(this.jobsDir, jobId),
+      path8.join(this.jobsDir, jobId),
       typeof latest.executor === "string" ? latest.executor : null
     );
     latest.status = "interrupted";
@@ -6380,16 +6437,19 @@ var JobManager = class _JobManager {
     const projectRoot = opts.projectRoot ?? opts.project_root ?? null;
     const projectName = opts.projectName ?? opts.project_name ?? null;
     const baseCwd = validateCwd(opts.cwd);
+    if (this.usesDefaultCliBuilder && !this.capabilities()[executor]) {
+      throw new Error(missingExecutorMessage(executor));
+    }
     const stamp = new Date(this.clock() * 1e3);
     const hhmmss = String(stamp.getHours()).padStart(2, "0") + String(stamp.getMinutes()).padStart(2, "0") + String(stamp.getSeconds()).padStart(2, "0");
     const jobId = `${executor}-${hhmmss}-${randomBytes2(3).toString("hex")}`;
-    const jobDir = path7.join(this.jobsDir, jobId);
-    fs8.mkdirSync(jobDir, { recursive: true });
+    const jobDir = path8.join(this.jobsDir, jobId);
+    fs9.mkdirSync(jobDir, { recursive: true });
     let worktreeInfo = null;
     let effectiveCwd = baseCwd;
     if (useWorktree && !resumeSessionId) {
       const branchName = `geminiron/${jobId}`;
-      const wtRoot = path7.join(this.worktreesDir, jobId);
+      const wtRoot = path8.join(this.worktreesDir, jobId);
       worktreeInfo = createWorktree(baseCwd, wtRoot, branchName);
       effectiveCwd = String(worktreeInfo.effective_cwd);
     }
@@ -6397,7 +6457,7 @@ var JobManager = class _JobManager {
     let resolvedName;
     if (projectRoot) {
       resolvedRoot = safeRealpath(expandUser2(projectRoot));
-      resolvedName = projectName || path7.basename(resolvedRoot) || resolvedRoot;
+      resolvedName = projectName || path8.basename(resolvedRoot) || resolvedRoot;
     } else {
       [resolvedRoot, resolvedName] = resolveProjectIdentity(baseCwd, worktreeInfo);
     }
@@ -6405,10 +6465,10 @@ var JobManager = class _JobManager {
     const fullPrompt = resumeSessionId ? prompt : `${ROLE_PREAMBLES[role]}
 
 ${prompt}`;
-    const stdoutPath = path7.join(jobDir, "stdout.log");
-    const stderrPath = path7.join(jobDir, "stderr.log");
-    const lastMsgPath = path7.join(jobDir, "last_message.md");
-    fs8.writeFileSync(path7.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
+    const stdoutPath = path8.join(jobDir, "stdout.log");
+    const stderrPath = path8.join(jobDir, "stderr.log");
+    const lastMsgPath = path8.join(jobDir, "last_message.md");
+    fs9.writeFileSync(path8.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
     const [cmd, stdinText] = this.cliBuilder(
       executor,
       fullPrompt,
@@ -6525,8 +6585,8 @@ ${prompt}`;
     let outFd;
     let errFd;
     try {
-      outFd = fs8.openSync(stdoutPath, "w");
-      errFd = fs8.openSync(stderrPath, "w");
+      outFd = fs9.openSync(stdoutPath, "w");
+      errFd = fs9.openSync(stderrPath, "w");
     } catch {
       try {
         const meta2 = this.loadMeta(jobId);
@@ -6573,9 +6633,9 @@ ${prompt}`;
         });
       });
       if (!spawnResult.ok) {
-        const message = spawnResult.error.code === "ENOENT" ? `Executable not found: ${spawnResult.error.message}` : `Runner error: ${spawnResult.error.message}`;
+        const message = spawnResult.error.code === "ENOENT" ? missingExecutorMessage(executor) : `Runner error: ${spawnResult.error.message}`;
         try {
-          fs8.writeSync(errFd, Buffer.from(`${message}
+          fs9.writeSync(errFd, Buffer.from(`${message}
 `, "utf8"));
         } catch {
         }
@@ -6655,7 +6715,7 @@ ${prompt}`;
             lastLoopCheck = now;
             let currentSignature = signature;
             try {
-              const stat = fs8.statSync(stdoutPath, { bigint: true });
+              const stat = fs9.statSync(stdoutPath, { bigint: true });
               currentSignature = { size: Number(stat.size), mtimeNs: stat.mtimeNs };
             } catch {
               currentSignature = signature;
@@ -6688,32 +6748,32 @@ ${prompt}`;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       try {
-        fs8.writeSync(errFd, Buffer.from(`Runner error: ${message}
+        fs9.writeSync(errFd, Buffer.from(`Runner error: ${message}
 `, "utf8"));
       } catch {
       }
       exitCode = 1;
     } finally {
       try {
-        fs8.closeSync(outFd);
+        fs9.closeSync(outFd);
       } catch {
       }
       try {
-        fs8.closeSync(errFd);
+        fs9.closeSync(errFd);
       } catch {
       }
     }
     this.finalizing.add(jobId);
     let parsedSessionId = null;
     try {
-      if (fs8.existsSync(stdoutPath)) {
+      if (fs9.existsSync(stdoutPath)) {
         if (executor === "claude") {
           parsedSessionId = extractClaudeResult(stdoutPath, lastMsgPath)[0];
         } else {
           const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
           parsedSessionId = sessionId;
-          if (!fs8.existsSync(lastMsgPath) && fallback) {
-            fs8.writeFileSync(lastMsgPath, fallback, "utf8");
+          if (!fs9.existsSync(lastMsgPath) && fallback) {
+            fs9.writeFileSync(lastMsgPath, fallback, "utf8");
           }
         }
       }
@@ -6859,8 +6919,8 @@ ${prompt}`;
         }
       } else {
         let summaryText = "";
-        if (fs8.existsSync(lastMsgPath)) {
-          summaryText = fs8.readFileSync(lastMsgPath, "utf8").trim();
+        if (fs9.existsSync(lastMsgPath)) {
+          summaryText = fs9.readFileSync(lastMsgPath, "utf8").trim();
         } else if (meta.executor === "claude") {
           [, summaryText] = extractClaudeResult(stdoutPath, lastMsgPath);
         }
@@ -6897,7 +6957,7 @@ ${prompt}`;
       throw new Error(`Job ${jobId} has no recorded session_id; cannot resume.`);
     }
     const effCwd = String(prev.effective_cwd);
-    if (!fs8.existsSync(effCwd)) {
+    if (!fs9.existsSync(effCwd)) {
       throw new Error(`Job working directory no longer exists: ${effCwd}`);
     }
     const batchId = (opts.batchId ?? opts.batch_id) != null ? opts.batchId ?? opts.batch_id : prev.batch_id ?? null;
@@ -6935,10 +6995,10 @@ ${prompt}`;
   loadAllMetas() {
     const metas = [];
     const seen = /* @__PURE__ */ new Set();
-    for (const [source, isLegacy] of this.metaSources()) {
+    for (const source of this.metaSources()) {
       let raw;
       try {
-        raw = JSON.parse(fs8.readFileSync(source, "utf8"));
+        raw = JSON.parse(fs9.readFileSync(source, "utf8"));
       } catch {
         continue;
       }
@@ -6952,7 +7012,7 @@ ${prompt}`;
       seen.add(jobId);
       const hadIdentity = typeof raw.project_root === "string" && Boolean(raw.project_root);
       const meta = this.ensureProjectIdentity(raw);
-      if (!hadIdentity && !isLegacy) {
+      if (!hadIdentity) {
         try {
           this._save_meta(meta);
         } catch {
@@ -7052,7 +7112,7 @@ ${prompt}`;
     if (activityTimestamps.length === 0) {
       for (const activityPath of [stdoutPath, stderrPath, lastMsgPath]) {
         try {
-          activityTimestamps.push(fs8.statSync(activityPath).mtimeMs / 1e3);
+          activityTimestamps.push(fs9.statSync(activityPath).mtimeMs / 1e3);
         } catch {
           continue;
         }
@@ -7107,8 +7167,8 @@ ${prompt}`;
       }
     }
     let summaryPreview = snapshot.last_text || "";
-    if (!summaryPreview && fs8.existsSync(lastMsgPath)) {
-      summaryPreview = fs8.readFileSync(lastMsgPath, "utf8").trim();
+    if (!summaryPreview && fs9.existsSync(lastMsgPath)) {
+      summaryPreview = fs9.readFileSync(lastMsgPath, "utf8").trim();
     }
     const finishedAt = meta.finished_at ?? null;
     const elapsed = roundHalfEven((Number(finishedAt) || this.clock()) - Number(meta.created_at ?? this.clock()), 1);
@@ -7290,17 +7350,17 @@ ${prompt}`;
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
     if (normalized !== null) {
-      return [normalized, path7.basename(normalized) || normalized];
+      return [normalized, path8.basename(normalized) || normalized];
     }
     const context = this.loadActiveContext();
     if (context !== null) {
       const root2 = _JobManager.coerceProjectRoot(context.project_root);
-      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs8.existsSync(root2));
+      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs9.existsSync(root2));
       if (contextUsable && root2 !== null) {
         if (root2 === ALL_PROJECTS_ROOT) {
           return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
         }
-        const name2 = context.project_name || path7.basename(root2) || root2;
+        const name2 = context.project_name || path8.basename(root2) || root2;
         const running = _JobManager.projectsWithRunningJobs(metas);
         if (!running.has(root2) && running.size > 0) {
           let liveRoot = null;
@@ -7319,7 +7379,7 @@ ${prompt}`;
           }
           if (liveRoot !== null) {
             const liveName = liveMetas.find((meta) => meta.project_name)?.project_name ?? null;
-            return [liveRoot, liveName || path7.basename(liveRoot) || liveRoot];
+            return [liveRoot, liveName || path8.basename(liveRoot) || liveRoot];
           }
         }
         return [root2, name2];
@@ -7348,7 +7408,7 @@ ${prompt}`;
     if (root === ALL_PROJECTS_ROOT) {
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
-    const name = latest.project_name || path7.basename(root) || root;
+    const name = latest.project_name || path8.basename(root) || root;
     return [root, name];
   }
   dashboardProjects(metas, activeProject) {
@@ -7379,7 +7439,7 @@ ${prompt}`;
       const name = root === activeRoot ? activeProject.project_name : projectMetas.find((meta) => meta.project_name)?.project_name ?? null;
       projects.push({
         project_root: root,
-        project_name: name || path7.basename(root) || root,
+        project_name: name || path8.basename(root) || root,
         running,
         total: projectMetas.length,
         updated_at: timestamps.length ? Math.max(...timestamps) : null
@@ -7505,6 +7565,7 @@ ${prompt}`;
     }
     return {
       generated_at: this.clock(),
+      capabilities: this.capabilities(),
       active_project: activeProject,
       delegation_granularity: getDelegationGranularity(this.stateDir, {
         pluginRoot: this.pluginRoot,
@@ -7646,7 +7707,7 @@ ${prompt}`;
     const lastMsgPath = String(meta.last_msg_path);
     const stdoutPath = String(meta.stdout_path);
     const stderrPath = String(meta.stderr_path);
-    let fullMsg = fs8.existsSync(lastMsgPath) ? fs8.readFileSync(lastMsgPath, "utf8").trim() : "";
+    let fullMsg = fs9.existsSync(lastMsgPath) ? fs9.readFileSync(lastMsgPath, "utf8").trim() : "";
     const [truncatedMsg, msgTruncated] = truncateText(fullMsg, 6e3);
     fullMsg = truncatedMsg;
     const analysis = analyzeStdout(stdoutPath, meta.executor ?? null);
@@ -7737,10 +7798,10 @@ ${prompt}`;
     if (action === "list") {
       const byId = /* @__PURE__ */ new Map();
       const order = /* @__PURE__ */ new Map();
-      for (const [source] of this.metaSources()) {
+      for (const source of this.metaSources()) {
         let meta2;
         try {
-          meta2 = this.reconcileLiveness(JSON.parse(fs8.readFileSync(source, "utf8")));
+          meta2 = this.reconcileLiveness(JSON.parse(fs9.readFileSync(source, "utf8")));
         } catch {
           continue;
         }
@@ -7757,7 +7818,7 @@ ${prompt}`;
           session_id: meta2.session_id ?? null
         });
         try {
-          order.set(id, fs8.statSync(source).mtimeMs / 1e3);
+          order.set(id, fs9.statSync(source).mtimeMs / 1e3);
         } catch {
           order.set(id, 0);
         }
@@ -7815,25 +7876,22 @@ ${prompt}`;
   manage_job(action, jobId, limit = 20) {
     return this.manageJob(action, jobId, limit);
   }
-  /**
-   * Lightweight job rows for the context monitor: current state dir first, then
-   * legacy history (canonical root only), deduplicated by job_id.
-   */
+  /** Lightweight job rows for the context monitor, deduplicated by job_id. */
   listJobsForMonitor() {
     const jobs = [];
     const seen = /* @__PURE__ */ new Set();
-    for (const [source] of this.metaSources()) {
+    for (const source of this.metaSources()) {
       let meta;
       try {
-        meta = JSON.parse(fs8.readFileSync(source, "utf8"));
+        meta = JSON.parse(fs9.readFileSync(source, "utf8"));
       } catch {
         continue;
       }
       if (!isDict5(meta)) {
         continue;
       }
-      const jobDir = path7.dirname(source);
-      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path7.basename(jobDir);
+      const jobDir = path8.dirname(source);
+      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path8.basename(jobDir);
       if (seen.has(jobId)) {
         continue;
       }
@@ -7841,7 +7899,7 @@ ${prompt}`;
       let executor = typeof meta.executor === "string" && meta.executor ? meta.executor : jobId.split("-")[0];
       let telemetryData = {};
       try {
-        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path7.join(jobDir, "stdout.log");
+        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path8.join(jobDir, "stdout.log");
         telemetryData = analyzeStdout(stdoutPath, executor || null).telemetry;
       } catch {
         telemetryData = {};
@@ -7885,21 +7943,21 @@ function isDict6(value) {
 }
 function expandUser3(value) {
   if (value === "~") {
-    return os4.homedir();
+    return os5.homedir();
   }
   if (value.startsWith("~/")) {
-    return path8.join(os4.homedir(), value.slice(2));
+    return path9.join(os5.homedir(), value.slice(2));
   }
   return value;
 }
 function resolveStateDir2(env = process.env) {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
-      return path8.resolve(expandUser3(value));
+      return path9.resolve(expandUser3(value));
     }
   }
-  return path8.join(os4.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
+  return path9.join(os5.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
 }
 function clip2(text2, max) {
   const flat = text2.replace(/\r/g, "").trim();
@@ -7911,7 +7969,7 @@ function clip2(text2, max) {
 function readJobSnapshot(jobDir) {
   let meta;
   try {
-    const raw = JSON.parse(fs9.readFileSync(path8.join(jobDir, "meta.json"), "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(path9.join(jobDir, "meta.json"), "utf8"));
     if (!isDict6(raw)) {
       return null;
     }
@@ -7919,7 +7977,7 @@ function readJobSnapshot(jobDir) {
   } catch {
     return null;
   }
-  const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path8.basename(jobDir);
+  const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path9.basename(jobDir);
   const worktree = isDict6(meta.worktree) ? meta.worktree : {};
   const notified = typeof meta.notified_at === "number" ? meta.notified_at : null;
   return {
@@ -7983,11 +8041,11 @@ function buildNotification(jobs, options = {}) {
   return clip2(lines.join("\n"), maxChars);
 }
 function wakeStampPath(stateDir) {
-  return path8.join(stateDir, "wake_sent.json");
+  return path9.join(stateDir, "wake_sent.json");
 }
 function lastWakeAt(stateDir, conversationId) {
   try {
-    const raw = JSON.parse(fs9.readFileSync(wakeStampPath(stateDir), "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(wakeStampPath(stateDir), "utf8"));
     if (!isDict6(raw)) return null;
     const value = raw[conversationId];
     return typeof value === "number" ? value : null;
@@ -7998,7 +8056,7 @@ function lastWakeAt(stateDir, conversationId) {
 function stampWake(stateDir, conversationId, nowSec) {
   let current = {};
   try {
-    const raw = JSON.parse(fs9.readFileSync(wakeStampPath(stateDir), "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(wakeStampPath(stateDir), "utf8"));
     if (isDict6(raw)) current = raw;
   } catch {
   }
@@ -8011,11 +8069,11 @@ function stampWake(stateDir, conversationId, nowSec) {
   pruned[conversationId] = nowSec;
   try {
     const target = wakeStampPath(stateDir);
-    fs9.mkdirSync(path8.dirname(target), { recursive: true });
+    fs10.mkdirSync(path9.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs9.writeFileSync(tmp, `${JSON.stringify(pruned)}
+    fs10.writeFileSync(tmp, `${JSON.stringify(pruned)}
 `, { mode: 384 });
-    fs9.renameSync(tmp, target);
+    fs10.renameSync(tmp, target);
   } catch {
   }
 }
@@ -8027,7 +8085,7 @@ function transcriptIdle(transcriptPath, nowSec, graceSec = DEFAULT_IDLE_GRACE_SE
     return true;
   }
   try {
-    const stat = fs9.statSync(transcriptPath);
+    const stat = fs10.statSync(transcriptPath);
     return nowSec - stat.mtimeMs / 1e3 >= graceSec;
   } catch {
     return true;
@@ -8040,7 +8098,7 @@ function conversationIdle(conversationId, transcriptPath, nowSec, options) {
   }
   try {
     const raw = JSON.parse(
-      fs9.readFileSync(conversationIdlePath(conversationId, options.stateDir), "utf8")
+      fs10.readFileSync(conversationIdlePath(conversationId, options.stateDir), "utf8")
     );
     if (isDict6(raw) && typeof raw.at === "number") {
       const age = nowSec - raw.at;
@@ -8054,8 +8112,8 @@ function conversationIdle(conversationId, transcriptPath, nowSec, options) {
   }
   return transcriptIdle(transcriptPath, nowSec, graceSec);
 }
-function conversationTranscriptPath(conversationId, appDataDir = path8.join(os4.homedir(), ".gemini", "antigravity")) {
-  return path8.join(
+function conversationTranscriptPath(conversationId, appDataDir = path9.join(os5.homedir(), ".gemini", "antigravity")) {
+  return path9.join(
     appDataDir,
     "brain",
     conversationId,
@@ -8064,16 +8122,16 @@ function conversationTranscriptPath(conversationId, appDataDir = path8.join(os4.
     "transcript.jsonl"
   );
 }
-function readHub(daemonDir = path8.join(os4.homedir(), ".gemini", "antigravity", "daemon")) {
+function readHub(daemonDir = path9.join(os5.homedir(), ".gemini", "antigravity", "daemon")) {
   let names;
   try {
-    names = fs9.readdirSync(daemonDir).filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
+    names = fs10.readdirSync(daemonDir).filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
   } catch {
     return null;
   }
   for (const name of names) {
     try {
-      const raw = JSON.parse(fs9.readFileSync(path8.join(daemonDir, name), "utf8"));
+      const raw = JSON.parse(fs10.readFileSync(path9.join(daemonDir, name), "utf8"));
       if (!isDict6(raw)) continue;
       const httpPort = Number(raw.httpPort);
       const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
@@ -8085,10 +8143,10 @@ function readHub(daemonDir = path8.join(os4.homedir(), ".gemini", "antigravity",
   return null;
 }
 function markNotified(jobDir, nowSec) {
-  const metaPath = path8.join(jobDir, "meta.json");
+  const metaPath = path9.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs9.readFileSync(metaPath, "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
     if (!isDict6(raw)) return false;
     meta = raw;
   } catch {
@@ -8099,20 +8157,20 @@ function markNotified(jobDir, nowSec) {
   }
   const tmp = `${metaPath}.${process.pid}.tmp`;
   try {
-    fs9.writeFileSync(tmp, `${JSON.stringify({ ...meta, notified_at: nowSec }, null, 2)}
+    fs10.writeFileSync(tmp, `${JSON.stringify({ ...meta, notified_at: nowSec }, null, 2)}
 `, "utf8");
-    fs9.renameSync(tmp, metaPath);
+    fs10.renameSync(tmp, metaPath);
     return true;
   } catch {
     try {
-      fs9.unlinkSync(tmp);
+      fs10.unlinkSync(tmp);
     } catch {
     }
     return false;
   }
 }
 var AGENTAPI_CANDIDATES = [
-  path8.join(os4.homedir(), ".gemini", "antigravity", "bin", "agentapi"),
+  path9.join(os5.homedir(), ".gemini", "antigravity", "bin", "agentapi"),
   "agentapi"
 ];
 function agentapiCommand() {
@@ -8121,7 +8179,7 @@ function agentapiCommand() {
       return candidate;
     }
     try {
-      fs9.accessSync(candidate, fs9.constants.X_OK);
+      fs10.accessSync(candidate, fs10.constants.X_OK);
       return candidate;
     } catch {
     }
@@ -8170,16 +8228,16 @@ async function sendWake(conversationId, message, options = {}) {
   });
 }
 function acquireLock(jobDir) {
-  const lockPath = path8.join(jobDir, ".notify.lock");
+  const lockPath = path9.join(jobDir, ".notify.lock");
   try {
-    fs9.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+    fs10.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
     return lockPath;
   } catch {
     try {
-      const age = Date.now() - fs9.statSync(lockPath).mtimeMs;
+      const age = Date.now() - fs10.statSync(lockPath).mtimeMs;
       if (age > 10 * 60 * 1e3) {
-        fs9.rmSync(lockPath, { force: true });
-        fs9.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+        fs10.rmSync(lockPath, { force: true });
+        fs10.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
         return lockPath;
       }
     } catch {
@@ -8190,14 +8248,14 @@ function acquireLock(jobDir) {
 function releaseLock(lockPath) {
   if (!lockPath) return;
   try {
-    fs9.rmSync(lockPath, { force: true });
+    fs10.rmSync(lockPath, { force: true });
   } catch {
   }
 }
 function readSummary(jobDir, max = SUMMARY_MAX_CHARS) {
   for (const name of ["last_message.md", "last_message.txt"]) {
     try {
-      const text2 = fs9.readFileSync(path8.join(jobDir, name), "utf8").trim();
+      const text2 = fs10.readFileSync(path9.join(jobDir, name), "utf8").trim();
       if (text2) {
         return clip2(text2, max);
       }
@@ -8209,24 +8267,24 @@ function readSummary(jobDir, max = SUMMARY_MAX_CHARS) {
 function alreadyAcknowledged(transcriptPath, jobId) {
   if (!transcriptPath) return false;
   try {
-    const size = fs9.statSync(transcriptPath).size;
+    const size = fs10.statSync(transcriptPath).size;
     const start = Math.max(0, size - 96 * 1024);
-    const fd = fs9.openSync(transcriptPath, "r");
+    const fd = fs10.openSync(transcriptPath, "r");
     try {
       const buffer = Buffer.alloc(size - start);
-      fs9.readSync(fd, buffer, 0, buffer.length, start);
+      fs10.readSync(fd, buffer, 0, buffer.length, start);
       return buffer.toString("utf8").split("\n").some((line) => line.includes("[GeminIron]") && line.includes(jobId));
     } finally {
-      fs9.closeSync(fd);
+      fs10.closeSync(fd);
     }
   } catch {
     return false;
   }
 }
 function listJobDirs(stateDir) {
-  const jobsDir = path8.join(stateDir, "jobs");
+  const jobsDir = path9.join(stateDir, "jobs");
   try {
-    return fs9.readdirSync(jobsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path8.join(jobsDir, entry.name));
+    return fs10.readdirSync(jobsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path9.join(jobsDir, entry.name));
   } catch {
     return [];
   }
@@ -8243,10 +8301,10 @@ function pidAlive(pid) {
   }
 }
 function reconcileOrphanedJob(jobDir, nowSec) {
-  const metaPath = path8.join(jobDir, "meta.json");
+  const metaPath = path9.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs9.readFileSync(metaPath, "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
     if (!isDict6(raw)) return false;
     meta = raw;
   } catch {
@@ -8276,30 +8334,30 @@ function reconcileOrphanedJob(jobDir, nowSec) {
   };
   const tmp = `${metaPath}.${process.pid}.tmp`;
   try {
-    fs9.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}
+    fs10.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}
 `, "utf8");
-    fs9.renameSync(tmp, metaPath);
+    fs10.renameSync(tmp, metaPath);
     return true;
   } catch {
     try {
-      fs9.unlinkSync(tmp);
+      fs10.unlinkSync(tmp);
     } catch {
     }
     return false;
   }
 }
-function metaMtimeSec(path10) {
+function metaMtimeSec(path11) {
   try {
-    return fs9.statSync(path10).mtimeMs / 1e3;
+    return fs10.statSync(path11).mtimeMs / 1e3;
   } catch {
     return null;
   }
 }
 function superviseRunningJob(jobDir, nowSec) {
-  const metaPath = path8.join(jobDir, "meta.json");
+  const metaPath = path9.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs9.readFileSync(metaPath, "utf8"));
+    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
     if (!isDict6(raw)) return "skipped";
     meta = raw;
   } catch {
@@ -8316,7 +8374,7 @@ function superviseRunningJob(jobDir, nowSec) {
   if (!(createdAt > 0)) {
     return "skipped";
   }
-  const stdoutPath = path8.join(jobDir, "stdout.log");
+  const stdoutPath = path9.join(jobDir, "stdout.log");
   const activityAt = metaMtimeSec(stdoutPath) ?? createdAt;
   let reason = null;
   const wallSec = Number(meta.timeout_sec);
@@ -8334,13 +8392,13 @@ function superviseRunningJob(jobDir, nowSec) {
     const ownerIsFresh = Number.isFinite(existing) && Math.abs(existing / 1e3 - activityAt) <= 30;
     if (!ownerIsFresh && meta.last_output_at !== stamp) {
       try {
-        fs9.writeFileSync(
+        fs10.writeFileSync(
           `${metaPath}.${process.pid}.tmp`,
           `${JSON.stringify({ ...meta, last_output_at: stamp, heartbeat_at: stamp }, null, 2)}
 `,
           "utf8"
         );
-        fs9.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
+        fs10.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
       } catch {
       }
     }
@@ -8362,9 +8420,9 @@ function superviseRunningJob(jobDir, nowSec) {
     heartbeat_at: new Date(activityAt * 1e3).toISOString()
   };
   try {
-    fs9.writeFileSync(`${metaPath}.${process.pid}.tmp`, `${JSON.stringify(next, null, 2)}
+    fs10.writeFileSync(`${metaPath}.${process.pid}.tmp`, `${JSON.stringify(next, null, 2)}
 `, "utf8");
-    fs9.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
+    fs10.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
   } catch {
     return "skipped";
   }
@@ -8372,7 +8430,7 @@ function superviseRunningJob(jobDir, nowSec) {
 }
 async function runNotifierTick(options = {}) {
   const stateDir = options.stateDir ?? resolveStateDir2();
-  const appDataDir = options.appDataDir ?? path8.join(os4.homedir(), ".gemini", "antigravity");
+  const appDataDir = options.appDataDir ?? path9.join(os5.homedir(), ".gemini", "antigravity");
   const idleGraceSec = options.idleGraceSec ?? DEFAULT_IDLE_GRACE_SEC;
   const coalesceSec = options.wakeCoalesceSec ?? DEFAULT_WAKE_COALESCE_SEC;
   const deliver = options.deliver ?? ((conversationId, message) => sendWake(conversationId, message));
@@ -8895,12 +8953,12 @@ function injectSurfaceMeta(html, surface) {
   return tag + html;
 }
 function loadDashboardHtml(surface = "inline") {
-  const override = process.env.GEMINIRON_DASHBOARD_HTML || process.env.LOCAL_EXECUTORS_DASHBOARD_HTML;
-  const htmlPath = override ? path9.resolve(expandHome(override)) : path9.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
+  const override = process.env.GEMINIRON_DASHBOARD_HTML;
+  const htmlPath = override ? path10.resolve(expandHome(override)) : path10.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
   let html = DASHBOARD_FALLBACK_HTML;
   try {
-    if (fs10.statSync(htmlPath).isFile()) {
-      html = fs10.readFileSync(htmlPath, "utf8");
+    if (fs11.statSync(htmlPath).isFile()) {
+      html = fs11.readFileSync(htmlPath, "utf8");
     }
   } catch {
   }
@@ -8911,7 +8969,7 @@ function expandHome(value) {
     return process.env.HOME ?? value;
   }
   if (value.startsWith("~/")) {
-    return path9.join(process.env.HOME ?? "~", value.slice(2));
+    return path10.join(process.env.HOME ?? "~", value.slice(2));
   }
   return value;
 }
@@ -9303,7 +9361,7 @@ async function main() {
   await shutdown(0);
 }
 function isEntrypoint() {
-  const base = path9.basename(process.argv[1] ?? "");
+  const base = path10.basename(process.argv[1] ?? "");
   return base === "server.mjs" && fileURLToPath3(import.meta.url).endsWith("server.mjs");
 }
 if (isEntrypoint()) {

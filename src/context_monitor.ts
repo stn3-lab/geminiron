@@ -3,8 +3,7 @@
 // 1:1 port of `server/context_monitor.py`. The module is dependency-free
 // (Node built-ins + local modules only), bounded, and incrementally cached by
 // `(path, mtime_ns, size)` signatures. Executor usage is read directly from
-// `state_dir/jobs/*/meta.json` exactly as the Python monitor does, with legacy
-// `local-executors` history merged only for the canonical default state root.
+// `state_dir/jobs/*/meta.json` exactly as the Python monitor does.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -601,7 +600,6 @@ export class ContextMonitor {
   readonly pluginsDir: string;
   readonly stateDir: string;
 
-  private readonly _legacyStateDir: string | null;
   private readonly _clock: () => Date;
   private readonly _analyzeStdout: typeof analyzeStdout;
   private readonly _transcriptCache = new Map<string, { signature: { mtimeNs: bigint; size: number }; steps: Dict[] }>();
@@ -665,15 +663,10 @@ export class ContextMonitor {
           managerState,
           process.env.PLUGIN_DATA,
           process.env.GEMINIRON_STATE_DIR,
-          process.env.LOCAL_EXECUTORS_STATE_DIR,
           defaultStateDir,
         )!,
       ),
     );
-    this._legacyStateDir =
-      safeRealpath(this.stateDir) === safeRealpath(defaultStateDir)
-        ? path.join(this.antigravityDir, "plugin_data", "local-executors")
-        : null;
     const clockFn = options.clock ?? options.now ?? nowLocal;
     this._clock = () => {
       const value = clockFn();
@@ -2087,21 +2080,7 @@ export class ContextMonitor {
   }
 
   private _scanJobs(): Dict[] {
-    const jobs = this._scanJobsDir(path.join(this.stateDir, "jobs"));
-    if (this._legacyStateDir !== null) {
-      const legacyJobsDir = path.join(this._legacyStateDir, "jobs");
-      if (isDir(legacyJobsDir)) {
-        const seen = new Set(jobs.map((job) => job.job_id));
-        for (const job of this._scanJobsDir(legacyJobsDir)) {
-          if (seen.has(job.job_id)) {
-            continue;
-          }
-          seen.add(job.job_id);
-          jobs.push(job);
-        }
-      }
-    }
-    return jobs;
+    return this._scanJobsDir(path.join(this.stateDir, "jobs"));
   }
 
   // -- usage -------------------------------------------------------------

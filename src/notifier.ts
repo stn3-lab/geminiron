@@ -65,7 +65,7 @@ function expandUser(value: string): string {
 }
 
 export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
       return path.resolve(expandUser(value));

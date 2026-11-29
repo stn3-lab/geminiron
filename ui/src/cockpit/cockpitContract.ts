@@ -149,6 +149,12 @@ export interface CockpitHotspot {
   title: string;
 }
 
+export interface CockpitCapabilities {
+  claude: boolean;
+  codex: boolean;
+  agentapi: boolean;
+}
+
 export interface CockpitState {
   lifecycle: CockpitLifecycle;
   pulseText: string;
@@ -156,6 +162,7 @@ export interface CockpitState {
   granularity: CockpitGranularity;
   projectName: string;
   progress: string;
+  capabilities: CockpitCapabilities;
   nodes: CockpitNode[];
   edges: CockpitEdge[];
   hotspot: CockpitHotspot | null;
@@ -163,6 +170,16 @@ export interface CockpitState {
   ledger: CockpitLedger;
   usage: CockpitUsage;
   degraded: boolean;
+}
+
+/** Calm standalone-mode hint when no external executor CLI is available. */
+export function standaloneReadinessHint(
+  state: Pick<CockpitState, "lifecycle" | "capabilities">,
+): string | null {
+  if (state.lifecycle !== "idle") return null;
+  return state.capabilities.claude === false && state.capabilities.codex === false
+    ? "仅上下文监控 · 未检测到 claude / codex CLI"
+    : null;
 }
 
 export interface CockpitJobDetails {
@@ -1335,6 +1352,13 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
   const projectRaw = rec(pick(source, "active_project", "activeProject", "project"));
   const projectName =
     firstText(pick(projectRaw, "project_name", "projectName"), pick(source, "project_name", "projectName")) || "当前项目";
+  const capabilitiesRaw = rec(pick(source, "capabilities"));
+  const hasCapabilities = Object.keys(capabilitiesRaw).length > 0;
+  const capabilities: CockpitCapabilities = {
+    claude: hasCapabilities ? bool(pick(capabilitiesRaw, "claude")) : true,
+    codex: hasCapabilities ? bool(pick(capabilitiesRaw, "codex")) : true,
+    agentapi: hasCapabilities ? bool(pick(capabilitiesRaw, "agentapi")) : true,
+  };
 
   return {
     lifecycle,
@@ -1343,6 +1367,7 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
     granularity: normalizeGranularity(pick(source, "delegation_granularity", "delegationGranularity", "granularity")),
     projectName,
     progress: firstText(pick(source, "progress"), progressFor(lifecycle, nodes)),
+    capabilities,
     nodes,
     edges,
     hotspot: hotspotFromPayload(pulseObject, jobs),

@@ -25,7 +25,12 @@
 import { escapeHtml } from "../format";
 import { mountOrbs, updateOrb } from "../orbs";
 import type { OrbState } from "../orbs";
-import type { CockpitAdapter, CockpitGranularity, CockpitState } from "./cockpitContract";
+import {
+  standaloneReadinessHint,
+  type CockpitAdapter,
+  type CockpitGranularity,
+  type CockpitState,
+} from "./cockpitContract";
 import { ContextLedger } from "./contextLedger";
 import { MiniTopology } from "./miniTopo";
 
@@ -568,7 +573,8 @@ export class CockpitController {
     if (this.mode === "embedded") {
       if (this.drawerFooter.innerHTML !== "") this.drawerFooter.innerHTML = "";
     } else if (this.drawerFooter) {
-      const html = `<span>${escapeHtml(state.progress || "待命 · 就绪调度")}</span><button class="gi-btn quiet" type="button" data-open-full>打开完整 Agent Flow ↗</button>`;
+      const hint = standaloneReadinessHint(state);
+      const html = `<span>${escapeHtml(hint || state.progress || "待命 · 就绪调度")}</span><button class="gi-btn quiet" type="button" data-open-full>打开完整 Agent Flow ↗</button>`;
       if (this.drawerFooter.innerHTML !== html) this.drawerFooter.innerHTML = html;
     }
   }
@@ -914,6 +920,7 @@ function emptyState(): CockpitState {
     granularity: "balanced",
     projectName: "",
     progress: "",
+    capabilities: { claude: true, codex: true, agentapi: true },
     nodes: [],
     edges: [],
     hotspot: null,

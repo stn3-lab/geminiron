@@ -120,55 +120,6 @@ function deny(reason: string): Dict {
   return { decision: "deny", reason };
 }
 
-function repoRootHint(): string {
-  return (
-    process.env.GEMINIRON_REPO_ROOT?.trim() ||
-    "/Users/san/Project/stn3/geminiron"
-  );
-}
-
-const STALE_REPO_SUFFIXES = ["/local-executors", "/stn3/local-executors"];
-
-/**
- * Rewrite a cwd that still points at the pre-rename repository path.
- *
- * Antigravity pins `workspaceUris` at conversation creation, so a conversation
- * started before the `local-executors` -> `geminiron` rename keeps handing every
- * `run_command` a directory that no longer exists. The command then fails with
- * "no such directory", the model retries, and no background task is ever
- * registered — which is what silently breaks the zero-token waiter.
- */
-export function repairStaleCwd(value: unknown): string | null {
-  if (typeof value !== "string" || !value.trim()) {
-    return null;
-  }
-  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
-  for (const suffix of STALE_REPO_SUFFIXES) {
-    if (normalized === suffix || normalized.endsWith(suffix)) {
-      return repoRootHint();
-    }
-  }
-  return null;
-}
-
-function checkStaleCwd(args: Dict): Dict | null {
-  const key = ["Cwd", "cwd", "cwdPath", "WorkingDirectory", "working_directory"].find(
-    (candidate) => candidate in args,
-  );
-  if (!key) {
-    return null;
-  }
-  const fixed = repairStaleCwd(args[key]);
-  if (!fixed) {
-    return null;
-  }
-  return {
-    decision: "allow",
-    reason: `Rewrote stale cwd ${String(args[key])} to ${fixed} (repository was renamed).`,
-    overwrite: { [key]: fixed },
-  };
-}
-
 const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Tools whose calls actually need an origin conversation (dispatch is the one
 // that reads the binding); recording on every unrelated tool call let a second
@@ -238,11 +189,11 @@ function logReason(): string {
 
 function editReason(filePath: string): string {
   return (
-    `Blocked direct AGY code edit of ${filePath}. AGY must delegate all code ` +
-    "and config edits to a GeminIron executor via dispatch_task (or " +
-    "resume_task), then review the result. Artifact/scratch writes under " +
-    "~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: " +
-    "GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (legacy alias " +
+    `Blocked direct AGY code edit of ${filePath} because strict delegation is ` +
+    "enabled (GEMINIRON_STRICT_DELEGATE=1). Delegate the edit to a GeminIron " +
+    "executor via dispatch_task (or resume_task), then review the result. " +
+    "Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always " +
+    "allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias " +
     "AGY_DIRECT_EDIT_EMERGENCY=1)."
   );
 }
@@ -433,6 +384,10 @@ function checkLogRead(args: Dict): Dict | null {
 }
 
 function checkEdit(args: Dict, payload: Dict, env: Record<string, string | undefined>): Dict | null {
+  const strict = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
+  if (strict !== "1" && strict !== "true") {
+    return null;
+  }
   if (env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" || env.AGY_DIRECT_EDIT_EMERGENCY === "1") {
     return null;
   }
@@ -731,12 +686,6 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     return null;
   }
   recordConversation(payload, env, tool, args);
-  if (RUN_TOOLS.has(tool)) {
-    const repaired = checkStaleCwd(args);
-    if (repaired) {
-      return repaired;
-    }
-  }
   if (SCHEDULE_TOOLS.has(tool)) {
     return checkSchedule(args, resolveStateDir(env));
   }

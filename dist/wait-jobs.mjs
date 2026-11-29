@@ -111,10 +111,7 @@ function stateRoots(explicitStateDir, env = process.env) {
   const candidates = [
     env.PLUGIN_DATA,
     env.GEMINIRON_STATE_DIR,
-    env.LOCAL_EXECUTORS_STATE_DIR,
-    path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron"),
-    path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors"),
-    path2.join(os.homedir(), ".cache", "local-executors")
+    path2.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron")
   ];
   const roots = [];
   const seen = /* @__PURE__ */ new Set();

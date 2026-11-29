@@ -18,9 +18,6 @@ const PROJECT_ROOT = "/srv/work/example-project";
 const JOBS_LOG =
   path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron", "jobs") +
   "/claude-101010-abcdef/stdout.log";
-const LEGACY_JOBS_LOG =
-  path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors", "jobs") +
-  "/codex-101010-fedcba/stderr.log";
 const ARTIFACT =
   "/home/tester/.gemini/antigravity/brain/" +
   "0f1e2d3c-aaaa-bbbb-cccc-ddddeeeeffff/scratch/fix.py";
@@ -49,6 +46,7 @@ function runHook(
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.AGY_DIRECT_EDIT_EMERGENCY;
   delete env.GEMINIRON_DIRECT_EDIT_EMERGENCY;
+  delete env.GEMINIRON_STRICT_DELEGATE;
   if (envOverrides) {
     Object.assign(env, envOverrides);
   }
@@ -103,7 +101,7 @@ test("denies read_file of stdout log", () => {
 });
 
 test("denies view_file of stderr log camel case", () => {
-  assertDenied(payload("view_file", { path: LEGACY_JOBS_LOG }));
+  assertDenied(payload("view_file", { path: JOBS_LOG.replace("stdout.log", "stderr.log") }));
 });
 
 test("denies cat stdout log via run_command", () => {
@@ -111,32 +109,43 @@ test("denies cat stdout log via run_command", () => {
   assert.ok(String(output.reason).includes("stdout.log"));
 });
 
-test("denies tail legacy log via run_command camel case", () => {
-  assertDenied(payload("run_command", { commandLine: `tail -n 200 ${LEGACY_JOBS_LOG}` }));
-});
-
-test("denies edit_file on python source", () => {
-  const output = assertDenied(
-    payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }),
+test("denies tail stderr log via run_command camel case", () => {
+  assertDenied(
+    payload("run_command", {
+      commandLine: `tail -n 200 ${JOBS_LOG.replace("stdout.log", "stderr.log")}`,
+    }),
   );
-  assert.ok(String(output.reason).includes("dispatch_task"));
 });
 
-test("denies write_file on typescript source", () => {
-  assertDenied(payload("write_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }));
+test("allows direct code edits by default", () => {
+  assertAllowed(payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }));
+  assertAllowed(payload("write_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }));
+  assertAllowed(payload("write_to_file", { path: path.join(PROJECT_ROOT, "config", "app.json") }));
 });
 
-test("denies write_to_file on typescript source", () => {
-  assertDenied(payload("write_to_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }));
-});
-
-test("denies normalized write_to_file tool name", () => {
-  assertDenied(payload("WriteToFile", { path: path.join(PROJECT_ROOT, "server", "wait_jobs.py") }));
+test("strict delegate opt-in denies code and config edits", () => {
+  for (const value of ["1", "true", "TRUE"]) {
+    const output = assertDenied(
+      payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }),
+      { GEMINIRON_STRICT_DELEGATE: value },
+    );
+    assert.ok(String(output.reason).includes("GEMINIRON_STRICT_DELEGATE=1"));
+    assert.ok(String(output.reason).includes("dispatch_task"));
+  }
+  assertDenied(
+    payload("write_to_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }),
+    { GEMINIRON_STRICT_DELEGATE: "1" },
+  );
+  assertDenied(
+    payload("WriteToFile", { path: path.join(PROJECT_ROOT, "server", "wait_jobs.py") }),
+    { GEMINIRON_STRICT_DELEGATE: "1" },
+  );
 });
 
 test("allows artifact writes under brain", () => {
   assertAllowed(payload("write_file", { Path: ARTIFACT }));
   assertAllowed(payload("edit_file", { path: ARTIFACT }));
+  assertAllowed(payload("write_file", { Path: ARTIFACT }), { GEMINIRON_STRICT_DELEGATE: "1" });
 });
 
 test("allows antigravity cli brain artifacts", () => {
@@ -165,12 +174,26 @@ test("allows ordinary source read", () => {
   assertAllowed(payload("read_file", { Path: path.join(PROJECT_ROOT, "README.md") }));
 });
 
-test("edit emergency env bypasses edit guard", () => {
+test("edit emergency env bypasses strict edit guard", () => {
   for (const key of ["GEMINIRON_DIRECT_EDIT_EMERGENCY", "AGY_DIRECT_EDIT_EMERGENCY"]) {
     assertAllowed(
       payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }),
-      { [key]: "1" },
+      { GEMINIRON_STRICT_DELEGATE: "1", [key]: "1" },
     );
+  }
+});
+
+test("hook guard source contains no personal paths or stale-cwd repair", () => {
+  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "hook_guard.ts"), "utf8");
+  assert.ok(!/\/Users\/[A-Za-z0-9._-]+/.test(source));
+  for (const marker of [
+    "GEMINIRON_REPO_ROOT",
+    "STALE_REPO_SUFFIXES",
+    "repairStaleCwd",
+    "checkStaleCwd",
+    "local-executors",
+  ]) {
+    assert.ok(!source.includes(marker), `unexpected legacy marker ${marker}`);
   }
 });
 

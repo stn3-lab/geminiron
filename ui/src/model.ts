@@ -112,11 +112,18 @@ export interface ActiveProject {
   projectName: string | null;
 }
 
+export interface ExecutorCapabilities {
+  claude: boolean;
+  codex: boolean;
+  agentapi: boolean;
+}
+
 export interface DashboardState {
   jobs: Job[];
   batches: BatchInfo[];
   projects: ProjectInfo[];
   activeProject: ActiveProject;
+  capabilities: ExecutorCapabilities | null;
   focusBatchId: string;
   batchScope: BatchScope;
   healthSummary: HealthSummary | null;

@@ -44,6 +44,7 @@ import type {
   BatchScope,
   ChangedFile,
   DashboardState,
+  ExecutorCapabilities,
   IdleState,
   Job,
   JobLogs,
@@ -887,6 +888,16 @@ function normalizeActiveProject(value: unknown): ActiveProject {
   };
 }
 
+function normalizeCapabilities(value: unknown): ExecutorCapabilities | null {
+  const data = asRecord(value);
+  if (Object.keys(data).length === 0) return null;
+  return {
+    claude: data.claude === true,
+    codex: data.codex === true,
+    agentapi: data.agentapi === true,
+  };
+}
+
 function normalizeDashboard(value: unknown): DashboardState {
   const data = asRecord(value);
   const nested = asRecord(first(data.dashboard, data.state, data.data));
@@ -937,6 +948,7 @@ function normalizeDashboard(value: unknown): DashboardState {
     ),
     projects: normalizeProjects(joined.projects, jobs),
     activeProject: normalizeActiveProject(joined.active_project),
+    capabilities: normalizeCapabilities(joined.capabilities),
     focusBatchId: asString(joined.focus_batch_id),
     batchScope: asString(joined.batch_scope) === "all" ? "all" : "current",
     healthSummary: explicitHealth ?? deriveHealthSummary(jobs),
@@ -1866,6 +1878,7 @@ function dashboardSignature(value: unknown): string {
       batches,
       projects: joined.projects,
       active_project: joined.active_project,
+      capabilities: joined.capabilities,
       focus_batch_id: joined.focus_batch_id,
       focus_job_id: joined.focus_job_id,
       selected_job_id: joined.selected_job_id,

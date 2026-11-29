@@ -456,6 +456,7 @@ test("get cockpit state action returns unified payload", async () => {
       "generated_at",
       "project_root",
       "project_name",
+      "capabilities",
       "delegation_granularity",
       "priority_state",
       "pulse",
@@ -1171,14 +1172,14 @@ test("resources read falls back when bundle missing", async () => {
   }
 });
 
-test("side panel resource injects surface meta and legacy override", async () => {
+test("side panel resource injects surface meta and dashboard override", async () => {
   const stateDir = tmp();
   const uiDir = tmp();
   try {
     const htmlPath = path.join(uiDir, "dashboard.html");
     writeFile(htmlPath, "<html><head><title>x</title></head><body></body></html>");
     const srv = new server.MCPServer(new jobs.JobManager(stateDir));
-    await withEnvAsync({ GEMINIRON_DASHBOARD_HTML: undefined, LOCAL_EXECUTORS_DASHBOARD_HTML: htmlPath }, async () => {
+    await withEnvAsync({ GEMINIRON_DASHBOARD_HTML: htmlPath }, async () => {
       const side = response(
         await srv.handleRequest({
           jsonrpc: "2.0",
@@ -1394,20 +1395,19 @@ test("invalid phase rejected", () => {
 
 test("resolve state dir ignores unexpanded template", () => {
   const defaultDir = real(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
-  withEnv({ PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: "" }, () => {
+  withEnv({ PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: "" }, () => {
     assert.equal(server.resolveStateDir(), defaultDir);
   });
   const dir = tmp();
   try {
     withEnv(
-      { PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: "", LOCAL_EXECUTORS_STATE_DIR: dir },
+      { PLUGIN_DATA: "${PLUGIN_DATA}", GEMINIRON_STATE_DIR: dir },
       () => assert.equal(server.resolveStateDir(), real(dir)),
     );
     withEnv(
       {
-        PLUGIN_DATA: "${PLUGIN_DATA}",
-        GEMINIRON_STATE_DIR: dir,
-        LOCAL_EXECUTORS_STATE_DIR: "/tmp/legacy-should-lose",
+        PLUGIN_DATA: dir,
+        GEMINIRON_STATE_DIR: "/tmp/geminiron-secondary-should-lose",
       },
       () => assert.equal(server.resolveStateDir(), real(dir)),
     );

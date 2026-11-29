@@ -4,7 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeCockpitState } from "../ui/src/cockpit/cockpitContract";
+import {
+  normalizeCockpitState,
+  standaloneReadinessHint,
+} from "../ui/src/cockpit/cockpitContract";
 
 test("normalizeCockpitState preserves server percentage fields without rescaling", () => {
   for (const usedPct of [0.5, 1]) {
@@ -51,4 +54,22 @@ test("normalizeCockpitState honors context.warn_tokens and settings thresholds",
     context: { settings: { compact_warn_tokens: 123_000 } },
   });
   assert.equal(fromSettings.context.warnLine, 123_000);
+});
+
+test("normalizeCockpitState exposes CLI capabilities and standby readiness", () => {
+  const state = normalizeCockpitState({
+    priority_state: "idle",
+    dashboard: {
+      capabilities: { claude: false, codex: false, agentapi: true },
+    },
+  });
+  assert.deepEqual(state.capabilities, { claude: false, codex: false, agentapi: true });
+  assert.equal(state.lifecycle, "idle");
+  assert.equal(standaloneReadinessHint(state), "仅上下文监控 · 未检测到 claude / codex CLI");
+
+  const available = normalizeCockpitState({
+    lifecycle: "idle",
+    capabilities: { claude: true, codex: false, agentapi: false },
+  });
+  assert.equal(standaloneReadinessHint(available), null);
 });

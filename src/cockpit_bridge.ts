@@ -10,6 +10,10 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 
+import {
+  probeEnvironmentCapabilities,
+  type EnvironmentCapabilities,
+} from "./capabilities";
 import { ContextMonitor } from "./context_monitor";
 import { PACKAGE_ID, PLUGIN_ROOT, SERVER_VERSION } from "./constants";
 import type { JobManager } from "./jobs";
@@ -115,6 +119,7 @@ export interface CockpitState {
   generated_at: number;
   project_root: string | null;
   project_name: string | null;
+  capabilities: EnvironmentCapabilities;
   delegation_granularity: string;
   priority_state: CockpitPriorityState;
   pulse: CockpitPulse;
@@ -539,11 +544,19 @@ export function buildCockpitState(
     typeof activeProject.project_name === "string" ? activeProject.project_name : null;
   const focusBatchId =
     typeof dashboard.focus_batch_id === "string" ? dashboard.focus_batch_id : null;
+  const dashboardCapabilities = isDict(dashboard.capabilities)
+    ? {
+        claude: dashboard.capabilities.claude === true,
+        codex: dashboard.capabilities.codex === true,
+        agentapi: dashboard.capabilities.agentapi === true,
+      }
+    : probeEnvironmentCapabilities();
 
   return {
     generated_at: asNumber(dashboard.generated_at, jobManager.now()),
     project_root: resolvedRoot,
     project_name: resolvedName,
+    capabilities: dashboardCapabilities,
     delegation_granularity: asString(dashboard.delegation_granularity, "balanced"),
     priority_state: priority,
     pulse,

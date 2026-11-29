@@ -122,7 +122,7 @@ function conversationIdlePath(conversationId, stateDir = DEFAULT_STATE_DIR) {
   return path2.join(stateDir, "conversation_state", `${conversationId}.json`);
 }
 function resolveStateDir(env = process.env) {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
       const expanded = value.startsWith("~") ? path2.join(os.homedir(), value.slice(1).replace(/^[/\\]/, "")) : value;
@@ -262,39 +262,6 @@ function expandUserString(value) {
 function deny(reason) {
   return { decision: "deny", reason };
 }
-function repoRootHint() {
-  return process.env.GEMINIRON_REPO_ROOT?.trim() || "/Users/san/Project/stn3/geminiron";
-}
-var STALE_REPO_SUFFIXES = ["/local-executors", "/stn3/local-executors"];
-function repairStaleCwd(value) {
-  if (typeof value !== "string" || !value.trim()) {
-    return null;
-  }
-  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
-  for (const suffix of STALE_REPO_SUFFIXES) {
-    if (normalized === suffix || normalized.endsWith(suffix)) {
-      return repoRootHint();
-    }
-  }
-  return null;
-}
-function checkStaleCwd(args) {
-  const key = ["Cwd", "cwd", "cwdPath", "WorkingDirectory", "working_directory"].find(
-    (candidate) => candidate in args
-  );
-  if (!key) {
-    return null;
-  }
-  const fixed = repairStaleCwd(args[key]);
-  if (!fixed) {
-    return null;
-  }
-  return {
-    decision: "allow",
-    reason: `Rewrote stale cwd ${String(args[key])} to ${fixed} (repository was renamed).`,
-    overwrite: { [key]: fixed }
-  };
-}
 var CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var GEMINIRON_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|wait_or_poll|get_task_details|resume_task|merge_worktree|open_dashboard|open_side_panel|manage_job|set_delegation_granularity)$/;
 function isGeminironMcpCall(tool, args) {
@@ -335,7 +302,7 @@ function logReason() {
   return "Blocked raw executor log read. Do not read GeminIron jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the context window. Use get_task_details(job_id=..., log_tail_lines=...) for a bounded tail, or run dist/wait-jobs.mjs <job_id> to wait for completion with zero context cost.";
 }
 function editReason(filePath) {
-  return `Blocked direct AGY code edit of ${filePath}. AGY must delegate all code and config edits to a GeminIron executor via dispatch_task (or resume_task), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (legacy alias AGY_DIRECT_EDIT_EMERGENCY=1).`;
+  return `Blocked direct AGY code edit of ${filePath} because strict delegation is enabled (GEMINIRON_STRICT_DELEGATE=1). Delegate the edit to a GeminIron executor via dispatch_task (or resume_task), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias AGY_DIRECT_EDIT_EMERGENCY=1).`;
 }
 function normPath(value) {
   const text = expandUserString(String(value)).trim();
@@ -498,6 +465,10 @@ function checkLogRead(args) {
   return null;
 }
 function checkEdit(args, payload, env) {
+  const strict = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
+  if (strict !== "1" && strict !== "true") {
+    return null;
+  }
   if (env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" || env.AGY_DIRECT_EDIT_EMERGENCY === "1") {
     return null;
   }
@@ -728,12 +699,6 @@ function decide(payload, env = process.env) {
     return null;
   }
   recordConversation(payload, env, tool, args);
-  if (RUN_TOOLS.has(tool)) {
-    const repaired = checkStaleCwd(args);
-    if (repaired) {
-      return repaired;
-    }
-  }
   if (SCHEDULE_TOOLS.has(tool)) {
     return checkSchedule(args, resolveStateDir(env));
   }
@@ -847,6 +812,5 @@ export {
   normalizeTool,
   plainString,
   recordStopState,
-  repairStaleCwd,
   toolParts
 };

@@ -12,20 +12,21 @@ Treat chat with the user as a product design and direction room, not an executio
 - Report progress as product outcomes, for example “已完成”, “正在验证”, “发现一个阻塞，已分派修复”. Keep the user focused on decisions and results.
 - Put operational detail where it belongs: the Agent Flow dashboard and internally visible job metadata, not the chat transcript.
 
-## Principle 2 — Strict Delegate-by-Default
+## Principle 2 — Delegation-Fit
 
-AGY only designs, plans, dispatches, reviews, and coordinates publishing. AGY does not implement.
+AGY designs, plans, dispatches, reviews, and coordinates publishing. Choose the fastest safe execution lane instead of delegating mechanically.
 
-- Delegate **all** code edits, UI builds, test runs, and verification to `codex` / `claude` through **GeminIron**'s `dispatch_task` (`geminiron_bridge` MCP server), including small targeted fixes.
-- Do not edit files, run tests, or build UI directly in the chat agent.
-- The only exceptions are MCP bridge emergency recovery and an explicit user request to work directly. State the reason briefly, handle only the emergency, then return to delegation.
-- Prefer `resume_task` for follow-up fixes so the executor keeps its context and the dashboard can fold retries into one logical task node.
+- Execute quick, coherent single-repository code/config edits directly in AGY. This preserves Gemini's ~5-minute hot prefix cache and avoids a full context replay for small fixes.
+- Delegate heavy or multi-file implementation, parallel worktree tasks, long test/build loops, quota offloading to Codex/Claude, and cross-model review through **GeminIron**'s `dispatch_task` (`geminiron_bridge` MCP server).
+- Prefer `resume_task` for delegated follow-up fixes so the executor keeps its context and the dashboard can fold retries into one logical task node.
+- If the user explicitly requests strict isolation, or a project config requires it, set `GEMINIRON_STRICT_DELEGATE=1` to deny direct code/config edits outside `~/.gemini/antigravity/brain/`.
+- MCP bridge emergency recovery remains a valid direct-work exception even in strict mode.
 
 ## Task-Splitting Granularity
 
 Split work by **natural problem boundaries** such as architecture, file domain, or the explore → implement → review handoffs. Do **not** split mechanically by expected duration or turn count.
 
-The active mode is read from `GEMINIRON_GRANULARITY` (legacy alias: `LOCAL_EXECUTORS_GRANULARITY`), then `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory, and defaults to `balanced`:
+The active mode is read from `GEMINIRON_GRANULARITY`, then `config.json` (`{"delegation_granularity": "balanced"}`) at the plugin root or state directory, and defaults to `balanced`:
 
 - `coarse`: Keep tightly coupled work with one strong end-to-end executor; fewer handoffs, more full-context work.
 - `balanced` (default): Split along natural module, frontend/backend, and review boundaries.
@@ -58,7 +59,7 @@ Also:
   Do not start a waiter, do not schedule, do not poll, and do not "check on it" — the dispatch response already says `end_your_turn: true`, and every extra wake-up replays the whole conversation.
 - You may keep talking to the user while jobs run. Answer questions, refine the plan, and dispatch independent work; the completion wake-up only resumes you once. If the user explicitly asks for progress, call `get_task_details` once — never put it in a loop.
 - Never run `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly in AGY. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail.
-- A `hooks.json` PreToolUse hard guard enforces the above. It denies raw executor log reads, direct AGY edits to code/config files outside `~/.gemini/antigravity/brain/`, and a second `wait_or_poll` for the same job set within 15 minutes. `schedule` is blocked **only** when jobs are running and the prompt is clearly a poll (`wait_or_poll`, `get_task_details`, a job id, "check/watch/poll the jobs"); genuine reminders, cron reports, and scheduled work still pass. Artifacts stay writable; the only bypass is `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (legacy alias `AGY_DIRECT_EDIT_EMERGENCY=1`), and `GEMINIRON_POLL_GUARD_DISABLE=1` turns off only the poll rules.
+- A `hooks.json` PreToolUse guard enforces the non-intrusive anti-waste rules. It denies raw executor log reads and a second `wait_or_poll` for the same job set within 15 minutes. `schedule` is blocked **only** when jobs are running and the prompt is clearly a poll (`wait_or_poll`, `get_task_details`, a job id, "check/watch/poll the jobs"); genuine reminders, cron reports, and scheduled work still pass. Direct code/config edits are allowed by default; set `GEMINIRON_STRICT_DELEGATE=1` to deny them, with `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) as the strict-mode bypass. Artifacts stay writable, and `GEMINIRON_POLL_GUARD_DISABLE=1` turns off only the poll rules.
 - Keep raw scheduler metadata internal. The user sees Agent Flow; the chat stays product-first.
 
 ## Review, Verification, and Publishing
@@ -66,7 +67,7 @@ Also:
 1. Review executor summaries, changed files, and diffstat as the independent reviewer.
 2. Use structured verification instead of intuition: `verification.gate_status` (`passed` / `pending` / `warning` / `failed`), the `tests`/`typecheck`/`build` checks, and `diff_scope.outside_allowed_paths`.
 3. For independent review, dispatch a `reviewer` job with `depends_on=[<implementer job>]` in the same `batch_id`: the implementation job then reports `verification.review.status` (`pending` → `approved` / `changes_requested`) and `cross_reviewed` when the reviewer runs on the other engine.
-4. Dispatch follow-up fixes or verification rather than editing yourself.
+4. For delegated work, dispatch follow-up fixes or verification rather than editing the executor's result yourself.
 5. Stop the line on failed or uncertain verification; explain the product impact, not the raw log.
 6. Coordinate worktree merge, cleanup, and publishing only after review passes.
 7. Close with a concise product-level outcome: what changed for the user, what was verified, and any remaining risk or decision.

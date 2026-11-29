@@ -76,7 +76,6 @@ function cleanEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.PLUGIN_DATA;
   delete env.GEMINIRON_STATE_DIR;
-  delete env.LOCAL_EXECUTORS_STATE_DIR;
   return env;
 }
 
@@ -323,22 +322,18 @@ test("explicit state dir does not include ambient roots", () => {
   const env = {
     PLUGIN_DATA: "/tmp/plugin-data-should-be-ignored",
     GEMINIRON_STATE_DIR: "/tmp/geminiron-env-should-be-ignored",
-    LOCAL_EXECUTORS_STATE_DIR: "/tmp/legacy-env-should-be-ignored",
   };
   assert.deepEqual(waiter.stateRoots("/tmp/explicit-only", env), ["/tmp/explicit-only"]);
 });
 
-test("default mode searches geminiron then legacy", () => {
+test("default mode searches the canonical geminiron state root", () => {
   const roots = waiter.stateRoots(null, {
     PLUGIN_DATA: "",
     GEMINIRON_STATE_DIR: "",
-    LOCAL_EXECUTORS_STATE_DIR: "",
   });
   const geminiron = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
-  const legacy = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "local-executors");
   assert.ok(roots.includes(geminiron));
-  assert.ok(roots.includes(legacy));
-  assert.ok(roots.indexOf(geminiron) < roots.indexOf(legacy));
+  assert.equal(roots.length, 1);
 });
 
 test("explicit state dir resolves only that root at runtime", () => {

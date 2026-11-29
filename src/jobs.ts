@@ -11,6 +11,11 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
 import * as git_ops from "./git_ops";
+import {
+  probeEnvironmentCapabilities,
+  type CapabilityProbeOptions,
+  type EnvironmentCapabilities,
+} from "./capabilities";
 import { inferOutcomeFromLog, logQuietSec } from "./outcome";
 import * as stream_parser from "./stream_parser";
 import * as telemetry from "./telemetry";
@@ -18,7 +23,6 @@ import {
   PLUGIN_ROOT,
   PACKAGE_ID,
   canonicalDefaultStateDir,
-  canonicalLegacyStateDir,
   conversationBindingPath,
 } from "./constants";
 import {
@@ -218,9 +222,9 @@ export function ensureStateDir(stateDir: string): string {
 // State directory / granularity resolution
 // ---------------------------------------------------------------------------
 
-/** Resolve the persisted state directory honouring `PLUGIN_DATA > GEMINIRON_STATE_DIR > LOCAL_EXECUTORS_STATE_DIR`. */
+/** Resolve the persisted state directory honouring `PLUGIN_DATA > GEMINIRON_STATE_DIR`. */
 export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
-  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR", "LOCAL_EXECUTORS_STATE_DIR"]) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
       return safeRealpath(expandUser(value));
@@ -245,12 +249,9 @@ export function getDelegationGranularity(
   options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
 ): string {
   const env = options.env ?? process.env;
-  // Python `os.environ.get("GEMINIRON_GRANULARITY") or os.environ.get("LOCAL_EXECUTORS_GRANULARITY")`:
-  // the primary value wins even when it is malformed (normalization then falls
-  // through to config), matching the reference implementation exactly.
-  const envValue = normalizeDelegationGranularity(
-    env.GEMINIRON_GRANULARITY || env.LOCAL_EXECUTORS_GRANULARITY,
-  );
+  // A malformed explicit value falls through to config, matching the reference
+  // implementation's normalization behavior.
+  const envValue = normalizeDelegationGranularity(env.GEMINIRON_GRANULARITY);
   if (envValue) {
     return envValue;
   }
@@ -486,6 +487,21 @@ export function buildCliCommand(
   }
 
   throw new Error(`Unsupported executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
+}
+
+/** Actionable, product-facing error for a missing external executor CLI. */
+export function missingExecutorMessage(executor: string): string {
+  const label = executor === "claude" ? "Claude Code" : "Codex";
+  const command = executor === "claude" ? "claude" : "codex";
+  const install =
+    executor === "claude"
+      ? "npm install -g @anthropic-ai/claude-code"
+      : "npm install -g @openai/codex";
+  return (
+    `Cannot start ${label} jobs because the \`${command}\` CLI was not found on PATH. ` +
+    `Install it (for example: ${install}), then restart Antigravity. ` +
+    "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -778,6 +794,8 @@ export interface JobManagerOptions {
   build_cli_command?: typeof buildCliCommand;
   /** Environment used for state/granularity resolution and merged into children. */
   env?: Record<string, string | undefined>;
+  /** Injectable capability probe for tests or embedding hosts. */
+  probeCapabilities?: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
 }
 
 export interface DispatchTaskOptions {
@@ -892,6 +910,8 @@ export class JobManager {
 
   private readonly clock: () => number;
   private readonly cliBuilder: typeof buildCliCommand;
+  private readonly usesDefaultCliBuilder: boolean;
+  private readonly capabilityProbe: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
   private readonly env: Record<string, string | undefined>;
   private readonly procs = new Map<string, ChildProcess>();
   private readonly doneEvents = new Map<string, DoneEvent>();
@@ -907,6 +927,8 @@ export class JobManager {
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
     this.clock = options.now ?? (() => Date.now() / 1000);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
+    this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
+    this.capabilityProbe = options.probeCapabilities ?? probeEnvironmentCapabilities;
     this.env = options.env ?? (process.env as Record<string, string | undefined>);
     ensureStateDir(this.stateDir);
     fs.mkdirSync(this.jobsDir, { recursive: true });
@@ -916,6 +938,11 @@ export class JobManager {
   /** Epoch-seconds clock (injectable). */
   now(): number {
     return this.clock();
+  }
+
+  /** Best-effort external CLI availability for the dashboard and dispatch. */
+  capabilities(): EnvironmentCapabilities {
+    return this.capabilityProbe({ env: this.env });
   }
 
   /**
@@ -966,47 +993,18 @@ export class JobManager {
     return path.join(this.jobsDir, jobId, "meta.json");
   }
 
-  /** Legacy job history, only when this manager runs the canonical root. */
-  private legacyJobsDir(): string | null {
-    try {
-      if (safeRealpath(this.stateDir) !== safeRealpath(canonicalDefaultStateDir())) {
-        return null;
-      }
-      const legacy = path.join(canonicalLegacyStateDir(), "jobs");
-      if (fs.existsSync(legacy) && fs.statSync(legacy).isDirectory() && safeRealpath(legacy) !== safeRealpath(this.jobsDir)) {
-        return legacy;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
-  /** Return `[metaPath, isLegacy]` pairs, current state dir first. */
-  private metaSources(): Array<[string, boolean]> {
-    const sources: Array<[string, boolean]> = [];
+  /** Return meta paths from this manager's state dir, newest names last. */
+  private metaSources(): string[] {
+    const sources: string[] = [];
     try {
       for (const name of fs.readdirSync(this.jobsDir).sort()) {
         const candidate = path.join(this.jobsDir, name, "meta.json");
         if (fs.existsSync(candidate)) {
-          sources.push([candidate, false]);
+          sources.push(candidate);
         }
       }
     } catch {
       // ignore
-    }
-    const legacy = this.legacyJobsDir();
-    if (legacy !== null) {
-      try {
-        for (const name of fs.readdirSync(legacy).sort()) {
-          const candidate = path.join(legacy, name, "meta.json");
-          if (fs.existsSync(candidate)) {
-            sources.push([candidate, true]);
-          }
-        }
-      } catch {
-        // ignore
-      }
     }
     return sources;
   }
@@ -1026,15 +1024,9 @@ export class JobManager {
   }
 
   loadMeta(jobId: string): Dict {
-    let target = this.metaPath(jobId);
+    const target = this.metaPath(jobId);
     if (!fs.existsSync(target)) {
-      const legacy = this.legacyJobsDir();
-      const legacyPath = legacy !== null ? path.join(legacy, jobId, "meta.json") : null;
-      if (legacyPath !== null && fs.existsSync(legacyPath) && fs.statSync(legacyPath).isFile()) {
-        target = legacyPath;
-      } else {
-        throw new Error(`Unknown job_id: ${jobId}`);
-      }
+      throw new Error(`Unknown job_id: ${jobId}`);
     }
     const meta = JSON.parse(fs.readFileSync(target, "utf8"));
     return this.ensureProjectIdentity(meta);
@@ -1309,6 +1301,9 @@ export class JobManager {
     const projectName = opts.projectName ?? opts.project_name ?? null;
 
     const baseCwd = validateCwd(opts.cwd);
+    if (this.usesDefaultCliBuilder && !this.capabilities()[executor as "claude" | "codex"]) {
+      throw new Error(missingExecutorMessage(executor));
+    }
     const stamp = new Date(this.clock() * 1000);
     const hhmmss =
       String(stamp.getHours()).padStart(2, "0") +
@@ -1545,7 +1540,7 @@ export class JobManager {
 
       if (!spawnResult.ok) {
         const message = spawnResult.error.code === "ENOENT"
-          ? `Executable not found: ${spawnResult.error.message}`
+          ? missingExecutorMessage(executor)
           : `Runner error: ${spawnResult.error.message}`;
         try {
           fs.writeSync(errFd, Buffer.from(`${message}\n`, "utf8"));
@@ -1998,7 +1993,7 @@ export class JobManager {
   private loadAllMetas(): Dict[] {
     const metas: Dict[] = [];
     const seen = new Set<string>();
-    for (const [source, isLegacy] of this.metaSources()) {
+    for (const source of this.metaSources()) {
       let raw: unknown;
       try {
         raw = JSON.parse(fs.readFileSync(source, "utf8"));
@@ -2015,7 +2010,7 @@ export class JobManager {
       seen.add(jobId);
       const hadIdentity = typeof raw.project_root === "string" && Boolean(raw.project_root);
       const meta = this.ensureProjectIdentity(raw);
-      if (!hadIdentity && !isLegacy) {
+      if (!hadIdentity) {
         try {
           this._save_meta(meta);
         } catch {
@@ -2644,6 +2639,7 @@ export class JobManager {
     }
     return {
       generated_at: this.clock(),
+      capabilities: this.capabilities(),
       active_project: activeProject,
       delegation_granularity: getDelegationGranularity(this.stateDir, {
         pluginRoot: this.pluginRoot,
@@ -2923,7 +2919,7 @@ export class JobManager {
     if (action === "list") {
       const byId = new Map<string, Dict>();
       const order = new Map<string, number>();
-      for (const [source] of this.metaSources()) {
+      for (const source of this.metaSources()) {
         let meta: Dict;
         try {
           meta = this.reconcileLiveness(JSON.parse(fs.readFileSync(source, "utf8")));
@@ -3010,14 +3006,11 @@ export class JobManager {
     return this.manageJob(action, jobId, limit);
   }
 
-  /**
-   * Lightweight job rows for the context monitor: current state dir first, then
-   * legacy history (canonical root only), deduplicated by job_id.
-   */
+  /** Lightweight job rows for the context monitor, deduplicated by job_id. */
   listJobsForMonitor(): Dict[] {
     const jobs: Dict[] = [];
     const seen = new Set<string>();
-    for (const [source] of this.metaSources()) {
+    for (const source of this.metaSources()) {
       let meta: Dict;
       try {
         meta = JSON.parse(fs.readFileSync(source, "utf8"));
