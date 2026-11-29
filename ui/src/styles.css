@@ -2486,3 +2486,11 @@ body[data-surface="side_panel"] .app-shell {
 .side-shell.is-cockpit-only .side-cockpit {
   padding-bottom: 18px;
 }
+
+.side-shell.is-cockpit-only .side-live {
+  display: none;
+}
+
+.side-shell.is-cockpit-only .side-topbar {
+  height: 38px;
+}

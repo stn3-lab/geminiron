@@ -17,20 +17,19 @@ import type { OrbState, OrbVendor } from "../orbs";
 import type { CockpitAdapter, CockpitNode, CockpitState } from "./cockpitContract";
 
 const ORB_SIZE = 32;
-const ORB_SIZE_COMPACT = 26;
+const ORB_SIZE_COMPACT = 28;
 /** Ultra-compact active canvas height (px) in the embedded side panel. */
-const CANVAS_HEIGHT_COMPACT = 148;
-const CANVAS_HEIGHT_COMPACT_EXPANDED = 176;
-const CANVAS_HEIGHT_FULL = 208;
+const CANVAS_HEIGHT_COMPACT = 96;
+const CANVAS_HEIGHT_COMPACT_EXPANDED = 104;
+const CANVAS_HEIGHT_FULL = 148;
 /** Column centers as a fraction of the canvas width: brain · workers · review. */
 const TOPO_COLS = [0.16, 0.5, 0.84] as const;
-const ORB_ANCHOR_GAP = 18;
+const ORB_ANCHOR_GAP = 16;
 
 interface NodeRefs {
   button: HTMLButtonElement;
   canvas: HTMLCanvasElement;
-  name: HTMLElement;
-  cap: HTMLElement;
+  dot: HTMLElement;
   signature: string;
 }
 
@@ -74,11 +73,13 @@ export class MiniTopology {
   private readonly canvasEl: HTMLElement;
   private readonly svg: SVGSVGElement;
   private readonly idleEl: HTMLElement;
+  private readonly idleOrbBtn: HTMLButtonElement;
   private readonly idleCanvas: HTMLCanvasElement;
   private readonly standbyEl: HTMLElement;
   private readonly standbyText: HTMLElement;
   private readonly standbyOrb: HTMLCanvasElement;
   private readonly standbyToggle: HTMLButtonElement;
+  private readonly hoverTip: HTMLElement;
   private readonly card: HTMLElement;
   private readonly cardTitle: HTMLElement;
   private readonly cardPill: HTMLElement;
@@ -131,15 +132,14 @@ export class MiniTopology {
       <div class="gi-topo-canvas" data-topo-canvas tabindex="0" role="group" aria-label="调度拓扑">
         <svg class="gi-topo-svg" aria-hidden="true"></svg>
         <div class="gi-topo-idle" data-topo-idle hidden>
-          <span class="gi-orb-node is-static is-quiet">
-            <span class="orb" style="--orb-size:${this.orbSize + 12}px" aria-hidden="true">
-              <canvas class="orb-canvas" data-orb data-idle-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-key="topo:idle" data-orb-size="${this.orbSize + 12}"></canvas>
+          <button class="gi-orb-node is-static is-quiet" type="button" data-orb-node="brain" aria-label="AGY 大脑 · 随时待命">
+            <span class="orb" style="--orb-size:${this.orbSize + 10}px" aria-hidden="true">
+              <canvas class="orb-canvas" data-orb data-idle-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-key="topo:idle" data-orb-size="${this.orbSize + 10}"></canvas>
             </span>
-            <span class="gi-orb-name">AGY 大脑</span>
-            <span class="gi-orb-cap is-cap">随时待命 · 提出需求后自动拆解并派发执行器</span>
-          </span>
+          </button>
         </div>
       </div>
+      <div class="gi-orb-hover-tip" data-orb-tip hidden role="tooltip"></div>
       <div class="gi-topo-card" data-topo-card hidden>
         <div class="gi-node-card-head">
           <span class="gi-node-card-title" data-card-title></span>
@@ -161,11 +161,13 @@ export class MiniTopology {
     this.canvasEl = root.querySelector<HTMLElement>("[data-topo-canvas]")!;
     this.svg = root.querySelector<SVGSVGElement>(".gi-topo-svg")!;
     this.idleEl = root.querySelector<HTMLElement>("[data-topo-idle]")!;
+    this.idleOrbBtn = this.idleEl.querySelector<HTMLButtonElement>("[data-orb-node]")!;
     this.idleCanvas = root.querySelector<HTMLCanvasElement>("[data-idle-orb]")!;
     this.standbyEl = root.querySelector<HTMLElement>("[data-topo-standby]")!;
     this.standbyText = root.querySelector<HTMLElement>("[data-standby-sub]")!;
     this.standbyOrb = root.querySelector<HTMLCanvasElement>("[data-standby-orb]")!;
     this.standbyToggle = root.querySelector<HTMLButtonElement>("[data-standby-toggle]")!;
+    this.hoverTip = root.querySelector<HTMLElement>("[data-orb-tip]")!;
     this.card = root.querySelector<HTMLElement>("[data-topo-card]")!;
     this.cardTitle = root.querySelector<HTMLElement>("[data-card-title]")!;
     this.cardPill = root.querySelector<HTMLElement>("[data-card-pill]")!;
@@ -177,6 +179,10 @@ export class MiniTopology {
     this.cardActions = root.querySelector<HTMLElement>("[data-card-actions]")!;
 
     this.canvasEl.addEventListener("click", (event) => this.onCanvasClick(event));
+    this.canvasEl.addEventListener("mouseover", (event) => this.onCanvasHover(event));
+    this.canvasEl.addEventListener("mouseout", (event) => this.onCanvasLeave(event));
+    this.canvasEl.addEventListener("focusin", (event) => this.onCanvasHover(event));
+    this.canvasEl.addEventListener("focusout", (event) => this.onCanvasLeave(event));
     this.card.addEventListener("click", (event) => void this.onCardClick(event));
     this.standbyToggle.addEventListener("click", (event) => {
       event.preventDefault();
@@ -275,6 +281,7 @@ export class MiniTopology {
         orbState: brain?.orbState ?? "queued",
         vendor: brain?.vendor ?? "agy",
       });
+      this.idleOrbBtn.dataset.orbNode = brain?.id || "brain";
     } else {
       this.idleEl.hidden = true;
     }
@@ -314,7 +321,9 @@ export class MiniTopology {
 
   private syncNodes(nodes: readonly CockpitNode[]): void {
     const present = new Set<string>();
+    const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
     for (const node of nodes) {
+      if (idle) continue;
       present.add(node.id);
       const signature = [
         node.tone,
@@ -329,25 +338,22 @@ export class MiniTopology {
       if (!refs) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "gi-orb-node";
+        button.className = "gi-orb-node is-icon-only";
         button.dataset.orbNode = node.id;
         button.style.setProperty("--orb-size", `${this.orbSize}px`);
         button.setAttribute("aria-label", `${node.title} · ${node.pill}`);
-        button.innerHTML = `${renderOrb({ state: safeState(node.orbState), vendor: node.vendor as OrbVendor, size: this.orbSize, key: `topo:${node.id}` })}<span class="gi-orb-name"></span><span class="gi-orb-cap"></span>`;
+        button.innerHTML = `${renderOrb({ state: safeState(node.orbState), vendor: node.vendor as OrbVendor, size: this.orbSize, key: `topo:${node.id}` })}<span class="gi-orb-dot" aria-hidden="true"></span>`;
         this.canvasEl.appendChild(button);
         const canvas = button.querySelector<HTMLCanvasElement>("canvas[data-orb]")!;
-        const name = button.querySelector<HTMLElement>(".gi-orb-name")!;
-        const cap = button.querySelector<HTMLElement>(".gi-orb-cap")!;
-        refs = { button, canvas, name, cap, signature: "" };
+        const dot = button.querySelector<HTMLElement>(".gi-orb-dot")!;
+        refs = { button, canvas, dot, signature: "" };
         this.nodeRefs.set(node.id, refs);
         mountOrbs(button);
       }
       if (refs.signature !== signature) {
         refs.signature = signature;
         updateOrb(refs.canvas, { orbState: node.orbState, vendor: node.vendor, modelProvider: "" });
-        refs.name.textContent = node.title;
-        refs.cap.textContent = node.id === "brain" || node.id === "review" ? node.subtitle : node.pill;
-        refs.cap.className = `gi-orb-cap is-${node.id === "brain" || node.id === "review" ? "cap" : toneFor(node.tone)}`;
+        refs.dot.className = `gi-orb-dot is-${toneFor(node.tone)}`;
         refs.button.classList.toggle("is-selected", this.selected === node.id);
         refs.button.classList.toggle("is-quiet", node.tone === "queued");
         refs.button.dataset.tone = node.tone;
@@ -368,7 +374,7 @@ export class MiniTopology {
         : CANVAS_HEIGHT_COMPACT_EXPANDED
       : nodes.length > 1
         ? CANVAS_HEIGHT_FULL
-        : 216;
+        : 140;
     const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
     if (idle) return;
     const byCol = new Map<number, CockpitNode[]>();
@@ -382,7 +388,7 @@ export class MiniTopology {
       list.forEach((node, index) => {
         const refs = this.nodeRefs.get(node.id);
         if (!refs) return;
-        const yPct = list.length === 1 ? 0.5 : 0.28 + index * (0.44 / (list.length - 1));
+        const yPct = list.length === 1 ? 0.5 : 0.3 + index * (0.4 / (list.length - 1));
         // Width-relative x: the canvas can be resized (side panel → wide drawer)
         // without a stale pixel column bunching everything to the left.
         refs.button.style.left = `${(xPct * 100).toFixed(2)}%`;
@@ -391,6 +397,79 @@ export class MiniTopology {
         refs.button.dataset.row = String(index);
       });
     }
+  }
+
+  /* --------------------------- hover tip -------------------------- */
+
+  private onCanvasHover(event: Event): void {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const button = target.closest<HTMLElement>("[data-orb-node]");
+    if (!button) return;
+    const id = button.dataset.orbNode ?? "";
+    const node = this.nodeById(id) ?? (id === "brain"
+      ? {
+          id: "brain",
+          col: 0,
+          row: 0,
+          title: "AGY 大脑",
+          subtitle: "随时待命",
+          pill: "就绪",
+          tone: "queued" as const,
+          orbState: "queued" as const,
+          vendor: "agy" as const,
+          status: "idle",
+          activity: "提出需求后按需拆解调度",
+          jobId: "",
+          gateStatus: "pending",
+          gates: [],
+          review: null,
+          files: [],
+          diffStat: "",
+          logTail: [],
+          note: "",
+          summary: "",
+          elapsedSec: 0,
+        }
+      : null);
+    if (!node) return;
+    this.showHoverTip(button, node);
+  }
+
+  private onCanvasLeave(event: Event): void {
+    const related = (event as MouseEvent | FocusEvent).relatedTarget;
+    if (related instanceof HTMLElement && related.closest("[data-orb-node]") && this.canvasEl.contains(related)) {
+      return;
+    }
+    this.hideHoverTip();
+  }
+
+  private showHoverTip(button: HTMLElement, node: CockpitNode): void {
+    const detail = node.activity || node.note || node.subtitle;
+    this.hoverTip.innerHTML = `
+      <div class="gi-orb-tip-head">
+        <strong>${esc(node.title)}</strong>
+        <span class="gi-pill is-${toneFor(node.tone)}">${esc(node.pill)}</span>
+      </div>
+      ${detail ? `<div class="gi-orb-tip-sub">${esc(detail)}</div>` : ""}
+      ${node.jobId ? `<div class="gi-orb-tip-hint">点击展开或收起节点详情</div>` : ""}`;
+    this.hoverTip.hidden = false;
+    const hostRect = this.root.getBoundingClientRect();
+    const btnRect = button.getBoundingClientRect();
+    const tipWidth = this.hoverTip.offsetWidth || 190;
+    const center = btnRect.left - hostRect.left + btnRect.width / 2;
+    const left = Math.min(Math.max(center, tipWidth / 2 + 6), Math.max(tipWidth / 2 + 6, hostRect.width - tipWidth / 2 - 6));
+    const aboveTop = btnRect.top - hostRect.top - 8;
+    const placeBelow = aboveTop < 68;
+    this.hoverTip.classList.toggle("is-below", placeBelow);
+    this.hoverTip.style.left = `${left.toFixed(1)}px`;
+    this.hoverTip.style.top = placeBelow
+      ? `${(btnRect.bottom - hostRect.top + 8).toFixed(1)}px`
+      : `${aboveTop.toFixed(1)}px`;
+  }
+
+  private hideHoverTip(): void {
+    this.hoverTip.hidden = true;
   }
 
   /* ---------------------------- edges ----------------------------- */

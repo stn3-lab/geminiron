@@ -45,15 +45,8 @@
 }
 
 .gi-cockpit[data-theme="light"],
-.gi-cockpit .gi-light {
+:root[data-theme="light"] .gi-cockpit:not([data-theme="dark"]) {
   color-scheme: light;
-}
-
-.gi-cockpit[data-theme="dark"] {
-  color-scheme: dark;
-}
-
-.gi-cockpit[data-theme="light"] {
   --gi-canvas: var(--color-background-primary, #ffffff);
   --gi-pill: var(--color-background-secondary, #f3f3f6);
   --gi-pill-hover: var(--color-background-tertiary, #eaeaf0);
@@ -72,23 +65,8 @@
   --gi-shadow-pop: 0 12px 30px rgba(15, 15, 25, 0.16), 0 0 0 1px var(--gi-border-strong);
 }
 
-.gi-cockpit[data-theme="dark"] {
-  --gi-canvas: var(--color-background-primary, #0c0c0f);
-  --gi-pill: var(--color-background-secondary, #141417);
-  --gi-pill-hover: var(--color-background-tertiary, #1a1a1f);
-  --gi-surface-raised: var(--color-background-secondary, #121215);
-  --gi-surface-overlay: var(--color-background-elevated, #0d0d10);
-  --gi-surface-control: var(--color-background-tertiary, #17171b);
-  --gi-border: var(--color-border-primary, rgba(255, 255, 255, 0.08));
-  --gi-border-strong: var(--color-border-secondary, rgba(255, 255, 255, 0.16));
-  --gi-dot: color-mix(in srgb, var(--color-text-primary, #ffffff) 5%, transparent);
-  --gi-ink: var(--color-text-primary, #ededf0);
-  --gi-ink-soft: var(--color-text-secondary, #a3a3ad);
-  --gi-ink-faint: var(--color-text-tertiary, #6b6b76);
-  --gi-line: var(--color-border-secondary, rgba(255, 255, 255, 0.07));
-  --gi-reserve: color-mix(in srgb, var(--color-text-primary, #ffffff) 11%, transparent);
-  --gi-shadow-drawer: 0 -18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--gi-border-strong);
-  --gi-shadow-pop: 0 14px 34px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--gi-border-strong);
+.gi-cockpit .gi-light {
+  color-scheme: light;
 }
 
 @media (prefers-color-scheme: light) {
@@ -110,6 +88,27 @@
     --gi-shadow-drawer: 0 -14px 36px rgba(15, 15, 25, 0.13), 0 0 0 1px var(--gi-border-strong);
     --gi-shadow-pop: 0 12px 30px rgba(15, 15, 25, 0.16), 0 0 0 1px var(--gi-border-strong);
   }
+}
+
+.gi-cockpit[data-theme="dark"],
+:root[data-theme="dark"] .gi-cockpit:not([data-theme="light"]) {
+  color-scheme: dark;
+  --gi-canvas: var(--color-background-primary, #0c0c0f);
+  --gi-pill: var(--color-background-secondary, #141417);
+  --gi-pill-hover: var(--color-background-tertiary, #1a1a1f);
+  --gi-surface-raised: var(--color-background-secondary, #121215);
+  --gi-surface-overlay: var(--color-background-elevated, #0d0d10);
+  --gi-surface-control: var(--color-background-tertiary, #17171b);
+  --gi-border: var(--color-border-primary, rgba(255, 255, 255, 0.08));
+  --gi-border-strong: var(--color-border-secondary, rgba(255, 255, 255, 0.16));
+  --gi-dot: color-mix(in srgb, var(--color-text-primary, #ffffff) 5%, transparent);
+  --gi-ink: var(--color-text-primary, #ededf0);
+  --gi-ink-soft: var(--color-text-secondary, #a3a3ad);
+  --gi-ink-faint: var(--color-text-tertiary, #6b6b76);
+  --gi-line: var(--color-border-secondary, rgba(255, 255, 255, 0.07));
+  --gi-reserve: color-mix(in srgb, var(--color-text-primary, #ffffff) 11%, transparent);
+  --gi-shadow-drawer: 0 -18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--gi-border-strong);
+  --gi-shadow-pop: 0 14px 34px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--gi-border-strong);
 }
 
 .gi-cockpit *,
@@ -826,6 +825,7 @@
  * ---------------------------------------------------------- */
 
 .gi-topo {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -834,7 +834,7 @@
 .gi-topo-canvas {
   position: relative;
   flex: none;
-  height: 208px;
+  height: 148px;
   border: 1px solid var(--gi-line);
   border-radius: 11px;
   background-color: color-mix(in srgb, var(--gi-canvas) 42%, var(--gi-surface-raised));
@@ -845,7 +845,7 @@
 }
 
 .gi-topo-canvas.is-idle {
-  height: 216px;
+  height: 140px;
 }
 
 /* Standby strip: one line (~40px) replacing the canvas while the session idles. */
@@ -926,19 +926,26 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--gi-accent) 55%, transparent);
 }
 
-/* Ultra-compact active canvas in the unified side panel (~148px). */
+/* Ultra-compact active canvas in the unified side panel (~96px pure-orb row). */
 .gi-cockpit.is-embedded .gi-topo-canvas {
-  height: 148px;
+  height: 96px;
   border-radius: 10px;
 }
 
 .gi-cockpit.is-embedded .gi-topo-canvas.is-idle {
-  height: 156px;
+  height: 96px;
 }
 
 .gi-cockpit.is-embedded .gi-orb-node {
-  gap: 2px;
-  padding: 3px 2px;
+  gap: 0;
+  padding: 5px;
+}
+
+/* Embedded bar stays sleek: keep pulse visible even on 420px sidebars. */
+.gi-cockpit.is-embedded .gi-bar > .gi-group:first-child {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .gi-topo-svg {
@@ -1014,6 +1021,82 @@
 .gi-orb-node.is-selected {
   background: color-mix(in srgb, var(--gi-accent) 8%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--gi-accent) 42%, transparent);
+}
+
+.gi-orb-node.is-icon-only {
+  gap: 0;
+  padding: 5px;
+  border-radius: 999px;
+}
+
+.gi-orb-dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--gi-canvas);
+  background: var(--gi-ink-faint);
+}
+
+.gi-orb-dot.is-run { background: var(--gi-sky); }
+.gi-orb-dot.is-pass { background: var(--gi-emerald); }
+.gi-orb-dot.is-warn { background: var(--gi-amber); }
+.gi-orb-dot.is-fail { background: var(--gi-crimson); }
+.gi-orb-dot.is-verify { background: var(--gi-accent); }
+
+.gi-orb-hover-tip {
+  position: absolute;
+  z-index: 40;
+  min-width: 156px;
+  max-width: 240px;
+  padding: 7px 9px;
+  border: 1px solid var(--gi-border-strong);
+  border-radius: 9px;
+  background: var(--gi-surface-overlay);
+  box-shadow: var(--gi-shadow-pop);
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+  animation: gi-rise 110ms var(--gi-ease);
+}
+
+.gi-orb-hover-tip.is-below {
+  transform: translate(-50%, 0);
+}
+
+.gi-orb-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gi-orb-tip-head strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--gi-ink);
+  font-size: 11px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gi-orb-tip-sub {
+  margin-top: 3px;
+  color: var(--gi-ink-soft);
+  font-size: 10px;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.gi-orb-tip-hint {
+  margin-top: 3px;
+  color: var(--gi-ink-faint);
+  font-size: 9px;
 }
 
 .gi-orb-node .orb,
@@ -1693,7 +1776,7 @@ canvas.gi-orb-16 {
 .gi-cockpit.is-narrow .gi-mini-gauge { display: none; }
 .gi-cockpit.is-narrow .gi-wide { display: none; }
 .gi-cockpit.is-narrow .gi-narrow-cache { display: inline; }
-.gi-cockpit.is-narrow .gi-bar > .gi-group:first-child { display: none; }
+.gi-cockpit:not(.is-embedded).is-narrow .gi-bar > .gi-group:first-child { display: none; }
 .gi-cockpit.is-narrow .gi-center { max-width: none; }
 .gi-cockpit.is-narrow .gi-orb-cap { display: none; }
 .gi-cockpit.is-narrow .gi-scope { display: none; }
@@ -1705,7 +1788,7 @@ canvas.gi-orb-16 {
   .gi-cockpit .gi-mini-gauge { display: none; }
   .gi-cockpit .gi-wide { display: none; }
   .gi-cockpit .gi-narrow-cache { display: inline; }
-  .gi-cockpit .gi-bar > .gi-group:first-child { display: none; }
+  .gi-cockpit:not(.is-embedded) .gi-bar > .gi-group:first-child { display: none; }
   .gi-cockpit .gi-center { max-width: none; }
   .gi-cockpit .gi-orb-cap { display: none; }
   .gi-cockpit .gi-scope { display: none; }

@@ -180,11 +180,11 @@ export class CockpitController {
             <div class="gi-group">
               <button class="gi-pill gi-pulse" type="button" data-pulse aria-label="执行脉冲">
                 <canvas class="gi-orb-16" width="16" height="16" data-pulse-orb data-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-size="16" aria-hidden="true"></canvas>
-                <span class="gi-text" data-pulse-text>○ GeminIron 连接中…</span>
+                <span class="gi-text" data-pulse-text>就绪</span>
               </button>
             </div>
-            <div class="gi-group">
-              <button class="gi-pill mono gi-center" type="button" data-gauge title="查看上下文与省 Token 账本">
+            <div class="gi-group is-gauge-slot" hidden>
+              <button class="gi-pill mono gi-center" type="button" data-gauge hidden>
                 <span data-ctx-label>CTX —</span>
                 <span class="gi-mini-gauge" data-segbar></span>
                 <span class="gi-narrow-cache" data-narrow-cache>· —</span>
@@ -203,16 +203,13 @@ export class CockpitController {
                 </button>
                 <div class="gi-gran-menu" data-gran-menu hidden></div>
               </div>
-              <button class="gi-icon-btn" type="button" data-toggle-view title="切换驾驶舱与完整节点列表" aria-pressed="false">⇄</button>
-              <button class="gi-icon-btn" type="button" data-refresh title="立即刷新">↻</button>
               <button class="gi-gear" type="button" data-gear title="快捷设置">⚙</button>
-              <button class="gi-icon-btn" type="button" data-full title="在完整 Agent Flow 中查看">↗</button>
+              <button class="gi-icon-btn" type="button" data-full title="在完整 Agent Flow 中查看" hidden>↗</button>
             </div>
           </div>
           <div class="gi-page" data-drawer-body>
             <div class="gi-page-topo" data-page-topo></div>
             <div class="gi-page-telemetry" data-page-telemetry>
-              <div class="gi-page-ledger" data-page-ledger></div>
               <div class="gi-page-monitor" data-page-monitor></div>
             </div>
           </div>
@@ -316,9 +313,10 @@ export class CockpitController {
       )
       .join("");
     this.settings.innerHTML = settingsMarkup();
-    // Mount the two live sections once; polling only patches them.
+    // Mount the topology section once; ContextLedger is reserved for the
+    // standalone drawer widget so the Side Panel shows one uncluttered Context card.
     this.ensureTopoHost();
-    this.ensureLedgerHost();
+    if (this.mode === "drawer") this.ensureLedgerHost();
     this.mountTelemetry();
     mountOrbs(root);
   }
@@ -567,10 +565,8 @@ export class CockpitController {
     if (this.mode === "embedded") this.drawer.hidden = false;
     this.topo?.update(state);
     this.ledger?.update(state);
-    if (this.mode === "embedded" && this.drawerFooter) {
-      const progress = state.progress || "待命 · 就绪调度";
-      const html = `<span>${escapeHtml(progress)}</span><button class="gi-btn quiet" type="button" data-open-full>在 Agent Flow 展开全图 ↗</button>`;
-      if (this.drawerFooter.innerHTML !== html) this.drawerFooter.innerHTML = html;
+    if (this.mode === "embedded") {
+      if (this.drawerFooter.innerHTML !== "") this.drawerFooter.innerHTML = "";
     } else if (this.drawerFooter) {
       const html = `<span>${escapeHtml(state.progress || "待命 · 就绪调度")}</span><button class="gi-btn quiet" type="button" data-open-full>打开完整 Agent Flow ↗</button>`;
       if (this.drawerFooter.innerHTML !== html) this.drawerFooter.innerHTML = html;

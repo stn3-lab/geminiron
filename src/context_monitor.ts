@@ -605,6 +605,7 @@ export class ContextMonitor {
   private readonly _clock: () => Date;
   private readonly _analyzeStdout: typeof analyzeStdout;
   private readonly _transcriptCache = new Map<string, { signature: { mtimeNs: bigint; size: number }; steps: Dict[] }>();
+  private readonly _convCache = new Map<string, { key: string; data: Dict }>();
   private readonly _jobMetaCache = new Map<
     string,
     { signature: { mtimeNs: bigint; size: number }; data: Dict }
@@ -888,10 +889,7 @@ export class ContextMonitor {
 
   private static _projectCandidates(steps: Dict[]): string[] {
     const candidates: string[] = [];
-    for (const step of steps) {
-      if (step.type !== "CHECKPOINT" && step.type !== "SYSTEM_MESSAGE") {
-        continue;
-      }
+    const scanStep = (step: Dict): void => {
       FILE_URI_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = FILE_URI_RE.exec(step.content)) !== null) {
@@ -905,6 +903,18 @@ export class ContextMonitor {
         }
         if (!candidates.includes(candidate)) {
           candidates.push(candidate);
+        }
+      }
+    };
+    for (const step of steps) {
+      if (step.type === "CHECKPOINT" || step.type === "SYSTEM_MESSAGE") {
+        scanStep(step);
+      }
+    }
+    if (candidates.length === 0) {
+      for (const step of steps.slice(0, 6)) {
+        if (step.type === "USER_INPUT") {
+          scanStep(step);
         }
       }
     }
@@ -930,24 +940,49 @@ export class ContextMonitor {
   private _scanConversations(jobRoots: string[]): Dict[] {
     const conversations: Dict[] = [];
     const livePaths = new Set<string>();
+    const rootsKey = jobRoots.join("|");
     for (const target of this._transcriptPaths()) {
       livePaths.add(target);
       if (conversations.length >= MAX_CONVERSATIONS * 2) {
         break;
       }
-      const steps = this._loadTranscript(target);
-      if (steps.length === 0) {
+      const transcriptSig = statSignature(target);
+      if (!transcriptSig) {
+        this._transcriptCache.delete(target);
+        this._convCache.delete(target);
         continue;
       }
       const conversationId = path.basename(path.dirname(path.dirname(path.dirname(target))));
+      const annotationPath = path.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
+      const annotationSig = statSignature(annotationPath);
+      const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
+      const cachedConv = this._convCache.get(target);
+      if (cachedConv && cachedConv.key === cacheKey) {
+        conversations.push(cachedConv.data);
+        continue;
+      }
+      const cachedSteps = this._transcriptCache.get(target);
+      const steps =
+        cachedSteps && sameSignature(cachedSteps.signature, transcriptSig)
+          ? cachedSteps.steps
+          : this._parseTranscript(target, transcriptSig);
+      if (steps.length === 0) {
+        continue;
+      }
       const conversation = this._buildConversation(conversationId, target, steps, jobRoots);
       if (conversation !== null) {
+        this._convCache.set(target, { key: cacheKey, data: conversation });
         conversations.push(conversation);
       }
     }
     for (const cachedPath of [...this._transcriptCache.keys()]) {
       if (!livePaths.has(cachedPath)) {
         this._transcriptCache.delete(cachedPath);
+      }
+    }
+    for (const cachedPath of [...this._convCache.keys()]) {
+      if (!livePaths.has(cachedPath)) {
+        this._convCache.delete(cachedPath);
       }
     }
     conversations.sort((left, right) => right.updated_dt.getTime() - left.updated_dt.getTime());
@@ -1927,6 +1962,17 @@ export class ContextMonitor {
           ContextMonitor._projectMatches(conversation.project_root, projectRoot) &&
           (now.getTime() - conversation.updated_dt.getTime()) / 1000 <= 86_400,
       );
+      // A brand-new active conversation without inferred project paths yet
+      // should immediately take focus instead of leaving the panel on a stale thread.
+      const newest = conversations[0];
+      if (
+        newest &&
+        !newest.project_root &&
+        (now.getTime() - newest.updated_dt.getTime()) / 1000 <= 300 &&
+        (!matched || newest.updated_dt.getTime() > matched.updated_dt.getTime())
+      ) {
+        return newest;
+      }
       if (matched) {
         return matched;
       }
@@ -2487,5 +2533,143 @@ export class ContextMonitor {
       usage,
       settings: { ...settings },
     } as ContextMonitorPayload;
+  }
+
+  /**
+   * Single-scan variant used by the unified cockpit: avoids repeating the
+   * transcript/job directory scan across every usage window preset.
+   */
+  snapshotWithWindows(
+    conversationId: string | null | SnapshotOptions = null,
+    window: string | null = null,
+    projectRoot: string | null = null,
+  ): {
+    primary: ContextMonitorPayload;
+    windows: Record<
+      UsageWindow,
+      {
+        total_tokens: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_hit_rate: number;
+        cold_start_count: number;
+        local_tokens: number;
+        local_cost_usd: number;
+        total_jobs: number;
+      }
+    >;
+  } {
+    if (conversationId !== null && typeof conversationId === "object") {
+      const options = conversationId;
+      conversationId = options.conversationId ?? options.conversation_id ?? null;
+      window = options.window ?? null;
+      projectRoot = options.projectRoot ?? options.project_root ?? null;
+    }
+    const settings = this.loadSettings();
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const jobRoots: string[] = [];
+    const seenRoots = new Set<string>();
+    for (const job of jobs) {
+      if (job.project_root) {
+        const normalized = normPath(job.project_root);
+        if (normalized && !seenRoots.has(normalized)) {
+          seenRoots.add(normalized);
+          jobRoots.push(normalized);
+        }
+      }
+    }
+
+    const conversations = this._scanConversations(jobRoots);
+    const active = this._selectActive(conversations, conversationId, projectRoot, now);
+    const context = this._buildContext(active, settings, now);
+    const alerts = this._buildAlerts(active, context, settings, now);
+    const [windowKey, windowStart, windowLabel] = this._resolveWindow(
+      window,
+      settings,
+      conversations,
+      jobs,
+      now,
+    );
+    const usage = this._buildUsage(conversations, jobs, windowStart, now, windowKey);
+    const primary = {
+      surface: SURFACE,
+      generated_at: iso(now)!,
+      window: windowKey,
+      window_label: windowLabel,
+      window_start_iso: iso(windowStart)!,
+      active_conversation_id: active ? active.id : null,
+      conversations: this._conversationSummaries(conversations, settings),
+      context,
+      alerts,
+      usage,
+      settings: { ...settings },
+    } as ContextMonitorPayload;
+
+    const windows = {} as Record<
+      UsageWindow,
+      {
+        total_tokens: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_hit_rate: number;
+        cold_start_count: number;
+        local_tokens: number;
+        local_cost_usd: number;
+        total_jobs: number;
+      }
+    >;
+    const summarizeWindow = (u: Dict) => {
+      const gem = isRecord(u.gemini) ? u.gemini : {};
+      const exec = isRecord(u.executors) ? u.executors : {};
+      return {
+        total_tokens: asInt(gem.total_tokens),
+        input_tokens: asInt(gem.total_prompt_tokens),
+        output_tokens: asInt(gem.output_tokens),
+        cache_hit_rate: typeof gem.cache_hit_rate === "number" ? gem.cache_hit_rate : 0,
+        cold_start_count: asInt(gem.cold_start_count),
+        local_tokens: asInt(exec.offloaded_total_tokens),
+        local_cost_usd: typeof exec.cost_usd === "number" && Number.isFinite(exec.cost_usd) ? exec.cost_usd : 0,
+        total_jobs: asInt(exec.total_jobs),
+      };
+    };
+
+    windows[windowKey] = summarizeWindow(usage);
+    for (const key of VALID_WINDOWS) {
+      if (key === windowKey) {
+        continue;
+      }
+      const [, winStart] = this._resolveWindow(key, settings, conversations, jobs, now);
+      let geminiUncached = 0;
+      let geminiCached = 0;
+      let geminiOutput = 0;
+      let coldStarts = 0;
+      for (const conversation of conversations) {
+        for (const turn of conversation.turns) {
+          if (ContextMonitor._inWindow(turn, winStart, now)) {
+            geminiUncached += turn.input_tokens;
+            geminiCached += turn.cache_read_tokens;
+            geminiOutput += turn.output_tokens;
+            if (turn.kind !== "checkpoint" && turn.is_cold_start) {
+              coldStarts += 1;
+            }
+          }
+        }
+      }
+      const totalPrompt = geminiUncached + geminiCached;
+      const exec = ContextMonitor._executorUsage(jobs, winStart, now);
+      windows[key] = {
+        total_tokens: totalPrompt + geminiOutput,
+        input_tokens: totalPrompt,
+        output_tokens: geminiOutput,
+        cache_hit_rate: rate(geminiCached, totalPrompt),
+        cold_start_count: coldStarts,
+        local_tokens: asInt(exec.offloaded_total_tokens),
+        local_cost_usd: typeof exec.cost_usd === "number" && Number.isFinite(exec.cost_usd) ? exec.cost_usd : 0,
+        total_jobs: asInt(exec.total_jobs),
+      };
+    }
+
+    return { primary, windows };
   }
 }

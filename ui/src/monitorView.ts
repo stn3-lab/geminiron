@@ -30,6 +30,25 @@ import {
 
 const POLL_MS = 2500;
 const TOOL_NAME = "app_context_monitor_action";
+const CACHE_STORAGE_KEY = "geminiron:cm:v1";
+
+function readCachedMonitor(): ContextMonitorPayload | null {
+  try {
+    const raw = window.localStorage?.getItem(CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    return normalizeContextMonitorPayload(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedMonitor(payload: ContextMonitorPayload): void {
+  try {
+    window.localStorage?.setItem(CACHE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    /* ignore quota/sandboxed storage errors */
+  }
+}
 
 type CacheScope = "active" | "all";
 type CacheOrder = "newest" | "chrono";
@@ -174,10 +193,14 @@ export class ContextMonitorView {
   private payload: ContextMonitorPayload = emptyMonitorPayload();
   private conversations: MonitorConversationItem[] = [];
   private activeId: string | null = null;
+  /** Null = auto-follow the currently open active Antigravity conversation. */
+  private pinnedId: string | null = null;
   private window: UsageWindow = "since_reset";
   private scope: CacheScope = "active";
   private order: CacheOrder = "newest";
   private convOpen = false;
+  private usageOpen = false;
+  private cacheOpen = false;
   private settingsOpen = false;
   private draft: MonitorSettings = { ...DEFAULT_SETTINGS };
   /** True while the user has unsaved edits, so polling cannot clobber the form. */
@@ -192,6 +215,7 @@ export class ContextMonitorView {
   private error = "";
   private signature = "";
   private lastSyncAt = 0;
+  private hydratedFromCache = false;
   private isNarrow = false;
   /** Embedded mode (inside the unified side panel): no sticky header or shell chrome. */
   private readonly embedded: boolean;
@@ -203,6 +227,7 @@ export class ContextMonitorView {
   private resizeObserver: ResizeObserver | null = null;
   private disposed = false;
   private projectRoot: string | null;
+  private projectPinned = false;
   private readonly onVisibilityChange = (): void => {
     if (!document.hidden && this.connected && !this.inFlight) void this.refresh();
   };
@@ -222,6 +247,16 @@ export class ContextMonitorView {
 
   mount(): void {
     this.activeId = null;
+    const cached = readCachedMonitor();
+    if (cached) {
+      this.payload = cached;
+      this.conversations = cached.conversations;
+      this.activeId = cached.active_conversation_id ?? cached.context.conversation_id ?? cached.conversations[0]?.id ?? null;
+      this.window = cached.window;
+      this.draft = { ...cached.settings };
+      this.lastSyncAt = Date.now();
+      this.hydratedFromCache = true;
+    }
     if (!this.embedded) {
       document.body.classList.add("cm-host");
       document.documentElement.classList.add("cm-root");
@@ -253,13 +288,16 @@ export class ContextMonitorView {
     void this.connect();
   }
 
-  setProjectRoot(projectRoot: string | null | undefined): void {
+  setProjectRoot(projectRoot: string | null | undefined, pinned = false): void {
     const next = projectRoot?.trim() || null;
-    if (next === this.projectRoot || this.disposed) return;
+    if (next === this.projectRoot && pinned === this.projectPinned) return;
+    if (this.disposed) return;
     this.projectRoot = next;
+    this.projectPinned = pinned;
+    this.pinnedId = null;
     this.activeId = null;
     this.lastSyncAt = 0;
-    this.refresh();
+    void this.refresh();
   }
 
   dispose(): void {
@@ -303,7 +341,7 @@ export class ContextMonitorView {
         return;
       }
       this.connectAttempts = 0;
-      if (!this.lastSyncAt) await this.refresh();
+      if (!this.lastSyncAt || this.hydratedFromCache) await this.refresh();
       this.startPolling();
     } catch (error) {
       this.error = `无法连接宿主：${describeError(error)}`;
@@ -338,8 +376,8 @@ export class ContextMonitorView {
       window: this.window,
       ...extra,
     };
-    if (this.activeId) args.conversation_id = this.activeId;
-    if (this.projectRoot) args.project_root = this.projectRoot;
+    if (this.pinnedId) args.conversation_id = this.pinnedId;
+    if (this.projectPinned && this.projectRoot) args.project_root = this.projectRoot;
     return args;
   }
 
@@ -375,10 +413,12 @@ export class ContextMonitorView {
 
   private apply(next: ContextMonitorPayload, fromHost = false): void {
     const firstPayload = !this.lastSyncAt;
+    this.hydratedFromCache = false;
     this.payload = next;
     this.lastSyncAt = Date.now();
+    writeCachedMonitor(next);
     if (next.conversations.length) this.conversations = next.conversations;
-    if (!this.activeId || !this.conversations.some((item) => item.id === this.activeId)) {
+    if (!this.pinnedId || !this.activeId || !this.conversations.some((item) => item.id === this.activeId)) {
       this.activeId =
         next.active_conversation_id ??
         next.context.conversation_id ??
@@ -451,9 +491,13 @@ export class ContextMonitorView {
   private shellMarkup(): string {
     const cls = `cm${this.embedded ? " cm-embedded" : ""}${this.isNarrow ? " cm-narrow" : " cm-wide"}`;
     const theme = this.payload.settings.theme ?? "auto";
-    // Embedded mode reuses the exact same header (conversation switcher + window
-    // pills + actions) but it flows inline instead of being sticky.
-    const header = `<div data-cm-topbar>${this.renderTopbar()}</div>
+    // Embedded Side Panel omits the separate monitor topbar so there is zero
+    // header clutter; session switching lives right inside the Context card.
+    const header = this.embedded
+      ? `<div data-cm-slot="alerts"></div>
+         <div data-cm-slot="error"></div>
+         <div data-cm-slot="settings"></div>`
+      : `<div data-cm-topbar>${this.renderTopbar()}</div>
          <div data-cm-slot="alerts"></div>
          <div data-cm-slot="error"></div>
          <div data-cm-slot="settings"></div>`;
@@ -584,15 +628,24 @@ export class ContextMonitorView {
 
   private renderConversationMenu(): string {
     const items = this.conversations;
+    const autoRow = `
+      <button class="cm-conv-option" type="button" role="option" aria-selected="${this.pinnedId === null ? "true" : "false"}"
+        data-select-conversation="__auto__">
+        <span class="cm-conv-option-main">
+          <span class="cm-conv-option-title">● 跟随当前打开的会话（推荐）</span>
+          <span class="cm-conv-option-meta">切换会话时自动同步上下文卡片</span>
+        </span>
+      </button>
+    `;
     if (!items.length) {
-      return `<div class="cm-dropdown" role="listbox"><div class="cm-dropdown-empty">暂无对话记录</div></div>`;
+      return `<div class="cm-dropdown" role="listbox">${autoRow}<div class="cm-dropdown-empty">暂无历史对话记录</div></div>`;
     }
     const rows = items
       .map((item) => {
         const tone = usageTone(item.used_pct);
         const fillClass =
           tone === "normal" ? "cm-conv-mini-fill" : `cm-conv-mini-fill is-${tone === "critical" ? "critical" : "warn"}`;
-        const selected = item.id === this.activeId;
+        const selected = this.pinnedId === item.id;
         return `
           <button class="cm-conv-option" type="button" role="option" aria-selected="${selected ? "true" : "false"}"
             data-select-conversation="${escapeHtml(item.id)}">
@@ -612,7 +665,7 @@ export class ContextMonitorView {
         `;
       })
       .join("");
-    return `<div class="cm-dropdown" role="listbox" data-scroll-key="conv-menu">${rows}</div>`;
+    return `<div class="cm-dropdown" role="listbox" data-scroll-key="conv-menu">${autoRow}${rows}</div>`;
   }
 
   private renderWindowPills(): string {
@@ -763,29 +816,39 @@ export class ContextMonitorView {
   /* ---------------- context breakdown ---------------- */
 
   private renderContextSection(): string {
-    // Embedded in the unified Side Panel, the cockpit's ContextLedger already
-    // renders the V2.1 meter (5-segment stack + warn line + TTL), the 12-turn
-    // heartbeat and the savings ledger above. Skip the duplicate header and
-    // progress bar here and continue straight into the component breakdown.
-    const heading = this.embedded
-      ? `<div class="cm-section-head"><span class="cm-section-title">上下文构成</span><span class="cm-section-note">按条目展开定位占用大户</span></div>`
-      : `<div class="cm-usage-head">${this.renderUsageHeader()}</div>${this.renderProgressBar()}`;
-    if (!this.payload.context.buckets.length && !this.lastSyncAt) {
+    const context = this.payload.context;
+    const conv = this.activeConversation();
+    const convTitle = conv?.title || context.title || "当前会话";
+    const modeLabel = this.pinnedId ? `固定 · ${convTitle}` : convTitle;
+    const cardHead = this.embedded
+      ? `
+        <div class="cm-cc-top">
+          <span class="cm-cc-title">Context</span>
+          <div class="cm-conv-picker cm-cc-session">
+            <button class="cm-cc-pill" type="button" data-toggle-conv aria-haspopup="listbox"
+              aria-expanded="${this.convOpen ? "true" : "false"}" title="${escapeHtml(`${this.pinnedId ? "已固定会话：" : "自动跟随当前会话："}${convTitle}`)}">
+              <span class="cm-cc-dot${this.pinnedId ? " is-pinned" : ""}" aria-hidden="true"></span>
+              <span class="cm-cc-session-name">${escapeHtml(modeLabel)}</span>
+              <span class="cm-chevron-sm" aria-hidden="true">▾</span>
+            </button>
+            ${this.convOpen ? this.renderConversationMenu() : ""}
+          </div>
+        </div>`
+      : "";
+    if (!context.buckets.length && !this.lastSyncAt) {
       return `
-        <section class="cm-section" data-section="context">
-          ${heading}
-          <div class="cm-empty">等待上下文数据…</div>
+        <section class="cm-section${this.embedded ? " cm-context-card" : ""}" data-section="context">
+          ${cardHead}
+          <div class="cm-empty">正在读取当前会话上下文…</div>
         </section>
       `;
     }
     return `
-      <section class="cm-section" data-section="context" aria-label="上下文用量">
-        ${heading}
-        <div class="cm-rows-header">
-          <span>组件</span><span>Tokens</span><span>占比</span>
-        </div>
+      <section class="cm-section${this.embedded ? " cm-context-card" : ""}" data-section="context" aria-label="上下文用量">
+        ${cardHead}
+        <div class="cm-usage-head">${this.renderUsageHeader()}</div>
+        ${this.renderProgressBar()}
         ${this.renderActiveRows()}
-        <hr class="cm-divider">
         ${this.renderSecondaryRows()}
         ${this.renderDisclosures()}
         ${this.embedded ? "" : this.renderRecentStrip()}
@@ -797,20 +860,13 @@ export class ContextMonitorView {
     const context = this.payload.context;
     const tone = usageTone(context.used_pct);
     const usedClass = tone === "normal" ? "cm-used" : `cm-used is-${tone}`;
-    const captionBits = [
-      context.model,
-      context.compaction_count > 0 ? `${formatCount(context.compaction_count)} 次压缩` : "",
-      context.idle_sec !== null ? `空闲 ${formatIdle(context.idle_sec)}` : "",
-    ].filter(Boolean);
+    const usedPctLabel = context.used_pct >= 10
+      ? Math.round(context.used_pct).toString()
+      : context.used_pct.toFixed(1).replace(/\.0$/, "");
     return `
       <div class="cm-usage-line">
-        <span class="${usedClass}">${context.used_pct.toFixed(1).replace(/\.0$/, "")}<small>% used</small></span>
+        <span class="${usedClass}">${usedPctLabel}%<small> used</small></span>
         <span class="cm-capacity">${preciseTokens(context.total_used_tokens)} / ${preciseTokens(context.window_limit)}</span>
-      </div>
-      <div class="cm-caption">
-        ${captionBits
-          .map((bit, index) => `${index ? '<span class="cm-dot-sep" aria-hidden="true"></span>' : ""}<span>${escapeHtml(bit)}</span>`)
-          .join("")}
       </div>
     `;
   }
@@ -867,23 +923,17 @@ export class ContextMonitorView {
     const detailKey = this.detailKeyFor(bucket.key);
     const color = BUCKET_COLOR[bucket.key] ?? FALLBACK_BUCKET_COLOR;
     const tokenTitle = bucket.estimated
-      ? `已按模型校准的估算值${bucket.count ? ` · ${formatCount(bucket.count)} 项` : ""}`
+      ? `估算值 · ${formatCount(bucket.tokens)} tokens${bucket.count ? ` · ${formatCount(bucket.count)} 项` : ""}`
       : `${formatCount(bucket.tokens)} tokens${bucket.count ? ` · ${formatCount(bucket.count)} 项` : ""}`;
-    const tokens = `<span class="cm-row-tokens" title="${escapeHtml(tokenTitle)}">${
-      bucket.estimated ? '<span class="cm-approx">≈</span>' : ""
-    }${formatTokens(bucket.tokens)}</span>`;
-    const pct = `<span class="cm-row-pct">${pctText(bucket.pct)}</span>`;
-    const name = `<span class="cm-row-name${bucket.estimated ? " cm-estimated-title" : ""}"${
-      bucket.estimated ? ` title="${escapeHtml(tokenTitle)}"` : ""
-    }>${escapeHtml(bucketLabel(bucket))}</span>`;
-    const label = `<span class="cm-row-label"><span class="cm-swatch" style="--swatch:${color}"${
-      bucket.estimated ? ' title="估算值"' : ""
-    }></span>${name}</span>`;
+    const tokens = `<span class="cm-row-tokens" title="${escapeHtml(tokenTitle)}">${preciseTokens(bucket.tokens)}</span>`;
+    const pct = `<span class="cm-row-pct">${pctText(bucket.pct, 1)}</span>`;
+    const name = `<span class="cm-row-name">${escapeHtml(bucketLabel(bucket))}</span>`;
+    const label = `<span class="cm-row-label"><span class="cm-swatch" style="--swatch:${color}"></span>${name}</span>`;
     if (detailKey) {
       const open = this.expanded.has(detailKey);
       return `
         <button class="cm-row has-detail" type="button" data-jump-detail="${detailKey}"
-          aria-expanded="${open ? "true" : "false"}" title="查看明细">
+          aria-expanded="${open ? "true" : "false"}" title="点击展开或收起明细">
           ${label}${tokens}${pct}
         </button>
       `;
@@ -903,8 +953,6 @@ export class ContextMonitorView {
     const rows: string[] = [];
     const bufferCount =
       context.deferred.find((item) => item.key.toLowerCase().includes("autocompact"))?.count ?? 0;
-    // `deferred` arrives in backend order (buffer, deferred MCP, unloaded skills);
-    // free space always closes the secondary block.
     const autocompactDeferred = context.deferred.find((item) => item.key.toLowerCase().includes("autocompact"));
     const ordered: ContextDeferredItem[] = [];
     if (autocompactDeferred) ordered.push(autocompactDeferred);
@@ -922,13 +970,13 @@ export class ContextMonitorView {
         ),
       );
     }
+    rows.push(
+      this.secondaryRow("Free space", context.free_space_tokens, context.free_space_pct, "#3f3f46", 0),
+    );
     for (const item of ordered) {
       rows.push(this.secondaryRow(deferredLabel(item), item.tokens, null, "#52525b", item.count, "—"));
     }
-    rows.push(
-      this.secondaryRow("Free space", context.free_space_tokens, context.free_space_pct, TRACK_COLOR, 0),
-    );
-    return `<div class="cm-rows">${rows.join("")}</div>`;
+    return `<div class="cm-rows is-secondary-block">${rows.join("")}</div>`;
   }
 
   private secondaryRow(
@@ -939,7 +987,7 @@ export class ContextMonitorView {
     count: number,
     pctOverride?: "—",
   ): string {
-    const pctCell = pctOverride ?? (pct === null ? "—" : pctText(pct));
+    const pctCell = pctOverride ?? (pct === null ? "—" : pctText(pct, 1));
     const countNote = count > 0 ? ` · ${formatCount(count)} 项` : "";
     return `
       <div class="cm-row is-secondary">
@@ -947,7 +995,7 @@ export class ContextMonitorView {
           <span class="cm-swatch is-muted" style="--swatch:${color}"></span>
           <span class="cm-row-name" title="${escapeHtml(`${label}${countNote}`)}">${escapeHtml(label)}</span>
         </span>
-        <span class="cm-row-tokens">${formatTokens(tokens)}</span>
+        <span class="cm-row-tokens">${preciseTokens(tokens)}</span>
         <span class="cm-row-pct">${pctCell}</span>
       </div>
     `;
@@ -998,78 +1046,63 @@ export class ContextMonitorView {
     if (!servers.length) {
       return `<div class="cm-detail-empty">没有已接入的 MCP server</div>`;
     }
-    const summary = `<div class="cm-detail-head"><span class="cm-detail-name">已加载 ${formatCount(loadedCount)} / ${formatCount(
-      totalCount,
-    )} tools</span></div>`;
-    const rows = servers
-      .map((server) => {
-        const total = Math.max(server.loaded_tokens + server.deferred_tokens, 0);
-        const loadedPct = total > 0 ? (server.loaded_tokens / total) * 100 : 0;
-        const deferredPct = Math.max(0, 100 - loadedPct);
-        const tools = server.tools.length
-          ? `<div class="cm-detail-tool-list">${server.tools
-              .slice(0, 24)
-              .map(
-                (tool) => `
-              <span class="cm-detail-tool${tool.loaded ? " is-loaded" : ""}" title="${escapeHtml(
-                `${tool.name} · ${tool.loaded ? "已加载" : "延迟加载"} · ${formatTokens(tool.tokens)}`,
-              )}">
-                <span class="cm-detail-status${tool.loaded ? " is-loaded" : ""}" aria-hidden="true"></span>
-                ${escapeHtml(tool.name)}
-              </span>
-            `,
-              )
-              .join("")}</div>`
-          : "";
-        return `
-          <div class="cm-detail-group">
-            <div class="cm-detail-head">
-              <span class="cm-detail-name cm-mono-name">${escapeHtml(server.server)}</span>
-              <span class="cm-detail-meta">${formatCount(server.loaded_tools)}/${formatCount(
-                server.total_tools,
-              )} loaded · ${formatTokens(server.loaded_tokens)} + ${formatTokens(server.deferred_tokens)}</span>
-            </div>
-            <div class="cm-detail-bar" role="img" aria-label="已加载 ${pctText(loadedPct)}">
-              <span class="cm-detail-bar-loaded" style="width:${loadedPct}%"></span>
-              <span class="cm-detail-bar-deferred" style="width:${deferredPct}%"></span>
-            </div>
-            ${tools}
+    const flatRows: Array<{ label: string; tokens: number; loaded: boolean }> = [];
+    for (const server of servers) {
+      if (server.tools.length) {
+        for (const tool of server.tools) {
+          flatRows.push({
+            label: `${server.server} · ${tool.name}`,
+            tokens: tool.tokens,
+            loaded: tool.loaded,
+          });
+        }
+      } else {
+        flatRows.push({
+          label: `${server.server} (${formatCount(server.loaded_tools)}/${formatCount(server.total_tools)})`,
+          tokens: server.loaded_tokens + server.deferred_tokens,
+          loaded: server.loaded_tools > 0,
+        });
+      }
+    }
+    flatRows.sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.label.localeCompare(b.label));
+    return `
+      <div class="cm-cc-list" data-scroll-key="mcp-flat-list">
+        ${flatRows
+          .map(
+            (item) => `
+          <div class="cm-cc-list-row${item.loaded ? " is-loaded" : ""}" title="${escapeHtml(
+            `${item.label} · ${item.loaded ? "已加载" : "延迟加载"} · ${formatCount(item.tokens)} tokens`,
+          )}">
+            <span class="cm-cc-list-name">${escapeHtml(item.label)}</span>
+            <span class="cm-cc-list-val">${formatCount(item.tokens)}</span>
           </div>
-        `;
-      })
-      .join("");
-    return summary + rows;
+        `,
+          )
+          .join("")}
+      </div>
+      <div class="cm-cc-list-foot">已加载 ${formatCount(loadedCount)} / 共 ${formatCount(totalCount)} tools</div>
+    `;
   }
 
   private renderSkillDetails(items: SkillDetail[], loadedCount: number, totalCount: number): string {
     if (!items.length) {
       return `<div class="cm-detail-empty">未挂载任何 skill</div>`;
     }
-    const loaded = items.filter((item) => item.loaded);
-    const catalog = items.filter((item) => !item.loaded);
-    const row = (skill: SkillDetail): string => `
-      <div class="cm-detail-group">
-        <div class="cm-detail-head">
-          <span class="cm-detail-name" title="${escapeHtml(skill.source || skill.name)}">
-            <span class="cm-detail-status${skill.loaded ? " is-loaded" : ""}" aria-hidden="true"></span>
-            ${escapeHtml(skill.name)}
-          </span>
-          <span class="cm-detail-meta">${skill.loaded ? formatTokens(skill.tokens) : "catalog"}</span>
-        </div>
-      </div>
-    `;
+    const ordered = [...items].sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.name.localeCompare(b.name));
     return `
-      <div class="cm-detail-head"><span class="cm-detail-name">已加载 ${formatCount(loadedCount)} / 目录 ${formatCount(
-        totalCount,
-      )}</span></div>
-      ${loaded.map(row).join("")}
-      ${
-        catalog.length
-          ? `<div class="cm-detail-head"><span class="cm-detail-name">未加载目录 · ${formatCount(
-              catalog.length,
-            )}</span></div>` + catalog.slice(0, 18).map(row).join("")
-          : ""
-      }
+      <div class="cm-cc-list" data-scroll-key="skills-flat-list">
+        ${ordered
+          .map(
+            (skill) => `
+          <div class="cm-cc-list-row${skill.loaded ? " is-loaded" : ""}" title="${escapeHtml(skill.source || skill.name)}">
+            <span class="cm-cc-list-name">${escapeHtml(skill.name)}</span>
+            <span class="cm-cc-list-val">${skill.loaded ? formatCount(skill.tokens) : "catalog"}</span>
+          </div>
+        `,
+          )
+          .join("")}
+      </div>
+      <div class="cm-cc-list-foot">已加载 ${formatCount(loadedCount)} / 目录 ${formatCount(totalCount)}</div>
     `;
   }
 
@@ -1077,21 +1110,20 @@ export class ContextMonitorView {
     if (!items.length) {
       return `<div class="cm-detail-empty">没有加载规则或记忆文件</div>`;
     }
-    return items
-      .map(
-        (file) => `
-      <div class="cm-detail-group">
-        <div class="cm-detail-head">
-          <span class="cm-detail-name" title="${escapeHtml(file.name)}">
-            ${escapeHtml(file.name)}
-            ${file.kind ? `<span class="cm-detail-meta">${escapeHtml(file.kind)}</span>` : ""}
-          </span>
-          <span class="cm-detail-meta">${formatTokens(file.tokens)}</span>
-        </div>
+    return `
+      <div class="cm-cc-list">
+        ${items
+          .map(
+            (file) => `
+          <div class="cm-cc-list-row is-loaded" title="${escapeHtml(`${file.name}${file.kind ? ` (${file.kind})` : ""}`)}">
+            <span class="cm-cc-list-name">${escapeHtml(file.name)}</span>
+            <span class="cm-cc-list-val">${formatCount(file.tokens)}</span>
+          </div>
+        `,
+          )
+          .join("")}
       </div>
-    `,
-      )
-      .join("");
+    `;
   }
 
   private renderRecentStrip(): string {
@@ -1134,25 +1166,17 @@ export class ContextMonitorView {
   /* ---------------- cache section ---------------- */
 
   private renderCacheSection(): string {
+    if (this.embedded && !this.usageOpen) return "";
     const summary = this.payload.context.turn_summary;
     const turns = this.scopedTurns();
     const active = this.scope === "active";
     const coldStarts = active ? summary.active_cold_starts : summary.all_cold_starts;
-    // The payload only carries all-history cold-start tokens, so derive the
-    // window-scoped figure from the turns we can see.
     const scopedColdTokens = active
       ? turns
           .filter((turn) => turn.kind === "turn" && turn.is_cold_start)
           .reduce((sum, turn) => sum + (turn.total_prompt_tokens || turn.input_tokens), 0)
       : summary.all_cold_start_tokens;
-    return `
-      <section class="cm-section cm-right-section" data-section="cache" aria-label="每轮缓存命中">
-        <div class="cm-section-head">
-          <span class="cm-section-title">每轮缓存命中明细</span>
-          <span class="cm-section-note">${formatCount(this.modelTurns().length)} 轮 · ${
-            this.payload.context.compaction_count
-          } 次压缩</span>
-        </div>
+    const body = `
         <div class="cm-summary-strip">
           ${this.summaryCell(`${active ? "当前窗口" : "全部历史"}平均命中`, pctText((active ? summary.active_avg_cache_hit_rate : summary.all_avg_cache_hit_rate) * 100), active ? summary.active_avg_cache_hit_rate : summary.all_avg_cache_hit_rate)}
           ${this.summaryCell("最新一轮命中", pctText(summary.latest_cache_hit_rate * 100), summary.latest_cache_hit_rate)}
@@ -1167,7 +1191,27 @@ export class ContextMonitorView {
         ${this.renderTurnVisual(turns)}
         <div class="cm-turn-table" data-scroll-key="turn-table">
           ${this.renderTurnList(turns)}
+        </div>`;
+    if (this.embedded) {
+      return `
+        <section class="cm-section cm-right-section" data-section="cache" aria-label="每轮缓存命中">
+          <button class="cm-disclosure-toggle cm-sub-toggle" type="button" data-toggle-cache aria-expanded="${this.cacheOpen ? "true" : "false"}">
+            <span class="cm-caret${this.cacheOpen ? " is-open" : ""}" aria-hidden="true">›</span>
+            <span class="cm-disclosure-label">逐轮缓存命中明细</span>
+            <span class="cm-disclosure-count">${formatCount(this.modelTurns().length)} 轮 · ${this.payload.context.compaction_count} 次压缩</span>
+          </button>
+          ${this.cacheOpen ? body : ""}
+        </section>`;
+    }
+    return `
+      <section class="cm-section cm-right-section" data-section="cache" aria-label="每轮缓存命中">
+        <div class="cm-section-head">
+          <span class="cm-section-title">每轮缓存命中明细</span>
+          <span class="cm-section-note">${formatCount(this.modelTurns().length)} 轮 · ${
+            this.payload.context.compaction_count
+          } 次压缩</span>
         </div>
+        ${body}
       </section>
     `;
   }
@@ -1283,14 +1327,7 @@ export class ContextMonitorView {
     const avgRate = gemini.cache_hit_rate;
     const rateTone = avgRate >= 0.8 ? " cm-tone-good" : avgRate >= 0.4 ? " cm-tone-warn" : " cm-tone-bad";
     const windowLabel = this.payload.window_label || WINDOW_PILL_LABEL[this.window];
-    return `
-      <section class="cm-section cm-right-section" data-section="usage" aria-label="历史消耗统计">
-        <div class="cm-section-head">
-          <span class="cm-section-title">历史消耗统计</span>
-          <span class="cm-section-note">${escapeHtml(windowLabel)}${
-            this.isNarrow ? "" : ` · ${formatCount(gemini.calls)} 次调用`
-          }</span>
-        </div>
+    const body = `
         ${
           this.payload.window_label
             ? `<div class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
@@ -1300,35 +1337,62 @@ export class ContextMonitorView {
               }</div>`
             : ""
         }
-        ${this.isNarrow ? `<div class="cm-scope-row" style="margin-top:0">${this.renderWindowPillsInline()}</div>` : ""}
+        ${this.isNarrow || this.embedded ? `<div class="cm-scope-row" style="margin-top:4px">${this.renderWindowPillsInline()}</div>` : ""}
         <div class="cm-kpis">
           <div class="cm-kpi">
             <span class="cm-kpi-label">Gemini 净新增</span>
-            <span class="cm-kpi-value">${formatTokens(gemini.uncached_input_tokens)}</span>
+            <span class="cm-kpi-value">${preciseTokens(gemini.uncached_input_tokens)}</span>
             <span class="cm-kpi-sub">${formatCount(gemini.calls)} 次调用 · 主额度驱动</span>
           </div>
           <div class="cm-kpi">
             <span class="cm-kpi-label">缓存命中率</span>
             <span class="cm-kpi-value${rateTone}">${formatPercent(avgRate, 1)}</span>
-            <span class="cm-kpi-sub">命中 ${formatTokens(gemini.cached_input_tokens)}</span>
+            <span class="cm-kpi-sub">命中 ${preciseTokens(gemini.cached_input_tokens)}</span>
           </div>
           <div class="cm-kpi">
-            <span class="cm-kpi-label">冷启动浪费</span>
-            <span class="cm-kpi-value${gemini.cold_start_count ? " cm-tone-warn" : ""}">${formatTokens(
+            <span class="cm-kpi-label">冷启动重灌</span>
+            <span class="cm-kpi-value${gemini.cold_start_count ? " cm-tone-warn" : ""}">${preciseTokens(
               gemini.cold_start_tokens,
             )}</span>
             <span class="cm-kpi-sub">${formatCount(gemini.cold_start_count)} 次冷启动</span>
           </div>
           <div class="cm-kpi">
             <span class="cm-kpi-label">本地执行器分流</span>
-            <span class="cm-kpi-value">${formatTokens(executors.offloaded_total_tokens)}</span>
+            <span class="cm-kpi-value">${preciseTokens(executors.offloaded_total_tokens)}</span>
             <span class="cm-kpi-sub">${formatCount(executors.total_jobs)} 个任务 · ${formatCost(executors.cost_usd)}</span>
           </div>
         </div>
         ${this.renderTimeline()}
         ${this.renderModelSplit()}
         ${this.renderLeaderboard()}
-        ${this.renderExecutors()}
+        ${this.renderExecutors()}`;
+
+    if (this.embedded) {
+      return `
+        <section class="cm-section cm-usage-drawer" data-section="usage" aria-label="额度去向与明细">
+          <div class="cm-usage-drawer-head">
+            <button class="cm-disclosure-toggle cm-usage-toggle" type="button" data-toggle-usage aria-expanded="${this.usageOpen ? "true" : "false"}">
+              <span class="cm-caret${this.usageOpen ? " is-open" : ""}" aria-hidden="true">›</span>
+              <span class="cm-disclosure-label">额度去向</span>
+              <span class="cm-usage-brief">净新 ${preciseTokens(gemini.uncached_input_tokens)} · 冷启动 ${formatCount(gemini.cold_start_count)} · 命中 ${formatPercent(avgRate, 0)}</span>
+            </button>
+            <button class="cm-icon-btn${this.settingsOpen ? " is-active" : ""}" type="button" data-toggle-settings
+              aria-label="监控设置" aria-expanded="${this.settingsOpen ? "true" : "false"}"
+              title="监控设置" data-focus-key="settings">${iconGear()}</button>
+          </div>
+          ${this.usageOpen ? `<div class="cm-usage-drawer-body">${body}</div>` : ""}
+        </section>`;
+    }
+
+    return `
+      <section class="cm-section cm-right-section" data-section="usage" aria-label="历史消耗统计">
+        <div class="cm-section-head">
+          <span class="cm-section-title">历史消耗统计</span>
+          <span class="cm-section-note">${escapeHtml(windowLabel)}${
+            this.isNarrow ? "" : ` · ${formatCount(gemini.calls)} 次调用`
+          }</span>
+        </div>
+        ${body}
       </section>
     `;
   }
@@ -1470,18 +1534,19 @@ export class ContextMonitorView {
     const body = rows
       .map((row, index) => {
         const selected = row.conversation_id === this.activeId;
-        const tokens = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
+        const uncached = row.uncached_input_tokens;
+        const total = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
         return `
           <button class="cm-board-row" type="button" data-inspect-conversation="${escapeHtml(row.conversation_id)}"
-            title="切换到该对话"${selected ? ' style="background:var(--cm-selected)"' : ""}>
+            title="点击切换对话 · 净新增 ${formatTokens(uncached)} / 总量 ${formatTokens(total)}"${selected ? ' style="background:var(--cm-selected)"' : ""}>
             <span class="cm-board-rank">${index + 1}</span>
             <span class="cm-board-main">
               <span class="cm-board-title">${escapeHtml(row.title)}</span>
               <span class="cm-board-meta">${escapeHtml(
-                [row.project_name, `${formatCount(row.calls)} 次`, formatPercent(row.cache_hit_rate, 0)].filter(Boolean).join(" · "),
+                [row.project_name, `${formatCount(row.calls)} 次`, `命中 ${formatPercent(row.cache_hit_rate, 0)}`].filter(Boolean).join(" · "),
               )}</span>
             </span>
-            <span class="cm-board-tokens">${formatTokens(tokens)}
+            <span class="cm-board-tokens">${preciseTokens(uncached)}
               <small>${row.cold_start_count ? `⚡ ${formatCount(row.cold_start_count)}` : " "}</small>
             </span>
           </button>
@@ -1491,8 +1556,8 @@ export class ContextMonitorView {
     return `
       <hr class="cm-divider">
       <div class="cm-section-head">
-        <span class="cm-section-title">对话消耗排行</span>
-        <span class="cm-section-note">点击切换</span>
+        <span class="cm-section-title">主额度净新增排行</span>
+        <span class="cm-section-note">按净新输入排序 · 点击查看</span>
       </div>
       <div class="cm-board">${body}</div>
     `;
@@ -1561,7 +1626,13 @@ export class ContextMonitorView {
       const conversation = within("[data-select-conversation]");
       if (conversation?.dataset.selectConversation) {
         this.convOpen = false;
-        this.activeId = conversation.dataset.selectConversation;
+        const nextId = conversation.dataset.selectConversation;
+        if (nextId === "__auto__") {
+          this.pinnedId = null;
+        } else {
+          this.pinnedId = nextId;
+          this.activeId = nextId;
+        }
         this.renderSections();
         void this.refresh();
         return;
@@ -1569,10 +1640,21 @@ export class ContextMonitorView {
       if (within("[data-inspect-conversation]")) {
         const conversationTarget = within("[data-inspect-conversation]");
         if (conversationTarget?.dataset.inspectConversation) {
-          this.activeId = conversationTarget.dataset.inspectConversation;
+          this.pinnedId = conversationTarget.dataset.inspectConversation;
+          this.activeId = this.pinnedId;
           this.renderSections();
           void this.refresh();
         }
+        return;
+      }
+      if (within("[data-toggle-usage]")) {
+        this.usageOpen = !this.usageOpen;
+        this.renderSections();
+        return;
+      }
+      if (within("[data-toggle-cache]")) {
+        this.cacheOpen = !this.cacheOpen;
+        this.renderSections();
         return;
       }
       if (within("[data-refresh]")) {
@@ -1606,12 +1688,14 @@ export class ContextMonitorView {
       }
       const jump = within("[data-jump-detail]");
       if (jump?.dataset.jumpDetail) {
-        this.expanded.add(jump.dataset.jumpDetail);
+        const key = jump.dataset.jumpDetail;
+        if (this.expanded.has(key)) this.expanded.delete(key);
+        else this.expanded.add(key);
         this.renderSections();
-        const body = this.root.querySelector<HTMLElement>(`#cm-detail-${CSS.escape(jump.dataset.jumpDetail)}`);
-        body?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        body?.classList.add("cm-detail-flash");
-        window.setTimeout(() => body?.classList.remove("cm-detail-flash"), 1300);
+        if (this.expanded.has(key)) {
+          const body = this.root.querySelector<HTMLElement>(`#cm-detail-${CSS.escape(key)}`);
+          body?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
         return;
       }
       const disclosure = within("[data-toggle-detail]");
@@ -1789,14 +1873,6 @@ export class ContextMonitorView {
       group.addEventListener("mouseleave", () => tooltip.classList.remove("is-visible"));
     });
   }
-}
-
-function formatIdle(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  if (total < 60) return `${total}s`;
-  if (total < 3600) return `${Math.floor(total / 60)}m`;
-  if (total < 86_400) return `${Math.floor(total / 3600)}h`;
-  return `${Math.floor(total / 86_400)}d`;
 }
 
 export function mountContextMonitor(app: App, root: HTMLElement): ContextMonitorView {

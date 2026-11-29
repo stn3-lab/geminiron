@@ -1619,6 +1619,7 @@ var ContextMonitor = class _ContextMonitor {
   _clock;
   _analyzeStdout;
   _transcriptCache = /* @__PURE__ */ new Map();
+  _convCache = /* @__PURE__ */ new Map();
   _jobMetaCache = /* @__PURE__ */ new Map();
   _stdoutCache = /* @__PURE__ */ new Map();
   _mcpSig = null;
@@ -1862,10 +1863,7 @@ var ContextMonitor = class _ContextMonitor {
   }
   static _projectCandidates(steps) {
     const candidates = [];
-    for (const step of steps) {
-      if (step.type !== "CHECKPOINT" && step.type !== "SYSTEM_MESSAGE") {
-        continue;
-      }
+    const scanStep = (step) => {
       FILE_URI_RE.lastIndex = 0;
       let match;
       while ((match = FILE_URI_RE.exec(step.content)) !== null) {
@@ -1879,6 +1877,18 @@ var ContextMonitor = class _ContextMonitor {
         }
         if (!candidates.includes(candidate)) {
           candidates.push(candidate);
+        }
+      }
+    };
+    for (const step of steps) {
+      if (step.type === "CHECKPOINT" || step.type === "SYSTEM_MESSAGE") {
+        scanStep(step);
+      }
+    }
+    if (candidates.length === 0) {
+      for (const step of steps.slice(0, 6)) {
+        if (step.type === "USER_INPUT") {
+          scanStep(step);
         }
       }
     }
@@ -1902,24 +1912,46 @@ var ContextMonitor = class _ContextMonitor {
   _scanConversations(jobRoots) {
     const conversations = [];
     const livePaths = /* @__PURE__ */ new Set();
+    const rootsKey = jobRoots.join("|");
     for (const target of this._transcriptPaths()) {
       livePaths.add(target);
       if (conversations.length >= MAX_CONVERSATIONS * 2) {
         break;
       }
-      const steps = this._loadTranscript(target);
-      if (steps.length === 0) {
+      const transcriptSig = statSignature(target);
+      if (!transcriptSig) {
+        this._transcriptCache.delete(target);
+        this._convCache.delete(target);
         continue;
       }
       const conversationId = path2.basename(path2.dirname(path2.dirname(path2.dirname(target))));
+      const annotationPath = path2.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
+      const annotationSig = statSignature(annotationPath);
+      const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
+      const cachedConv = this._convCache.get(target);
+      if (cachedConv && cachedConv.key === cacheKey) {
+        conversations.push(cachedConv.data);
+        continue;
+      }
+      const cachedSteps = this._transcriptCache.get(target);
+      const steps = cachedSteps && sameSignature(cachedSteps.signature, transcriptSig) ? cachedSteps.steps : this._parseTranscript(target, transcriptSig);
+      if (steps.length === 0) {
+        continue;
+      }
       const conversation = this._buildConversation(conversationId, target, steps, jobRoots);
       if (conversation !== null) {
+        this._convCache.set(target, { key: cacheKey, data: conversation });
         conversations.push(conversation);
       }
     }
     for (const cachedPath of [...this._transcriptCache.keys()]) {
       if (!livePaths.has(cachedPath)) {
         this._transcriptCache.delete(cachedPath);
+      }
+    }
+    for (const cachedPath of [...this._convCache.keys()]) {
+      if (!livePaths.has(cachedPath)) {
+        this._convCache.delete(cachedPath);
       }
     }
     conversations.sort((left, right) => right.updated_dt.getTime() - left.updated_dt.getTime());
@@ -2800,6 +2832,10 @@ var ContextMonitor = class _ContextMonitor {
       const matched = candidates.find(
         (conversation) => _ContextMonitor._projectMatches(conversation.project_root, projectRoot) && (now.getTime() - conversation.updated_dt.getTime()) / 1e3 <= 86400
       );
+      const newest = conversations[0];
+      if (newest && !newest.project_root && (now.getTime() - newest.updated_dt.getTime()) / 1e3 <= 300 && (!matched || newest.updated_dt.getTime() > matched.updated_dt.getTime())) {
+        return newest;
+      }
       if (matched) {
         return matched;
       }
@@ -3305,6 +3341,108 @@ var ContextMonitor = class _ContextMonitor {
       settings: { ...settings }
     };
   }
+  /**
+   * Single-scan variant used by the unified cockpit: avoids repeating the
+   * transcript/job directory scan across every usage window preset.
+   */
+  snapshotWithWindows(conversationId = null, window = null, projectRoot = null) {
+    if (conversationId !== null && typeof conversationId === "object") {
+      const options = conversationId;
+      conversationId = options.conversationId ?? options.conversation_id ?? null;
+      window = options.window ?? null;
+      projectRoot = options.projectRoot ?? options.project_root ?? null;
+    }
+    const settings = this.loadSettings();
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const jobRoots = [];
+    const seenRoots = /* @__PURE__ */ new Set();
+    for (const job of jobs) {
+      if (job.project_root) {
+        const normalized = normPath(job.project_root);
+        if (normalized && !seenRoots.has(normalized)) {
+          seenRoots.add(normalized);
+          jobRoots.push(normalized);
+        }
+      }
+    }
+    const conversations = this._scanConversations(jobRoots);
+    const active = this._selectActive(conversations, conversationId, projectRoot, now);
+    const context = this._buildContext(active, settings, now);
+    const alerts = this._buildAlerts(active, context, settings, now);
+    const [windowKey, windowStart, windowLabel] = this._resolveWindow(
+      window,
+      settings,
+      conversations,
+      jobs,
+      now
+    );
+    const usage = this._buildUsage(conversations, jobs, windowStart, now, windowKey);
+    const primary = {
+      surface: SURFACE,
+      generated_at: iso(now),
+      window: windowKey,
+      window_label: windowLabel,
+      window_start_iso: iso(windowStart),
+      active_conversation_id: active ? active.id : null,
+      conversations: this._conversationSummaries(conversations, settings),
+      context,
+      alerts,
+      usage,
+      settings: { ...settings }
+    };
+    const windows = {};
+    const summarizeWindow = (u) => {
+      const gem = isRecord(u.gemini) ? u.gemini : {};
+      const exec = isRecord(u.executors) ? u.executors : {};
+      return {
+        total_tokens: asInt(gem.total_tokens),
+        input_tokens: asInt(gem.total_prompt_tokens),
+        output_tokens: asInt(gem.output_tokens),
+        cache_hit_rate: typeof gem.cache_hit_rate === "number" ? gem.cache_hit_rate : 0,
+        cold_start_count: asInt(gem.cold_start_count),
+        local_tokens: asInt(exec.offloaded_total_tokens),
+        local_cost_usd: typeof exec.cost_usd === "number" && Number.isFinite(exec.cost_usd) ? exec.cost_usd : 0,
+        total_jobs: asInt(exec.total_jobs)
+      };
+    };
+    windows[windowKey] = summarizeWindow(usage);
+    for (const key of VALID_WINDOWS) {
+      if (key === windowKey) {
+        continue;
+      }
+      const [, winStart] = this._resolveWindow(key, settings, conversations, jobs, now);
+      let geminiUncached = 0;
+      let geminiCached = 0;
+      let geminiOutput = 0;
+      let coldStarts = 0;
+      for (const conversation of conversations) {
+        for (const turn of conversation.turns) {
+          if (_ContextMonitor._inWindow(turn, winStart, now)) {
+            geminiUncached += turn.input_tokens;
+            geminiCached += turn.cache_read_tokens;
+            geminiOutput += turn.output_tokens;
+            if (turn.kind !== "checkpoint" && turn.is_cold_start) {
+              coldStarts += 1;
+            }
+          }
+        }
+      }
+      const totalPrompt = geminiUncached + geminiCached;
+      const exec = _ContextMonitor._executorUsage(jobs, winStart, now);
+      windows[key] = {
+        total_tokens: totalPrompt + geminiOutput,
+        input_tokens: totalPrompt,
+        output_tokens: geminiOutput,
+        cache_hit_rate: rate(geminiCached, totalPrompt),
+        cold_start_count: coldStarts,
+        local_tokens: asInt(exec.offloaded_total_tokens),
+        local_cost_usd: typeof exec.cost_usd === "number" && Number.isFinite(exec.cost_usd) ? exec.cost_usd : 0,
+        total_jobs: asInt(exec.total_jobs)
+      };
+    }
+    return { primary, windows };
+  }
 };
 
 // src/cockpit_bridge.ts
@@ -3596,14 +3734,15 @@ function ttlState(context) {
   };
 }
 function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
-  const selected = monitor.snapshot(conversationId, window, projectRoot);
-  const usageWindows = {};
-  for (const key of ["5h", "since_reset", "today", "7d", "all"]) {
-    const snapshot = selected.window === key ? selected : monitor.snapshot(conversationId, key, projectRoot);
-    usageWindows[key] = compactUsage(snapshot);
-  }
-  const fiveHour = selected.window === "5h" ? selected : monitor.snapshot(conversationId, "5h", projectRoot);
-  const sinceReset = selected.window === "since_reset" ? selected : monitor.snapshot(conversationId, "since_reset", projectRoot);
+  const { primary: selectedRaw, windows } = monitor.snapshotWithWindows(
+    conversationId,
+    window,
+    projectRoot
+  );
+  const selected = selectedRaw;
+  const usageWindows = windows;
+  const fiveHourSummary = usageWindows["5h"] ?? compactUsage(selected);
+  const sinceResetSummary = usageWindows.since_reset ?? compactUsage(selected);
   const context = isDict2(selected.context) ? selected.context : {};
   const turnSummary = isDict2(context.turn_summary) ? context.turn_summary : {};
   const settings = isDict2(selected.settings) ? selected.settings : {};
@@ -3636,8 +3775,8 @@ function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
     details: isDict2(context.details) ? context.details : {},
     conversations: Array.isArray(selected.conversations) ? selected.conversations : [],
     alerts: Array.isArray(selected.alerts) ? selected.alerts : [],
-    usage_5h: compactUsage(fiveHour),
-    usage_since_reset: compactUsage(sinceReset),
+    usage_5h: fiveHourSummary,
+    usage_since_reset: sinceResetSummary,
     usage_windows: usageWindows,
     usage_window: asString(selected.window, "since_reset"),
     usage_window_label: asString(selected.window_label),

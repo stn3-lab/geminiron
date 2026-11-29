@@ -1685,6 +1685,7 @@ function sidePanelView(): SidePanelView {
     batches: scopedBatches(),
     activeProject: state.activeProject,
     projectRoot: state.activeProject.projectRoot,
+    projectPinned: state.projectPinned,
     batchScope: state.batchScope,
     activeBatchId: state.activeBatchId,
     granularity: state.dashboard?.granularity ?? "balanced",
@@ -2027,17 +2028,34 @@ async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void>
   }
 }
 
+function readCachedCockpit(): CockpitState | null {
+  try {
+    const raw = window.localStorage?.getItem("geminiron:cockpit:v1");
+    if (!raw) return null;
+    return JSON.parse(raw) as CockpitState;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedCockpit(cockpitState: CockpitState): void {
+  try {
+    window.localStorage?.setItem("geminiron:cockpit:v1", JSON.stringify(cockpitState));
+  } catch {
+    /* ignore sandboxed storage errors */
+  }
+}
+
 function cockpitRequestArgs(): Json {
   const args: Json = {
     action: "get_cockpit_state",
     window: "5h",
     limit: 40,
   };
-  if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+  if (state.projectPinned && state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
   const batchId = activeBatchScopeId();
   if (batchId) args.batch_id = batchId;
   if (state.selectedJobId) args.selected_job_id = state.selectedJobId;
-  if (state.conversationId) args.conversation_id = state.conversationId;
   return args;
 }
 
@@ -2059,9 +2077,7 @@ async function fetchCockpitState(): Promise<CockpitState | null> {
       state.dashboard ? { ...raw, dashboard: state.dashboard } : raw,
     );
     state.cockpitState = normalized;
-    if (normalized.context.conversationId) {
-      state.conversationId = normalized.context.conversationId;
-    }
+    writeCachedCockpit(normalized);
     return normalized;
   } catch {
     return state.cockpitState;
@@ -2071,8 +2087,7 @@ async function fetchCockpitState(): Promise<CockpitState | null> {
 }
 
 async function refreshTelemetryAndDashboard(): Promise<void> {
-  await fetchDashboard({ manual: true });
-  await fetchCockpitState();
+  await Promise.all([fetchDashboard({ manual: true }), fetchCockpitState()]);
   refreshView();
   schedulePolling();
 }
@@ -2383,6 +2398,10 @@ function looksLikeDashboard(value: unknown): boolean {
 }
 
 async function boot(): Promise<void> {
+  const cachedCockpit = readCachedCockpit();
+  if (cachedCockpit && !state.cockpitState) {
+    state.cockpitState = cachedCockpit;
+  }
   render();
   app.ontoolinput = () => {
     state.toolError = "";
@@ -2408,8 +2427,7 @@ async function boot(): Promise<void> {
   applyHostTheme();
   render();
   if (state.hostCapabilities?.serverTools) {
-    await fetchDashboard();
-    await fetchCockpitState();
+    await Promise.all([fetchDashboard(), fetchCockpitState()]);
     refreshView();
     schedulePolling();
     scheduleCockpitPolling();

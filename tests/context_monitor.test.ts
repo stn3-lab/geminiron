@@ -1112,3 +1112,48 @@ test("cjk weighting and floor", () => {
   assert.equal(estimateTokens("a"), 1);
   assert.ok(estimateTokens("你好世界你好世界") > estimateTokens("abcdefgh"));
 });
+
+test("snapshotWithWindows matches per-window snapshot totals in one scan", () => {
+  withTemp((base) => {
+    const monitor = usageFixture(base);
+    const batch = monitor.snapshotWithWindows(null, "5h", null);
+    for (const window of VALID_WINDOWS) {
+      const single = monitor.snapshot(null, window, null) as Dict;
+      assert.equal(batch.windows[window].total_tokens, single.usage.gemini.total_tokens);
+      assert.equal(batch.windows[window].input_tokens, single.usage.gemini.total_prompt_tokens);
+      assert.equal(batch.windows[window].output_tokens, single.usage.gemini.output_tokens);
+      assert.equal(batch.windows[window].cold_start_count, single.usage.gemini.cold_start_count);
+    }
+  });
+});
+
+test("auto selection tracks a brand-new active conversation without project paths", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    const projectDir = path.join(base, "my-app");
+    fs.mkdirSync(projectDir, { recursive: true });
+    writeTranscript(antigravity, "conv-old", [
+      {
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        created_at: iso(new Date(NOW.getTime() - 120_000)),
+        content: `Working in file://${projectDir}/src/index.ts`,
+      },
+      modelStep(1, new Date(NOW.getTime() - 120_000), 10_000, 2_000),
+    ]);
+    writeTranscript(antigravity, "conv-fresh-chat", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(new Date(NOW.getTime() - 5_000)),
+        content: "Start a brand new conversation",
+      },
+      modelStep(1, new Date(NOW.getTime() - 4_000), 4_000, 0),
+    ]);
+    const monitor = makeMonitor(antigravity, plugins, state);
+    const payload = monitor.snapshot(null, "5h", projectDir) as Dict;
+    assert.equal(payload.active_conversation_id, "conv-fresh-chat");
+  });
+});

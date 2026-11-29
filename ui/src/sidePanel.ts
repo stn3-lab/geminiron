@@ -48,6 +48,7 @@ export interface SidePanelView {
   batches: BatchInfo[];
   activeProject: ActiveProject;
   projectRoot?: string | null;
+  projectPinned?: boolean;
   batchScope: BatchScope;
   activeBatchId: string;
   granularity: Granularity;
@@ -759,6 +760,7 @@ export class SidePanel {
   private telemetryHost: HTMLElement | null = null;
   private telemetryApp: App | null = null;
   private telemetryProjectRoot: string | null = null;
+  private telemetryProjectPinned = false;
   private onRefresh: (() => void) | undefined;
   private currentView: "cockpit" | "nodes" = "cockpit";
   private onViewChange: ((view: "cockpit" | "nodes") => void) | undefined;
@@ -839,9 +841,11 @@ export class SidePanel {
     this.currentView = view.cockpitView ?? this.currentView;
     if (view.app) this.telemetryApp = view.app;
     const projectRoot = view.projectRoot ?? view.activeProject.projectRoot ?? null;
-    if (projectRoot !== this.telemetryProjectRoot) {
+    const projectPinned = Boolean(view.projectPinned);
+    if (projectRoot !== this.telemetryProjectRoot || projectPinned !== this.telemetryProjectPinned) {
       this.telemetryProjectRoot = projectRoot;
-      this.telemetry?.setProjectRoot(projectRoot);
+      this.telemetryProjectPinned = projectPinned;
+      this.telemetry?.setProjectRoot(projectRoot, projectPinned);
       this.cockpit?.setProjectRoot(projectRoot);
     }
     this.onRefresh = view.onRefresh;
@@ -894,6 +898,9 @@ export class SidePanel {
     if (this.telemetry || !this.telemetryApp) return;
     this.telemetryHost = host;
     this.telemetry = mountEmbeddedContextMonitor(this.telemetryApp, host, this.telemetryProjectRoot);
+    if (this.telemetryProjectPinned) {
+      this.telemetry.setProjectRoot(this.telemetryProjectRoot, true);
+    }
   }
 
   /** Retry the telemetry mount once the host app arrives after the cockpit. */
