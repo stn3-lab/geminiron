@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GeminIron UI 独立调试工作台</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --panel: #171a23;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #e8ecf4;
+      --muted: #8b94a6;
+      --accent: #3b82f6;
+      --good: #10b981;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font: 12.5px/1.45 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+    .wb-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+      padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .wb-brand { font-weight: 700; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+    .wb-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: rgba(16, 185, 129, 0.15); color: var(--good); border: 1px solid rgba(16, 185, 129, 0.35); }
+    .wb-ctrl { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11.5px; }
+    select, button {
+      font: inherit; color: var(--text); background: #212532; border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 8px; cursor: pointer;
+    }
+    select:hover, button:hover { border-color: rgba(255, 255, 255, 0.28); }
+    button.primary { background: rgba(59, 130, 246, 0.22); border-color: rgba(59, 130, 246, 0.55); }
+    .wb-spacer { flex: 1; }
+    .wb-stage {
+      flex: 1; min-height: 0; display: flex; justify-content: center; align-items: stretch;
+      padding: 12px; gap: 12px; overflow: auto;
+      background: radial-gradient(circle at top, rgba(59, 130, 246, 0.07), transparent 60%);
+    }
+    .wb-frame-wrap {
+      width: 440px; max-width: 100%; height: 100%; min-height: 520px;
+      border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+      background: #111318; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      transition: width 160ms ease;
+    }
+    .wb-frame-wrap.is-light { background: #f5f7fb; }
+    iframe { width: 100%; height: 100%; border: 0; display: block; }
+    .wb-rpc {
+      border-top: 1px solid var(--border); background: #13161e;
+      font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .wb-rpc-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 14px; cursor: pointer; color: var(--muted); user-select: none;
+    }
+    .wb-rpc-log {
+      max-height: 140px; overflow: auto; padding: 4px 14px 8px;
+      border-top: 1px solid var(--border); display: none;
+    }
+    .wb-rpc.is-open .wb-rpc-log { display: block; }
+    .wb-log-row { display: flex; gap: 10px; padding: 2px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); }
+    .wb-log-time { color: #64748b; }
+    .wb-log-tool { color: #60a5fa; min-width: 190px; }
+    .wb-log-args { color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .wb-log-ms { color: #34d399; }
+    dialog {
+      max-width: 680px; width: 92vw; background: var(--panel); color: var(--text);
+      border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+    textarea {
+      width: 100%; height: 260px; margin: 10px 0; padding: 10px;
+      background: #0d1016; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+      font: 11.5px/1.4 ui-monospace, monospace;
+    }
+  </style>
+</head>
+<body>
+  <header class="wb-bar">
+    <div class="wb-brand">
+      <span>GeminIron UI 调试台</span>
+      <span class="wb-badge">0 Token · 免会话</span>
+    </div>
+    <label class="wb-ctrl">数据集
+      <select id="scenario">
+        <option value="parallel_swarm">多子 Agent 并行执行中</option>
+        <option value="post_compact">刚完成 /compact (31K 轻装态)</option>
+        <option value="heavy_alerts">重上下文告警 (425K + 冷启动)</option>
+        <option value="empty_standby">全空初始态</option>
+        <option value="live_local">本机真实快照 (只读磁盘)</option>
+        <option value="custom_json" hidden>自定义 JSON 数据集</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">视图
+      <select id="surface">
+        <option value="side_panel">Side Panel 侧栏</option>
+        <option value="inline">Inline 卡片</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">宽度
+      <select id="width">
+        <option value="390px">390px 窄栏</option>
+        <option value="440px" selected>440px 标准侧栏</option>
+        <option value="640px">640px 宽侧栏</option>
+        <option value="960px">960px 宽屏</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">主题
+      <select id="theme">
+        <option value="dark">Dark</option>
+        <option value="light">Light</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">模拟延迟
+      <select id="delay">
+        <option value="0">0 ms</option>
+        <option value="250">250 ms</option>
+        <option value="1200">1200 ms</option>
+      </select>
+    </label>
+    <div class="wb-spacer"></div>
+    <button type="button" id="btn-json">导入 JSON</button>
+    <button type="button" class="primary" id="btn-rebuild">重新构建并刷新</button>
+  </header>
+
+  <main class="wb-stage">
+    <div class="wb-frame-wrap" id="frame-wrap">
+      <iframe id="panel-frame" title="Agent Flow UI Preview"></iframe>
+    </div>
+  </main>
+
+  <section class="wb-rpc" id="rpc-drawer">
+    <div class="wb-rpc-head" id="rpc-toggle">
+      <span>MCP Host RPC 追踪（点击展开/收起，用于调试切换时序与防抖）</span>
+      <span id="rpc-count">0 calls</span>
+    </div>
+    <div class="wb-rpc-log" id="rpc-log"></div>
+  </section>
+
+  <dialog id="json-dialog">
+    <strong>导入自定义 JSON 快照（ContextMonitorPayload 或 CockpitState）</strong>
+    <textarea id="json-input" placeholder='粘贴 JSON 数据...'></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" id="json-cancel">取消</button>
+      <button type="button" class="primary" id="json-apply">应用数据集</button>
+    </div>
+  </dialog>
+
+  <script type="module">
+    import { createFixtureResponder } from "/fixtures.mjs";
+
+    const scenarioEl = document.getElementById("scenario");
+    const surfaceEl = document.getElementById("surface");
+    const widthEl = document.getElementById("width");
+    const themeEl = document.getElementById("theme");
+    const delayEl = document.getElementById("delay");
+    const frameWrap = document.getElementById("frame-wrap");
+    const frame = document.getElementById("panel-frame");
+    const rpcDrawer = document.getElementById("rpc-drawer");
+    const rpcLog = document.getElementById("rpc-log");
+    const rpcCount = document.getElementById("rpc-count");
+    const jsonDialog = document.getElementById("json-dialog");
+    const jsonInput = document.getElementById("json-input");
+
+    let customPayload = null;
+    let responder = createFixtureResponder();
+    let callCounter = 0;
+
+    function logRpc(toolName, args, ms) {
+      callCounter += 1;
+      rpcCount.textContent = `${callCounter} calls`;
+      const row = document.createElement("div");
+      row.className = "wb-log-row";
+      const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const timeEl = document.createElement("span");
+      timeEl.className = "wb-log-time";
+      timeEl.textContent = t;
+      const toolEl = document.createElement("span");
+      toolEl.className = "wb-log-tool";
+      toolEl.textContent = String(toolName ?? "");
+      const argsEl = document.createElement("span");
+      argsEl.className = "wb-log-args";
+      argsEl.textContent = JSON.stringify(args ?? {});
+      const msEl = document.createElement("span");
+      msEl.className = "wb-log-ms";
+      msEl.textContent = `${Math.round(ms)}ms`;
+      row.append(timeEl, toolEl, argsEl, msEl);
+      rpcLog.prepend(row);
+      while (rpcLog.children.length > 60) rpcLog.lastChild.remove();
+    }
+
+    function sendToFrame(msg) {
+      frame.contentWindow?.postMessage(msg, window.location.origin);
+    }
+
+    async function handleToolCall(name, args) {
+      const scenario = scenarioEl.value;
+      if (scenario === "live_local") {
+        const res = await fetch("/api/live-tool", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, arguments: args }),
+        });
+        return await res.json();
+      }
+      return responder(scenario, surfaceEl.value, name, args);
+    }
+
+    window.addEventListener("message", async (event) => {
+      if (event.source !== frame.contentWindow || event.origin !== window.location.origin) return;
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      const { id, method, params } = msg;
+      if (method === "ui/initialize") {
+        sendToFrame({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: "2026-01-26",
+            hostInfo: { name: "GeminIron Workbench", version: "0.2.0" },
+            hostCapabilities: { openLinks: {}, serverTools: {}, logging: {}, message: { text: {} } },
+            hostContext: {
+              theme: themeEl.value,
+              containerDimensions: { width: parseInt(widthEl.value, 10) || 440, height: 800 },
+            },
+          },
+        });
+        return;
+      }
+      if (method === "tools/call") {
+        const started = performance.now();
+        const delayMs = Number(delayEl.value) || 0;
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        try {
+          const result = await handleToolCall(params?.name, params?.arguments);
+          logRpc(params?.name, params?.arguments, performance.now() - started);
+          sendToFrame({ jsonrpc: "2.0", id, result });
+        } catch (err) {
+          sendToFrame({ jsonrpc: "2.0", id, error: { code: -32000, message: String(err) } });
+        }
+        return;
+      }
+      if (method === "ui/message") {
+        logRpc("ui/message", params, 0);
+        if (id !== undefined) sendToFrame({ jsonrpc: "2.0", id, result: { isError: false } });
+        return;
+      }
+      if (id !== undefined) {
+        sendToFrame({ jsonrpc: "2.0", id, result: {} });
+      }
+    });
+
+    function clearUiLocalCache() {
+      try {
+        window.localStorage.removeItem("geminiron:cm:v1");
+        window.localStorage.removeItem("geminiron:cockpit:v1");
+      } catch {}
+    }
+
+    function reloadPanel(rebuild = false) {
+      clearUiLocalCache();
+      frameWrap.style.width = widthEl.value;
+      frameWrap.classList.toggle("is-light", themeEl.value === "light");
+      const q = new URLSearchParams({
+        surface: surfaceEl.value,
+        ts: String(Date.now()),
+        ...(rebuild ? { rebuild: "1" } : {}),
+      });
+      frame.src = `/panel?${q.toString()}`;
+    }
+
+    scenarioEl.addEventListener("change", () => reloadPanel(false));
+    surfaceEl.addEventListener("change", () => {
+      if (surfaceEl.value === "inline" && parseInt(widthEl.value, 10) < 640) {
+        widthEl.value = "960px";
+      } else if (surfaceEl.value === "side_panel" && parseInt(widthEl.value, 10) > 640) {
+        widthEl.value = "440px";
+      }
+      reloadPanel(false);
+    });
+    widthEl.addEventListener("change", () => {
+      frameWrap.style.width = widthEl.value;
+    });
+    themeEl.addEventListener("change", () => {
+      frameWrap.classList.toggle("is-light", themeEl.value === "light");
+      sendToFrame({
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { theme: themeEl.value },
+      });
+    });
+    document.getElementById("btn-rebuild").addEventListener("click", () => reloadPanel(true));
+    document.getElementById("rpc-toggle").addEventListener("click", () => rpcDrawer.classList.toggle("is-open"));
+    document.getElementById("btn-json").addEventListener("click", () => jsonDialog.showModal());
+    document.getElementById("json-cancel").addEventListener("click", () => jsonDialog.close());
+    document.getElementById("json-apply").addEventListener("click", () => {
+      try {
+        customPayload = JSON.parse(jsonInput.value);
+        responder = createFixtureResponder(customPayload);
+        const opt = scenarioEl.querySelector('option[value="custom_json"]');
+        if (opt) opt.hidden = false;
+        scenarioEl.value = "custom_json";
+        jsonDialog.close();
+        reloadPanel(false);
+      } catch (e) {
+        alert("JSON 解析失败：" + e.message);
+      }
+    });
+
+    reloadPanel(false);
+  </script>
+</body>
+</html>

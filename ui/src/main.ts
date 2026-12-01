@@ -135,7 +135,12 @@ const state = {
   conversationId: "",
   autoRefresh: true,
   polling: false,
+  pendingDashboardOptions: null as { manual: boolean; force: boolean } | null,
+  dashboardSeq: 0,
   cockpitPolling: false,
+  pendingCockpitFetch: false,
+  pendingCockpitResolvers: [] as Array<(next: CockpitState | null) => void>,
+  cockpitSeq: 0,
   cockpitState: null as CockpitState | null,
   pollTool: "app_job_action_refresh" as DashboardToolName,
   pollTimer: undefined as number | undefined,
@@ -2016,11 +2021,27 @@ async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean;
   }
 }
 
-async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void> {
-  if (!state.connected || state.polling || !state.hostCapabilities?.serverTools) return;
+async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {}): Promise<void> {
+  if (!state.connected || !state.hostCapabilities?.serverTools) return;
+  const manual = Boolean(options.manual);
+  const force = Boolean(options.force || manual);
+  if (force) {
+    state.dashboardSeq += 1;
+    if (state.polling) {
+      state.pendingDashboardOptions = {
+        force: true,
+        manual: Boolean(state.pendingDashboardOptions?.manual || manual),
+      };
+      return;
+    }
+  } else if (state.polling) {
+    return;
+  }
+  const reqSeq = state.dashboardSeq;
   state.polling = true;
   try {
     const primary = await requestDashboard(state.pollTool);
+    if (reqSeq !== state.dashboardSeq) return;
     if (primary.ok && looksLikeDashboard(primary.payload)) {
       state.toolError = "";
       commitDashboard(primary.payload);
@@ -2029,15 +2050,21 @@ async function fetchDashboard(options: { manual?: boolean } = {}): Promise<void>
     const fallbackTool: DashboardToolName =
       state.pollTool === "open_dashboard" ? "app_get_dashboard_state" : "open_dashboard";
     const fallback = await requestDashboard(fallbackTool);
+    if (reqSeq !== state.dashboardSeq) return;
     if (fallback.ok && looksLikeDashboard(fallback.payload)) {
       state.pollTool = fallbackTool;
       state.toolError = "";
       commitDashboard(fallback.payload);
       return;
     }
-    if (options.manual) setNotice("暂时无法连接到调度器，正在保留当前画布。", "danger");
+    if (manual) setNotice("暂时无法连接到调度器，正在保留当前画布。", "danger");
   } finally {
     state.polling = false;
+    if (state.pendingDashboardOptions) {
+      const nextOpts = state.pendingDashboardOptions;
+      state.pendingDashboardOptions = null;
+      void fetchDashboard(nextOpts);
+    }
   }
 }
 
@@ -2073,15 +2100,29 @@ function cockpitRequestArgs(): Json {
 }
 
 /** Fetch and cache the real cockpit snapshot, keeping the live dashboard attached. */
-async function fetchCockpitState(): Promise<CockpitState | null> {
+async function fetchCockpitState(options: { force?: boolean } = {}): Promise<CockpitState | null> {
   if (!state.connected || !state.hostCapabilities?.serverTools) return state.cockpitState;
-  if (state.cockpitPolling) return state.cockpitState;
+  if (options.force) {
+    state.cockpitSeq += 1;
+    if (state.cockpitPolling) {
+      state.pendingCockpitFetch = true;
+      return new Promise<CockpitState | null>((resolve) => {
+        state.pendingCockpitResolvers.push(resolve);
+      });
+    }
+  } else if (state.cockpitPolling) {
+    return state.cockpitState;
+  }
+  const reqSeq = state.cockpitSeq;
+  const activeResolvers = state.pendingCockpitResolvers.splice(0);
   state.cockpitPolling = true;
+  let resultState: CockpitState | null = state.cockpitState;
   try {
     const result = await app.callServerTool({
       name: "app_job_action",
       arguments: cockpitRequestArgs(),
     });
+    if (reqSeq !== state.cockpitSeq) return state.cockpitState;
     if (result.isError) return state.cockpitState;
     const payload = asRecord(parseToolResult(result));
     const raw = asRecord(first(payload.cockpit_state, payload.cockpit, payload.state, payload));
@@ -2091,16 +2132,26 @@ async function fetchCockpitState(): Promise<CockpitState | null> {
     );
     state.cockpitState = normalized;
     writeCachedCockpit(normalized);
+    resultState = normalized;
     return normalized;
   } catch {
     return state.cockpitState;
   } finally {
     state.cockpitPolling = false;
+    if (state.pendingCockpitFetch) {
+      state.pendingCockpitFetch = false;
+      void fetchCockpitState({ force: true }).then((next) => {
+        for (const resolve of activeResolvers) resolve(next);
+        if (next) refreshView();
+      });
+    } else {
+      for (const resolve of activeResolvers) resolve(resultState);
+    }
   }
 }
 
 async function refreshTelemetryAndDashboard(): Promise<void> {
-  await Promise.all([fetchDashboard({ manual: true }), fetchCockpitState()]);
+  await Promise.all([fetchDashboard({ manual: true, force: true }), fetchCockpitState({ force: true })]);
   refreshView();
   schedulePolling();
 }

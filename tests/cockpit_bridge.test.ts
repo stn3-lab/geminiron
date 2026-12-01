@@ -149,6 +149,10 @@ function seedJob(
   if (options.telemetry) {
     full.telemetry = options.telemetry;
   }
+  const mtimeSec = typeof full.created_at === "number" ? full.created_at : NOW_SEC - 30;
+  fs.utimesSync(stdoutPath, mtimeSec, mtimeSec);
+  fs.utimesSync(stderrPath, mtimeSec, mtimeSec);
+  fs.utimesSync(lastMsgPath, mtimeSec, mtimeSec);
   fixture.manager._save_meta(full);
   return full;
 }

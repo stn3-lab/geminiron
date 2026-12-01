@@ -1173,3 +1173,168 @@ test("usage payload exposes 35-day calendar cells and executor uncached/model br
     assert.ok(exec.by_executor.every((row: Dict) => typeof row.input_tokens === "number" && typeof row.uncached_input_tokens === "number"));
   });
 });
+
+test("post-compact CHECKPOINT does not report pre-compaction input_tokens as live context", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    const start = new Date(NOW.getTime() - 30 * 60_000);
+    writeTranscript(antigravity, "conv-compact", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(start),
+        content: "Help refactor the monitor",
+      },
+      modelStep(1, new Date(start.getTime() + 10_000), 22_000, 0),
+      modelStep(2, new Date(start.getTime() + 20 * 60_000), 25_000, 400_000),
+      {
+        step_index: 3,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: iso(new Date(NOW.getTime() - 30_000)),
+        input_tokens: 425_121,
+        cache_read_tokens: 0,
+        output_tokens: 5_400,
+        content: "# Resuming from a compaction\nShort truncated summary preview.",
+      },
+    ]);
+    const snap = makeMonitor(antigravity, plugins, state).snapshot("conv-compact", "since_reset", null) as Dict;
+    const context = snap.context;
+    assert.equal(context.compaction_count, 1);
+    assert.ok(
+      context.total_used_tokens > 10_000 && context.total_used_tokens < 60_000,
+      `expected post-compact context around ~27K, got ${context.total_used_tokens}`,
+    );
+    assert.equal(
+      context.buckets.reduce((sum: number, bucket: Dict) => sum + bucket.tokens, 0),
+      context.total_used_tokens,
+    );
+    assert.equal(snap.conversations[0].total_used_tokens, context.total_used_tokens);
+    assert.equal(context.turn_summary.latest_is_cold_start, false);
+    const ids = alertIds(snap);
+    assert.ok(!ids.has("context_critical"));
+    assert.ok(!ids.has("context_warning"));
+    assert.ok(!ids.has("cold_start_latest"));
+  });
+});
+
+test("post-compact clamps inflated first-turn residual and syncs inactive summary + snapshotWithWindows", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    const start = new Date(NOW.getTime() - 40 * 60_000);
+    // Conversation A: compacted immediately after a truncated 180K first-turn prompt & cold start, no turn after checkpoint yet.
+    writeTranscript(antigravity, "conv-compact-inflated", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(start),
+        content: "Short stub due to truncation",
+        truncated_fields: ["content"],
+      },
+      modelStep(1, new Date(start.getTime() + 10_000), 180_000, 0),
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: iso(new Date(start.getTime() + 5 * 60_000)),
+        input_tokens: 185_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        content: "",
+      },
+      {
+        step_index: 3,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: iso(new Date(NOW.getTime() - 120_000)),
+        input_tokens: 390_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        content: "",
+      },
+    ]);
+    // Newer active conversation B makes A inactive in summary list
+    writeTranscript(antigravity, "conv-newer", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(new Date(NOW.getTime() - 30_000)),
+        content: "Hello",
+      },
+      modelStep(1, new Date(NOW.getTime() - 20_000), 8_000, 0),
+    ]);
+
+    const monitor = makeMonitor(antigravity, plugins, state);
+    const inactiveView = monitor.snapshot("conv-newer", "5h", null) as Dict;
+    const activeView = monitor.snapshot("conv-compact-inflated", "5h", null) as Dict;
+    const withWindows = monitor.snapshotWithWindows("conv-compact-inflated", "5h", null);
+
+    // Must not inflate to 180K or 390K, and inactive summary must match active calculation.
+    assert.ok(
+      activeView.context.total_used_tokens >= 2_000 && activeView.context.total_used_tokens < 45_000,
+      `unexpected post-compact fallback total: ${activeView.context.total_used_tokens}`,
+    );
+    const summaryOfAInInactive = inactiveView.conversations.find((c: Dict) => c.id === "conv-compact-inflated");
+    const summaryOfAInActive = activeView.conversations.find((c: Dict) => c.id === "conv-compact-inflated");
+    assert.equal(summaryOfAInInactive.total_used_tokens, activeView.context.total_used_tokens);
+    assert.equal(summaryOfAInActive.total_used_tokens, activeView.context.total_used_tokens);
+    assert.equal(summaryOfAInActive.latest_cache_hit_rate, 0);
+    assert.equal(activeView.context.turn_summary.latest_is_cold_start, false);
+    assert.equal(activeView.context.turn_summary.latest_cache_hit_rate, 0);
+    assert.equal((withWindows.primary as Dict).context.total_used_tokens, activeView.context.total_used_tokens);
+    assert.equal(withWindows.windows["5h"].total_tokens, activeView.usage.gemini.total_tokens);
+  });
+});
+
+test("post-compact preserves legitimate untruncated large static overhead above 25K and uses checkpoint idle", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    const start = new Date(NOW.getTime() - 25 * 60_000);
+    writeTranscript(antigravity, "conv-large-static", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(start),
+        content: "Short prompt",
+      },
+      modelStep(1, new Date(start.getTime() + 5_000), 100_000, 0),
+      {
+        step_index: 2,
+        source: "SYSTEM",
+        type: "CHECKPOINT",
+        created_at: iso(new Date(NOW.getTime() - 10_000)),
+        input_tokens: 150_000,
+        cache_read_tokens: 0,
+        output_tokens: 4_000,
+        content: "Summary",
+      },
+    ]);
+    const snap = makeMonitor(antigravity, plugins, state).snapshot("conv-large-static", "5h", null) as Dict;
+    assert.ok(snap.context.total_used_tokens >= 95_000, `expected >=95K static+summary, got ${snap.context.total_used_tokens}`);
+    assert.equal(snap.context.latest_cache_hit_rate ?? snap.conversations[0].latest_cache_hit_rate, 0);
+    assert.ok(snap.context.idle_sec <= 15);
+    assert.ok(!alertIds(snap).has("cache_ttl_risk"));
+  });
+});
+
+test("zero-turn conversation reports zero used context without inflating alerts", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    writeTranscript(antigravity, "conv-zero", [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: iso(new Date(NOW.getTime() - 5_000)),
+        content: "Pending first response",
+      },
+    ]);
+    const snap = makeMonitor(antigravity, plugins, state).snapshot("conv-zero", "5h", null) as Dict;
+    assert.equal(snap.context.total_used_tokens, 0);
+    assert.equal(snap.alerts.length, 0);
+  });
+});

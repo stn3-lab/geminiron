@@ -11,6 +11,7 @@
     "build": "node scripts/build.mjs",
     "build:ui": "npm --prefix ui run build",
     "build:all": "npm run build:ui && npm run build",
+    "dev:ui": "node scripts/ui-dev.mjs",
     "typecheck": "tsc --noEmit && npm --prefix ui run typecheck",
     "test": "node scripts/build.mjs --tests && node --test .test-dist/*.test.mjs"
   },

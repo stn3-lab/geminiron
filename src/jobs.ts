@@ -796,6 +796,8 @@ export interface JobManagerOptions {
   env?: Record<string, string | undefined>;
   /** Injectable capability probe for tests or embedding hosts. */
   probeCapabilities?: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
+  /** Disables all state directory / metadata writes (used by read-only workbenches). */
+  readOnly?: boolean;
 }
 
 export interface DispatchTaskOptions {
@@ -857,6 +859,8 @@ export interface ResumeTaskOptions {
   max_turns?: number | null;
   allowedPaths?: string[] | null;
   allowed_paths?: string[] | null;
+  originConversationId?: string | null;
+  origin_conversation_id?: string | null;
 }
 
 export interface DashboardOptions {
@@ -913,6 +917,7 @@ export class JobManager {
   private readonly usesDefaultCliBuilder: boolean;
   private readonly capabilityProbe: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
   private readonly env: Record<string, string | undefined>;
+  readonly readOnly: boolean;
   private readonly procs = new Map<string, ChildProcess>();
   private readonly doneEvents = new Map<string, DoneEvent>();
   private readonly finalizing = new Set<string>();
@@ -930,9 +935,12 @@ export class JobManager {
     this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
     this.capabilityProbe = options.probeCapabilities ?? probeEnvironmentCapabilities;
     this.env = options.env ?? (process.env as Record<string, string | undefined>);
-    ensureStateDir(this.stateDir);
-    fs.mkdirSync(this.jobsDir, { recursive: true });
-    fs.mkdirSync(this.worktreesDir, { recursive: true });
+    this.readOnly = Boolean(options.readOnly);
+    if (!this.readOnly) {
+      ensureStateDir(this.stateDir);
+      fs.mkdirSync(this.jobsDir, { recursive: true });
+      fs.mkdirSync(this.worktreesDir, { recursive: true });
+    }
   }
 
   /** Epoch-seconds clock (injectable). */
@@ -1010,6 +1018,9 @@ export class JobManager {
   }
 
   _save_meta(meta: Dict): void {
+    if (this.readOnly) {
+      throw new Error("JobManager is in read-only mode.");
+    }
     const withIdentity = this.ensureProjectIdentity(meta);
     const jobDir = path.join(this.jobsDir, String(withIdentity.job_id));
     fs.mkdirSync(jobDir, { recursive: true });
@@ -1095,7 +1106,7 @@ export class JobManager {
     projectName?: string | null,
     batchId?: string | null,
   ): Dict | null {
-    if (!projectRoot) {
+    if (this.readOnly || !projectRoot) {
       return null;
     }
     const root = String(projectRoot);
@@ -1225,6 +1236,7 @@ export class JobManager {
     const inferred = inferOutcomeFromLog(
       path.join(this.jobsDir, jobId),
       typeof latest.executor === "string" ? latest.executor : null,
+      { persistSummary: !this.readOnly },
     );
     latest.status = "interrupted";
     if (inferred) {
@@ -1234,10 +1246,12 @@ export class JobManager {
     if (!latest.finished_at) {
       latest.finished_at = this.clock();
     }
-    try {
-      this._save_meta(latest);
-    } catch {
-      // best effort
+    if (!this.readOnly) {
+      try {
+        this._save_meta(latest);
+      } catch {
+        // best effort
+      }
     }
     return latest;
   }
@@ -1977,6 +1991,12 @@ export class JobManager {
       maxConsecutiveErrors,
       maxTurns,
       allowedPaths,
+      originConversationId:
+        opts.originConversationId ??
+        opts.origin_conversation_id ??
+        this.currentConversationId() ??
+        prev.origin_conversation_id ??
+        null,
     });
   }
 
@@ -2010,7 +2030,7 @@ export class JobManager {
       seen.add(jobId);
       const hadIdentity = typeof raw.project_root === "string" && Boolean(raw.project_root);
       const meta = this.ensureProjectIdentity(raw);
-      if (!hadIdentity) {
+      if (!hadIdentity && !this.readOnly) {
         try {
           this._save_meta(meta);
         } catch {
@@ -2721,7 +2741,7 @@ export class JobManager {
       });
       const activeProject = state.active_project ?? {};
       const activeRoot = activeProject.project_root;
-      if (projectRootOpt && activeRoot && activeRoot !== ALL_PROJECTS_ROOT) {
+      if (!this.readOnly && projectRootOpt && activeRoot && activeRoot !== ALL_PROJECTS_ROOT) {
         this.saveActiveContext(activeRoot, activeProject.project_name, state.focus_batch_id);
       }
       state.surface = surface;

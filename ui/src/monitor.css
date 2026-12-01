@@ -2708,6 +2708,29 @@ body.cm-host ::-webkit-scrollbar-track {
   margin: 4px 0 8px;
 }
 
+.cm-switching-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--cm-blue);
+  opacity: 0.9;
+}
+
+.cm-switching-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: cm-pulse-dot 1s ease-in-out infinite;
+}
+
+@keyframes cm-pulse-dot {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
 .cm-overviews {
   display: flex;
   flex-direction: column;

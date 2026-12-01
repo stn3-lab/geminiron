@@ -54,7 +54,9 @@ export function lastAssistantText(event: Dict): string | null {
 export function inferOutcomeFromLog(
   jobDir: string,
   executor: string | null,
+  options: { persistSummary?: boolean } = {},
 ): { status: "completed" | "failed"; exitCode: number } | null {
+  const persistSummary = options.persistSummary !== false;
   const text = readLogTail(path.join(jobDir, "stdout.log"));
   if (!text.trim()) {
     return null;
@@ -110,7 +112,7 @@ export function inferOutcomeFromLog(
   return null;
 
   function finish(outcome: { status: "completed" | "failed"; exitCode: number }) {
-    if (summary) {
+    if (summary && persistSummary) {
       // finalize normally writes this; recovering it keeps the wake-up message
       // useful when the owning server died before it could.
       const target = path.join(jobDir, "last_message.md");

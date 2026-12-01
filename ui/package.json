@@ -6,6 +6,7 @@
   "description": "GeminIron (com.stn3.geminiron) Antigravity MCP App UI for Agent Flow and Context & Usage.",
   "scripts": {
     "build": "node build.mjs",
+    "dev": "node ../scripts/ui-dev.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

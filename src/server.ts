@@ -24,6 +24,7 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 
 export const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 export { SERVER_NAME, SERVER_VERSION };
+export { JobManager };
 export const DASHBOARD_URI = "ui://geminiron/dashboard.html";
 export const SIDE_PANEL_URI = "ui://geminiron/side-panel.html";
 export const DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app";
@@ -741,6 +742,7 @@ export class MCPServer {
         maxConsecutiveErrors: args.max_consecutive_errors ?? null,
         maxTurns: args.max_turns ?? null,
         allowedPaths: args.allowed_paths ?? null,
+        originConversationId: this.manager.currentConversationId(),
       });
     }
     if (name === "get_task_details") {

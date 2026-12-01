@@ -225,6 +225,10 @@ export class ContextMonitorView {
   private connected = false;
   private inFlight = false;
   private manualRefresh = false;
+  private switching = false;
+  private pendingRefresh = false;
+  private requestSeq = 0;
+  private payloadCache = new Map<string, ContextMonitorPayload>();
   private savingSettings = false;
   private error = "";
   private signature = "";
@@ -311,7 +315,11 @@ export class ContextMonitorView {
     this.pinnedId = null;
     this.activeId = null;
     this.lastSyncAt = 0;
-    void this.refresh();
+    this.payloadCache.clear();
+    const canFetch = this.connected && Boolean(this.app.getHostCapabilities()?.serverTools);
+    this.switching = canFetch;
+    this.renderSections();
+    if (canFetch) void this.refresh({ force: true });
   }
 
   dispose(): void {
@@ -350,6 +358,7 @@ export class ContextMonitorView {
           }, 250);
           return;
         }
+        this.switching = false;
         this.error = "宿主未开放服务端工具，实时数据不可用。";
         this.renderSections();
         return;
@@ -358,6 +367,7 @@ export class ContextMonitorView {
       if (!this.lastSyncAt || this.hydratedFromCache) await this.refresh();
       this.startPolling();
     } catch (error) {
+      this.switching = false;
       this.error = `无法连接宿主：${describeError(error)}`;
       this.renderSections();
     }
@@ -384,6 +394,20 @@ export class ContextMonitorView {
     this.resizeObserver.observe(this.root);
   }
 
+  private settingsSignature(settings: MonitorSettings = this.payload.settings): string {
+    return `${settings.compact_warn_tokens}|${settings.reset_mode}|${settings.weekly_reset_weekday}|${settings.weekly_reset_hour}|${settings.custom_reset_iso}|${settings.context_window_override}|${settings.theme}`;
+  }
+
+  private cacheKey(
+    win: UsageWindow = this.window,
+    conv: string | null = this.pinnedId,
+    project: string | null = this.projectRoot,
+    pinned: boolean = this.projectPinned,
+    settingsSig: string = this.settingsSignature(),
+  ): string {
+    return `${pinned ? "1" : "0"}:${project ?? "*"}|${conv ?? "__auto__"}|${win}|${settingsSig}`;
+  }
+
   private actionArgs(extra: Record<string, unknown> = {}): Record<string, unknown> {
     const args: Record<string, unknown> = {
       action: "refresh",
@@ -395,42 +419,84 @@ export class ContextMonitorView {
     return args;
   }
 
-  private async callRefreshTool(): Promise<unknown> {
+  private async callRefreshTool(args: Record<string, unknown>): Promise<unknown> {
     const result = await this.app.callServerTool({
       name: TOOL_NAME,
-      arguments: this.actionArgs(),
+      arguments: args,
     });
     if (result.isError) throw new Error(toolResultMessage(result));
     return result;
   }
 
-  private async refresh(): Promise<void> {
-    if (this.disposed || this.inFlight) return;
-    if (!this.connected) return;
+  private async refresh(options: { force?: boolean; manual?: boolean } = {}): Promise<void> {
+    if (this.disposed) return;
+    if (!this.connected || !this.app.getHostCapabilities()?.serverTools) {
+      this.switching = false;
+      return;
+    }
+    const force = Boolean(options.force);
+    if (force) {
+      this.requestSeq += 1;
+      if (options.manual) this.manualRefresh = true;
+      if (this.inFlight) {
+        this.pendingRefresh = true;
+        this.syncTransient();
+        return;
+      }
+    } else if (this.inFlight) {
+      return;
+    }
+
+    const reqSeq = this.requestSeq;
+    const reqWindow = this.window;
+    const reqPinned = this.pinnedId;
+    const reqProject = this.projectRoot;
+    const reqProjectPinned = this.projectPinned;
+    const args = this.actionArgs();
+
     this.inFlight = true;
     this.syncTransient();
     try {
-      const result = await this.callRefreshTool();
+      const result = await this.callRefreshTool(args);
       const next = normalizeContextMonitorPayload(parseToolResult(result));
       if (!next) throw new Error("监控返回了无法识别的数据结构");
+      const sig = this.settingsSignature(next.settings);
+      this.payloadCache.set(this.cacheKey(reqWindow, reqPinned, reqProject, reqProjectPinned, sig), next);
+      this.payloadCache.set(this.cacheKey(next.window, reqPinned, reqProject, reqProjectPinned, sig), next);
+      if (
+        reqSeq !== this.requestSeq ||
+        reqWindow !== this.window ||
+        reqPinned !== this.pinnedId ||
+        reqProject !== this.projectRoot ||
+        reqProjectPinned !== this.projectPinned
+      ) {
+        return;
+      }
+      this.switching = false;
       this.error = "";
       this.apply(next);
     } catch (error) {
+      if (reqSeq !== this.requestSeq) return;
+      this.switching = false;
       this.error = `无法刷新监控数据：${describeError(error)}`;
       this.renderSections();
     } finally {
       this.inFlight = false;
       this.manualRefresh = false;
       this.syncTransient();
+      if (this.pendingRefresh && !this.disposed) {
+        this.pendingRefresh = false;
+        void this.refresh({ force: true });
+      }
     }
   }
 
   private apply(next: ContextMonitorPayload, fromHost = false): void {
     const firstPayload = !this.lastSyncAt;
+    const prevActiveId = this.activeId;
     this.hydratedFromCache = false;
     this.payload = next;
     this.lastSyncAt = Date.now();
-    writeCachedMonitor(next);
     if (next.conversations.length) this.conversations = next.conversations;
     if (!this.pinnedId || !this.activeId || !this.conversations.some((item) => item.id === this.activeId)) {
       this.activeId =
@@ -439,6 +505,14 @@ export class ContextMonitorView {
         this.conversations[0]?.id ??
         null;
     }
+    if (this.pinnedId === null && prevActiveId && this.activeId && prevActiveId !== this.activeId) {
+      this.payloadCache.clear();
+    }
+    this.payloadCache.set(
+      this.cacheKey(next.window, this.pinnedId, this.projectRoot, this.projectPinned, this.settingsSignature(next.settings)),
+      next,
+    );
+    writeCachedMonitor(next);
     if (firstPayload || fromHost) this.window = next.window;
     if (!this.settingsOpen || !this.draftDirty) {
       this.draft = { ...next.settings };
@@ -463,6 +537,7 @@ export class ContextMonitorView {
       conversations: this.conversations,
       active: this.activeId,
       window: this.window,
+      switching: this.switching,
       context: this.payload.context,
       alerts: this.payload.alerts,
       usage: this.payload.usage,
@@ -1502,11 +1577,13 @@ export class ContextMonitorView {
         <div class="cm-usage-controls">
           ${this.isNarrow || this.embedded ? this.renderWindowPillsInline() : ""}
           ${
-            this.payload.window_label
-              ? `<span class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
-                  this.payload.window_start_iso ? ` · ${clockOf(this.payload.window_start_iso)} 起` : ""
-                }</span>`
-              : ""
+            this.switching
+              ? `<span class="cm-switching-pill" aria-live="polite">更新中…</span>`
+              : this.payload.window_label
+                ? `<span class="cm-caption" data-window-label>${escapeHtml(this.payload.window_label)}${
+                    this.payload.window_start_iso ? ` · ${clockOf(this.payload.window_start_iso)} 起` : ""
+                  }</span>`
+                : ""
           }
         </div>
         ${this.renderEngineOverviews()}
@@ -1902,12 +1979,29 @@ export class ContextMonitorView {
         const nextId = conversation.dataset.selectConversation;
         if (nextId === "__auto__") {
           this.pinnedId = null;
+          const cached = this.payloadCache.get(this.cacheKey());
+          if (cached) {
+            this.payload = cached;
+            this.activeId = cached.active_conversation_id ?? cached.context.conversation_id ?? null;
+            this.switching = false;
+          } else {
+            this.switching = true;
+          }
+          this.renderSections();
+          void this.refresh({ force: true });
+          return;
+        }
+        this.pinnedId = nextId;
+        this.activeId = nextId;
+        const cached = this.payloadCache.get(this.cacheKey());
+        if (cached) {
+          this.payload = cached;
+          this.switching = false;
         } else {
-          this.pinnedId = nextId;
-          this.activeId = nextId;
+          this.switching = true;
         }
         this.renderSections();
-        void this.refresh();
+        void this.refresh({ force: true });
         return;
       }
       if (within("[data-inspect-conversation]")) {
@@ -1915,8 +2009,15 @@ export class ContextMonitorView {
         if (conversationTarget?.dataset.inspectConversation) {
           this.pinnedId = conversationTarget.dataset.inspectConversation;
           this.activeId = this.pinnedId;
+          const cached = this.payloadCache.get(this.cacheKey());
+          if (cached) {
+            this.payload = cached;
+            this.switching = false;
+          } else {
+            this.switching = true;
+          }
           this.renderSections();
-          void this.refresh();
+          void this.refresh({ force: true });
         }
         return;
       }
@@ -1931,8 +2032,7 @@ export class ContextMonitorView {
         return;
       }
       if (within("[data-refresh]")) {
-        this.manualRefresh = true;
-        void this.refresh();
+        void this.refresh({ force: true, manual: true });
         return;
       }
       if (within("[data-toggle-settings]")) {
@@ -1949,8 +2049,15 @@ export class ContextMonitorView {
         const next = USAGE_WINDOWS.find((window) => window === windowButton.dataset.window);
         if (next && next !== this.window) {
           this.window = next;
+          const cached = this.payloadCache.get(this.cacheKey());
+          if (cached) {
+            this.payload = cached;
+            this.switching = false;
+          } else {
+            this.switching = true;
+          }
           this.renderSections();
-          void this.refresh();
+          void this.refresh({ force: true });
         }
         return;
       }
@@ -2105,6 +2212,7 @@ export class ContextMonitorView {
       this.settingsStatus = "已保存";
       this.settingsStatusKind = "ok";
       this.draftDirty = false;
+      this.payloadCache.clear();
       const payload = normalizeContextMonitorPayload(parseToolResult(result));
       if (payload) {
         this.apply(payload);
@@ -2112,7 +2220,7 @@ export class ContextMonitorView {
         this.payload = { ...this.payload, settings: { ...this.draft } };
         this.renderSections();
       }
-      await this.refresh();
+      await this.refresh({ force: true });
     } catch (error) {
       this.settingsStatus = `保存失败：${describeError(error)}`;
       this.settingsStatusKind = "err";

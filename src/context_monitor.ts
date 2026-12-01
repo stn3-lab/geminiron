@@ -839,6 +839,9 @@ export class ContextMonitor {
         cache_read_tokens: Math.max(0, asInt(raw.cache_read_tokens)),
         output_tokens: Math.max(0, asInt(raw.output_tokens)),
         content: text(raw.content),
+        content_truncated:
+          Array.isArray(raw.truncated_fields) &&
+          raw.truncated_fields.some((entry: unknown) => text(entry) === "content"),
         thinking: text(raw.thinking),
         tool_calls: normalizeToolCalls(raw.tool_calls),
       });
@@ -1043,7 +1046,8 @@ export class ContextMonitor {
 
     const turns = this._buildTurns(steps);
     const latestUsage = ContextMonitor._latestUsageStep(steps);
-    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn") ?? null;
+    const latestTurn =
+      [...turns].reverse().find((turn) => turn.kind === "turn" && turn.in_active_window) ?? null;
     return {
       id: conversationId,
       path: target,
@@ -1069,7 +1073,12 @@ export class ContextMonitor {
   private static _latestUsageStep(steps: Dict[]): Dict | null {
     for (let index = steps.length - 1; index >= 0; index -= 1) {
       const step = steps[index];
-      if (USAGE_TYPES.has(step.type) && step.input_tokens + step.cache_read_tokens > 0) {
+      if (step.type === "CHECKPOINT") {
+        // CHECKPOINT.input_tokens measures the pre-compaction context fed into
+        // the summarizer, never the live post-compaction context window.
+        return null;
+      }
+      if (MODEL_TURN_TYPES.has(step.type) && step.input_tokens + step.cache_read_tokens > 0) {
         return step;
       }
     }
@@ -1582,7 +1591,11 @@ export class ContextMonitor {
       }
     }
     if (latestCheckpoint !== null && activeSteps.length > 0 && activeSteps[0] === latestCheckpoint) {
-      total += estimateTokens(latestCheckpoint.content);
+      const summaryTokens = Math.max(
+        estimateTokens(latestCheckpoint.content),
+        Math.max(0, asInt(latestCheckpoint.output_tokens)),
+      );
+      total += summaryTokens > 0 ? summaryTokens : 2_000;
     }
     return total;
   }
@@ -1658,7 +1671,7 @@ export class ContextMonitor {
     const activeSteps = latestCheckpointPos >= 0 ? steps.slice(latestCheckpointPos) : steps;
 
     const latestUsage: Dict | null = conversation.latest_usage_step;
-    const totalUsed = latestUsage
+    let totalUsed = latestUsage
       ? latestUsage.input_tokens + latestUsage.cache_read_tokens
       : 0;
     const limit = windowLimitFor(
@@ -1693,6 +1706,11 @@ export class ContextMonitor {
         Math.min(residual, Math.max(2_000, Math.min(firstPrompt, 200_000))),
       );
     }
+    if (totalUsed === 0 && latestCheckpoint !== null && Boolean(firstUser?.content_truncated)) {
+      // Pre-compaction turn 1 can include truncated huge attachments that inflate
+      // `residual`; clamp synthesized static overhead only when turn-1 input was truncated.
+      staticOverhead = Math.min(staticOverhead, 25_000);
+    }
     const systemPrompt = roundHalfEven(staticOverhead * 0.55);
     const systemTools = staticOverhead - systemPrompt;
 
@@ -1716,6 +1734,14 @@ export class ContextMonitor {
         fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
       }
       bucketTokens.messages = Math.max(0, totalUsed - fixed);
+    } else if (latestCheckpoint !== null) {
+      totalUsed =
+        bucketTokens.messages +
+        bucketTokens.system_prompt +
+        bucketTokens.system_tools +
+        bucketTokens.mcp_tools +
+        bucketTokens.skills +
+        bucketTokens.memory_files;
     }
 
     const definitions: Array<[string, string, number, boolean, boolean]> = [
@@ -1825,7 +1851,7 @@ export class ContextMonitor {
     const modelTurns = turns.filter((turn) => turn.kind === "turn");
     const active = modelTurns.filter((turn) => turn.in_active_window);
     const allCold = modelTurns.filter((turn) => turn.is_cold_start);
-    const latest = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
+    const latest = active.length > 0 ? active[active.length - 1] : null;
     return {
       active_turns: active.length,
       active_avg_cache_hit_rate: average(active.map((turn) => turn.cache_hit_rate)),
@@ -1879,7 +1905,8 @@ export class ContextMonitor {
     }
 
     const turns: Dict[] = conversation.turns;
-    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn") ?? null;
+    const latestTurn =
+      [...turns].reverse().find((turn) => turn.kind === "turn" && turn.in_active_window) ?? null;
     if (latestTurn !== null && latestTurn.is_cold_start) {
       alerts.push({
         id: "cold_start_latest",
@@ -1973,13 +2000,31 @@ export class ContextMonitor {
     return candidates[0];
   }
 
-  private _conversationSummaries(conversations: Dict[], settings: MonitorSettings): Dict[] {
+  private _conversationSummaries(
+    conversations: Dict[],
+    settings: MonitorSettings,
+    activeContext?: Dict | null,
+  ): Dict[] {
     return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => {
       const limit = windowLimitFor(
         conversation.model,
         asInt(settings.context_window_override),
       );
-      const total = conversation.total_used;
+      let total = conversation.total_used;
+      if (activeContext && activeContext.conversation_id === conversation.id) {
+        total = activeContext.total_used_tokens;
+      } else if (total === 0) {
+        let hasCheckpoint = false;
+        for (let i = 0; i < conversation.steps.length; i += 1) {
+          if (conversation.steps[i].type === "CHECKPOINT") {
+            hasCheckpoint = true;
+            break;
+          }
+        }
+        if (hasCheckpoint) {
+          total = this._buildContext(conversation, settings, this._clock()).total_used_tokens;
+        }
+      }
       return {
         id: conversation.id,
         title: conversation.title,
@@ -2634,7 +2679,7 @@ export class ContextMonitor {
       window_label: windowLabel,
       window_start_iso: iso(windowStart)!,
       active_conversation_id: active ? active.id : null,
-      conversations: this._conversationSummaries(conversations, settings),
+      conversations: this._conversationSummaries(conversations, settings, context),
       context,
       alerts,
       usage,
@@ -2706,7 +2751,7 @@ export class ContextMonitor {
       window_label: windowLabel,
       window_start_iso: iso(windowStart)!,
       active_conversation_id: active ? active.id : null,
-      conversations: this._conversationSummaries(conversations, settings),
+      conversations: this._conversationSummaries(conversations, settings, context),
       context,
       alerts,
       usage,

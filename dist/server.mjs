@@ -1192,6 +1192,7 @@ var KNOWN_STEP_TYPES = /* @__PURE__ */ new Set([
   "SYSTEM_MESSAGE",
   "GENERIC"
 ]);
+var MODEL_TURN_TYPES = /* @__PURE__ */ new Set(["PLANNER_RESPONSE"]);
 var USAGE_TYPES = /* @__PURE__ */ new Set(["PLANNER_RESPONSE", "CHECKPOINT"]);
 var DEFAULT_STATIC_OVERHEAD = 12e3;
 var AUTOCOMPACT_RATIO = 0.05;
@@ -1820,6 +1821,7 @@ var ContextMonitor = class _ContextMonitor {
         cache_read_tokens: Math.max(0, asInt(raw.cache_read_tokens)),
         output_tokens: Math.max(0, asInt(raw.output_tokens)),
         content: text(raw.content),
+        content_truncated: Array.isArray(raw.truncated_fields) && raw.truncated_fields.some((entry) => text(entry) === "content"),
         thinking: text(raw.thinking),
         tool_calls: normalizeToolCalls(raw.tool_calls)
       });
@@ -2005,7 +2007,7 @@ var ContextMonitor = class _ContextMonitor {
     }
     const turns = this._buildTurns(steps);
     const latestUsage = _ContextMonitor._latestUsageStep(steps);
-    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn") ?? null;
+    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn" && turn.in_active_window) ?? null;
     return {
       id: conversationId,
       path: target,
@@ -2029,7 +2031,10 @@ var ContextMonitor = class _ContextMonitor {
   static _latestUsageStep(steps) {
     for (let index = steps.length - 1; index >= 0; index -= 1) {
       const step = steps[index];
-      if (USAGE_TYPES.has(step.type) && step.input_tokens + step.cache_read_tokens > 0) {
+      if (step.type === "CHECKPOINT") {
+        return null;
+      }
+      if (MODEL_TURN_TYPES.has(step.type) && step.input_tokens + step.cache_read_tokens > 0) {
         return step;
       }
     }
@@ -2510,7 +2515,11 @@ var ContextMonitor = class _ContextMonitor {
       }
     }
     if (latestCheckpoint !== null && activeSteps.length > 0 && activeSteps[0] === latestCheckpoint) {
-      total += estimateTokens(latestCheckpoint.content);
+      const summaryTokens = Math.max(
+        estimateTokens(latestCheckpoint.content),
+        Math.max(0, asInt(latestCheckpoint.output_tokens))
+      );
+      total += summaryTokens > 0 ? summaryTokens : 2e3;
     }
     return total;
   }
@@ -2578,7 +2587,7 @@ var ContextMonitor = class _ContextMonitor {
     }
     const activeSteps = latestCheckpointPos >= 0 ? steps.slice(latestCheckpointPos) : steps;
     const latestUsage = conversation.latest_usage_step;
-    const totalUsed = latestUsage ? latestUsage.input_tokens + latestUsage.cache_read_tokens : 0;
+    let totalUsed = latestUsage ? latestUsage.input_tokens + latestUsage.cache_read_tokens : 0;
     const limit = windowLimitFor(
       conversation.model,
       asInt(settings.context_window_override)
@@ -2606,6 +2615,9 @@ var ContextMonitor = class _ContextMonitor {
         Math.min(residual, Math.max(2e3, Math.min(firstPrompt, 2e5)))
       );
     }
+    if (totalUsed === 0 && latestCheckpoint !== null && Boolean(firstUser?.content_truncated)) {
+      staticOverhead = Math.min(staticOverhead, 25e3);
+    }
     const systemPrompt = roundHalfEven(staticOverhead * 0.55);
     const systemTools = staticOverhead - systemPrompt;
     const rawMessages = _ContextMonitor._measureMessages(activeSteps, latestCheckpoint);
@@ -2628,6 +2640,8 @@ var ContextMonitor = class _ContextMonitor {
         fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
       }
       bucketTokens.messages = Math.max(0, totalUsed - fixed);
+    } else if (latestCheckpoint !== null) {
+      totalUsed = bucketTokens.messages + bucketTokens.system_prompt + bucketTokens.system_tools + bucketTokens.mcp_tools + bucketTokens.skills + bucketTokens.memory_files;
     }
     const definitions = [
       ["messages", "\u6D88\u606F", activeSteps.length, false, false],
@@ -2727,7 +2741,7 @@ var ContextMonitor = class _ContextMonitor {
     const modelTurns = turns.filter((turn) => turn.kind === "turn");
     const active = modelTurns.filter((turn) => turn.in_active_window);
     const allCold = modelTurns.filter((turn) => turn.is_cold_start);
-    const latest = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
+    const latest = active.length > 0 ? active[active.length - 1] : null;
     return {
       active_turns: active.length,
       active_avg_cache_hit_rate: average(active.map((turn) => turn.cache_hit_rate)),
@@ -2770,7 +2784,7 @@ var ContextMonitor = class _ContextMonitor {
       });
     }
     const turns = conversation.turns;
-    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn") ?? null;
+    const latestTurn = [...turns].reverse().find((turn) => turn.kind === "turn" && turn.in_active_window) ?? null;
     if (latestTurn !== null && latestTurn.is_cold_start) {
       alerts.push({
         id: "cold_start_latest",
@@ -2839,13 +2853,27 @@ var ContextMonitor = class _ContextMonitor {
     }
     return candidates[0];
   }
-  _conversationSummaries(conversations, settings) {
+  _conversationSummaries(conversations, settings, activeContext) {
     return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => {
       const limit = windowLimitFor(
         conversation.model,
         asInt(settings.context_window_override)
       );
-      const total = conversation.total_used;
+      let total = conversation.total_used;
+      if (activeContext && activeContext.conversation_id === conversation.id) {
+        total = activeContext.total_used_tokens;
+      } else if (total === 0) {
+        let hasCheckpoint = false;
+        for (let i = 0; i < conversation.steps.length; i += 1) {
+          if (conversation.steps[i].type === "CHECKPOINT") {
+            hasCheckpoint = true;
+            break;
+          }
+        }
+        if (hasCheckpoint) {
+          total = this._buildContext(conversation, settings, this._clock()).total_used_tokens;
+        }
+      }
       return {
         id: conversation.id,
         title: conversation.title,
@@ -3437,7 +3465,7 @@ var ContextMonitor = class _ContextMonitor {
       window_label: windowLabel,
       window_start_iso: iso(windowStart),
       active_conversation_id: active ? active.id : null,
-      conversations: this._conversationSummaries(conversations, settings),
+      conversations: this._conversationSummaries(conversations, settings, context),
       context,
       alerts,
       usage,
@@ -3488,7 +3516,7 @@ var ContextMonitor = class _ContextMonitor {
       window_label: windowLabel,
       window_start_iso: iso(windowStart),
       active_conversation_id: active ? active.id : null,
-      conversations: this._conversationSummaries(conversations, settings),
+      conversations: this._conversationSummaries(conversations, settings, context),
       context,
       alerts,
       usage,
@@ -4729,7 +4757,8 @@ function lastAssistantText(event) {
   }
   return null;
 }
-function inferOutcomeFromLog(jobDir, executor) {
+function inferOutcomeFromLog(jobDir, executor, options = {}) {
+  const persistSummary = options.persistSummary !== false;
   const text2 = readLogTail(path7.join(jobDir, "stdout.log"));
   if (!text2.trim()) {
     return null;
@@ -4778,7 +4807,7 @@ function inferOutcomeFromLog(jobDir, executor) {
   }
   return null;
   function finish(outcome) {
-    if (summary) {
+    if (summary && persistSummary) {
       const target = path7.join(jobDir, "last_message.md");
       try {
         if (!fs7.existsSync(target) || fs7.statSync(target).size === 0) {
@@ -6229,6 +6258,7 @@ var JobManager = class _JobManager {
   usesDefaultCliBuilder;
   capabilityProbe;
   env;
+  readOnly;
   procs = /* @__PURE__ */ new Map();
   doneEvents = /* @__PURE__ */ new Map();
   finalizing = /* @__PURE__ */ new Set();
@@ -6245,9 +6275,12 @@ var JobManager = class _JobManager {
     this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
     this.capabilityProbe = options.probeCapabilities ?? probeEnvironmentCapabilities;
     this.env = options.env ?? process.env;
-    ensureStateDir(this.stateDir);
-    fs9.mkdirSync(this.jobsDir, { recursive: true });
-    fs9.mkdirSync(this.worktreesDir, { recursive: true });
+    this.readOnly = Boolean(options.readOnly);
+    if (!this.readOnly) {
+      ensureStateDir(this.stateDir);
+      fs9.mkdirSync(this.jobsDir, { recursive: true });
+      fs9.mkdirSync(this.worktreesDir, { recursive: true });
+    }
   }
   /** Epoch-seconds clock (injectable). */
   now() {
@@ -6316,6 +6349,9 @@ var JobManager = class _JobManager {
     return sources;
   }
   _save_meta(meta) {
+    if (this.readOnly) {
+      throw new Error("JobManager is in read-only mode.");
+    }
     const withIdentity = this.ensureProjectIdentity(meta);
     const jobDir = path8.join(this.jobsDir, String(withIdentity.job_id));
     fs9.mkdirSync(jobDir, { recursive: true });
@@ -6389,7 +6425,7 @@ var JobManager = class _JobManager {
     return this.loadActiveContext();
   }
   saveActiveContext(projectRoot, projectName, batchId) {
-    if (!projectRoot) {
+    if (this.readOnly || !projectRoot) {
       return null;
     }
     const root = String(projectRoot);
@@ -6503,7 +6539,8 @@ var JobManager = class _JobManager {
     }
     const inferred = inferOutcomeFromLog(
       path8.join(this.jobsDir, jobId),
-      typeof latest.executor === "string" ? latest.executor : null
+      typeof latest.executor === "string" ? latest.executor : null,
+      { persistSummary: !this.readOnly }
     );
     latest.status = "interrupted";
     if (inferred) {
@@ -6513,9 +6550,11 @@ var JobManager = class _JobManager {
     if (!latest.finished_at) {
       latest.finished_at = this.clock();
     }
-    try {
-      this._save_meta(latest);
-    } catch {
+    if (!this.readOnly) {
+      try {
+        this._save_meta(latest);
+      } catch {
+      }
     }
     return latest;
   }
@@ -7105,7 +7144,8 @@ ${prompt}`;
       projectName: prev.project_name ?? null,
       maxConsecutiveErrors,
       maxTurns,
-      allowedPaths
+      allowedPaths,
+      originConversationId: opts.originConversationId ?? opts.origin_conversation_id ?? this.currentConversationId() ?? prev.origin_conversation_id ?? null
     });
   }
   resume_task(jobId, prompt, options) {
@@ -7132,7 +7172,7 @@ ${prompt}`;
       seen.add(jobId);
       const hadIdentity = typeof raw.project_root === "string" && Boolean(raw.project_root);
       const meta = this.ensureProjectIdentity(raw);
-      if (!hadIdentity) {
+      if (!hadIdentity && !this.readOnly) {
         try {
           this._save_meta(meta);
         } catch {
@@ -7762,7 +7802,7 @@ ${prompt}`;
       });
       const activeProject = state.active_project ?? {};
       const activeRoot = activeProject.project_root;
-      if (projectRootOpt && activeRoot && activeRoot !== ALL_PROJECTS_ROOT) {
+      if (!this.readOnly && projectRootOpt && activeRoot && activeRoot !== ALL_PROJECTS_ROOT) {
         this.saveActiveContext(activeRoot, activeProject.project_name, state.focus_batch_id);
       }
       state.surface = surface;
@@ -9283,7 +9323,8 @@ var MCPServer = class _MCPServer {
         idleTimeoutSec: args.idle_timeout_sec !== null && args.idle_timeout_sec !== void 0 ? Number(args.idle_timeout_sec) : null,
         maxConsecutiveErrors: args.max_consecutive_errors ?? null,
         maxTurns: args.max_turns ?? null,
-        allowedPaths: args.allowed_paths ?? null
+        allowedPaths: args.allowed_paths ?? null,
+        originConversationId: this.manager.currentConversationId()
       });
     }
     if (name === "get_task_details") {
@@ -9492,6 +9533,7 @@ export {
   DASHBOARD_MIME_TYPE,
   DASHBOARD_URI,
   DEFAULT_PROTOCOL_VERSION,
+  JobManager,
   MCPServer,
   SERVER_NAME,
   SERVER_VERSION,
