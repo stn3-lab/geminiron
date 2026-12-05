@@ -497,6 +497,7 @@ test("publish script syncs lean runtime and node server works", () => {
         "dist/server.mjs",
         "dist/ui/cockpit-widget.js",
         "dist/ui/dashboard.html",
+        "dist/ui/side-panel.html",
         "dist/wait-jobs.mjs",
         "hooks.json",
         "mcp_config.json",
@@ -543,7 +544,7 @@ test("publish script syncs lean runtime and node server works", () => {
       { encoding: "utf8", timeout: 30000 },
     );
     assert.equal(smoke.status, 0, smoke.stderr);
-    assert.equal(smoke.stdout.trim(), "11");
+    assert.equal(smoke.stdout.trim(), "12");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -622,6 +623,38 @@ test("no python runtime commands remain in shipped configuration", () => {
     hooks["geminiron-agy-guard"].PreToolUse[0].hooks[0].command,
     "node ./dist/hook-guard.mjs",
   );
+});
+
+test("docs and policy present dsh as the default subagent executor", () => {
+  const readme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
+  const manifest = loadJson("plugin.json");
+  const rules = fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8");
+  const skills = ["delegate-and-review", "self-improve", "swarm-offload"].map((name) =>
+    fs.readFileSync(path.join(PLUGIN_DIR, "skills", name, "SKILL.md"), "utf8"),
+  );
+
+  assert.match(manifest.description, /DeepSeek Harness/);
+  assert.match(manifest.description, new RegExp(PACKAGE_ID.replace(/\./g, "\\.")));
+  assert.ok(manifest.suggestedPrompts.some((prompt: string) => /DeepSeek Harness/.test(prompt)));
+
+  for (const variable of [
+    "GEMINIRON_DEFAULT_EXECUTOR",
+    "GEMINIRON_DSH_BIN",
+    "DSH_BIN",
+    "GEMINIRON_DSH_PROFILE",
+    "GEMINIRON_DSH_PATCH",
+  ]) {
+    assert.ok(readme.includes(variable), `README must document ${variable}`);
+  }
+  assert.match(readme, /defaults? (?:`?executor`? )?to `dsh`|default executor[^\n]*`dsh`/i);
+
+  assert.match(rules, /defaults to \*\*DeepSeek Harness\*\*|DeepSeek Harness[^\n]*default/i);
+  assert.match(rules, /GEMINIRON_DEFAULT_EXECUTOR/);
+  for (const skill of skills) {
+    assert.match(skill, /DeepSeek Harness|`dsh`/i);
+  }
+  // Never regress to silent Codex-only delegation guidance.
+  assert.doesNotMatch(skills[0], /dispatch_task\(executor="claude", role="explorer"/);
 });
 
 test("shipped docs and skills reference only the unified side panel", () => {

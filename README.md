@@ -4,16 +4,18 @@
 
 <h1 align="center">GeminIron <code>com.stn3.geminiron</code></h1>
 
-<p align="center">Iron-clad local Claude Code &amp; Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context &amp; Usage telemetry for Antigravity.</p>
+<p align="center">Iron-clad local DeepSeek Harness, Claude Code &amp; Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context &amp; Usage telemetry for Antigravity.</p>
 
-GeminIron is the product-facing control room for an Antigravity plugin that can delegate local coding work to **Claude Code** (`claude -p`) and **Codex CLI** (`codex exec`), including setups backed by DeepSeek Flash v4.1.
+GeminIron is the product-facing control room for an Antigravity plugin that delegates local coding work to **DeepSeek Harness** (`dsh --profile headless`, the default executor), **Claude Code** (`claude -p`), and **Codex CLI** (`codex exec`). `dsh` is wired to DeepSeek Flash v4.1 by default, while Claude and Codex remain available for explicit dispatch and cross-engine independent review.
 
-AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. Quick, coherent single-repository fixes can be executed directly to preserve Gemini's hot prefix cache; heavier, parallel, worktree-based, quota-offload, or cross-model review work goes to a local executor through the `geminiron_bridge` MCP server (Antigravity namespace `geminiron_geminiron_bridge`).
+AGY stays in the product room: it clarifies direction, plans, dispatches, reviews, and coordinates publishing. All workspace code, UI, test, and config edits — including small fixes — go to a local executor through the `geminiron_bridge` MCP server (Antigravity namespace `geminiron_geminiron_bridge`), defaulting to `dsh`.
 
 ## The Two Operating Principles
 
-1. **Product-only chat (甲方 ↔ 调度器)**: Chat is for product design, decisions, tradeoffs, and outcome-level progress. Internal noise such as shell commands, test counts, build logs, Git worktree mechanics, and raw job IDs stays out of the conversation unless the user asks for technical detail.
-2. **Delegation-fit**: Execute quick, coherent edits in one repository directly in AGY so its ~5-minute hot prefix cache stays warm. Delegate heavy implementation, parallel worktree tasks, quota offloading to Codex/Claude, cross-model review, and long verification runs through `dispatch_task`. This is the default and keeps small fixes fast without paying a full context replay.
+1. **Product-only chat**: Chat is for product design, decisions, tradeoffs, and outcome-level progress. Internal noise such as shell commands, test counts, build logs, Git worktree mechanics, and raw job IDs stays out of the conversation unless the user asks for technical detail.
+2. **Default delegate-all (默认全部委派)**: Dispatch every workspace code, UI, test, and config edit — including small one-line fixes — through `dispatch_task` (default `dsh`), and use `resume_task` for follow-ups. Reading source files into AGY permanently bloats every later turn (the "compound token tax"); a fast/low-cost `dsh` job does the work without putting the file in AGY's high-base context. AGY only reads bounded summaries and diffs. `hooks.json` enforces strict delegation by default; see the guard below for the opt-out and emergency bypass.
+
+`dispatch_task` defaults `executor` to `dsh`, so it may be omitted entirely. Set `GEMINIRON_DEFAULT_EXECUTOR=claude|codex|dsh` or `config.json` `{"default_executor": "codex"}` to change the default. Explicit `executor: "claude"` / `"codex"` requests still work, and independent review is strongest when the reviewer runs on a different engine (for example a `dsh` implementer reviewed by `codex`).
 
 Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls `open_side_panel(project_root="<current workspace root>", batch_id=...)` so the user can follow live progress in the always-visible **Agent Flow** side panel, scoped to the current project. Pass `project_root="__all__"` only for an explicit cross-project view.
 
@@ -37,8 +39,8 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
 
 - `src/` + `dist/`: Zero-runtime-dependency TypeScript/Node.js (>= 18) stdio MCP server (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only).
   - Async background job execution (`dispatch_task`) plus a zero-token completion notifier (`src/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch when the work finishes.
-  - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse guard (`geminiron-agy-guard`) against raw-log reads and poll loops, plus a `Stop` hook that records AGY's own `fullyIdle` verdict so completion wake-ups never land mid-turn. Direct AGY edits are allowed by default; set `GEMINIRON_STRICT_DELEGATE=1` to deny them.
-  - Streaming step tracking for Claude `stream-json` and Codex `--json` output.
+  - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse guard (`geminiron-agy-guard`) against raw-log reads and poll loops, plus a `Stop` hook that records AGY's own `fullyIdle` verdict so completion wake-ups never land mid-turn. Direct AGY code/config edits are denied by default (strict delegation); opt out with `GEMINIRON_STRICT_DELEGATE=0`.
+  - Streaming step tracking for DeepSeek Harness NDJSON, Claude `stream-json`, and Codex `--json` output.
   - Human-friendly activity translation: `stage`, `activity_label`, and `stage_progress`.
   - Heartbeat and liveness fields: `last_activity_at`, `idle_sec`, and `timeout_reason`.
   - Resume-chain folding: `root_job_id`, `attempt_index`, and `attempt_count`.
@@ -50,7 +52,7 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
 - `dist/ui/dashboard.html`: single-file MCP App bundle shared by both surfaces (inline and side panel), built from `ui/`.
 - `rules/AGENTS.md`: Product-first chat and delegation-fit rules.
 - `skills/`:
-  - `delegate-and-review`: Product direction -> Explore -> Dispatch -> Review -> Merge workflow.
+  - `delegate-and-review`: Product direction -> Explore -> Dispatch (default `dsh`) -> Review -> Merge workflow.
   - `swarm-offload`: Offloading pattern when running `/swarm`.
   - `self-improve`: Safely evolving this plugin in isolated worktrees.
 
@@ -63,21 +65,23 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
 
 ## Agent Flow Dashboard
 
-Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow** to the current project and isolate it. Omitting `project_root` keeps the last active project (`active_context.json`); an empty call falls back to the most recently active job's project. Use `project_root="__all__"` for the cross-project view:
+Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow** to the current project and isolate it. Omitting `project_root` on an owned open keeps the last active project (`active_context.json`); an ownerless launch (no explicit id, host `_meta`, or fresh open intent) is an honest **unbound** panel that waits for the user to pick a session instead of borrowing another conversation's jobs. Use `project_root="__all__"` for the cross-project view:
 
 ```json
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project`, `capabilities` (`claude`, `codex`, `agentapi`), and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint). If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project`, `capabilities` (`dsh`, `claude`, `codex`, `agentapi`), `default_executor`, and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint). If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` to override the HTML path during development.
 
 ### Standalone Mode
 
-The MCP server, Agent Flow dashboard, and Context & Usage monitor run without Claude Code, Codex CLI, or AgentAPI. When neither `claude` nor `codex` is on `PATH`, the idle Agent Flow standby strip shows a calm hint (`仅上下文监控 · 未检测到 claude / codex CLI`) while the 1:1 Context card, history, and telemetry remain fully functional. Dispatching to a missing executor fails before any job state is created and returns an installation hint. AgentAPI is only needed for automatic completion wake-ups; manual waiting and the dashboard still work without it.
+The MCP server, Agent Flow dashboard, and Context & Usage monitor run without DeepSeek Harness, Claude Code, Codex CLI, or AgentAPI. When none of `dsh`, `claude`, and `codex` is on `PATH`, the idle Agent Flow standby strip shows a calm hint (`仅上下文监控 · 未检测到 dsh / claude / codex CLI`) while the 1:1 Context card, history, and telemetry remain fully functional. Dispatching to a missing executor fails before any job state is created and returns an installation hint; it never silently falls back to another executor. AgentAPI is only needed for automatic completion wake-ups; manual waiting and the dashboard still work without it.
 
 ### Cockpit Mode
 
 The upgraded **Agent Flow** surface defaults to Cockpit mode: an Orb topology (AGY brain → workers → cross-engine review), a priority pulse with hotspot drill-down, verification-gate and changed-file cards, plus a **Context / Token Savings** tab with the live context meter, cache TTL countdown, and a brain-vs-local savings ledger. The unified side panel embeds the same component without duplicating the footer row, and its cockpit payload carries the full Context & Usage contract so the existing history, conversation switching, detailed component lists, alerts, cache list, and saved monitor settings remain available in the single surface.
+
+Each orb uses one visual grammar across harnesses: a static 3D silhouette identifies the harness, the core logo identifies the model, dust-shell motion identifies the lifecycle, and colour plus clock identify health. `dsh` uses DeepSeek's cobalt/indigo family (`#4D6BFE`) so its harness and default DeepSeek model stay visually aligned without conflating a DeepSeek model running under another harness. The motion presets come from the MIT-licensed `thinking-orbs` engine; the static silhouettes, core logos, and shared executor identity live in `ui/src/orbFamily.ts` and `ui/src/executorRegistry.ts`.
 
 The standalone `<geminiron-cockpit>` widget can talk to an optional local Cockpit API, which is **off by default**. Enable it with `GEMINIRON_COCKPIT_API=1` or `config.json`:
 
@@ -144,35 +148,49 @@ Cancelling a job also works across a restart: if this process holds no `ChildPro
 `hooks.json` registers a `PreToolUse` hook (`node ./dist/hook-guard.mjs`, id `geminiron-agy-guard`) for the read, edit, run, `schedule`, and `call_mcp_tool` tool sets. It returns `{"decision":"deny"}` when AGY tries to:
 
 - read `jobs/<id>/stdout.log` or `stderr.log` directly, or reference such a path from any `run_command` that is not a direct, un-chained `node .../dist/wait-jobs.mjs` invocation;
-- edit or write code/config files outside `~/.gemini/antigravity/brain/` **only when `GEMINIRON_STRICT_DELEGATE=1` is enabled**; direct edits are allowed by default to preserve the hot prefix cache.
+- edit or write code/config files outside `~/.gemini/antigravity/brain/` — **denied by default** under strict delegation; opt out with `GEMINIRON_STRICT_DELEGATE=0` (or `false` / `off` / `no`) to allow direct edits.
 - use the built-in `schedule` timer as a job poller while jobs are running (prompts naming a job id, `wait_or_poll`, `get_task_details`, or "check/watch/monitor the jobs"), or call `wait_or_poll` more than once for the same job set within 15 minutes. Timed reminders and cron reports are not polling and pass through.
 - re-read `get_task_details` for the *same* job while it is still `running` (3-minute cooldown). This is the loop that shows up as "一直调用 get_task_details" and costs a full context replay each time. Details for a finished job are always allowed.
 
 The same hook records `conversationId` into `<state>/active_conversation.json`, which is how a dispatch learns where to deliver its completion wake-up. Only GeminIron MCP calls (`ServerName` matching the bridge, or one of this plugin's tool names) may update that binding — otherwise a tool call in any other open conversation would silently re-route completions to the wrong chat.
 
-Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads. Strict edit denial is opt-in with `GEMINIRON_STRICT_DELEGATE=1`; while strict mode is active, `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) bypasses the edit rule. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
+Artifact and scratch writes under `~/.gemini/antigravity/brain/` are always allowed. The guard fails open (prints `{}`, exits 0) on malformed payloads. Strict delegation is on by default; opt out with `GEMINIRON_STRICT_DELEGATE=0` (`false` / `off` / `no`), and `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) bypasses the edit rule for MCP bridge emergency recovery. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail instead.
 
 The same `hook-guard.mjs` is also registered for AGY's `Stop` event. It writes no model-visible output; it only persists `{fully_idle, terminationReason}` per conversation so the notifier can tell "turn really ended" from "no transcript writes for 8 seconds". Without that distinction a wake-up could be injected while the orchestrator was still finishing its own turn, which forced an extra re-plan. `Stop` handlers are a **flat** list (`[{type, command, timeout}]`), unlike `PreToolUse`'s `matcher` + `hooks` grouping; using the grouped shape makes AGY reject the whole file (`command hook must specify 'command'`) and silently drop the `PreToolUse` guard too, so the branding test asserts the flat shape.
 
 MCP arguments reach the hook double-encoded: `ToolName` and `ServerName` arrive as JSON string literals (`"\"get_task_details\""`), so the guard unwraps them before matching. Before this, every MCP-level rule — the `wait_or_poll` breaker and the `get_task_details` throttle — compared raw text against a bare name and never fired in production.
 
+### DeepSeek Harness (`dsh`) Configuration
+
+`dsh` is discovered in a fixed order: `GEMINIRON_DSH_BIN`, `DSH_BIN`, `PATH`, then the macOS DeepSeek Harness app bundle. A resolved binary must answer `dsh --version` for the `dsh` capability to report healthy, so a stale override is never mistaken for a working executor.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `GEMINIRON_DSH_BIN` / `DSH_BIN` | Override the `dsh` binary path | PATH discovery, then the macOS app bundle |
+| `GEMINIRON_DSH_PROFILE` | Harness profile passed as `--profile` | `headless` |
+| `GEMINIRON_DSH_PATCH` | Extra `.yml` overlay appended to the generated model patch | none |
+| `GEMINIRON_DEFAULT_EXECUTOR` | Default executor when `dispatch_task` omits `executor` | `dsh` |
+
+When a task carries a `model` override, GeminIron writes a per-job `dsh-model-patch.yml` beside the last-message file and passes it to the harness. A user-supplied `GEMINIRON_DSH_PATCH` is layered on top, so global harness configuration is preserved.
+
 ## Dispatch Example
 
 ```json
 {
-  "executor": "codex",
   "prompt": "Implement the streaming parser and run the test suite.",
   "cwd": "/path/to/repo",
   "role": "implementer",
   "task_title": "实现流式任务解析",
   "batch_id": "agent-flow-streaming",
   "phase": "execute",
-  "depends_on": ["claude-101000-abc123"],
-  "assignment_reason": "Codex already has the backend context loaded",
+  "depends_on": ["dsh-101000-abc123"],
+  "assignment_reason": "Default DSH executor; the exploration already ran here",
   "timeout_sec": 14400,
   "idle_timeout_sec": 1080
 }
 ```
+
+`executor` is optional and defaults to `dsh`. Pass `"executor": "claude"` or `"executor": "codex"` only when the user asks for that engine or when a cross-engine review needs a different reviewer.
 
 Valid phases are `explore`, `plan`, `execute`, `review`, `verify`, and `other`. `resume_task` inherits `batch_id`, `task_title`, and `phase` unless overridden. Worktree jobs report `worktree_status` as `none`, `isolated`, `merged`, or `cleaned`.
 

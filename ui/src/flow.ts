@@ -324,7 +324,10 @@ export function mountFlowRouter(stage: HTMLElement, initialEdges: readonly FlowE
 
       const target = nodes.get(edge.target);
       const vendor = target?.dataset.vendor;
-      const color = vendor === "agy" || vendor === "claude" || vendor === "codex" ? vendorColor(vendor) : "#8A93A6";
+      const color =
+        vendor === "agy" || vendor === "dsh" || vendor === "claude" || vendor === "codex"
+          ? vendorColor(vendor)
+          : "#8A93A6";
       path.style.setProperty("--edge-color", color);
       bead?.style.setProperty("--edge-color", color);
     }

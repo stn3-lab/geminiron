@@ -9,7 +9,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { shlexSplit } from "./utils";
+import { CONVERSATION_UUID_RE } from "./conversation_id";
 import { conversationBindingPath, conversationIdlePath, resolveStateDir } from "./constants";
+import { recordBrainIdle, recordBrainRunning } from "./brain_state";
+import {
+  consumeWakeInflight,
+  recordPanelActiveSession,
+  recordPanelOpenIntent,
+} from "./panel_session";
 
 type Dict = Record<string, any>;
 
@@ -40,12 +47,12 @@ const RUNNING_STATUS_SET = new Set(["running", "queued", "pending", "starting", 
 // poll timer, which dominated quota usage, so polling-intent prompts are
 // rejected while jobs are running; genuine reminders still pass.
 const POLL_PROMPT_RE =
-  /wait_or_poll|wait-or-poll|get_task_details|dashboard_state|app_job_action|\b(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b|\bpoll(?:ing)?\b|\b(?:check|checking|watch|watch(?:ing)?|monitor|monitoring)\b[^.\n]{0,80}\b(?:job|jobs|batch|batches|worktree|worktrees)\b|\bonce\s+(?:it\s+)?(?:is\s+)?(?:completed|finished|done)\b/i;
+  /wait_or_poll|wait-or-poll|get_task_details|dashboard_state|app_job_action|\b(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b|\bpoll(?:ing)?\b|\b(?:check|checking|watch|watch(?:ing)?|monitor|monitoring)\b[^.\n]{0,80}\b(?:job|jobs|batch|batches|worktree|worktrees)\b|\bonce\s+(?:it\s+)?(?:is\s+)?(?:completed|finished|done)\b/i;
 const SCHEDULE_PROMPT_KEYS = ["Prompt", "prompt", "Message", "message", "Text", "text"];
-const JOB_ID_RE = /\b(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b/g;
+const JOB_ID_RE = /\b(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b/g;
 // Stateless variant: a /g regex used with `.test()` leaks `lastIndex` between
 // calls, which would make validation depend on call order.
-const JOB_ID_EXACT_RE = /^(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}$/;
+const JOB_ID_EXACT_RE = /^(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}$/;
 const RUNNING_STATUSES = new Set(["running", "queued", "pending", "starting", "in_progress"]);
 
 // At most one wait_or_poll per job set per window; a second call is a loop.
@@ -120,12 +127,37 @@ function deny(reason: string): Dict {
   return { decision: "deny", reason };
 }
 
-const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CONVERSATION_ID_RE = CONVERSATION_UUID_RE;
 // Tools whose calls actually need an origin conversation (dispatch is the one
 // that reads the binding); recording on every unrelated tool call let a second
 // open conversation steal the wake-up target.
 const GEMINIRON_TOOL_RE =
   /^(?:dispatch_task|dispatch_tasks|wait_or_poll|get_task_details|resume_task|merge_worktree|open_dashboard|open_side_panel|manage_job|set_delegation_granularity)$/;
+
+// Read-only status/detail polls must never move the panel tracker. Only real
+// orchestration/open actions may adopt an explicit conversation id, so a model
+// (or wrapped UI call) polling status cannot overwrite the live hook focus.
+const PANEL_RECORD_TOOL_RE =
+  /^(?:dispatch_task|dispatch_tasks|resume_task|merge_worktree|manage_job|set_delegation_granularity|open_dashboard|open_side_panel)$/;
+
+/**
+ * Resolve the GeminIron tool name for an MCP wrapper or a direct tool call.
+ *
+ * `call_mcp_tool` nests the real name under `ToolName`; a direct GeminIron tool
+ * keeps it at the top level. Only these two shapes may record a panel intent.
+ */
+function panelToolName(tool: string, args: Dict): string {
+  if (PANEL_RECORD_TOOL_RE.test(tool)) return tool;
+  const nested = firstPyTruthy(
+    args.ToolName,
+    args.toolName,
+    args.tool_name,
+    args.name,
+  );
+  return typeof nested === "string" ? plainString(nested) : "";
+}
+
+const PANEL_OPEN_TOOL_RE = /^(?:open_dashboard|open_side_panel)$/;
 
 function isGeminironMcpCall(tool: string, args: Dict): boolean {
   if (!MCP_CALL_TOOLS.has(tool)) {
@@ -157,6 +189,12 @@ function recordConversation(
   if (!isGeminironMcpCall(tool, args)) {
     return;
   }
+  // Pure UI-open tools never carry wake-routing intent. A second conversation
+  // opening its side panel must not steal completion delivery from the session
+  // that actually dispatched the running jobs.
+  if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
+    return;
+  }
   const raw = firstPyTruthy(payload.conversationId, payload.conversation_id);
   const conversationId = typeof raw === "string" ? raw.trim() : "";
   if (!CONVERSATION_ID_RE.test(conversationId)) {
@@ -177,6 +215,193 @@ function recordConversation(
   }
 }
 
+/** Conversation id carried by a hook payload. */
+function hookConversationId(payload: Dict): string {
+  const raw = firstPyTruthy(
+    payload.conversationId,
+    payload.conversation_id,
+    payload.sessionId,
+    payload.session_id,
+    payload.cascadeId,
+    payload.cascade_id,
+  );
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/** Unwrap MCP-call arguments that are sent as a JSON string literal. */
+function mcpArgumentBody(args: Dict): Dict {
+  const raw = firstPyTruthy(
+    args.Arguments,
+    args.arguments,
+    args.Params,
+    args.params,
+    args.Input,
+    args.input,
+  );
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return isDict(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return isDict(raw) ? raw : {};
+}
+
+/** True for Antigravity's internal artifact directory, never a project root. */
+function isArtifactDirectoryPath(value: string): boolean {
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  // `.gemini/antigravity/brain/<uuid>` (and the CLI variant). The artifact
+  // directory contains transcript/scratch files, not a workspace checkout.
+  return /(?:^|\/)\.gemini\/antigravity[^/]*\/brain(?:\/|$)/.test(normalized);
+}
+
+/** Project root carried by a hook payload, if the host supplies one. */
+function hookProjectRoot(payload: Dict): string | null {
+  // Workspace/repository fields only. `artifactDirectoryPath` is the brain
+  // artifact store (`.../.gemini/antigravity/brain/<uuid>`) and must never be
+  // mistaken for the project checkout; when no real workspace is present the
+  // value stays null so downstream job/transcript resolution can take over.
+  const candidates: unknown[] = [
+    payload.projectRoot,
+    payload.project_root,
+    payload.workspaceRoot,
+    payload.workspace_root,
+    payload.repositoryRoot,
+    payload.repository_root,
+    payload.repoRoot,
+    payload.repo_root,
+    payload.workspacePath,
+    payload.workspace_path,
+    payload.workingDirectory,
+    payload.working_directory,
+    payload.projectPath,
+    payload.project_path,
+    payload.cwd,
+    payload.workspace,
+  ];
+  const workspaces = firstPyTruthy(
+    payload.workspacePaths,
+    payload.workspace_paths,
+    payload.workspaces,
+  );
+  if (Array.isArray(workspaces)) candidates.push(...workspaces);
+  for (const value of candidates) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed || isArtifactDirectoryPath(trimmed)) continue;
+    return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Record the conversation the panel should follow without touching the
+ * wake-routing binding in `active_conversation.json`.
+ */
+function recordPanelSession(
+  payload: Dict,
+  env: Record<string, string | undefined>,
+  options: {
+    conversationId?: string | null;
+    projectRoot?: string | null;
+    source?: "hook" | "mcp" | "host";
+    cause?: "user_prompt";
+  } = {},
+): boolean {
+  const conversationId =
+    typeof options.conversationId === "string" && options.conversationId.trim()
+      ? options.conversationId.trim()
+      : hookConversationId(payload);
+  if (!conversationId) return false;
+  const entry = recordPanelActiveSession(resolveStateDir(env), {
+    conversationId,
+    projectRoot:
+      typeof options.projectRoot === "string" &&
+      options.projectRoot.trim() &&
+      !isArtifactDirectoryPath(options.projectRoot)
+        ? options.projectRoot
+        : hookProjectRoot(payload),
+    source: options.source ?? "hook",
+    cause: options.cause ?? "user_prompt",
+  });
+  return entry !== null;
+}
+
+/** GeminIron's injected completion message always starts with this header. */
+export const WAKE_HEADER = "[GeminIron]";
+
+/**
+ * The exact structured wake preamble emitted by `buildNotification()` in
+ * `src/notifier.ts`:
+ *   - single job: `[GeminIron] <title> <status>（<job_id>…）`
+ *   - batch:      `[GeminIron] <n> 个子任务已结束：`
+ *
+ * Requiring the header at the START of the trimmed first line (followed by
+ * whitespace and content) is what separates an injected wake from ordinary
+ * human prose that merely mentions the product name mid-sentence.
+ */
+export const WAKE_FIRST_LINE_RE = /^\[GeminIron\]\s+\S/;
+
+/**
+ * Collect prompt/message-like text carried by a PreInvocation payload.
+ *
+ * Antigravity has used several shapes over time (`prompt`, `message` under the
+ * payload, or nested under `invocation`/`input`/`args`), so this walks the
+ * common keys instead of assuming one. Only short-ish strings are inspected;
+ * the wake header is the literal first line of every injected completion.
+ */
+function hookPromptTexts(payload: Dict, depth = 0): string[] {
+  if (depth > 3) return [];
+  const texts: string[] = [];
+  const keys = [
+    "prompt",
+    "Prompt",
+    "message",
+    "Message",
+    "text",
+    "Text",
+    "content",
+    "Content",
+    "userPrompt",
+    "user_prompt",
+    "input",
+    "Input",
+    "invocation",
+    "Invocation",
+    "args",
+    "Args",
+  ];
+  for (const key of keys) {
+    if (!(key in payload)) continue;
+    const value = payload[key];
+    if (typeof value === "string") {
+      if (value.trim()) texts.push(value);
+    } else if (isDict(value)) {
+      texts.push(...hookPromptTexts(value, depth + 1));
+    }
+  }
+  return texts;
+}
+
+/**
+ * True when this PreInvocation was triggered by a GeminiIron completion wake-up
+ * rather than a human typing. Defense-in-depth alongside the wake-in-flight
+ * token: the injected message always carries the `[GeminIron]` header.
+ */
+export function isWakePromptPayload(payload: Dict): boolean {
+  for (const text of hookPromptTexts(payload)) {
+    const trimmed = text.trimStart();
+    if (!trimmed) continue;
+    // ONLY the first line may decide this. A header appearing mid-sentence
+    // (e.g. "为什么 [GeminIron] 的侧栏不显示？") is human prose, not a wake.
+    const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (WAKE_FIRST_LINE_RE.test(firstLine)) return true;
+  }
+  return false;
+}
+
 function logReason(): string {
   return (
     "Blocked raw executor log read. Do not read GeminIron " +
@@ -190,12 +415,20 @@ function logReason(): string {
 function editReason(filePath: string): string {
   return (
     `Blocked direct AGY code edit of ${filePath} because strict delegation is ` +
-    "enabled (GEMINIRON_STRICT_DELEGATE=1). Delegate the edit to a GeminIron " +
-    "executor via dispatch_task (or resume_task), then review the result. " +
+    "on by default. Dispatch the edit to `dsh` (the default executor) via " +
+    "dispatch_task (or resume_task for a follow-up), then review the result. " +
     "Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always " +
-    "allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias " +
+    "allowed. Explicit opt-out: GEMINIRON_STRICT_DELEGATE=0 (also false/off/no). " +
+    "Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias " +
     "AGY_DIRECT_EDIT_EMERGENCY=1)."
   );
+}
+
+const STRICT_OFF_VALUES = new Set(["0", "false", "off", "no"]);
+
+function strictDelegationEnabled(env: Record<string, string | undefined>): boolean {
+  const value = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
+  return !STRICT_OFF_VALUES.has(value);
 }
 
 function normPath(value: unknown): string {
@@ -384,8 +617,7 @@ function checkLogRead(args: Dict): Dict | null {
 }
 
 function checkEdit(args: Dict, payload: Dict, env: Record<string, string | undefined>): Dict | null {
-  const strict = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
-  if (strict !== "1" && strict !== "true") {
+  if (!strictDelegationEnabled(env)) {
     return null;
   }
   if (env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" || env.AGY_DIRECT_EDIT_EMERGENCY === "1") {
@@ -675,10 +907,39 @@ function checkGetTaskDetails(args: Dict, env: Record<string, string | undefined>
   return null;
 }
 
+/**
+ * True when this PreInvocation is a GeminiIron completion wake-up.
+ *
+ * Two independent signals: the notifier's pre-delivery in-flight token (which
+ * is consumed here, so it can never mask a later human turn) and the literal
+ * `[GeminIron]` wake header in the prompt payload (version drift fallback).
+ */
+export function isWakeInvocation(
+  payload: Dict,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const conversationId = hookConversationId(payload);
+  const consumed = consumeWakeInflight(resolveStateDir(env), conversationId);
+  return consumed || isWakePromptPayload(payload);
+}
+
 /** Return a deny decision for this payload, or null to allow it. */
 export function decide(payload: Dict, env: Record<string, string | undefined> = process.env): Dict | null {
   if (isStopHook(payload)) {
     recordStopState(payload, env);
+    recordBrainLifecycle(payload, "idle", env);
+    // `Stop` is a lifecycle event, not human prompt activity: writing the panel
+    // tracker here let another session's turn-end hijack a manual `+` panel.
+    // Wake routing (`active_conversation.json`) and wake anchors stay untouched.
+    return null;
+  }
+  if (isPreInvocationHook(payload)) {
+    recordBrainLifecycle(payload, "running", env);
+    // A completion wake-up also fires PreInvocation, but it is NOT a human
+    // prompt. Only a genuine user turn may move panel_active_session.json.
+    if (!isWakeInvocation(payload, env)) {
+      recordPanelSession(payload, env, { source: "hook", cause: "user_prompt" });
+    }
     return null;
   }
   const [tool, args] = toolParts(payload);
@@ -686,6 +947,49 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     return null;
   }
   recordConversation(payload, env, tool, args);
+  // An explicit `conversation_id` argument is fresher than the hook payload and
+  // lets the panel pin the session the caller named. MCP wrappers nest the real
+  // arguments under `Arguments` as a JSON string.
+  //
+  // NOTE: tool calls are model activity, never human prompts, so they must not
+  // write `panel_active_session.json` at all. `panel_open_intent.json` below is
+  // what binds a model-initiated `open_side_panel` to its owning conversation;
+  // explicit conversation_id opens bind that calling panel directly in the
+  // server without moving any other session's tracker.
+  const explicitArgs = mcpArgumentBody(args);
+  const explicitConversation = firstPyTruthy(
+    explicitArgs.conversation_id,
+    explicitArgs.conversationId,
+    explicitArgs.cascade_id,
+    explicitArgs.cascadeId,
+    explicitArgs.session_id,
+    explicitArgs.sessionId,
+  );
+  // `open_side_panel` / `open_dashboard`: remember exactly which conversation is
+  // about to open the panel. Aux-pane MCP calls carry no `_meta.cascadeId`, and
+  // passive tab clicks emit no event, so this intent is the only reliable
+  // binding for a model-initiated open. Written only for the open tools and
+  // never for read-only `app_*` polls.
+  if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
+    const hookConversation = hookConversationId(payload);
+    const intentConversation =
+      (typeof explicitConversation === "string" && explicitConversation.trim()) ||
+      hookConversation;
+    if (intentConversation) {
+      recordPanelOpenIntent(resolveStateDir(env), {
+        conversationId: intentConversation,
+        projectRoot:
+          (typeof explicitArgs.project_root === "string" && explicitArgs.project_root) ||
+          (typeof explicitArgs.projectRoot === "string" && explicitArgs.projectRoot) ||
+          (typeof explicitArgs.cwd === "string" && explicitArgs.cwd) ||
+          hookProjectRoot(payload),
+        batchId:
+          (typeof explicitArgs.batch_id === "string" && explicitArgs.batch_id) ||
+          (typeof explicitArgs.batchId === "string" && explicitArgs.batchId) ||
+          null,
+      });
+    }
+  }
   if (SCHEDULE_TOOLS.has(tool)) {
     return checkSchedule(args, resolveStateDir(env));
   }
@@ -705,6 +1009,41 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     return checkEdit(args, payload, env);
   }
   return null;
+}
+
+/**
+ * True when this payload is Antigravity's `PreInvocation` lifecycle hook.
+ *
+ * Unlike `PreToolUse` this hook has no matcher and fires before the Main Brain
+ * handles an invocation, which makes it the fastest "brain started" signal.
+ */
+export function isPreInvocationHook(payload: Dict): boolean {
+  const name = firstPyTruthy(payload.hookEventName, payload.hook_event_name, payload.hookEvent);
+  if (typeof name === "string" && /^pre[_-]?invocation$/i.test(name.trim())) {
+    return true;
+  }
+  return false;
+}
+
+/** Record the hook lifecycle status in `<stateDir>/brain_state.json`. */
+export function recordBrainLifecycle(
+  payload: Dict,
+  status: "running" | "idle",
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = firstPyTruthy(
+    payload.conversationId,
+    payload.conversation_id,
+    payload.session_id,
+  );
+  const conversationId = typeof raw === "string" ? raw.trim() : "";
+  if (!CONVERSATION_ID_RE.test(conversationId)) {
+    return false;
+  }
+  const stateDir = resolveStateDir(env);
+  return status === "running"
+    ? recordBrainRunning(stateDir, conversationId)
+    : recordBrainIdle(stateDir, conversationId);
 }
 
 /** True when this payload is Antigravity's `Stop` (turn-ended) hook. */
@@ -765,6 +1104,13 @@ export function evaluateHook(
 ): Dict {
   try {
     const safePayload = isDict(payload) ? payload : {};
+    if (isStopHook(safePayload) || isPreInvocationHook(safePayload)) {
+      // Lifecycle observation hooks must answer `{}`: a PreToolUse-style
+      // `allow` decision is unsupported for Stop and would be logged as an
+      // error by AGY.
+      decide(safePayload, env);
+      return {};
+    }
     const result = decide(safePayload, env);
     return result ?? { decision: "allow" };
   } catch {
@@ -787,6 +1133,19 @@ export function main(): number {
       // and any other value allows it. AGY logs an "unsupported hook decision"
       // for a PreToolUse-style `allow` here, so a Stop handler answers `{}`.
       recordStopState(payload);
+      recordBrainLifecycle(payload, "idle");
+      // Stop is lifecycle-only: it must never write the human-prompt tracker.
+      output = {};
+    } else if (isDict(payload) && isPreInvocationHook(payload)) {
+      // PreInvocation answers `{}` as well: it is an observation hook, not a
+      // PreToolUse decision, and any decision value would be rejected.
+      recordBrainLifecycle(payload, "running");
+      if (!isWakeInvocation(payload)) {
+        recordPanelSession(payload, process.env, {
+          source: "hook",
+          cause: "user_prompt",
+        });
+      }
       output = {};
     } else {
       output = evaluateHook(payload);

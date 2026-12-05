@@ -1,13 +1,5 @@
-import type {
-  GateStatus,
-  Granularity,
-  HealthSummary,
-  VerificationCheckStatus,
-} from "./contract";
-import type { FlowEdge, FlowNode, FlowRouter } from "./flow";
-import { AGY_ROOT_ID, mountFlowRouter } from "./flow";
+import type { GateStatus, Granularity, VerificationCheckStatus } from "./contract";
 import {
-  cacheTone,
   escapeHtml,
   formatCost,
   formatCount,
@@ -16,12 +8,9 @@ import {
   formatTokens,
   gateLabel,
   gateSymbol,
-  normalizeRate,
   reviewLabel,
-  verificationChips,
 } from "./format";
 import {
-  granularityLabel,
   jobElapsed,
   jobTitle,
   phaseLabel,
@@ -30,34 +19,27 @@ import {
   summaryPreview,
   vendorLabel,
 } from "./labels";
-import type { ActiveProject, BatchInfo, BatchScope, Job, ProjectInfo } from "./model";
+import type { ActiveProject, Job } from "./model";
 import { mountOrbs, renderOrb, updateOrb } from "./orbs";
-import type { OrbState } from "./orbs";
-import { CockpitController } from "./cockpit/cockpitView";
+import { CockpitController, SessionSwitcher } from "./cockpit/cockpitView";
 import type { CockpitAdapter, CockpitState } from "./cockpit/cockpitContract";
-import { mountEmbeddedContextMonitor } from "./monitorView";
-import type { ContextMonitorView } from "./monitorView";
+import { StatsView } from "./statsView";
+import { onLanguageChange, t } from "./i18n";
+import { TrajectoryView } from "./trajectoryView";
 import type { App } from "@modelcontextprotocol/ext-apps";
 
 export type InspectorTab = "overview" | "files" | "logs";
+export type SidePanelTab = "flow" | "trajectory" | "stats";
 
 export interface SidePanelView {
   jobs: Job[];
   visibleJobs: Job[];
-  projects: ProjectInfo[];
-  batches: BatchInfo[];
   activeProject: ActiveProject;
   projectRoot?: string | null;
   projectPinned?: boolean;
-  batchScope: BatchScope;
-  activeBatchId: string;
   granularity: Granularity;
-  health: HealthSummary | null;
-  projectHealth: HealthSummary | null;
-  graph: { nodes: FlowNode<Job>[]; edges: FlowEdge[] };
   selectedJob: Job | null;
   selectedTab: InspectorTab;
-  topologyCollapsed: boolean;
   hostCanMessage: boolean;
   busyActions: ReadonlySet<string>;
   armedAction: string | null;
@@ -68,54 +50,24 @@ export interface SidePanelView {
   cockpitState?: CockpitState | null;
   /** Adapter that lets the embedded cockpit drive the host (0-Token actions). */
   cockpitAdapter?: CockpitAdapter;
-  /** Which side-panel sub-view is active: the cockpit or the full node list. */
-  cockpitView?: "cockpit" | "nodes";
-  /** Host callback when the user toggles the sub-view. */
-  onCockpitViewChange?: (view: "cockpit" | "nodes") => void;
+  /** Top-level side-panel tab: the cockpit, trajectory ledger, or stats. */
+  activeTab?: SidePanelTab;
+  /** Host callback when the user switches top-level tabs. */
+  onTabChange?: (tab: SidePanelTab) => void;
   /** The connected host app, used to mount the shared Context & Usage body. */
   app?: App;
-  /** Sticky-bar refresh: re-fetch dashboard + telemetry in place. */
-  onRefresh?: () => void;
+  /** Explicit/host/user pinned conversation; empty means auto-follow. */
+  pinnedConversationId?: string;
+  /** Session switcher selection: an id pins it, null returns to auto-follow. */
+  onSelectConversation?: (
+    conversationId: string | null,
+    projectRoot?: string | null,
+  ) => void;
 }
-
-type Tone = "good" | "warn" | "bad" | "muted";
-
-interface TopologyRefs {
-  element: HTMLElement;
-  orb: HTMLCanvasElement | null;
-  status: HTMLElement | null;
-  meta: HTMLElement | null;
-  gate: HTMLElement | null;
-}
-
-interface TaskRowRefs {
-  element: HTMLElement;
-  orb: HTMLCanvasElement | null;
-  title: HTMLElement | null;
-  time: HTMLElement | null;
-  meta: HTMLElement | null;
-  badges: HTMLElement | null;
-  badgeSignature: string;
-}
-
-const KNOWN_GATE_KEYS = new Set(["unit", "type", "build", "scope", "review"]);
-const VERIFIED_STATUSES = new Set(["passed", "failed", "warning"]);
 
 /* ------------------------------------------------------------------ *
  * Shared copy helpers — natural Chinese, never raw internal slugs
  * ------------------------------------------------------------------ */
-
-function healthState(health: HealthSummary | null): { label: string; tone: Tone } {
-  if (!health) return { label: "暂无数据", tone: "muted" };
-  if (health.loopTrippedJobs > 0) return { label: `${health.loopTrippedJobs} 项熔断`, tone: "bad" };
-  if (health.warningJobs > 0) return { label: `${health.warningJobs} 项预警`, tone: "warn" };
-  return { label: "正常", tone: "good" };
-}
-
-function gateTotals(health: HealthSummary | null): number {
-  if (!health) return 0;
-  return health.gateVerifiedTotal;
-}
 
 function cleanLoopReason(job: Job): string {
   const raw = job.loopWarningReason
@@ -129,208 +81,6 @@ function cleanLoopReason(job: Job): string {
   // Drop internal English/slug payloads rather than leaking implementation detail.
   if (!raw || /^[\x00-\x7F\s\-_.,:;!?()[\]/|]+$/.test(raw)) return fallback;
   return raw;
-}
-
-function nodeElapsed(node: FlowNode<Job>): number {
-  return node.attempts.reduce((total, attempt) => total + jobElapsed(attempt), 0);
-}
-
-function originOrbState(nodes: readonly FlowNode<Job>[]): OrbState {
-  const states = nodes.map((node) => node.orbState);
-  if (states.includes("stalled")) return "stalled";
-  if (states.includes("failed")) return "failed";
-  if (states.includes("slow_warn")) return "slow_warn";
-  if (states.includes("executing")) return "executing";
-  if (states.includes("thinking")) return "thinking";
-  if (states.length && states.every((value) => value === "completed")) return "completed";
-  if (states.includes("queued")) return "queued";
-  return "completed";
-}
-
-function topologyKeyFor(nodes: readonly FlowNode<Job>[], edges: readonly FlowEdge[]): string {
-  return `${nodes.map((node) => `${node.id}:${node.depth}`).join(",")}|${edges
-    .map((edge) => `${edge.id}:${edge.kind}`)
-    .join(",")}`;
-}
-
-function primaryGate(job: Job): { tone: "passed" | "warning" | "failed"; symbol: string; title: string } | null {
-  const verification = job.verification;
-  if (!verification || verification.gateStatus === "unverified") return null;
-  const chips = verificationChips(verification, 6);
-  const failed = verification.gateStatus === "failed" || chips.some((chip) => chip.status === "failed");
-  if (failed) return { tone: "failed", symbol: "✕", title: "存在未通过的验收项" };
-  const warning = verification.gateStatus === "warning" || chips.some((chip) => chip.status === "warning");
-  if (warning) return { tone: "warning", symbol: "!", title: "验收存在预警" };
-  const passed = verification.gateStatus === "passed" || chips.some((chip) => chip.status === "passed");
-  if (passed) return { tone: "passed", symbol: "✓", title: "验收通过" };
-  return null;
-}
-
-/* ------------------------------------------------------------------ *
- * Task list atoms
- * ------------------------------------------------------------------ */
-
-function taskMetaText(job: Job): string {
-  const parts = [vendorLabel(job.vendor)];
-  const telemetry = job.telemetry;
-  if (telemetry?.hasData) {
-    parts.push(formatTokens(telemetry.totalTokens));
-    const rate = normalizeRate(telemetry.cacheHitRate);
-    if (rate !== null) parts.push(`${formatPercent(rate)} 缓存`);
-    parts.push(`${formatCount(telemetry.turns)} 轮`);
-  } else {
-    parts.push(phaseLabel(job.phase));
-  }
-  return parts.join(" · ");
-}
-
-function taskBadgesMarkup(job: Job): string {
-  const badges: string[] = [];
-  if (job.loopHealth === "tripped") {
-    badges.push(`<span class="side-badge is-bad">已熔断</span>`);
-  } else if (job.loopHealth === "warning") {
-    badges.push(`<span class="side-badge is-warn">循环预警</span>`);
-  }
-  if (statusKind(job.status) === "issues") {
-    const timedOut = /timeout|timed_out|time_out/.test(job.status.toLowerCase());
-    badges.push(`<span class="side-badge is-bad">${timedOut ? "已超时" : "执行失败"}</span>`);
-  }
-  const seen = new Set<string>();
-  if (job.verification?.gateStatus === "unverified") return badges.join("");
-  for (const chip of verificationChips(job.verification, 6)) {
-    if (!KNOWN_GATE_KEYS.has(chip.key) || !VERIFIED_STATUSES.has(chip.status)) continue;
-    if (seen.has(chip.label)) continue;
-    seen.add(chip.label);
-    if (chip.key === "review") {
-      const label =
-        chip.status === "passed" ? "审查通过" : chip.status === "failed" ? "审查未通过" : "审查待定";
-      const tone = chip.status === "passed" ? "is-pass" : chip.status === "failed" ? "is-bad" : "is-warn";
-      badges.push(`<span class="side-badge ${tone}">${label}</span>`);
-      continue;
-    }
-    const tone = chip.status === "passed" ? "is-pass" : chip.status === "failed" ? "is-bad" : "is-warn";
-    badges.push(`<span class="side-badge ${tone}">${escapeHtml(chip.label)} ${gateSymbol(chip.status)}</span>`);
-    if (badges.length >= 3) break;
-  }
-  return badges.join("");
-}
-
-function taskRowMarkup(job: Job): string {
-  return `
-    <article class="side-task-row" data-side-task="${escapeHtml(job.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" tabindex="0" role="button">
-      <div class="side-task-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 26, key: `task:${job.id}` })}</div>
-      <div class="side-task-body">
-        <div class="side-task-line1">
-          <span class="side-task-title" data-task-title>${escapeHtml(jobTitle(job))}</span>
-          <span class="side-task-time" data-task-time></span>
-        </div>
-        <div class="side-task-line2">
-          <span class="side-task-meta" data-task-meta></span>
-          <span class="side-task-badges" data-task-badges></span>
-        </div>
-      </div>
-      <span class="side-task-chevron" aria-hidden="true">›</span>
-    </article>`;
-}
-
-function updateGateDot(element: HTMLElement | null, job: Job): void {
-  if (!element) return;
-  const gate = primaryGate(job);
-  if (!gate) {
-    element.hidden = true;
-    element.className = "side-gate-dot";
-    element.textContent = "";
-    element.removeAttribute("title");
-    return;
-  }
-  element.hidden = false;
-  element.className = `side-gate-dot is-${gate.tone}`;
-  element.textContent = gate.symbol;
-  element.title = gate.title;
-}
-
-function gateDotMarkup(job: Job): string {
-  const gate = primaryGate(job);
-  if (!gate) return `<span class="side-gate-dot" data-topology-gate hidden></span>`;
-  return `<span class="side-gate-dot is-${gate.tone}" data-topology-gate title="${escapeHtml(gate.title)}">${gate.symbol}</span>`;
-}
-
-/* ------------------------------------------------------------------ *
- * Hero topology — fixed-height clipping was the root cause of the
- * "AGY only" render: keep the stage free-flowing and never flex-shrink.
- * ------------------------------------------------------------------ */
-
-function topologyPillMarkup(node: FlowNode<Job>): string {
-  const job = node.latest;
-  return `
-    <article class="worker-pill side-orb-pill" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(jobTitle(job))}">
-      <span class="flow-port port-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
-      <span class="flow-port port-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
-      <div class="side-flow-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 34, key: `topology:${node.id}` })}</div>
-      <div class="side-orb-copy">
-        <span class="side-orb-status" data-topology-status>${escapeHtml(sideStatusLabel(job))}</span>
-        <span class="side-orb-meta mono" data-topology-meta>${escapeHtml(vendorLabel(job.vendor))} · ${escapeHtml(formatElapsedCompact(nodeElapsed(node)))}</span>
-      </div>
-      ${gateDotMarkup(job)}
-    </article>`;
-}
-function topologyMarkup(nodes: readonly FlowNode<Job>[]): string {
-  const byDepth = new Map<number, FlowNode<Job>[]>();
-  for (const node of nodes) byDepth.set(node.depth, [...(byDepth.get(node.depth) ?? []), node]);
-  return `
-    <div class="side-flow">
-      <div class="side-origin-wrap">
-        <div class="origin-node side-origin" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy" aria-label="AGY 调度器">
-          <span class="flow-port port-exit" data-port-node="${AGY_ROOT_ID}" data-port-kind="exit" aria-hidden="true"></span>
-          <div class="origin-orb side-origin-orb">${renderOrb({ state: originOrbState(nodes), vendor: "agy", size: 34, key: "side:__agy_root__" })}</div>
-          <span class="side-origin-label mono">AGY</span>
-        </div>
-      </div>
-      <div class="side-tiers">
-        ${[...byDepth.entries()]
-          .sort(([left], [right]) => left - right)
-          .map(
-            ([depth, column]) => `
-              <section class="side-tier" data-depth="${depth}" aria-label="协作层 ${depth + 1}">
-                <div class="side-orb-grid">${column.map(topologyPillMarkup).join("")}</div>
-              </section>`,
-          )
-          .join("")}
-      </div>
-    </div>`;
-}
-
-function emptyTopologyMarkup(): string {
-  return `
-    <div class="side-topology-empty">
-      <div>${renderOrb({ state: "queued", vendor: "agy", size: 40, key: "side:__empty__" })}</div>
-      <span>暂无协作拓扑</span>
-    </div>`;
-}
-
-/* ------------------------------------------------------------------ *
- * Health strip
- * ------------------------------------------------------------------ */
-
-function healthStripMarkup(): string {
-  return `
-    <div class="side-strip-cell">
-      <span class="side-strip-label">Token</span>
-      <strong class="side-strip-value mono" data-strip-token>—</strong>
-    </div>
-    <div class="side-strip-cell">
-      <span class="side-strip-label">缓存命中</span>
-      <strong class="side-strip-value mono" data-strip-cache>—</strong>
-      <span class="side-strip-bar"><i class="tone-muted" data-strip-cache-fill></i></span>
-    </div>
-    <div class="side-strip-cell">
-      <span class="side-strip-label">健康状态</span>
-      <button class="side-strip-value side-strip-health tone-muted" type="button" data-strip-health>暂无数据</button>
-    </div>
-    <div class="side-strip-cell">
-      <span class="side-strip-label">验收</span>
-      <strong class="side-strip-value mono tone-muted" data-strip-gate>—</strong>
-    </div>`;
 }
 
 /* ------------------------------------------------------------------ *
@@ -664,113 +414,60 @@ function logsMarkup(job: Job): string {
 
 function shellMarkup(): string {
   return `
-    <div class="side-shell" data-side-view="overview">
+    <div class="side-shell" data-side-view="overview" data-top-tab="flow">
       <header class="side-topbar">
-        <div class="side-crumbs">
-          <span class="side-crumb"><select class="side-crumb-select" data-project-select aria-label="选择项目"></select></span>
-          <span class="side-crumb-sep" aria-hidden="true">/</span>
-          <span class="side-crumb"><select class="side-crumb-select" data-batch-select aria-label="选择批次"></select></span>
-        </div>
+        <div class="side-session" data-session-switcher data-session-title></div>
         <div class="side-topbar-right">
-          <button class="side-toggle" type="button" data-toggle-cockpit aria-pressed="false" title="切换驾驶舱与完整节点列表">⇄ 节点</button>
-          <span class="side-live" data-side-live><i class="side-live-dot" aria-hidden="true"></i><span data-side-live-text>空闲</span></span>
-          <button class="side-refresh" type="button" data-refresh-now aria-label="刷新" title="刷新">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 6.6A5.4 5.4 0 1 0 13 10.2"/><path d="M13.4 3v3.8H9.6"/></svg>
-          </button>
+          <button class="side-gear" type="button" data-side-settings aria-label="${t("view.settings")}" title="${t("view.settings")}">⚙</button>
         </div>
       </header>
+      <nav class="side-tabs" data-side-tabs role="tablist" aria-label="${t("view.settings")}" hidden>
+        <button type="button" class="side-tab is-active" role="tab" aria-selected="true" data-side-tab="flow">${t("tab.cockpit")}</button>
+        <button type="button" class="side-tab" role="tab" aria-selected="false" data-side-tab="trajectory">${t("tab.trajectory")}</button>
+        <button type="button" class="side-tab" role="tab" aria-selected="false" data-side-tab="stats">${t("tab.stats")}</button>
+      </nav>
       <div class="side-body" data-side-body>
         <section class="side-cockpit" data-side-cockpit aria-label="GeminIron 驾驶舱"></section>
+        <div class="side-loading" data-side-loading>${t("common.loading")}</div>
         <div class="side-message-slot" data-side-messages></div>
-        <div class="side-view side-overview" data-side-overview>
-          <section class="side-hero" data-side-hero aria-label="Thinking Orbs 拓扑">
-            <svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg>
-            <div class="side-hero-inner" data-side-flow-slot></div>
-          </section>
-          <section class="side-strip" data-side-health aria-label="本批次健康与验收"></section>
-          <section class="side-tasks" aria-label="任务列表">
-            <div class="side-section-label">
-              <span>任务 · <b data-task-count>0</b></span>
-              <span class="side-tag" data-task-granularity>均衡</span>
-            </div>
-            <div class="side-task-list" data-side-task-list></div>
-          </section>
-        </div>
         <div class="side-view side-detail" data-side-detail hidden></div>
+        <div class="side-view side-trajectory" data-side-trajectory hidden></div>
+        <div class="side-view side-stats" data-side-stats hidden></div>
       </div>
     </div>`;
 }
-
-function projectOptions(view: SidePanelView): string {
-  const projects = new Map(view.projects.map((project) => [project.projectRoot, project]));
-  const activeRoot = view.activeProject.projectRoot;
-  if (activeRoot && activeRoot !== "__all__" && !projects.has(activeRoot)) {
-    projects.set(activeRoot, {
-      projectRoot: activeRoot,
-      projectName: view.activeProject.projectName || activeRoot.split(/[\\/]/).pop() || activeRoot,
-      running: 0,
-      total: 0,
-      updatedAt: null,
-    });
-  }
-  const entries = [...projects.values()].sort(
-    (left, right) =>
-      Number(right.running > 0) - Number(left.running > 0) || left.projectName.localeCompare(right.projectName),
-  );
-  return [
-    `<option value="__all__">全部项目</option>`,
-    ...entries.map(
-      (project) =>
-        `<option value="${escapeHtml(project.projectRoot)}">${escapeHtml(project.projectName)}</option>`,
-    ),
-  ].join("");
-}
-
-function batchOptions(view: SidePanelView): string {
-  return [
-    `<option value="__all__">全部批次</option>`,
-    ...view.batches.map(
-      (batch) => `<option value="${escapeHtml(batch.id)}">${escapeHtml(batch.title)}</option>`,
-    ),
-  ].join("");
-}
-
-/* ------------------------------------------------------------------ *
- * Component
- * ------------------------------------------------------------------ */
 
 export class SidePanel {
   private readonly root: HTMLElement;
   private readonly shell: HTMLElement;
   private readonly body: HTMLElement;
-  private readonly overview: HTMLElement;
   private readonly detail: HTMLElement;
-  private readonly projectSelect: HTMLSelectElement;
-  private readonly batchSelect: HTMLSelectElement;
-  private readonly heroStage: HTMLElement;
-  private readonly flowSlot: HTMLElement;
-  private readonly taskList: HTMLElement;
-  private readonly health: HTMLElement;
+  private readonly sessionSwitcher: SessionSwitcher;
+  private readonly loading: HTMLElement;
+  private sessionSelectHandler:
+    | ((conversationId: string | null, projectRoot?: string | null) => void)
+    | undefined;
   private readonly messages: HTMLElement;
   private readonly cockpitSlot: HTMLElement;
-  private readonly toggleBtn: HTMLButtonElement;
+  private readonly settingsBtn: HTMLButtonElement;
+  private readonly tabBar: HTMLElement;
+  private readonly trajectorySlot: HTMLElement;
+  private readonly statsSlot: HTMLElement;
   private cockpit: CockpitController | null = null;
   private cockpitAdapter: CockpitAdapter | null = null;
-  private telemetry: ContextMonitorView | null = null;
-  private telemetryHost: HTMLElement | null = null;
-  private telemetryApp: App | null = null;
-  private telemetryProjectRoot: string | null = null;
-  private telemetryProjectPinned = false;
-  private onRefresh: (() => void) | undefined;
-  private currentView: "cockpit" | "nodes" = "cockpit";
-  private onViewChange: ((view: "cockpit" | "nodes") => void) | undefined;
+  /** Shared host app for trajectory/stats; context telemetry now lives on the Brain Orb. */
+  private panelApp: App | null = null;
+  private panelRoot: string | null = null;
+  private panelPinned = false;
+  private currentTab: SidePanelTab = "flow";
+  private developerToolsEnabled = false;
+  private settingsOpen = false;
+  private onTabChange: ((tab: SidePanelTab) => void) | undefined;
+  private trajectory: TrajectoryView | null = null;
+  private stats: StatsView | null = null;
+  private lastView: SidePanelView | null = null;
+  private readonly unsubscribeLanguage: () => void;
 
-  private topologyRefs = new Map<string, TopologyRefs>();
-  private taskRows = new Map<string, TaskRowRefs>();
-  private topologyKey = "";
-  private flowRouter: FlowRouter | null = null;
-  private projectOptionsKey = "";
-  private batchOptionsKey = "";
   private detailOpen = false;
   private detailJobId = "";
   private detailTab: InspectorTab | null = null;
@@ -785,79 +482,79 @@ export class SidePanel {
     root.innerHTML = shellMarkup();
     const shell = root.querySelector<HTMLElement>(".side-shell");
     const body = root.querySelector<HTMLElement>("[data-side-body]");
-    const overview = root.querySelector<HTMLElement>("[data-side-overview]");
     const detail = root.querySelector<HTMLElement>("[data-side-detail]");
-    const projectSelect = root.querySelector<HTMLSelectElement>("[data-project-select]");
-    const batchSelect = root.querySelector<HTMLSelectElement>("[data-batch-select]");
-    const heroStage = root.querySelector<HTMLElement>("[data-side-hero]");
-    const flowSlot = root.querySelector<HTMLElement>("[data-side-flow-slot]");
-    const taskList = root.querySelector<HTMLElement>("[data-side-task-list]");
-    const health = root.querySelector<HTMLElement>("[data-side-health]");
+    const sessionSwitcherRoot = root.querySelector<HTMLElement>("[data-session-switcher]");
+    const loading = root.querySelector<HTMLElement>("[data-side-loading]");
     const messages = root.querySelector<HTMLElement>("[data-side-messages]");
     const cockpitSlot = root.querySelector<HTMLElement>("[data-side-cockpit]");
-    const toggleBtn = root.querySelector<HTMLButtonElement>("[data-toggle-cockpit]");
+    const settingsBtn = root.querySelector<HTMLButtonElement>("[data-side-settings]");
+    const tabBar = root.querySelector<HTMLElement>("[data-side-tabs]");
+    const trajectorySlot = root.querySelector<HTMLElement>("[data-side-trajectory]");
+    const statsSlot = root.querySelector<HTMLElement>("[data-side-stats]");
     if (
       !shell ||
       !body ||
-      !overview ||
       !detail ||
-      !projectSelect ||
-      !batchSelect ||
-      !heroStage ||
-      !flowSlot ||
-      !taskList ||
-      !health ||
+      !sessionSwitcherRoot ||
+      !loading ||
       !messages ||
       !cockpitSlot ||
-      !toggleBtn
+      !settingsBtn ||
+      !tabBar ||
+      !trajectorySlot ||
+      !statsSlot
     ) {
       throw new Error("Side panel shell could not be mounted");
     }
     this.shell = shell;
     this.body = body;
-    this.overview = overview;
     this.detail = detail;
-    this.projectSelect = projectSelect;
-    this.batchSelect = batchSelect;
-    this.heroStage = heroStage;
-    this.flowSlot = flowSlot;
-    this.taskList = taskList;
-    this.health = health;
+    this.sessionSwitcher = new SessionSwitcher(
+      sessionSwitcherRoot,
+      (conversationId, projectRoot) =>
+        this.sessionSelectHandler?.(conversationId, projectRoot),
+    );
+    this.loading = loading;
     this.messages = messages;
     this.cockpitSlot = cockpitSlot;
-    this.toggleBtn = toggleBtn;
-    this.health.innerHTML = healthStripMarkup();
-    toggleBtn.addEventListener("click", () => {
-      this.currentView = this.currentView === "cockpit" ? "nodes" : "cockpit";
-      this.onViewChange?.(this.currentView);
-      this.applyCockpitView();
+    this.settingsBtn = settingsBtn;
+    this.tabBar = tabBar;
+    this.trajectorySlot = trajectorySlot;
+    this.statsSlot = statsSlot;
+    settingsBtn.addEventListener("click", () => this.cockpit?.toggleSettings());
+    this.unsubscribeLanguage = onLanguageChange(() => this.syncChromeLanguage());
+    tabBar.addEventListener("click", (event) => {
+      const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-side-tab]");
+      const tab = button?.dataset.sideTab;
+      if (tab !== "flow" && tab !== "trajectory" && tab !== "stats") return;
+      this.setTab(tab);
+      this.onTabChange?.(tab);
     });
   }
 
   /* --------------------------- cockpit ----------------------------- */
 
   private syncCockpit(view: SidePanelView): void {
-    this.onViewChange = view.onCockpitViewChange;
-    this.currentView = view.cockpitView ?? this.currentView;
-    if (view.app) this.telemetryApp = view.app;
+    this.onTabChange = view.onTabChange;
+    if (view.app) {
+      this.panelApp = view.app;
+      this.trajectory?.setApp(view.app);
+      this.stats?.setApp(view.app);
+    }
     const projectRoot = view.projectRoot ?? view.activeProject.projectRoot ?? null;
     const projectPinned = Boolean(view.projectPinned);
-    if (projectRoot !== this.telemetryProjectRoot || projectPinned !== this.telemetryProjectPinned) {
-      this.telemetryProjectRoot = projectRoot;
-      this.telemetryProjectPinned = projectPinned;
-      this.telemetry?.setProjectRoot(projectRoot, projectPinned);
+    if (projectRoot !== this.panelRoot || projectPinned !== this.panelPinned) {
+      this.panelRoot = projectRoot;
+      this.panelPinned = projectPinned;
       this.cockpit?.setProjectRoot(projectRoot);
+      this.trajectory?.setProjectRoot(projectRoot);
+      this.stats?.setProjectRoot(projectRoot);
     }
-    this.onRefresh = view.onRefresh;
-    this.syncTelemetryMount();
+    this.setTab(view.activeTab ?? this.currentTab);
     if (view.cockpitAdapter && view.cockpitState) {
+      this.loading.hidden = true;
       if (!this.cockpit || this.cockpitAdapter !== view.cockpitAdapter) {
         this.cockpit?.dispose();
-        // The old telemetry poller lives inside the old cockpit DOM; tear it
-        // down before the slot is replaced so two 2.5s pollers never coexist.
-        this.telemetry?.dispose();
-        this.telemetry = null;
-        this.telemetryHost = null;
         this.cockpitAdapter = view.cockpitAdapter;
         this.cockpitSlot.replaceChildren();
         this.cockpitSlot.hidden = false;
@@ -866,96 +563,151 @@ export class SidePanel {
           adapter: view.cockpitAdapter,
           manualPolling: true,
           pollMs: 2500,
-          projectRoot: this.telemetryProjectRoot,
-          embeddedView: this.currentView,
-          onToggleMode: (mode) => {
-            this.currentView = mode;
-            this.onViewChange?.(mode);
-            this.applyCockpitView();
+          projectRoot: this.panelRoot,
+          onSelectConversation: (conversationId, root) =>
+            this.sessionSelectHandler?.(conversationId, root),
+          onSettingsChanged: (patch) => this.applySettingsPatch(patch),
+          onSettingsVisibilityChange: (open) => {
+            this.settingsOpen = open;
+            this.applyCockpitVisibility();
           },
-          mountTelemetry: (host) => this.mountTelemetry(host),
-          onRefresh: () => this.onRefresh?.(),
         });
       }
+      this.developerToolsEnabled = view.cockpitState.settings.developerToolsEnabled === true;
       this.cockpit.update(view.cockpitState);
-      this.toggleBtn.hidden = false;
-      this.applyCockpitView();
+      this.applyCockpitVisibility();
       return;
     }
-    // No adapter yet (first paint before the host boots): keep the classic view.
+    // No adapter yet (first paint before the host boots): keep the page blank
+    // rather than falling back to the retired per-batch node list.
     this.cockpitSlot.hidden = true;
-    this.toggleBtn.hidden = true;
-    this.root.classList.remove("is-cockpit-only");
-    this.overview.hidden = false;
+    this.loading.hidden = Boolean(view.selectedJob);
+    this.applyCockpitVisibility();
+  }
+
+  /** Re-render static chrome labels after a live language switch. */
+  private syncChromeLanguage(): void {
+    this.settingsBtn.title = t("view.settings");
+    this.settingsBtn.setAttribute("aria-label", t("view.settings"));
+    const tabLabels: Record<string, string> = {
+      flow: t("tab.cockpit"),
+      trajectory: t("tab.trajectory"),
+      stats: t("tab.stats"),
+    };
+    for (const button of this.tabBar.querySelectorAll<HTMLButtonElement>("[data-side-tab]")) {
+      const key = button.dataset.sideTab ?? "";
+      if (tabLabels[key]) button.textContent = tabLabels[key];
+    }
+    if (this.lastView) this.syncTopbar(this.lastView);
+  }
+
+  /** Developer Tools gates the whole Trajectory/Statistics tab bar. */
+  private applyCockpitVisibility(): void {
+    const flow = this.currentTab === "flow";
+    this.root.classList.toggle("is-cockpit-only", flow && this.cockpitAdapter !== null);
+    // Settings is a fixed overlay inside the cockpit slot; keep the slot
+    // mounted even on Trajectory/Statistics so the gear always works there.
+    this.cockpitSlot.hidden =
+      (!flow && !this.settingsOpen) || this.cockpitAdapter === null || this.detailOpen;
+    // Settings stay reachable from every tab so Developer Tools can be turned
+    // back off while the user is on Trajectory/Statistics.
+    this.settingsBtn.hidden = this.cockpitAdapter === null || this.detailOpen;
+    this.tabBar.hidden = !this.developerToolsEnabled || this.cockpitAdapter === null;
+    this.tabBar.style.display = this.developerToolsEnabled && this.cockpitAdapter !== null ? "" : "none";
+  }
+
+  /** Apply a settings toggle locally so the tab bar reacts before the host poll. */
+  private applySettingsPatch(patch: Record<string, unknown>): void {
+    if (!("developer_tools_enabled" in patch)) return;
+    this.developerToolsEnabled = patch.developer_tools_enabled === true;
+    if (!this.developerToolsEnabled && this.currentTab !== "flow") {
+      this.setTab("flow");
+    }
+    this.applyCockpitVisibility();
   }
 
   /**
-   * Mount the shared Context & Usage body inside the cockpit page exactly once.
-   * The telemetry view is created lazily so a first paint before the host boots
-   * never instantiates a second poller.
+   * Switch the top-level tab without unmounting the others. The cockpit keeps
+   * its poller and scroll state; trajectory/stats are created lazily and then
+   * only refreshed when they become visible.
    */
-  private mountTelemetry(host: HTMLElement): void {
-    if (this.telemetry || !this.telemetryApp) return;
-    this.telemetryHost = host;
-    this.telemetry = mountEmbeddedContextMonitor(this.telemetryApp, host, this.telemetryProjectRoot);
-    if (this.telemetryProjectPinned) {
-      this.telemetry.setProjectRoot(this.telemetryProjectRoot, true);
+  private setTab(requested: SidePanelTab): void {
+    const tab: SidePanelTab =
+      !this.developerToolsEnabled && requested !== "flow" ? "flow" : requested;
+    const changed = tab !== this.currentTab;
+    if (changed) {
+      if (tab === "trajectory" && !this.trajectory) {
+        this.trajectory = new TrajectoryView(this.trajectorySlot, {
+          app: this.panelApp,
+          projectRoot: this.panelRoot,
+        });
+      }
+      if (tab === "stats" && !this.stats) {
+        this.stats = new StatsView(this.statsSlot, {
+          app: this.panelApp,
+          projectRoot: this.panelRoot,
+        });
+      }
     }
-  }
-
-  /** Retry the telemetry mount once the host app arrives after the cockpit. */
-  private syncTelemetryMount(): void {
-    if (this.telemetry || !this.telemetryApp || !this.cockpit) return;
-    const host = this.cockpitSlot.querySelector<HTMLElement>("[data-page-monitor]");
-    if (!host || host === this.telemetryHost) return;
-    this.mountTelemetry(host);
-  }
-
-  private applyCockpitView(): void {
-    const showNodes = this.currentView === "nodes";
-    this.cockpit?.setEmbeddedView(showNodes ? "nodes" : "cockpit");
-    this.toggleBtn.setAttribute("aria-pressed", String(showNodes));
-    this.toggleBtn.textContent = showNodes ? "⇄ 驾驶舱" : "⇄ 节点";
-    this.root.classList.toggle("is-cockpit-only", !showNodes);
-    this.cockpitSlot.hidden = showNodes;
-    this.overview.hidden = !showNodes;
+    this.currentTab = tab;
+    this.shell.dataset.topTab = tab;
+    this.root.classList.toggle("is-trajectory-tab", tab === "trajectory");
+    this.root.classList.toggle("is-stats-tab", tab === "stats");
+    for (const button of this.tabBar.querySelectorAll<HTMLButtonElement>("[data-side-tab]")) {
+      const active = button.dataset.sideTab === tab;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+    }
+    const flow = tab === "flow";
+    this.applyCockpitVisibility();
+    this.detail.hidden = !flow || !this.detailOpen;
+    this.messages.hidden = !flow;
+    this.trajectorySlot.hidden = tab !== "trajectory";
+    this.statsSlot.hidden = tab !== "stats";
+    this.body.dataset.tab = tab;
+    if (changed && tab === "trajectory") void this.trajectory?.refresh();
+    if (changed && tab === "stats") void this.stats?.refresh();
   }
 
   dispose(): void {
-    this.flowRouter?.dispose();
-    this.flowRouter = null;
+    this.unsubscribeLanguage();
+    this.sessionSwitcher.dispose();
     this.cockpit?.dispose();
     this.cockpit = null;
-    this.telemetry?.dispose();
-    this.telemetry = null;
-    this.telemetryHost = null;
+    this.trajectory?.dispose();
+    this.trajectory = null;
+    this.stats?.dispose();
+    this.stats = null;
   }
 
-  scheduleTopology(): void {
-    this.flowRouter?.schedule();
+  /** Reset conversation-scoped graph/star transient state (session switch). */
+  resetTransient(): void {
+    this.cockpit?.resetTransient();
   }
 
   update(view: SidePanelView): void {
-    this.syncTopbar(view);
+    this.lastView = view;
+    this.developerToolsEnabled = view.cockpitState?.settings.developerToolsEnabled === true;
     this.syncMessages(view);
     this.syncCockpit(view);
+    this.syncTopbar(view);
     const job = view.selectedJob;
     if (job) {
       if (!this.detailOpen) {
         this.detailOpen = true;
-        this.overview.hidden = true;
         this.detail.hidden = false;
         this.shell.dataset.sideView = "detail";
         this.body.scrollTop = 0;
       }
       this.cockpitSlot.hidden = true;
-      this.toggleBtn.hidden = true;
+      this.settingsBtn.hidden = true;
       this.syncDetail(job, view);
+      this.setTab(this.currentTab);
       return;
     }
     if (this.detailOpen) {
       this.detailOpen = false;
-      this.overview.hidden = false;
       this.detail.hidden = true;
       this.shell.dataset.sideView = "overview";
       this.body.scrollTop = 0;
@@ -964,38 +716,23 @@ export class SidePanel {
       this.detailPanelKey = "";
       this.detail.replaceChildren();
     }
-    this.syncHealth(view);
-    this.syncTopology(view);
-    this.syncTasks(view);
+    this.applyCockpitVisibility();
+    this.setTab(this.currentTab);
   }
 
   /* ---------------------------- top bar ---------------------------- */
 
   private syncTopbar(view: SidePanelView): void {
-    const projectHtml = projectOptions(view);
-    if (projectHtml !== this.projectOptionsKey) {
-      this.projectOptionsKey = projectHtml;
-      this.projectSelect.innerHTML = projectHtml;
-    }
-    const projectValue = view.activeProject.projectRoot ?? "__all__";
-    if (this.projectSelect.value !== projectValue) this.projectSelect.value = projectValue;
-
-    const batchHtml = batchOptions(view);
-    if (batchHtml !== this.batchOptionsKey) {
-      this.batchOptionsKey = batchHtml;
-      this.batchSelect.innerHTML = batchHtml;
-    }
-    const batchValue = view.batchScope === "all" ? "__all__" : view.activeBatchId || "__all__";
-    if (this.batchSelect.value !== batchValue) this.batchSelect.value = batchValue;
-
-    const running = view.visibleJobs.filter((job) => statusKind(job.status) === "running").length;
-    const live = this.root.querySelector<HTMLElement>("[data-side-live]");
-    const liveText = this.root.querySelector<HTMLElement>("[data-side-live-text]");
-    if (live) live.classList.toggle("is-live", running > 0);
-    if (liveText) {
-      const text = running > 0 ? "运行中" : "空闲";
-      if (liveText.textContent !== text) liveText.textContent = text;
-    }
+    this.sessionSelectHandler = view.onSelectConversation;
+    const state = view.cockpitState;
+    this.sessionSwitcher.update({
+      title: state?.session.title?.trim() || t("app.session"),
+      pinnedConversationId: view.pinnedConversationId ?? "",
+      recentSessions: state?.session.recentSessions ?? [],
+      currentProjectRoot:
+        state?.projectRoot ?? view.projectRoot ?? view.activeProject.projectRoot ?? null,
+      unbound: state?.session.unbound === true,
+    });
   }
 
   private syncMessages(view: SidePanelView): void {
@@ -1005,218 +742,6 @@ export class SidePanel {
         ? `<div class="canvas-banner ${view.noticeKind}" role="status">${escapeHtml(view.notice)}</div>`
         : "";
     if (this.messages.innerHTML !== html) this.messages.innerHTML = html;
-  }
-
-  /* --------------------------- health strip ------------------------ */
-
-  private syncHealth(view: SidePanelView): void {
-    const summary = view.health ?? view.projectHealth;
-    const setText = (selector: string, value: string): void => {
-      const element = this.health.querySelector<HTMLElement>(selector);
-      if (element && element.textContent !== value) element.textContent = value;
-    };
-
-    const token = this.health.querySelector<HTMLElement>("[data-strip-token]");
-    if (token) {
-      const value = summary ? formatTokens(summary.totalTokens) : "—";
-      if (token.textContent !== value) token.textContent = value;
-      const title = summary
-        ? `净新增 ${formatTokens(summary.netNewInputTokens)} · 输出 ${formatTokens(summary.outputTokens)}`
-        : "";
-      if (token.title !== title) token.title = title;
-    }
-
-    const cacheRate = normalizeRate(summary?.cacheHitRate ?? null);
-    const cache = cacheTone(summary?.cacheHitRate ?? null);
-    setText("[data-strip-cache]", summary ? formatPercent(summary.cacheHitRate) : "—");
-    const fill = this.health.querySelector<HTMLElement>("[data-strip-cache-fill]");
-    if (fill) {
-      const width = `${Math.round((cacheRate ?? 0) * 100)}%`;
-      if (fill.style.width !== width) fill.style.width = width;
-      const className = `tone-${cache}`;
-      if (fill.className !== className) fill.className = className;
-    }
-
-    const hotspotId = summary?.hotspotJobId ?? "";
-    const status = healthState(summary);
-    const healthEl = this.health.querySelector<HTMLElement>("[data-strip-health]");
-    if (healthEl) {
-      const label = summary ? status.label : "暂无数据";
-      if (healthEl.textContent !== label) healthEl.textContent = label;
-      const className = `side-strip-value side-strip-health tone-${status.tone}${hotspotId ? " has-hotspot" : ""}`;
-      if (healthEl.className !== className) healthEl.className = className;
-      if (hotspotId) {
-        if (healthEl.dataset.selectJob !== hotspotId) healthEl.dataset.selectJob = hotspotId;
-      } else if (healthEl.dataset.selectJob) {
-        delete healthEl.dataset.selectJob;
-      }
-      const title = hotspotId ? "查看需要关注的任务" : "";
-      if (healthEl.title !== title) healthEl.title = title;
-    }
-
-    const total = gateTotals(summary);
-    const passed = summary?.gatePassedJobs ?? 0;
-    const warning = summary?.gateWarningJobs ?? 0;
-    const failed = summary?.gateFailedJobs ?? 0;
-    const gateEl = this.health.querySelector<HTMLElement>("[data-strip-gate]");
-    if (gateEl) {
-      let value = "—";
-      let tone: Tone = "muted";
-      if (summary) {
-        if (total > 0) {
-          value = `${passed}/${total} 通过`;
-          tone = failed > 0 ? "bad" : warning > 0 ? "warn" : passed === total ? "good" : "muted";
-        } else {
-          value = `已完成 ${formatCount(summary.completedJobs)}`;
-          tone = "muted";
-        }
-      }
-      if (gateEl.textContent !== value) gateEl.textContent = value;
-      const className = `side-strip-value mono tone-${tone}`;
-      if (gateEl.className !== className) gateEl.className = className;
-    }
-  }
-
-  /* ----------------------------- hero ------------------------------ */
-
-  private syncTopology(view: SidePanelView): void {
-    const { nodes, edges } = view.graph;
-    const nextKey = topologyKeyFor(nodes, edges);
-    if (nextKey !== this.topologyKey) {
-      this.topologyKey = nextKey;
-      this.flowRouter?.dispose();
-      this.flowRouter = null;
-      this.flowSlot.innerHTML = nodes.length ? topologyMarkup(nodes) : emptyTopologyMarkup();
-      this.topologyRefs = new Map();
-      this.flowSlot.querySelectorAll<HTMLElement>("[data-flow-node]").forEach((element) => {
-        const id = element.dataset.flowNode;
-        if (!id) return;
-        this.topologyRefs.set(id, {
-          element,
-          orb: element.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
-          status: element.querySelector<HTMLElement>("[data-topology-status]"),
-          meta: element.querySelector<HTMLElement>("[data-topology-meta]"),
-          gate: element.querySelector<HTMLElement>("[data-topology-gate]"),
-        });
-      });
-      mountOrbs(this.flowSlot);
-      if (nodes.length) this.flowRouter = mountFlowRouter(this.heroStage, edges);
-    } else {
-      for (const node of nodes) {
-        const refs = this.topologyRefs.get(node.id);
-        if (!refs) continue;
-        const job = node.latest;
-        const className = `worker-pill side-orb-pill orb-${job.orbState.replaceAll("_", "-")} state-${statusKind(job.status)}${
-          job.loopHealth === "tripped" ? " is-tripped" : job.loopHealth === "warning" ? " is-warning" : ""
-        }`;
-        if (refs.element.className !== className) refs.element.className = className;
-        if (refs.element.dataset.jobId !== job.id) refs.element.dataset.jobId = job.id;
-        if (refs.element.dataset.vendor !== job.vendor) refs.element.dataset.vendor = job.vendor;
-        if (refs.status) {
-          const label = sideStatusLabel(job);
-          if (refs.status.textContent !== label) refs.status.textContent = label;
-        }
-        if (refs.meta) {
-          const meta = `${vendorLabel(job.vendor)} · ${formatElapsedCompact(nodeElapsed(node))}`;
-          if (refs.meta.textContent !== meta) refs.meta.textContent = meta;
-        }
-        updateGateDot(refs.gate, job);
-        if (refs.orb) {
-          updateOrb(refs.orb, { orbState: job.orbState, vendor: job.vendor, modelProvider: job.modelProvider });
-        }
-      }
-      const origin = this.topologyRefs.get(AGY_ROOT_ID);
-      if (origin?.orb) updateOrb(origin.orb, { orbState: originOrbState(nodes), vendor: "agy" });
-      this.flowRouter?.update(edges);
-    }
-    this.flowRouter?.schedule();
-  }
-
-  /* --------------------------- task list --------------------------- */
-
-  private syncTasks(view: SidePanelView): void {
-    const jobs = view.visibleJobs;
-    const count = this.root.querySelector<HTMLElement>("[data-task-count]");
-    if (count) {
-      const value = `${jobs.length}`;
-      if (count.textContent !== value) count.textContent = value;
-    }
-    const granularity = this.root.querySelector<HTMLElement>("[data-task-granularity]");
-    if (granularity) {
-      const label = granularityLabel(view.granularity);
-      if (granularity.textContent !== label) granularity.textContent = label;
-    }
-
-    const ids = new Set(jobs.map((job) => job.id));
-    for (const [id, refs] of this.taskRows) {
-      if (!ids.has(id)) {
-        refs.element.remove();
-        this.taskRows.delete(id);
-      }
-    }
-
-    for (const job of jobs) {
-      let refs = this.taskRows.get(job.id);
-      if (!refs) {
-        const template = document.createElement("template");
-        template.innerHTML = taskRowMarkup(job).trim();
-        const row = template.content.firstElementChild;
-        if (!(row instanceof HTMLElement)) continue;
-        refs = {
-          element: row,
-          orb: row.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
-          title: row.querySelector<HTMLElement>("[data-task-title]"),
-          time: row.querySelector<HTMLElement>("[data-task-time]"),
-          meta: row.querySelector<HTMLElement>("[data-task-meta]"),
-          badges: row.querySelector<HTMLElement>("[data-task-badges]"),
-          badgeSignature: "",
-        };
-        this.taskRows.set(job.id, refs);
-        mountOrbs(row);
-      }
-      const element = refs.element;
-      const className = `side-task-row state-${statusKind(job.status)}${
-        job.loopHealth === "tripped" ? " is-tripped" : job.loopHealth === "warning" ? " is-warning" : ""
-      }`;
-      if (element.className !== className) element.className = className;
-      if (element.dataset.jobId !== job.id) element.dataset.jobId = job.id;
-      if (element.dataset.vendor !== job.vendor) element.dataset.vendor = job.vendor;
-      const aria = `查看 ${jobTitle(job)}`;
-      if (element.getAttribute("aria-label") !== aria) element.setAttribute("aria-label", aria);
-      if (refs.title) {
-        const title = jobTitle(job);
-        if (refs.title.textContent !== title) refs.title.textContent = title;
-        if (refs.title.title !== title) refs.title.title = title;
-      }
-      if (refs.time) {
-        const time = formatElapsedCompact(jobElapsed(job));
-        if (refs.time.textContent !== time) refs.time.textContent = time;
-      }
-      if (refs.meta) {
-        const meta = taskMetaText(job);
-        if (refs.meta.textContent !== meta) refs.meta.textContent = meta;
-      }
-      if (refs.badges) {
-        const badgeHtml = taskBadgesMarkup(job);
-        if (badgeHtml !== refs.badgeSignature) {
-          refs.badgeSignature = badgeHtml;
-          refs.badges.innerHTML = badgeHtml;
-        }
-      }
-      if (refs.orb) {
-        updateOrb(refs.orb, { orbState: job.orbState, vendor: job.vendor, modelProvider: job.modelProvider });
-      }
-    }
-
-    const desired = jobs
-      .map((job) => this.taskRows.get(job.id)?.element)
-      .filter((element): element is HTMLElement => Boolean(element));
-    const current = [...this.taskList.children];
-    const ordered =
-      desired.length === current.length && desired.every((element, index) => element === current[index]);
-    if (!ordered) {
-      for (const element of desired) this.taskList.append(element);
-    }
   }
 
   /* ---------------------------- detail ----------------------------- */

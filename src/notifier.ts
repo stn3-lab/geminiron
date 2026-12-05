@@ -21,8 +21,25 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 
 import { conversationIdlePath } from "./constants";
+import { readHub } from "./ls_hub";
 import { ORPHAN_LOG_SETTLE_SEC } from "./jobs";
 import { inferOutcomeFromLog, logQuietSec, readLogTail } from "./outcome";
+import {
+  addPendingCompletion,
+  confirmPendingCompletions,
+  listPendingCompletions,
+  type PendingCompletion,
+} from "./pending_completions";
+import { syncSidebarTitleForConversation } from "./sidebar_title";
+import {
+  readWakeAnchor,
+  wakeAnchorAdvanced,
+  type WakeAnchor,
+} from "./wake_anchor";
+import {
+  beginWakeInflight,
+  cancelWakeInflight,
+} from "./panel_session";
 
 type Dict = Record<string, any>;
 
@@ -31,9 +48,25 @@ export const TERMINAL_STATUSES = new Set([
   "failed",
   "timed_out",
   "canceled",
+  "cancelled",
   "interrupted",
 ]);
 export const RUNNING_STATUSES = new Set(["running", "queued", "pending", "starting", "in_progress"]);
+
+/**
+ * Terminal statuses that must never be silently parked in the "user moved on"
+ * inbox. Only genuinely abnormal failures that need Brain recovery belong
+ * here: intentional cancellations/interruptions must keep the normal deferral
+ * so they do not wake the brain after the user already moved on.
+ */
+const ABNORMAL_TERMINAL_STATUSES = new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "idle_timeout",
+  "loop_guard",
+  "error",
+]);
 
 const SUMMARY_MAX_CHARS = 900;
 const LOG_TAIL_MAX_CHARS = 400;
@@ -104,6 +137,11 @@ export interface JobSnapshot {
   notified_at: number | null;
   pid?: number | null;
   finished_at?: number | null;
+  wake_anchor?: WakeAnchor | null;
+  wake_deferred_at?: number | null;
+  wake_deferred_reason?: string | null;
+  loop_health?: string | null;
+  timeout_reason?: string | null;
 }
 
 /** Read the fields the notifier needs from one job's meta.json. */
@@ -137,7 +175,51 @@ export function readJobSnapshot(jobDir: string): JobSnapshot | null {
     notified_at: notified,
     pid: Number.isInteger(meta.pid) ? Number(meta.pid) : null,
     finished_at: typeof meta.finished_at === "number" ? meta.finished_at : null,
+    wake_anchor: isDict(meta.wake_anchor)
+      ? {
+          user_turns: Number(meta.wake_anchor.user_turns) || 0,
+          last_user_ts:
+            typeof meta.wake_anchor.last_user_ts === "number"
+              ? meta.wake_anchor.last_user_ts
+              : null,
+          step_count: Number(meta.wake_anchor.step_count) || 0,
+          captured_at: Number(meta.wake_anchor.captured_at) || 0,
+          ...(meta.wake_anchor.reliable === false ? { reliable: false } : {}),
+        }
+      : null,
+    wake_deferred_at:
+      typeof meta.wake_deferred_at === "number" ? meta.wake_deferred_at : null,
+    wake_deferred_reason:
+      typeof meta.wake_deferred_reason === "string"
+        ? meta.wake_deferred_reason
+        : null,
+    loop_health:
+      typeof meta.loop_health === "string" ? meta.loop_health.toLowerCase() : null,
+    timeout_reason:
+      typeof meta.timeout_reason === "string"
+        ? meta.timeout_reason.toLowerCase()
+        : null,
   };
+}
+
+/**
+ * True for terminal jobs whose outcome is an alarm, not a routine completion.
+ *
+ * These bypass the conversation-aware `user_moved_on` deferral so a failure or
+ * timeout is never silently parked while the user is on another topic. Normal
+ * `completed` jobs keep the smart deferral that avoids interrupting chat.
+ */
+export function isAbnormalTerminalJob(
+  job: Pick<JobSnapshot, "status" | "loop_health" | "timeout_reason">,
+): boolean {
+  const status = String(job.status ?? "").trim().toLowerCase();
+  if (ABNORMAL_TERMINAL_STATUSES.has(status)) {
+    return true;
+  }
+  if (String(job.loop_health ?? "").trim().toLowerCase() === "tripped") {
+    return true;
+  }
+  return String(job.timeout_reason ?? "").trim().toLowerCase() === "loop_guard";
 }
 
 /**
@@ -171,6 +253,8 @@ function statusWord(status: string): string {
     case "timed_out":
       return "超时";
     case "canceled":
+      return "已取消";
+    case "cancelled":
       return "已取消";
     case "interrupted":
       return "已中断";
@@ -337,33 +421,7 @@ export function conversationTranscriptPath(
   );
 }
 
-interface HubInfo {
-  httpPort: number;
-  csrfToken: string;
-}
-
-/** Read the running language server's loopback hub descriptor. */
-export function readHub(daemonDir = path.join(os.homedir(), ".gemini", "antigravity", "daemon")): HubInfo | null {
-  let names: string[];
-  try {
-    names = fs.readdirSync(daemonDir).filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
-  } catch {
-    return null;
-  }
-  for (const name of names) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(path.join(daemonDir, name), "utf8"));
-      if (!isDict(raw)) continue;
-      const httpPort = Number(raw.httpPort);
-      const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
-      if (!Number.isInteger(httpPort) || httpPort <= 0 || !csrfToken) continue;
-      return { httpPort, csrfToken };
-    } catch {
-      // A half-written descriptor is retried on the next tick.
-    }
-  }
-  return null;
-}
+export { readHub };
 
 /** Stamp `notified_at` so a job is announced exactly once, even across restarts. */
 export function markNotified(jobDir: string, nowSec: number): boolean {
@@ -391,6 +449,83 @@ export function markNotified(jobDir: string, nowSec: number): boolean {
       // best-effort cleanup
     }
     return false;
+  }
+}
+
+/**
+ * Record a suppressed wake-up in meta and mark the job notified.
+ *
+ * `notified_at` is intentional: the summary lives in the pending-completion
+ * inbox now, so the notifier must never inject this job later on its own.
+ */
+export function markWakeDeferred(
+  jobDir: string,
+  nowSec: number,
+  reason = "user_moved_on",
+): boolean {
+  const metaPath = path.join(jobDir, "meta.json");
+  let meta: Dict;
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (!isDict(raw)) return false;
+    meta = raw;
+  } catch {
+    return false;
+  }
+  const next = {
+    ...meta,
+    notified_at: typeof meta.notified_at === "number" ? meta.notified_at : nowSec,
+    wake_deferred_at: nowSec,
+    wake_deferred_reason: reason,
+  };
+  const tmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    fs.renameSync(tmp, metaPath);
+    return true;
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best-effort cleanup
+    }
+    return false;
+  }
+}
+
+/** Persist one deferred completion for the cockpit banner / report action. */
+function deferCompletion(
+  stateDir: string,
+  jobDir: string,
+  job: JobSnapshot,
+  message: string,
+  nowSec: number,
+): PendingCompletion | null {
+  try {
+    const summary = readSummary(jobDir);
+    const item: PendingCompletion = {
+      id: job.job_id,
+      job_id: job.job_id,
+      conversation_id: job.origin_conversation_id ?? "",
+      batch_id: job.batch_id,
+      task_title: job.task_title,
+      status: job.status,
+      summary,
+      message,
+      created_at: job.finished_at ?? nowSec,
+      wake_deferred_at: nowSec,
+      wake_deferred_reason: "user_moved_on",
+      confirmed_at: null,
+      confirmed_by: null,
+    };
+    if (!item.conversation_id) return null;
+    const stored = addPendingCompletion(stateDir, item);
+    // Explicit lifecycle trigger (the pending module's change listener is the
+    // hard guarantee; this keeps the transition obvious at the call site).
+    syncSidebarTitleForConversation(stateDir, stored.conversation_id);
+    return stored;
+  } catch {
+    return null;
   }
 }
 
@@ -781,6 +916,46 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
       result.skipped.push({ job_id: job.job_id, reason: "already seen in transcript" });
       continue;
     }
+
+    // The user may have sent a new message while the job was running. Waking
+    // the brain then would fold the completion into the new topic's turn, so
+    // the summary goes to the inbox and the cockpit asks for explicit action.
+    //
+    // Failures/timeouts are the exception: silently deferring them would leave
+    // a red job hanging with nobody handling it, so they always proceed to the
+    // normal idle-gated wake-up path below.
+    const currentAnchor = readWakeAnchor(job.origin_conversation_id, {
+      appDataDir,
+      nowSec,
+    });
+    const abnormal = isAbnormalTerminalJob(job);
+    if (!abnormal && wakeAnchorAdvanced(job.wake_anchor ?? null, currentAnchor)) {
+      const lock = acquireLock(jobDir);
+      if (!lock) {
+        result.skipped.push({ job_id: job.job_id, reason: "notification lock held" });
+        continue;
+      }
+      let deferred = false;
+      try {
+        const summary = readSummary(jobDir);
+        const message = buildNotification([{ ...job, summary }], {
+          maxChars: options.maxMessageChars,
+        });
+        deferred =
+          deferCompletion(stateDir, jobDir, job, message, nowSec) !== null;
+        if (deferred) {
+          markWakeDeferred(jobDir, nowSec, "user_moved_on");
+        }
+      } finally {
+        releaseLock(lock);
+      }
+      result.skipped.push({
+        job_id: job.job_id,
+        reason: deferred ? "user_moved_on; deferred to inbox" : "deferral failed",
+      });
+      continue;
+    }
+
     if (
       !conversationIdle(job.origin_conversation_id, transcript, nowSec, {
         stateDir,
@@ -818,8 +993,25 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
       claimed.map((item) => item.job),
       { maxChars: options.maxMessageChars },
     );
-    const delivered = await deliver(conversationId, message);
+    // Mark the wake as in-flight BEFORE delivery: its PreInvocation hook must
+    // not be mistaken for a human prompt that could hijack a manual `+` panel.
+    const wakeToken = beginWakeInflight(stateDir, conversationId);
+    let delivered: SendResult;
+    try {
+      delivered = await deliver(conversationId, message);
+    } catch (error) {
+      cancelWakeInflight(stateDir, conversationId, wakeToken);
+      for (const item of claimed) releaseLock(item.lock);
+      result.skipped.push({
+        job_id: claimed.map((item) => item.job.job_id).join(","),
+        reason: `delivery failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+      continue;
+    }
     if (!delivered.ok) {
+      // Nothing was injected: drop the marker so a later genuine prompt is
+      // never consumed as a wake-up.
+      cancelWakeInflight(stateDir, conversationId, wakeToken);
       for (const item of claimed) releaseLock(item.lock);
       result.skipped.push({
         job_id: claimed.map((item) => item.job.job_id).join(","),
@@ -840,6 +1032,86 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
     });
   }
   return result;
+}
+
+/**
+ * Explicitly report deferred completion(s) to the brain and confirm them.
+ *
+ * Used by the `report_pending` cockpit action (one item or the whole current
+ * session). Confirmation only happens after a successful delivery.
+ */
+export async function reportPendingCompletions(options: {
+  stateDir: string;
+  conversationId: string | null;
+  id?: string | null;
+  /** Exact inbox ids to report in one merged wake-up. */
+  ids?: readonly string[] | null;
+  jobId?: string | null;
+  deliver?: (conversationId: string, message: string) => Promise<SendResult>;
+  nowSec?: number;
+}): Promise<{ ok: boolean; reported: PendingCompletion[]; detail: string }> {
+  const conversationId = options.conversationId;
+  if (!conversationId) {
+    return { ok: false, reported: [], detail: "no active conversation" };
+  }
+  const id = options.id ?? options.jobId ?? null;
+  const targetIds = new Set(
+    (Array.isArray(options.ids) ? options.ids : [])
+      .map((value) => String(value ?? "").trim())
+      .filter(Boolean),
+  );
+  let items = listPendingCompletions(options.stateDir, conversationId);
+  if (id || targetIds.size > 0) {
+    items = items.filter(
+      (item) =>
+        (id !== null && (item.id === id || item.job_id === id)) ||
+        targetIds.has(item.id) ||
+        targetIds.has(item.job_id),
+    );
+  }
+  if (items.length === 0) {
+    return { ok: true, reported: [], detail: "no pending completions" };
+  }
+  // Freeze the exact batch that goes into this delivery. Confirming the whole
+  // conversation afterwards would also erase completions that landed while the
+  // wake-up was being sent.
+  const deliveredIds = items.map((item) => item.id);
+  const message = items
+    .map((item) => item.message)
+    .filter(Boolean)
+    .join("\n\n");
+  const deliver =
+    options.deliver ??
+    ((conversation: string, text: string) => sendWake(conversation, text));
+  // Same pre-delivery marker as the background wake path: the target's
+  // PreInvocation hook must not treat this injected prompt as human activity.
+  const wakeToken = beginWakeInflight(options.stateDir, conversationId);
+  let delivered: SendResult;
+  try {
+    delivered = await deliver(conversationId, message);
+  } catch (error) {
+    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
+    return {
+      ok: false,
+      reported: [],
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!delivered.ok) {
+    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
+    return { ok: false, reported: [], detail: delivered.detail };
+  }
+  const nowSec = options.nowSec ?? Date.now() / 1000;
+  const confirmed = confirmPendingCompletions(options.stateDir, {
+    conversationId,
+    ids: deliveredIds,
+    confirmedBy: "reported",
+    nowSec,
+  });
+  if (confirmed.length > 0) {
+    syncSidebarTitleForConversation(options.stateDir, conversationId);
+  }
+  return { ok: true, reported: confirmed, detail: "reported" };
 }
 
 export interface NotifierHandle {

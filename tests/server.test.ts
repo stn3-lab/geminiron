@@ -13,10 +13,12 @@ import * as path from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
 
 import * as jobs from "../src/jobs";
+import * as dsh from "../src/dsh";
 import * as git_ops from "../src/git_ops";
 import * as stream_parser from "../src/stream_parser";
 import * as server from "../src/server";
 import { ContextMonitor } from "../src/context_monitor";
+import * as pending from "../src/pending_completions";
 import { safeRealpath } from "../src/utils";
 
 type Dict = Record<string, any>;
@@ -93,6 +95,22 @@ async function withEnvAsync<T>(values: Record<string, string | undefined>, fn: (
       }
     }
   }
+}
+
+/** Build a fake `dsh` executable that replays a fixed NDJSON payload, exit 0. */
+function writeDshBinary(binDir: string, payload: string): string {
+  const bin = path.join(binDir, "dsh");
+  writeFile(path.join(binDir, "payload.ndjson"), payload);
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "dsh 0.2.2-rc.5"; exit 0; fi',
+    "cat >/dev/null",
+    'cat "$(dirname "$0")/payload.ndjson"',
+    "exit 0",
+  ].join("\n");
+  fs.writeFileSync(bin, `${script}\n`, { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  return bin;
 }
 
 function response(result: Dict | null): Dict {
@@ -308,6 +326,486 @@ test("build cli command claude and codex", () => {
   }
 });
 
+test("build dsh cli command modes, stdin, session, patches, and worktree", () => {
+  const dir = tmp();
+  const repo = initRepo(dir, "dsh-repo");
+  const subdir = path.join(repo, "sub");
+  fs.mkdirSync(subdir, { recursive: true });
+  fs.writeFileSync(path.join(subdir, "app.txt"), "sub\n", "utf8");
+  assert.equal(spawnSync("git", ["add", "sub"], { cwd: repo, encoding: "utf8" }).status, 0);
+  assert.equal(
+    spawnSync("git", ["commit", "-m", "sub"], { cwd: repo, encoding: "utf8" }).status,
+    0,
+  );
+  const worktreeParent = tmp("geminiron-dsh-wt-");
+  const worktreePath = path.join(worktreeParent, "wt");
+  let created: ReturnType<typeof git_ops.createWorktree> | null = null;
+  try {
+    const bin = path.join(dir, "fake-dsh");
+    fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(bin, 0o755);
+    const lastMsg = path.join(dir, "job", "last_message.md");
+    fs.mkdirSync(path.dirname(lastMsg), { recursive: true });
+    const env = {
+      ...process.env,
+      GEMINIRON_DSH_BIN: bin,
+      GEMINIRON_DSH_PROFILE: "headless",
+      GEMINIRON_DSH_PATCH: "/tmp/user-patch.yml",
+    } as Record<string, string | undefined>;
+
+    const [readCmd, readStdin] = jobs.buildCliCommand(
+      "dsh",
+      "-read prompt",
+      repo,
+      "read_only",
+      lastMsg,
+      null,
+      null,
+      true,
+      null,
+      env,
+    );
+    assert.equal(readStdin, "-read prompt");
+    assert.equal(readCmd[0], bin);
+    assert.deepEqual(readCmd.slice(1, 3), ["--profile", "headless"]);
+    assert.equal(readCmd[readCmd.indexOf("--permission-mode") + 1], "read-only");
+    assert.equal(readCmd[readCmd.indexOf("--approval-policy") + 1], "never");
+    assert.ok(readCmd.includes("--json"));
+    assert.equal(readCmd[readCmd.length - 1], "-");
+    assert.ok(!readCmd.includes("--add-dir"));
+
+    const [writeCmd, writeStdin] = jobs.buildCliCommand(
+      "dsh",
+      "edit",
+      repo,
+      "workspace_write",
+      lastMsg,
+      "magpie::deepseek-v4.1-flash",
+      "session-123",
+      true,
+      null,
+      env,
+    );
+    assert.equal(writeStdin, "edit");
+    assert.equal(writeCmd[3], "--patch");
+    const modelPatch = writeCmd[4];
+    assert.equal(modelPatch, path.join(path.dirname(lastMsg), "dsh-model-patch.yml"));
+    const patchText = fs.readFileSync(modelPatch, "utf8");
+    assert.match(patchText, /provider: "magpie"/);
+    assert.match(patchText, /model: "deepseek-v4\.1-flash"/);
+    assert.ok(writeCmd.includes("/tmp/user-patch.yml"));
+    assert.equal(writeCmd[writeCmd.indexOf("--permission-mode") + 1], "workspace-write");
+    assert.equal(writeCmd[writeCmd.indexOf("--session-id") + 1], "session-123");
+
+    const [plainModelCmd] = jobs.buildCliCommand(
+      "dsh",
+      "edit",
+      repo,
+      "read_only",
+      path.join(dir, "job2", "last_message.md"),
+      "deepseek-v4.1-flash",
+      null,
+      true,
+      null,
+      { ...env, GEMINIRON_DSH_PATCH: "" },
+    );
+    const plainPatch = fs.readFileSync(plainModelCmd[4], "utf8");
+    assert.match(plainPatch, /model: "deepseek-v4\.1-flash"/);
+    assert.ok(!plainPatch.includes("provider:"));
+
+    created = git_ops.createWorktree(subdir, worktreePath, `geminiron/dsh-${Date.now()}`);
+    const [wtCmd] = jobs.buildCliCommand(
+      "dsh",
+      "edit",
+      created.effective_cwd,
+      "workspace_write",
+      lastMsg,
+      null,
+      null,
+      true,
+      created.worktree_root,
+      { ...env, GEMINIRON_DSH_PATCH: "" },
+    );
+    const common = dsh.resolveGitCommonDir(created.effective_cwd);
+    assert.ok(common);
+    const addDirs: string[] = [];
+    for (let index = 0; index < wtCmd.length; index += 1) {
+      if (wtCmd[index] === "--add-dir") {
+        addDirs.push(wtCmd[index + 1]);
+      }
+    }
+    assert.ok(addDirs.includes(fs.realpathSync(common as string)));
+    assert.ok(addDirs.includes(fs.realpathSync(created.worktree_root)));
+  } finally {
+    if (created) {
+      git_ops.removeWorktree(created.repo_root, created.worktree_root, created.branch);
+    }
+    cleanup(dir, worktreeParent);
+  }
+});
+
+test("dsh model patch preserves a bare model provider", () => {
+  const patch = dsh.buildDshModelPatch("deepseek-v4.1-flash");
+  assert.ok(patch);
+  assert.match(patch, /^- id: agent-default-model/m);
+  assert.match(patch, /  config:/);
+  assert.match(patch, /    model: "deepseek-v4\.1-flash"/);
+  assert.ok(!patch.includes("provider"));
+});
+
+test("dsh model patch quotes provider and model safely", () => {
+  const patch = dsh.buildDshModelPatch('magpie::deepseek-"quoted"');
+  assert.ok(patch);
+  assert.match(patch, /provider: "magpie"/);
+  assert.match(patch, /model: "deepseek-\\"quoted\\""/);
+});
+
+test("dispatch_task schema defaults to dsh and requires only prompt and cwd", () => {
+  const tool = server.TOOL_DEFINITIONS.find((item) => item.name === "dispatch_task");
+  assert.ok(tool);
+  const schema = tool.inputSchema;
+  assert.deepEqual(schema.properties.executor.enum, ["dsh", "claude", "codex"]);
+  assert.equal(schema.properties.executor.default, "dsh");
+  assert.deepEqual(schema.required, ["prompt", "cwd"]);
+  assert.match(tool.description, /DeepSeek Harness/);
+  assert.match(tool.description, /Claude Code/);
+  assert.match(tool.description, /Codex CLI/);
+});
+
+test("omitted executor dispatches dsh and resumes with dsh", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  const bin = path.join(binDir, "dsh");
+  fs.writeFileSync(bin, "#!/bin/sh\necho 'dsh 0.2.2-rc.5'\nexit 0\n", { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  try {
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      buildCliCommand: () => sleepCommand(0.02),
+    });
+    const first = manager.dispatchTask({ prompt: "default executor", cwd: projectDir });
+    assert.equal(first.executor, "dsh");
+    assert.ok(String(first.job_id).startsWith("dsh-"));
+    await manager.waitOrPoll([first.job_id], 5);
+    const meta = manager.loadMeta(first.job_id);
+    meta.session_id = "session-resume";
+    manager._save_meta(meta);
+
+    const second = manager.resumeTask({ jobId: first.job_id, prompt: "continue" });
+    assert.equal(second.executor, "dsh");
+    assert.equal(manager.loadMeta(second.job_id).executor, "dsh");
+    assert.equal(manager.loadMeta(second.job_id).session_id, "session-resume");
+    await manager.waitOrPoll([second.job_id], 5);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("default executor config selects claude when explicitly configured", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  const bin = path.join(binDir, "claude");
+  fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  try {
+    writeFile(path.join(stateDir, "config.json"), JSON.stringify({ default_executor: "claude" }));
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: "" },
+      buildCliCommand: () => sleepCommand(0.02),
+    });
+    const job = manager.dispatchTask({ prompt: "configured executor", cwd: projectDir });
+    assert.equal(job.executor, "claude");
+    await manager.waitOrPoll([job.job_id], 5);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("end-to-end dsh dispatch finalizes session, summary, and dsh executor", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  const bin = path.join(binDir, "dsh");
+  const payload = jsonl(
+    { type: "session", sessionId: "session-e2e", cwd: projectDir },
+    { type: "status", phase: "turn_start", turn: 1 },
+    { type: "status", phase: "step_start", turn: 1, step: 1 },
+    { type: "thinking", text: "Working" },
+    { type: "tool_call", callId: "c1", tool: "bash", input: { command: "npm test" } },
+    { type: "tool_result", callId: "c1", status: "completed", result: "10 tests passed" },
+    { type: "text", text: "Implemented the requested change." },
+    {
+      type: "status",
+      phase: "step_end",
+      turn: 1,
+      step: 1,
+      usage: { inputTokens: 57, outputTokens: 56, totalTokens: 6001, cacheReadTokens: 5888 },
+    },
+    { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+    {
+      type: "final",
+      sessionId: "session-e2e",
+      reason: { kind: "completed" },
+      text: "Implemented the requested change.",
+    },
+  );
+  writeFile(path.join(binDir, "payload.ndjson"), payload);
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "dsh 0.2.2-rc.5"; exit 0; fi',
+    "cat >/dev/null",
+    'cat "$(dirname "$0")/payload.ndjson"',
+  ].join("\n");
+  fs.writeFileSync(bin, `${script}\n`, { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  try {
+    const manager = new jobs.JobManager(stateDir, {
+      env: {
+        PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter),
+        HOME: binDir,
+        GEMINIRON_DSH_BIN: bin,
+      },
+    });
+    const job = manager.dispatchTask({
+      executor: "dsh",
+      prompt: "change it",
+      cwd: projectDir,
+      taskTitle: "dsh e2e",
+    });
+    const [polled] = await manager.waitOrPoll([job.job_id], 5);
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.status, "completed");
+    assert.equal(meta.executor, "dsh");
+    assert.equal(meta.session_id, "session-e2e");
+    assert.equal(polled.session_id, "session-e2e");
+    assert.equal(polled.summary, "Implemented the requested change.");
+    assert.equal(
+      fs.readFileSync(path.join(manager.jobsDir, job.job_id, "last_message.md"), "utf8"),
+      "Implemented the requested change.",
+    );
+    assert.equal(meta.telemetry.input_tokens, 5945);
+    assert.equal(meta.telemetry.cached_input_tokens, 5888);
+    assert.equal(meta.telemetry.total_tokens, 6001);
+    assert.equal(meta.telemetry.cost_usd, null);
+    const dashboard = manager.getDashboardState();
+    assert.equal(dashboard.summary.dsh_count, 1);
+    assert.equal(dashboard.default_executor, "dsh");
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("dsh semantic failure is finalized as failed despite exit code 0", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    const bin = writeDshBinary(
+      binDir,
+      `${jsonl(
+        { type: "session", sessionId: "session-semantic-fail", cwd: projectDir },
+        { type: "status", phase: "turn_end", turn: 1, reason: { kind: "error" } },
+        { type: "final", sessionId: "session-semantic-fail", reason: { kind: "error" }, text: "executor failed" },
+      )}\n`,
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+    });
+    const job = manager.dispatchTask({ executor: "dsh", prompt: "fail", cwd: projectDir, taskTitle: "semantic fail" });
+    const [polled] = await manager.waitOrPoll([job.job_id], 5);
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.exit_code, 0);
+    assert.equal(meta.status, "failed");
+    assert.equal(polled.status, "failed");
+    assert.match(String(meta.failure_reason), /final:error/);
+    assert.equal(meta.session_id, "session-semantic-fail");
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("dsh AUTO_REVIEW_DENIED is finalized as failed despite a completed final", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    const bin = writeDshBinary(
+      binDir,
+      `${jsonl(
+        { type: "session", sessionId: "session-review-denied", cwd: projectDir },
+        { type: "tool_result", callId: "review", status: "completed", result: "AUTO_REVIEW_DENIED: policy mismatch" },
+        { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+        { type: "final", sessionId: "session-review-denied", reason: { kind: "completed" }, text: "reported done" },
+      )}\n`,
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+    });
+    const job = manager.dispatchTask({ executor: "dsh", prompt: "denied", cwd: projectDir, taskTitle: "review denied" });
+    await manager.waitOrPoll([job.job_id], 5);
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.exit_code, 0);
+    assert.equal(meta.status, "failed");
+    assert.equal(meta.failure_reason, "AUTO_REVIEW_DENIED");
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("dsh finalizes completed when tool output merely contains AUTO_REVIEW_DENIED", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    const bin = writeDshBinary(
+      binDir,
+      `${jsonl(
+        { type: "session", sessionId: "session-denial-string", cwd: projectDir },
+        {
+          type: "tool_result",
+          callId: "tests",
+          status: "completed",
+          result:
+            "$ npm test\n" +
+            "src/dsh.ts uses AUTO_REVIEW_DENIED as a marker; tests passed\n" +
+            "ok 42 tests passed",
+        },
+        { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+        { type: "final", sessionId: "session-denial-string", reason: { kind: "completed" }, text: "all green" },
+      )}\n`,
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+    });
+    const job = manager.dispatchTask({ executor: "dsh", prompt: "run tests", cwd: projectDir, taskTitle: "string in output" });
+    const [polled] = await manager.waitOrPoll([job.job_id], 5);
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.exit_code, 0);
+    assert.equal(meta.status, "completed", String(meta.failure_reason));
+    assert.equal(polled.status, "completed");
+    assert.equal(meta.failure_reason ?? null, null);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("dsh recovers from a failing tool result and finalizes completed", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    const bin = writeDshBinary(
+      binDir,
+      `${jsonl(
+        { type: "session", sessionId: "session-recovered", cwd: projectDir },
+        { type: "tool_call", callId: "c1", tool: "bash", input: { command: "false" } },
+        { type: "tool_result", callId: "c1", status: "completed", result: "[exit code: 1]\n" },
+        { type: "text", text: "Fixed the failing test." },
+        { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+        { type: "final", sessionId: "session-recovered", reason: { kind: "completed" }, text: "Fixed the failing test." },
+      )}\n`,
+    );
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+    });
+    const job = manager.dispatchTask({ executor: "dsh", prompt: "recover", cwd: projectDir, taskTitle: "recovered" });
+    await manager.waitOrPoll([job.job_id], 5);
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.exit_code, 0);
+    assert.equal(meta.status, "completed");
+    assert.equal(meta.failure_reason ?? null, null);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("completed job refreshes a diff cached while it was running", async () => {
+  const stateDir = tmp();
+  const projectDir = initRepo(tmp(), "diff-cache-job");
+  const binDir = tmp();
+  try {
+    const marker = path.join(stateDir, "started.marker");
+    const go = path.join(stateDir, "continue.marker");
+    const payload = `${jsonl(
+      { type: "session", sessionId: "session-diff", cwd: projectDir },
+      { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+      { type: "final", sessionId: "session-diff", reason: { kind: "completed" }, text: "done" },
+    )}\n`;
+    const bin = path.join(binDir, "dsh");
+    writeFile(path.join(binDir, "payload.ndjson"), payload);
+    const script = [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then echo "dsh 0.2.2-rc.5"; exit 0; fi',
+      "cat >/dev/null",
+      'echo "one" > probe.txt',
+      `touch '${marker}'`,
+      `while [ ! -f '${go}' ]; do sleep 0.02; done`,
+      'echo "two" >> probe.txt',
+      'cat "$(dirname "$0")/payload.ndjson"',
+      "exit 0",
+    ].join("\n");
+    fs.writeFileSync(bin, `${script}\n`, { mode: 0o755 });
+    fs.chmodSync(bin, 0o755);
+
+    const manager = new jobs.JobManager(stateDir, {
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+    });
+    const job = manager.dispatchTask({
+      executor: "dsh",
+      prompt: "edit",
+      cwd: projectDir,
+      mode: "workspace_write",
+      role: "implementer",
+      taskTitle: "diff cache",
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (!fs.existsSync(marker) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(marker), "fake dsh never reported readiness");
+
+    const whileRunning = manager._dashboardJob(manager.loadMeta(job.job_id));
+    assert.equal(whileRunning.status, "running");
+    assert.equal(whileRunning.changed_file_stats?.[0]?.path, "probe.txt");
+    assert.equal(whileRunning.changed_file_stats?.[0]?.additions, 1);
+
+    fs.writeFileSync(go, "go", "utf8");
+    await manager.waitOrPoll([job.job_id], 5);
+
+    const finished = manager._dashboardJob(manager.loadMeta(job.job_id));
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.changed_file_stats?.[0]?.path, "probe.txt");
+    assert.equal(finished.changed_file_stats?.[0]?.additions, 2);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("strict missing dsh error is not silently replaced by another executor", () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir, {
+      env: {
+        PATH: binDir,
+        HOME: binDir,
+        GEMINIRON_DSH_BIN: path.join(binDir, "missing-dsh"),
+      },
+    });
+    assert.throws(
+      () => manager.dispatchTask({ prompt: "x", cwd: projectDir }),
+      /DeepSeek Harness|`dsh` CLI was not found/,
+    );
+    assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Delegation granularity
 // ---------------------------------------------------------------------------
@@ -337,15 +835,16 @@ test("granularity environment override wins over config", () => {
   }
 });
 
-test("granularity plugin and state config overrides", () => {
+test("granularity plugin and state config precedence", () => {
   const stateDir = tmp();
   const pluginDir = tmp();
   try {
     writeFile(path.join(pluginDir, "config.json"), JSON.stringify({ delegation_granularity: "coarse" }));
     writeFile(path.join(stateDir, "config.json"), JSON.stringify({ delegation_granularity: "fine" }));
-    assert.equal(granularity(stateDir, pluginDir, {}), "coarse");
-    fs.rmSync(path.join(pluginDir, "config.json"));
+    // The persisted user choice always beats the shipped plugin default.
     assert.equal(granularity(stateDir, pluginDir, {}), "fine");
+    fs.rmSync(path.join(stateDir, "config.json"));
+    assert.equal(granularity(stateDir, pluginDir, {}), "coarse");
   } finally {
     cleanup(stateDir, pluginDir);
   }
@@ -1023,6 +1522,7 @@ test("mcp handshake and tools list", async () => {
       "app_context_monitor_action",
       "app_get_dashboard_state",
       "app_job_action",
+      "app_trajectory_action",
       "dispatch_task",
       "get_task_details",
       "manage_job",
@@ -2540,11 +3040,76 @@ function seedJob(
   });
 }
 
+/**
+ * Inline dashboard read used by the project-resolution tests.
+ *
+ * A non-bare `open_side_panel` without an explicit owner is now deliberately
+ * `unbound` (B1: it must never auto-follow another session), so these tests
+ * exercise the same `getDashboardState` project resolution through the inline
+ * `open_dashboard` surface instead.
+ */
 async function openSidePanel(srv: server.MCPServer): Promise<Dict> {
-  const resp = response(await callTool(srv, "open_side_panel"));
+  const resp = response(await callTool(srv, "open_dashboard", {}));
   assert.equal(resp.result.isError, false);
   return resp.result.structuredContent;
 }
+
+test("open_side_panel surfaces deferred completions and dismiss_pending clears them", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const conversation = "eeeeeeee-5555-4666-b777-888899990000";
+    const manager = new jobs.JobManager(stateDir);
+    const srv = new server.MCPServer(manager);
+    seedJob(manager, projectDir, "codex-pending", "completed", Date.now() / 1000);
+    fs.writeFileSync(
+      manager.conversationBindingPath,
+      JSON.stringify({ conversation_id: conversation, at: Date.now() / 1000 }),
+      "utf8",
+    );
+    pending.addPendingCompletion(stateDir, {
+      id: "codex-pending",
+      job_id: "codex-pending",
+      conversation_id: conversation,
+      batch_id: null,
+      task_title: "deferred work",
+      status: "completed",
+      summary: "finished while the user moved on",
+      message: "[GeminIron] deferred work completed",
+      created_at: Date.now() / 1000,
+      wake_deferred_at: Date.now() / 1000,
+      wake_deferred_reason: "user_moved_on",
+      confirmed_at: null,
+      confirmed_by: null,
+    });
+
+    const panel = response(
+      await callTool(srv, "open_side_panel", { conversation_id: conversation }),
+    ).result.structuredContent as Dict;
+    assert.equal(panel.pending_completions_count, 1);
+    assert.equal(panel.pending_completions[0].job_id, "codex-pending");
+    const panelSummary = content(
+      await callTool(srv, "open_side_panel", { conversation_id: conversation }),
+    );
+    assert.equal(panelSummary.pending_completions.length, 1);
+
+    const dismissed = content(
+      await callTool(srv, "app_job_action", {
+        action: "dismiss_pending",
+        conversation_id: conversation,
+      }),
+    );
+    assert.equal(dismissed.ok, true);
+    assert.equal(dismissed.confirmed.length, 1);
+    assert.equal(pending.listPendingCompletions(stateDir, conversation).length, 0);
+    assert.equal(pending.readPendingCompletions(stateDir).length, 0);
+
+    const after = await openSidePanel(srv);
+    assert.equal(after.pending_completions_count, 0);
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
 
 test("prefers project with running jobs over saved context", async () => {
   const stateDir = tmp();
@@ -2813,7 +3378,7 @@ test("stdio end-to-end initialize tools resources ping", async () => {
     const responses = lines.map((line) => JSON.parse(line));
     assert.equal(responses[0].result.protocolVersion, "2025-06-18");
     assert.equal(responses[0].result.serverInfo.name, "geminiron");
-    assert.equal(responses[1].result.tools.length, 11);
+    assert.equal(responses[1].result.tools.length, 12);
     assert.equal(responses[2].result.resources.length, 2);
     assert.deepEqual(responses[3].result, {});
     assert.ok(lines.every((line: string) => line.startsWith("{") && line.endsWith("}")));

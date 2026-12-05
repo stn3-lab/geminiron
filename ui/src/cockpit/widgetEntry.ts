@@ -98,6 +98,20 @@ export class HttpCockpitAdapter implements CockpitAdapter {
     });
   }
 
+  async updateSettings(patch: Record<string, unknown>): Promise<void> {
+    await this.request("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "update_settings", settings: patch }),
+    });
+  }
+
+  async dismissAttention(jobId: string): Promise<void> {
+    await this.request("/api/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "dismiss_attention", job_id: jobId }),
+    });
+  }
+
   async refresh(): Promise<void> {
     await this.request("/api/action", {
       method: "POST",
@@ -121,6 +135,10 @@ export function withWidgetEvents(el: HTMLElement, adapter: CockpitAdapter, hooks
     cancelJob: (jobId) => adapter.cancelJob(jobId),
     getJobDetails: (jobId) => adapter.getJobDetails(jobId),
     updateMonitorSettings: (patch) => adapter.updateMonitorSettings(patch),
+    updateSettings: adapter.updateSettings ? (patch) => adapter.updateSettings!(patch) : undefined,
+    probeExecutors: adapter.probeExecutors ? () => adapter.probeExecutors!() : undefined,
+    dismissAttention: adapter.dismissAttention ? (jobId) => adapter.dismissAttention!(jobId) : undefined,
+    openFile: adapter.openFile ? (path, cwd) => adapter.openFile!(path, cwd) : undefined,
     openFileDiff: adapter.openFileDiff ? (path) => adapter.openFileDiff!(path) : undefined,
     prefillOrSendPrompt: async (text) => {
       hooks.onPrefill?.(text);

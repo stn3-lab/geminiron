@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 // src/hook_guard.ts
-import * as fs2 from "node:fs";
+import * as fs4 from "node:fs";
 import * as os2 from "node:os";
-import * as path3 from "node:path";
+import * as path5 from "node:path";
 
 // src/utils.ts
 import * as fs from "node:fs";
@@ -30,6 +30,55 @@ function safeRealpath(targetPath) {
       }
       remainder.push(path.basename(current));
       current = parent;
+    }
+  }
+}
+var sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(milliseconds) {
+  Atomics.wait(sleepCell, 0, 0, milliseconds);
+}
+function withFileLock(filePath, action) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  const staleMs = 5e3;
+  const deadline = Date.now() + 1e4;
+  for (; ; ) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, `${process.pid}
+${Date.now()}
+`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        throw error;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for file lock: ${lockPath}`);
+      }
+      sleepSync(10);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
     }
   }
 }
@@ -106,6 +155,9 @@ function shlexSplit(input) {
   return tokens;
 }
 
+// src/conversation_id.ts
+var CONVERSATION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // src/constants.ts
 import * as os from "node:os";
 import * as path2 from "node:path";
@@ -130,6 +182,326 @@ function resolveStateDir(env = process.env) {
     }
   }
   return canonicalDefaultStateDir();
+}
+
+// src/brain_state.ts
+import * as fs2 from "node:fs";
+import * as path3 from "node:path";
+var BRAIN_STATE_FILE = "brain_state.json";
+var BRAIN_HOOK_FRESH_SEC = 10 * 60;
+function isDict(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function brainStatePath(stateDir) {
+  return path3.join(stateDir, BRAIN_STATE_FILE);
+}
+function readJsonObject(target) {
+  try {
+    const parsed = JSON.parse(fs2.readFileSync(target, "utf8"));
+    return isDict(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function writeBrainHookState(stateDir, conversationId, status, now) {
+  const id = asString(conversationId);
+  if (!id) {
+    return false;
+  }
+  const target = brainStatePath(stateDir);
+  const updatedAt = typeof now === "number" && Number.isFinite(now) ? now : Date.now() / 1e3;
+  try {
+    fs2.mkdirSync(path3.dirname(target), { recursive: true });
+    const existing = readJsonObject(target);
+    const conversations = isDict(existing.conversations) ? { ...existing.conversations } : {};
+    const record = {
+      conversation_id: id,
+      status,
+      updated_at: updatedAt
+    };
+    conversations[id] = record;
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    fs2.writeFileSync(
+      tmp,
+      `${JSON.stringify({ version: 1, ...record, conversations })}
+`,
+      { mode: 384 }
+    );
+    fs2.renameSync(tmp, target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function recordBrainRunning(stateDir, conversationId, now) {
+  return writeBrainHookState(stateDir, conversationId, "running", now);
+}
+function recordBrainIdle(stateDir, conversationId, now) {
+  return writeBrainHookState(stateDir, conversationId, "idle", now);
+}
+
+// src/panel_session.ts
+import * as fs3 from "node:fs";
+import * as path4 from "node:path";
+var EMPTY_STATE = { latest: null, by_project: {} };
+var PANEL_OPEN_INTENT_TTL_SEC = 15;
+function panelActiveSessionPath(stateDir) {
+  return path4.join(stateDir, "panel_active_session.json");
+}
+function panelOpenIntentPath(stateDir) {
+  return path4.join(stateDir, "panel_open_intent.json");
+}
+function isDict2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function normalizeRoot(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "__all__") return null;
+  return path4.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+}
+function readEntry(value) {
+  if (!isDict2(value)) return null;
+  const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+  if (!conversationId) return null;
+  const updatedAt = Number(value.updated_at);
+  const source = value.source === "hook" || value.source === "mcp" || value.source === "host" ? value.source : "hook";
+  const cause = value.cause === "user_prompt" ? "user_prompt" : void 0;
+  return {
+    conversation_id: conversationId,
+    project_root: normalizeRoot(value.project_root),
+    updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
+    source,
+    ...cause ? { cause } : {}
+  };
+}
+function readPanelActiveSessions(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs3.readFileSync(panelActiveSessionPath(stateDir), "utf8"));
+  } catch {
+    return { ...EMPTY_STATE, by_project: {} };
+  }
+  if (!isDict2(raw)) return { ...EMPTY_STATE, by_project: {} };
+  const latest = readEntry(raw.latest) ?? readEntry(raw);
+  const byProject = {};
+  if (isDict2(raw.by_project)) {
+    for (const [root, value] of Object.entries(raw.by_project)) {
+      const entry = readEntry(value);
+      const key = normalizeRoot(root);
+      if (entry && key) byProject[key] = entry;
+    }
+  }
+  return { latest, by_project: byProject };
+}
+function recordPanelActiveSession(stateDir, options) {
+  const conversationId = (options.conversationId ?? options.conversation_id ?? "").trim();
+  if (!conversationId) return null;
+  const projectRoot = normalizeRoot(options.projectRoot ?? options.project_root ?? null);
+  const entry = {
+    conversation_id: conversationId,
+    project_root: projectRoot,
+    updated_at: typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Math.floor(Date.now() / 1e3),
+    source: options.source ?? "hook",
+    // Direct callers (hooks that already gated on a real user prompt) default
+    // to the eligible cause. Background writers must pass an explicit cause.
+    cause: options.cause ?? "user_prompt"
+  };
+  const current = readPanelActiveSessions(stateDir);
+  const next = {
+    latest: entry,
+    by_project: { ...current.by_project }
+  };
+  if (projectRoot) next.by_project[projectRoot] = entry;
+  const target = panelActiveSessionPath(stateDir);
+  try {
+    fs3.mkdirSync(path4.dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.tmp`;
+    fs3.writeFileSync(
+      tmp,
+      `${JSON.stringify({ version: 1, latest: entry, by_project: next.by_project })}
+`,
+      { mode: 384 }
+    );
+    fs3.renameSync(tmp, target);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+var PANEL_OPEN_INTENT_MAX_ENTRIES = 8;
+function readOpenIntent(value) {
+  if (!isDict2(value)) return null;
+  const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+  if (!conversationId) return null;
+  const updatedAt = Number(value.updated_at);
+  const batchId = typeof value.batch_id === "string" && value.batch_id.trim() ? value.batch_id.trim() : null;
+  return {
+    conversation_id: conversationId,
+    project_root: normalizeRoot(value.project_root),
+    batch_id: batchId,
+    updated_at: Number.isFinite(updatedAt) ? updatedAt : 0
+  };
+}
+function readOpenIntentEntries(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs3.readFileSync(panelOpenIntentPath(stateDir), "utf8"));
+  } catch {
+    return [];
+  }
+  if (Array.isArray(raw)) {
+    return raw.map(readOpenIntent).filter((entry) => entry !== null);
+  }
+  if (isDict2(raw) && Array.isArray(raw.intents)) {
+    return raw.intents.map(readOpenIntent).filter((entry) => entry !== null);
+  }
+  const legacy = readOpenIntent(raw);
+  return legacy ? [legacy] : [];
+}
+function writeOpenIntentEntries(stateDir, entries) {
+  const target = panelOpenIntentPath(stateDir);
+  fs3.mkdirSync(path4.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs3.writeFileSync(
+    tmp,
+    `${JSON.stringify({
+      version: 2,
+      intents: entries.map((entry) => ({
+        conversation_id: entry.conversation_id,
+        project_root: entry.project_root,
+        batch_id: entry.batch_id,
+        updated_at: entry.updated_at
+      }))
+    })}
+`,
+    { mode: 384 }
+  );
+  fs3.renameSync(tmp, target);
+}
+function pruneOpenIntentEntries(entries, now, ttlSec) {
+  const ttl = Math.max(0, ttlSec);
+  const fresh = entries.filter(
+    (entry) => entry.updated_at > 0 && now - entry.updated_at <= ttl
+  );
+  fresh.sort((left, right) => right.updated_at - left.updated_at);
+  return fresh.slice(0, PANEL_OPEN_INTENT_MAX_ENTRIES);
+}
+function recordPanelOpenIntent(stateDir, options) {
+  const conversationId = (options.conversationId ?? options.conversation_id ?? "").trim();
+  if (!conversationId) return null;
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Math.floor(Date.now() / 1e3);
+  const batchIdRaw = options.batchId ?? options.batch_id ?? null;
+  const entry = {
+    conversation_id: conversationId,
+    project_root: normalizeRoot(options.projectRoot ?? options.project_root ?? null),
+    batch_id: typeof batchIdRaw === "string" && batchIdRaw.trim() ? batchIdRaw.trim() : null,
+    updated_at: now
+  };
+  try {
+    const target = panelOpenIntentPath(stateDir);
+    const write = () => {
+      const fresh = pruneOpenIntentEntries(
+        readOpenIntentEntries(stateDir),
+        now,
+        PANEL_OPEN_INTENT_TTL_SEC
+      );
+      const next = fresh.filter(
+        (existing) => existing.conversation_id !== entry.conversation_id
+      );
+      next.unshift(entry);
+      writeOpenIntentEntries(stateDir, next.slice(0, PANEL_OPEN_INTENT_MAX_ENTRIES));
+    };
+    if (options.lock === false) {
+      write();
+    } else {
+      withFileLock(target, write);
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+var WAKE_INFLIGHT_TTL_SEC = 30;
+function wakeInflightPath(stateDir) {
+  return path4.join(stateDir, "wake_inflight.json");
+}
+function readWakeInflightEntries(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs3.readFileSync(wakeInflightPath(stateDir), "utf8"));
+  } catch {
+    return [];
+  }
+  if (!isDict2(raw)) return [];
+  const list = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries = [];
+  for (const value of list) {
+    if (!isDict2(value)) continue;
+    const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+    if (!conversationId) continue;
+    const legacy = Number(value.recorded_at);
+    const tsRaw = Number(value.ts);
+    const ts = Number.isFinite(tsRaw) ? tsRaw : Number.isFinite(legacy) ? legacy : 0;
+    const expiresRaw = Number(value.expires_at);
+    const expiresAt = Number.isFinite(expiresRaw) ? expiresRaw : ts + WAKE_INFLIGHT_TTL_SEC;
+    entries.push({
+      conversation_id: conversationId,
+      token: typeof value.token === "string" ? value.token : "",
+      ts: Number.isFinite(ts) ? ts : 0,
+      expires_at: Number.isFinite(expiresAt) ? expiresAt : 0
+    });
+  }
+  return entries;
+}
+function writeWakeInflightEntries(stateDir, entries) {
+  const target = wakeInflightPath(stateDir);
+  fs3.mkdirSync(path4.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs3.writeFileSync(
+    tmp,
+    `${JSON.stringify({
+      version: 2,
+      entries: entries.map((entry) => ({
+        conversation_id: entry.conversation_id,
+        token: entry.token,
+        ts: entry.ts,
+        expires_at: entry.expires_at
+      }))
+    })}
+`,
+    { mode: 384 }
+  );
+  fs3.renameSync(tmp, target);
+}
+function pruneWakeInflightEntries(entries, now) {
+  return entries.filter(
+    (entry) => entry.ts > 0 && entry.expires_at > now
+  );
+}
+function consumeWakeInflight(stateDir, conversationId, nowSec) {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) return false;
+  const now = typeof nowSec === "number" && Number.isFinite(nowSec) && nowSec > 0 ? nowSec : Date.now() / 1e3;
+  try {
+    let consumed = false;
+    withFileLock(wakeInflightPath(stateDir), () => {
+      const entries = readWakeInflightEntries(stateDir);
+      const fresh = pruneWakeInflightEntries(entries, now);
+      const index = fresh.findIndex((entry) => entry.conversation_id === id);
+      if (index >= 0) {
+        consumed = true;
+        fresh.splice(index, 1);
+      }
+      if (entries.length > 0) writeWakeInflightEntries(stateDir, fresh);
+    });
+    return consumed;
+  } catch {
+    return false;
+  }
 }
 
 // src/hook_guard.ts
@@ -191,10 +563,10 @@ var MCP_CALL_TOOLS = /* @__PURE__ */ new Set([
   "usemcptool"
 ]);
 var RUNNING_STATUS_SET = /* @__PURE__ */ new Set(["running", "queued", "pending", "starting", "in_progress"]);
-var POLL_PROMPT_RE = /wait_or_poll|wait-or-poll|get_task_details|dashboard_state|app_job_action|\b(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b|\bpoll(?:ing)?\b|\b(?:check|checking|watch|watch(?:ing)?|monitor|monitoring)\b[^.\n]{0,80}\b(?:job|jobs|batch|batches|worktree|worktrees)\b|\bonce\s+(?:it\s+)?(?:is\s+)?(?:completed|finished|done)\b/i;
+var POLL_PROMPT_RE = /wait_or_poll|wait-or-poll|get_task_details|dashboard_state|app_job_action|\b(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b|\bpoll(?:ing)?\b|\b(?:check|checking|watch|watch(?:ing)?|monitor|monitoring)\b[^.\n]{0,80}\b(?:job|jobs|batch|batches|worktree|worktrees)\b|\bonce\s+(?:it\s+)?(?:is\s+)?(?:completed|finished|done)\b/i;
 var SCHEDULE_PROMPT_KEYS = ["Prompt", "prompt", "Message", "message", "Text", "text"];
-var JOB_ID_RE = /\b(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b/g;
-var JOB_ID_EXACT_RE = /^(?:claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}$/;
+var JOB_ID_RE = /\b(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}\b/g;
+var JOB_ID_EXACT_RE = /^(?:dsh|claude|codex|gemini|job)-\d{6}-[0-9a-f]{4,}$/;
 var RUNNING_STATUSES = /* @__PURE__ */ new Set(["running", "queued", "pending", "starting", "in_progress"]);
 var POLL_WINDOW_SEC = 900;
 var MAX_POLLS_PER_SIGNATURE = 1;
@@ -221,7 +593,7 @@ var BRAIN_RE = /\/\.gemini\/antigravity[^/]*\/brain\//;
 var SHELL_METACHARACTERS = [";", "&&", "||", "|", "`", "$(", "<", ">", "\n", "\r"];
 var PYTHON_EXECUTABLES = /* @__PURE__ */ new Set(["python", "python3"]);
 var NODE_EXECUTABLES = /* @__PURE__ */ new Set(["node", "agy-node"]);
-function isDict(value) {
+function isDict3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function pyTruthy(value) {
@@ -255,15 +627,27 @@ function expandUserString(value) {
     return os2.homedir();
   }
   if (value.startsWith("~/")) {
-    return path3.join(os2.homedir(), value.slice(2));
+    return path5.join(os2.homedir(), value.slice(2));
   }
   return value;
 }
 function deny(reason) {
   return { decision: "deny", reason };
 }
-var CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var CONVERSATION_ID_RE = CONVERSATION_UUID_RE;
 var GEMINIRON_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|wait_or_poll|get_task_details|resume_task|merge_worktree|open_dashboard|open_side_panel|manage_job|set_delegation_granularity)$/;
+var PANEL_RECORD_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|resume_task|merge_worktree|manage_job|set_delegation_granularity|open_dashboard|open_side_panel)$/;
+function panelToolName(tool, args) {
+  if (PANEL_RECORD_TOOL_RE.test(tool)) return tool;
+  const nested = firstPyTruthy(
+    args.ToolName,
+    args.toolName,
+    args.tool_name,
+    args.name
+  );
+  return typeof nested === "string" ? plainString(nested) : "";
+}
+var PANEL_OPEN_TOOL_RE = /^(?:open_dashboard|open_side_panel)$/;
 function isGeminironMcpCall(tool, args) {
   if (!MCP_CALL_TOOLS.has(tool)) {
     return false;
@@ -279,6 +663,9 @@ function recordConversation(payload, env, tool, args) {
   if (!isGeminironMcpCall(tool, args)) {
     return;
   }
+  if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
+    return;
+  }
   const raw = firstPyTruthy(payload.conversationId, payload.conversation_id);
   const conversationId = typeof raw === "string" ? raw.trim() : "";
   if (!CONVERSATION_ID_RE.test(conversationId)) {
@@ -286,23 +673,149 @@ function recordConversation(payload, env, tool, args) {
   }
   const target = conversationBindingPath(resolveStateDir(env));
   try {
-    fs2.mkdirSync(path3.dirname(target), { recursive: true });
+    fs4.mkdirSync(path5.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs2.writeFileSync(
+    fs4.writeFileSync(
       tmp,
       `${JSON.stringify({ conversation_id: conversationId, at: Math.floor(Date.now() / 1e3) })}
 `,
       { mode: 384 }
     );
-    fs2.renameSync(tmp, target);
+    fs4.renameSync(tmp, target);
   } catch {
   }
+}
+function hookConversationId(payload) {
+  const raw = firstPyTruthy(
+    payload.conversationId,
+    payload.conversation_id,
+    payload.sessionId,
+    payload.session_id,
+    payload.cascadeId,
+    payload.cascade_id
+  );
+  return typeof raw === "string" ? raw.trim() : "";
+}
+function mcpArgumentBody(args) {
+  const raw = firstPyTruthy(
+    args.Arguments,
+    args.arguments,
+    args.Params,
+    args.params,
+    args.Input,
+    args.input
+  );
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return isDict3(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return isDict3(raw) ? raw : {};
+}
+function isArtifactDirectoryPath(value) {
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return /(?:^|\/)\.gemini\/antigravity[^/]*\/brain(?:\/|$)/.test(normalized);
+}
+function hookProjectRoot(payload) {
+  const candidates = [
+    payload.projectRoot,
+    payload.project_root,
+    payload.workspaceRoot,
+    payload.workspace_root,
+    payload.repositoryRoot,
+    payload.repository_root,
+    payload.repoRoot,
+    payload.repo_root,
+    payload.workspacePath,
+    payload.workspace_path,
+    payload.workingDirectory,
+    payload.working_directory,
+    payload.projectPath,
+    payload.project_path,
+    payload.cwd,
+    payload.workspace
+  ];
+  const workspaces = firstPyTruthy(
+    payload.workspacePaths,
+    payload.workspace_paths,
+    payload.workspaces
+  );
+  if (Array.isArray(workspaces)) candidates.push(...workspaces);
+  for (const value of candidates) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed || isArtifactDirectoryPath(trimmed)) continue;
+    return trimmed;
+  }
+  return null;
+}
+function recordPanelSession(payload, env, options = {}) {
+  const conversationId = typeof options.conversationId === "string" && options.conversationId.trim() ? options.conversationId.trim() : hookConversationId(payload);
+  if (!conversationId) return false;
+  const entry = recordPanelActiveSession(resolveStateDir(env), {
+    conversationId,
+    projectRoot: typeof options.projectRoot === "string" && options.projectRoot.trim() && !isArtifactDirectoryPath(options.projectRoot) ? options.projectRoot : hookProjectRoot(payload),
+    source: options.source ?? "hook",
+    cause: options.cause ?? "user_prompt"
+  });
+  return entry !== null;
+}
+var WAKE_HEADER = "[GeminIron]";
+var WAKE_FIRST_LINE_RE = /^\[GeminIron\]\s+\S/;
+function hookPromptTexts(payload, depth = 0) {
+  if (depth > 3) return [];
+  const texts = [];
+  const keys = [
+    "prompt",
+    "Prompt",
+    "message",
+    "Message",
+    "text",
+    "Text",
+    "content",
+    "Content",
+    "userPrompt",
+    "user_prompt",
+    "input",
+    "Input",
+    "invocation",
+    "Invocation",
+    "args",
+    "Args"
+  ];
+  for (const key of keys) {
+    if (!(key in payload)) continue;
+    const value = payload[key];
+    if (typeof value === "string") {
+      if (value.trim()) texts.push(value);
+    } else if (isDict3(value)) {
+      texts.push(...hookPromptTexts(value, depth + 1));
+    }
+  }
+  return texts;
+}
+function isWakePromptPayload(payload) {
+  for (const text of hookPromptTexts(payload)) {
+    const trimmed = text.trimStart();
+    if (!trimmed) continue;
+    const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (WAKE_FIRST_LINE_RE.test(firstLine)) return true;
+  }
+  return false;
 }
 function logReason() {
   return "Blocked raw executor log read. Do not read GeminIron jobs/<id>/stdout.log or stderr.log directly in AGY: it floods the context window. Use get_task_details(job_id=..., log_tail_lines=...) for a bounded tail, or run dist/wait-jobs.mjs <job_id> to wait for completion with zero context cost.";
 }
 function editReason(filePath) {
-  return `Blocked direct AGY code edit of ${filePath} because strict delegation is enabled (GEMINIRON_STRICT_DELEGATE=1). Delegate the edit to a GeminIron executor via dispatch_task (or resume_task), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias AGY_DIRECT_EDIT_EMERGENCY=1).`;
+  return `Blocked direct AGY code edit of ${filePath} because strict delegation is on by default. Dispatch the edit to \`dsh\` (the default executor) via dispatch_task (or resume_task for a follow-up), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Explicit opt-out: GEMINIRON_STRICT_DELEGATE=0 (also false/off/no). Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias AGY_DIRECT_EDIT_EMERGENCY=1).`;
+}
+var STRICT_OFF_VALUES = /* @__PURE__ */ new Set(["0", "false", "off", "no"]);
+function strictDelegationEnabled(env) {
+  const value = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
+  return !STRICT_OFF_VALUES.has(value);
 }
 function normPath(value) {
   const text = expandUserString(String(value)).trim();
@@ -311,7 +824,7 @@ function normPath(value) {
 function* stringValues(value) {
   if (typeof value === "string") {
     yield value;
-  } else if (isDict(value)) {
+  } else if (isDict3(value)) {
     for (const item of Object.values(value)) {
       yield* stringValues(item);
     }
@@ -362,7 +875,7 @@ function collect(args, keys) {
           out.push(String(item));
         }
       }
-    } else if (isDict(value)) {
+    } else if (isDict3(value)) {
       out.push(...stringValues(value));
     }
   }
@@ -385,7 +898,7 @@ function normalizeTool(name) {
 }
 function toolParts(payload) {
   const rawCall = firstPyTruthy(payload.toolCall, payload.tool_call, payload.tool, {});
-  const call = isDict(rawCall) ? rawCall : {};
+  const call = isDict3(rawCall) ? rawCall : {};
   let name = firstStr(call, ["name", "toolName", "tool_name"]);
   if (name === null) {
     name = firstStr(payload, ["toolName", "tool_name", "name", "tool"]);
@@ -403,7 +916,7 @@ function toolParts(payload) {
     payload.input,
     {}
   );
-  const args = isDict(rawArgs) ? rawArgs : {};
+  const args = isDict3(rawArgs) ? rawArgs : {};
   return [normalizeTool(name), args];
 }
 function underBrain(normalizedPath, payload) {
@@ -433,7 +946,7 @@ function isSanctionedWaiter(command) {
   if (parts.length < 2) {
     return false;
   }
-  const executable = path3.basename(parts[0]).toLowerCase();
+  const executable = path5.basename(parts[0]).toLowerCase();
   const script = parts[1].replace(/\\/g, "/");
   if (NODE_EXECUTABLES.has(executable)) {
     return script.endsWith("dist/wait-jobs.mjs") || script.endsWith("wait-jobs.mjs");
@@ -465,8 +978,7 @@ function checkLogRead(args) {
   return null;
 }
 function checkEdit(args, payload, env) {
-  const strict = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
-  if (strict !== "1" && strict !== "true") {
+  if (!strictDelegationEnabled(env)) {
     return null;
   }
   if (env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" || env.AGY_DIRECT_EDIT_EMERGENCY === "1") {
@@ -480,7 +992,7 @@ function checkEdit(args, payload, env) {
     if (underBrain(norm, payload)) {
       continue;
     }
-    const suffix = path3.extname(norm).toLowerCase();
+    const suffix = path5.extname(norm).toLowerCase();
     if (CODE_EXTENSIONS.has(suffix)) {
       return deny(editReason(norm));
     }
@@ -504,10 +1016,10 @@ function checkSchedule(args, stateDir) {
   return null;
 }
 function hasRunningJobs(stateDir) {
-  const jobsDir = path3.join(stateDir, "jobs");
+  const jobsDir = path5.join(stateDir, "jobs");
   let entries;
   try {
-    entries = fs2.readdirSync(jobsDir, { withFileTypes: true });
+    entries = fs4.readdirSync(jobsDir, { withFileTypes: true });
   } catch {
     return false;
   }
@@ -516,8 +1028,8 @@ function hasRunningJobs(stateDir) {
       continue;
     }
     try {
-      const meta = JSON.parse(fs2.readFileSync(path3.join(jobsDir, entry.name, "meta.json"), "utf8"));
-      if (isDict(meta) && RUNNING_STATUSES.has(String(meta.status || "").toLowerCase())) {
+      const meta = JSON.parse(fs4.readFileSync(path5.join(jobsDir, entry.name, "meta.json"), "utf8"));
+      if (isDict3(meta) && RUNNING_STATUSES.has(String(meta.status || "").toLowerCase())) {
         return true;
       }
     } catch {
@@ -552,11 +1064,11 @@ function pollSignature(args) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      body = isDict(parsed) ? parsed : {};
+      body = isDict3(parsed) ? parsed : {};
     } catch {
       body = {};
     }
-  } else if (isDict(raw)) {
+  } else if (isDict3(raw)) {
     body = raw;
   }
   const ids = firstPyTruthy(body.job_ids, body.jobIds, args.job_ids, args.jobIds);
@@ -574,15 +1086,15 @@ function pollStatePath(env) {
   if (override && override.trim()) {
     return override;
   }
-  return path3.join(os2.tmpdir(), "geminiron-agy-guard", "polls.json");
+  return path5.join(os2.tmpdir(), "geminiron-agy-guard", "polls.json");
 }
 function loadPollLog(target, nowSec) {
   try {
-    const raw = JSON.parse(fs2.readFileSync(target, "utf8"));
-    if (isDict(raw)) {
+    const raw = JSON.parse(fs4.readFileSync(target, "utf8"));
+    if (isDict3(raw)) {
       const pruned = {};
       for (const [key, value] of Object.entries(raw)) {
-        if (isDict(value) && typeof value.at === "number" && nowSec - value.at < POLL_WINDOW_SEC) {
+        if (isDict3(value) && typeof value.at === "number" && nowSec - value.at < POLL_WINDOW_SEC) {
           pruned[key] = value;
         }
       }
@@ -601,7 +1113,7 @@ function checkWaitOrPoll(args, env) {
   const target = pollStatePath(env);
   const seen = loadPollLog(target, nowSec);
   const key = signature || `jobs:*:${nowSec}`;
-  const record = isDict(seen[key]) ? seen[key] : {};
+  const record = isDict3(seen[key]) ? seen[key] : {};
   const count = typeof record.count === "number" ? Number(record.count) : 0;
   if (count >= MAX_POLLS_PER_SIGNATURE) {
     return deny(
@@ -610,11 +1122,11 @@ function checkWaitOrPoll(args, env) {
   }
   seen[key] = { count: count + 1, at: nowSec };
   try {
-    fs2.mkdirSync(path3.dirname(target), { recursive: true });
+    fs4.mkdirSync(path5.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs2.writeFileSync(tmp, `${JSON.stringify(seen)}
+    fs4.writeFileSync(tmp, `${JSON.stringify(seen)}
 `, { mode: 384 });
-    fs2.renameSync(tmp, target);
+    fs4.renameSync(tmp, target);
   } catch {
   }
   return null;
@@ -632,11 +1144,11 @@ function detailJobId(args) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      body = isDict(parsed) ? parsed : {};
+      body = isDict3(parsed) ? parsed : {};
     } catch {
       body = {};
     }
-  } else if (isDict(raw)) {
+  } else if (isDict3(raw)) {
     body = raw;
   }
   for (const candidate of [body.job_id, body.jobId, args.job_id, args.jobId]) {
@@ -648,8 +1160,8 @@ function detailJobId(args) {
 }
 function jobStatus(stateDir, jobId) {
   try {
-    const meta = JSON.parse(fs2.readFileSync(path3.join(stateDir, "jobs", jobId, "meta.json"), "utf8"));
-    return isDict(meta) && typeof meta.status === "string" ? meta.status.toLowerCase() : null;
+    const meta = JSON.parse(fs4.readFileSync(path5.join(stateDir, "jobs", jobId, "meta.json"), "utf8"));
+    return isDict3(meta) && typeof meta.status === "string" ? meta.status.toLowerCase() : null;
   } catch {
     return null;
   }
@@ -671,7 +1183,7 @@ function checkGetTaskDetails(args, env) {
   const target = pollStatePath(env);
   const seen = loadPollLog(target, nowSec);
   const key = `details:${jobId}`;
-  const record = isDict(seen[key]) ? seen[key] : {};
+  const record = isDict3(seen[key]) ? seen[key] : {};
   const lastAt = typeof record.at === "number" ? Number(record.at) : 0;
   if (lastAt > 0 && nowSec - lastAt < DETAIL_REPEAT_COOLDOWN_SEC) {
     return deny(
@@ -680,18 +1192,31 @@ function checkGetTaskDetails(args, env) {
   }
   seen[key] = { count: (typeof record.count === "number" ? Number(record.count) : 0) + 1, at: nowSec };
   try {
-    fs2.mkdirSync(path3.dirname(target), { recursive: true });
+    fs4.mkdirSync(path5.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs2.writeFileSync(tmp, `${JSON.stringify(seen)}
+    fs4.writeFileSync(tmp, `${JSON.stringify(seen)}
 `, { mode: 384 });
-    fs2.renameSync(tmp, target);
+    fs4.renameSync(tmp, target);
   } catch {
   }
   return null;
 }
+function isWakeInvocation(payload, env = process.env) {
+  const conversationId = hookConversationId(payload);
+  const consumed = consumeWakeInflight(resolveStateDir(env), conversationId);
+  return consumed || isWakePromptPayload(payload);
+}
 function decide(payload, env = process.env) {
   if (isStopHook(payload)) {
     recordStopState(payload, env);
+    recordBrainLifecycle(payload, "idle", env);
+    return null;
+  }
+  if (isPreInvocationHook(payload)) {
+    recordBrainLifecycle(payload, "running", env);
+    if (!isWakeInvocation(payload, env)) {
+      recordPanelSession(payload, env, { source: "hook", cause: "user_prompt" });
+    }
     return null;
   }
   const [tool, args] = toolParts(payload);
@@ -699,6 +1224,26 @@ function decide(payload, env = process.env) {
     return null;
   }
   recordConversation(payload, env, tool, args);
+  const explicitArgs = mcpArgumentBody(args);
+  const explicitConversation = firstPyTruthy(
+    explicitArgs.conversation_id,
+    explicitArgs.conversationId,
+    explicitArgs.cascade_id,
+    explicitArgs.cascadeId,
+    explicitArgs.session_id,
+    explicitArgs.sessionId
+  );
+  if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
+    const hookConversation = hookConversationId(payload);
+    const intentConversation = typeof explicitConversation === "string" && explicitConversation.trim() || hookConversation;
+    if (intentConversation) {
+      recordPanelOpenIntent(resolveStateDir(env), {
+        conversationId: intentConversation,
+        projectRoot: typeof explicitArgs.project_root === "string" && explicitArgs.project_root || typeof explicitArgs.projectRoot === "string" && explicitArgs.projectRoot || typeof explicitArgs.cwd === "string" && explicitArgs.cwd || hookProjectRoot(payload),
+        batchId: typeof explicitArgs.batch_id === "string" && explicitArgs.batch_id || typeof explicitArgs.batchId === "string" && explicitArgs.batchId || null
+      });
+    }
+  }
   if (SCHEDULE_TOOLS.has(tool)) {
     return checkSchedule(args, resolveStateDir(env));
   }
@@ -719,6 +1264,26 @@ function decide(payload, env = process.env) {
   }
   return null;
 }
+function isPreInvocationHook(payload) {
+  const name = firstPyTruthy(payload.hookEventName, payload.hook_event_name, payload.hookEvent);
+  if (typeof name === "string" && /^pre[_-]?invocation$/i.test(name.trim())) {
+    return true;
+  }
+  return false;
+}
+function recordBrainLifecycle(payload, status, env = process.env) {
+  const raw = firstPyTruthy(
+    payload.conversationId,
+    payload.conversation_id,
+    payload.session_id
+  );
+  const conversationId = typeof raw === "string" ? raw.trim() : "";
+  if (!CONVERSATION_ID_RE.test(conversationId)) {
+    return false;
+  }
+  const stateDir = resolveStateDir(env);
+  return status === "running" ? recordBrainRunning(stateDir, conversationId) : recordBrainIdle(stateDir, conversationId);
+}
 function isStopHook(payload) {
   const name = firstPyTruthy(payload.hookEventName, payload.hook_event_name, payload.hookEvent);
   if (typeof name === "string" && /^stop$/i.test(name.trim())) {
@@ -735,9 +1300,9 @@ function recordStopState(payload, env = process.env) {
   const fullyIdle = payload.fullyIdle === true || payload.fully_idle === true;
   const target = conversationIdlePath(conversationId, resolveStateDir(env));
   try {
-    fs2.mkdirSync(path3.dirname(target), { recursive: true });
+    fs4.mkdirSync(path5.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs2.writeFileSync(
+    fs4.writeFileSync(
       tmp,
       `${JSON.stringify({
         conversation_id: conversationId,
@@ -749,7 +1314,7 @@ function recordStopState(payload, env = process.env) {
 `,
       { mode: 384 }
     );
-    fs2.renameSync(tmp, target);
+    fs4.renameSync(tmp, target);
     return true;
   } catch {
     return false;
@@ -757,7 +1322,11 @@ function recordStopState(payload, env = process.env) {
 }
 function evaluateHook(payload, env = process.env) {
   try {
-    const safePayload = isDict(payload) ? payload : {};
+    const safePayload = isDict3(payload) ? payload : {};
+    if (isStopHook(safePayload) || isPreInvocationHook(safePayload)) {
+      decide(safePayload, env);
+      return {};
+    }
     const result = decide(safePayload, env);
     return result ?? { decision: "allow" };
   } catch {
@@ -767,15 +1336,25 @@ function evaluateHook(payload, env = process.env) {
 function main() {
   let output;
   try {
-    const raw = fs2.readFileSync(0, "utf8");
+    const raw = fs4.readFileSync(0, "utf8");
     let payload;
     try {
       payload = raw.trim() ? JSON.parse(raw) : {};
     } catch {
       payload = {};
     }
-    if (isDict(payload) && isStopHook(payload)) {
+    if (isDict3(payload) && isStopHook(payload)) {
       recordStopState(payload);
+      recordBrainLifecycle(payload, "idle");
+      output = {};
+    } else if (isDict3(payload) && isPreInvocationHook(payload)) {
+      recordBrainLifecycle(payload, "running");
+      if (!isWakeInvocation(payload)) {
+        recordPanelSession(payload, process.env, {
+          source: "hook",
+          cause: "user_prompt"
+        });
+      }
       output = {};
     } else {
       output = evaluateHook(payload);
@@ -792,7 +1371,7 @@ function isEntrypoint(expectedName) {
   if (!argv1) {
     return false;
   }
-  return path3.basename(argv1) === expectedName;
+  return path5.basename(argv1) === expectedName;
 }
 if (isEntrypoint("hook-guard.mjs") || isEntrypoint("hook_guard.mjs")) {
   process.exitCode = main();
@@ -804,13 +1383,19 @@ export {
   READ_TOOLS,
   RUN_TOOLS,
   SCHEDULE_TOOLS,
+  WAKE_FIRST_LINE_RE,
+  WAKE_HEADER,
   decide,
   evaluateHook,
+  isPreInvocationHook,
   isSanctionedWaiter,
   isStopHook,
+  isWakeInvocation,
+  isWakePromptPayload,
   main,
   normalizeTool,
   plainString,
+  recordBrainLifecycle,
   recordStopState,
   toolParts
 };

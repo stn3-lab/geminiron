@@ -12,7 +12,14 @@ import { fileURLToPath } from "node:url";
 
 import { analyzeStdout } from "./telemetry";
 import {
+  readAgyTiming,
+  timingSignature,
+  type AgyStepTiming,
+  type AgyTimingTable,
+} from "./agy_timing";
+import {
   atomicWriteJson,
+  atomicWriteText,
   formatCommaInt,
   formatLocalIso,
   parseIsoTimestamp,
@@ -26,6 +33,30 @@ import type {
   MonitorSettings,
   UsageWindow,
 } from "../ui/src/monitorContract";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  pickUnifiedSettingsPatch,
+  readUnifiedSettings,
+  updateUnifiedSettings,
+} from "./settings";
+import type {
+  TrajectoryConversationRef,
+  TrajectoryExecutor,
+  TrajectoryExecutorDetail,
+  TrajectoryPayload,
+  TrajectoryStep,
+  TrajectoryStepDetail,
+  TrajectoryStepKind,
+  TrajectoryStepStat,
+  TrajectoryStats,
+  TrajectoryToolCall,
+  TrajectoryToolCallDetail,
+  TrajectoryTurn,
+  TrajectoryTurnStat,
+  TrajectoryUsage,
+} from "../ui/src/trajectoryContract";
+
+type TrajectoryExecutorRef = TrajectoryExecutor;
 
 type Dict = Record<string, any>;
 
@@ -33,7 +64,35 @@ export const SURFACE = "context_monitor";
 export const DEFAULT_WINDOW: UsageWindow = "since_reset";
 export const VALID_WINDOWS: readonly UsageWindow[] = ["5h", "since_reset", "today", "7d", "all"];
 
-export const DEFAULT_SETTINGS: MonitorSettings = {
+/**
+ * The UI contract predates the unified settings keys. Extending it locally keeps
+ * the persisted payload wire-compatible while the UI can adopt the new fields
+ * on its own schedule (this phase intentionally does not edit `ui/`).
+ */
+export interface MonitorSettingsV2 extends MonitorSettings {
+  context_warn_pct: number;
+  context_critical_pct: number;
+  ttl_warning_enabled: boolean;
+  ttl_warning_minutes: number;
+  language: "auto" | "zh" | "en";
+  delegation_granularity?: string;
+  default_executor?: string;
+  developer_tools_enabled?: boolean;
+  sidebar_title_status?: boolean;
+}
+
+export interface SessionTokenUsage {
+  uncached_input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  input_total_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  calls: number;
+  has_data: boolean;
+}
+
+export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
   compact_warn_tokens: 150_000,
   reset_mode: "weekly",
   weekly_reset_weekday: 4,
@@ -41,6 +100,15 @@ export const DEFAULT_SETTINGS: MonitorSettings = {
   custom_reset_iso: "",
   context_window_override: 0,
   theme: "auto",
+  context_warn_pct: DEFAULT_UNIFIED_SETTINGS.context_warn_pct,
+  context_critical_pct: DEFAULT_UNIFIED_SETTINGS.context_critical_pct,
+  ttl_warning_enabled: DEFAULT_UNIFIED_SETTINGS.ttl_warning_enabled,
+  ttl_warning_minutes: DEFAULT_UNIFIED_SETTINGS.ttl_warning_minutes,
+  language: DEFAULT_UNIFIED_SETTINGS.language,
+  delegation_granularity: DEFAULT_UNIFIED_SETTINGS.delegation_granularity,
+  default_executor: DEFAULT_UNIFIED_SETTINGS.default_executor,
+  developer_tools_enabled: DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
+  sidebar_title_status: DEFAULT_UNIFIED_SETTINGS.sidebar_title_status,
 };
 
 export const SETTINGS_BOUNDS = {
@@ -48,6 +116,9 @@ export const SETTINGS_BOUNDS = {
   weekly_reset_weekday: [0, 6] as const,
   weekly_reset_hour: [0, 23] as const,
   context_window_override: [0, 2_000_000] as const,
+  context_warn_pct: [30, 90] as const,
+  context_critical_pct: [40, 98] as const,
+  ttl_warning_minutes: [1, 30] as const,
 };
 
 const WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;
@@ -57,14 +128,50 @@ const KNOWN_STEP_TYPES = new Set([
   "CHECKPOINT",
   "SYSTEM_MESSAGE",
   "GENERIC",
+  "ERROR_MESSAGE",
 ]);
 const MODEL_TURN_TYPES = new Set(["PLANNER_RESPONSE"]);
 const USAGE_TYPES = new Set(["PLANNER_RESPONSE", "CHECKPOINT"]);
 const DEFAULT_STATIC_OVERHEAD = 12_000;
+/**
+ * Antigravity's built-in context ring is computed against a 512k window
+ * (`53.5K of 512K = 10%`). Keeping the monitor on the old 1M fallback made the
+ * same usage read 5% in our panel, so the two surfaces disagreed by 2x.
+ */
+export const DEFAULT_CONTEXT_WINDOW = 512_000;
+export const CLAUDE_CONTEXT_WINDOW = 200_000;
 const AUTOCOMPACT_RATIO = 0.05;
 const MAX_TURNS = 120;
 const MAX_CONVERSATIONS = 60;
 const MAX_FILES = 400;
+/** Antigravity conversation directories are UUIDs; skip unrelated scratch dirs. */
+const UUID_CONVERSATION_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const TRAJECTORY_DEFAULT_LIMIT = 160;
+const TRAJECTORY_MAX_LIMIT = 800;
+const TRAJECTORY_MAX_CALLS = 40;
+const TRAJECTORY_DETAIL_CHARS = 120_000;
+const TRAJECTORY_DETAIL_FIELD_CHARS = 60_000;
+const TRAJECTORY_MAX_ACTIVITY_GAP_MS = 10 * 60_000;
+
+/** One projected ledger row before it is grouped into a turn. */
+interface TrajectoryRowSeed {
+  kind: TrajectoryStepKind;
+  source: Dict;
+  sourceIndex: number;
+  call: Dict | null;
+  callIndex: number | null;
+  result: Dict | null;
+  /** AGY's explicit `Created At` for this call, when present. */
+  activityStart: Date | null;
+  /** AGY's explicit `Completed At` for this call, when present. */
+  activityEnd: Date | null;
+  callId: string | null;
+  parentCallId: string | null;
+  depth: number;
+  parent: TrajectoryRowSeed | null;
+}
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/gu;
 const FILE_URI_RE = /file:\/\/([^"'\\\s\]\},]+)/g;
@@ -323,13 +430,132 @@ export function windowLimitFor(model: string, override: number): number {
   if (override > 0) {
     return Math.trunc(override);
   }
-  return model.toLowerCase().includes("claude") ? 200_000 : 1_000_000;
+  return model.toLowerCase().includes("claude")
+    ? CLAUDE_CONTEXT_WINDOW
+    : DEFAULT_CONTEXT_WINDOW;
+}
+
+const CONTEXT_FIXED_BUCKET_KEYS = [
+  "system_prompt",
+  "system_tools",
+  "mcp_tools",
+  "skills",
+  "memory_files",
+] as const;
+
+/**
+ * Force the context breakdown to reconcile exactly with the authoritative
+ * prompt occupancy (`totalUsed`).
+ *
+ * Heuristic fixed buckets (system/tools/MCP/skills/memory) can legitimately
+ * sum above a small reported prompt after compaction. Truncating each scaled
+ * bucket keeps the fixed sum at or below `totalUsed`; any residual is then
+ * assigned to `host_context`, never left as an over-sum that host_context
+ * clamps to zero. Returns the reconciled integer total.
+ */
+export function reconcileContextBuckets(
+  bucketTokens: Record<string, number>,
+  totalUsed: number,
+): number {
+  const target = Math.max(
+    0,
+    Math.trunc(Number.isFinite(totalUsed) ? totalUsed : 0),
+  );
+  const keys = ["messages", "host_context", ...CONTEXT_FIXED_BUCKET_KEYS];
+  for (const key of keys) {
+    const value = bucketTokens[key];
+    bucketTokens[key] = Number.isFinite(value)
+      ? Math.max(0, Math.trunc(value))
+      : 0;
+  }
+
+  const fixedSum = (): number =>
+    CONTEXT_FIXED_BUCKET_KEYS.reduce((sum, key) => sum + bucketTokens[key], 0);
+  let fixed = fixedSum();
+  if (fixed > target) {
+    // Trim proportionally with a floor so the fixed buckets cannot overshoot.
+    const scale = target / fixed;
+    for (const key of CONTEXT_FIXED_BUCKET_KEYS) {
+      bucketTokens[key] = Math.floor(bucketTokens[key] * scale);
+    }
+    fixed = fixedSum();
+    bucketTokens.messages = 0;
+    bucketTokens.host_context = Math.max(0, target - fixed);
+  } else {
+    const messageBudget = Math.max(0, target - fixed);
+    bucketTokens.messages = Math.min(bucketTokens.messages, messageBudget);
+    bucketTokens.host_context = Math.max(
+      0,
+      messageBudget - bucketTokens.messages,
+    );
+  }
+
+  // Defensive final reconciliation for any future bucket combination.
+  let sum = keys.reduce((total, key) => total + bucketTokens[key], 0);
+  if (sum > target) {
+    let excess = sum - target;
+    for (const key of ["messages", "host_context", ...CONTEXT_FIXED_BUCKET_KEYS]) {
+      const trim = Math.min(bucketTokens[key], excess);
+      bucketTokens[key] -= trim;
+      excess -= trim;
+      if (excess === 0) break;
+    }
+  } else if (sum < target) {
+    bucketTokens.host_context += target - sum;
+  }
+  sum = keys.reduce((total, key) => total + bucketTokens[key], 0);
+  return sum;
 }
 
 /** Python-name alias retained for direct port consumers. */
 export const _window_limit_for = windowLimitFor;
 /** Python-name alias retained for direct port consumers. */
 export const estimate_tokens = estimateTokens;
+
+/**
+ * Exact session-cumulative main-session usage.
+ *
+ * Only `PLANNER_RESPONSE` rows are counted. `CHECKPOINT` rows repeat the live
+ * prompt size after a compaction, so including them would double-count.
+ */
+export function sessionUsageFromSteps(steps: Dict[]): SessionTokenUsage {
+  let uncached = 0;
+  let cached = 0;
+  let output = 0;
+  let calls = 0;
+  for (const step of steps) {
+    if (step.type !== "PLANNER_RESPONSE") {
+      continue;
+    }
+    const stepInput = Math.max(0, asInt(step.input_tokens));
+    const stepCached = Math.max(0, asInt(step.cache_read_tokens));
+    const stepOutput = Math.max(0, asInt(step.output_tokens));
+    const explicit =
+      step.has_token_data === true ||
+      stepInput > 0 ||
+      stepCached > 0 ||
+      stepOutput > 0;
+    if (!explicit) {
+      continue;
+    }
+    calls += 1;
+    uncached += stepInput;
+    cached += stepCached;
+    output += stepOutput;
+  }
+  const inputTotal = uncached + cached;
+  const total = inputTotal + output;
+  return {
+    uncached_input_tokens: uncached,
+    cached_tokens: cached,
+    output_tokens: output,
+    input_total_tokens: inputTotal,
+    total_tokens: total,
+    cache_hit_rate: inputTotal > 0 ? roundHalfEven(cached / inputTotal, 4) : null,
+    calls,
+    has_data: calls > 0,
+  };
+}
 
 function average(values: number[]): number {
   if (values.length === 0) {
@@ -497,7 +723,14 @@ function normalizeToolCalls(value: unknown): Dict[] {
     if (!isRecord(args)) {
       args = {};
     }
-    calls.push({ name, args });
+    const subCalls = item.sub_calls ?? item.subCalls ?? item.subtools ?? item.children;
+    calls.push({
+      name,
+      args,
+      call_id: text(item.call_id ?? item.callId ?? item.id) || null,
+      status: text(item.status),
+      sub_calls: normalizeToolCalls(subCalls),
+    });
   }
   return calls;
 }
@@ -581,6 +814,8 @@ export interface ContextMonitorOptions {
   now?: () => Date | number;
   /** Test seam for telemetry backfill caching. */
   analyzeStdout?: typeof analyzeStdout;
+  /** Test seam for native AGY step timing. */
+  agyTiming?: (conversationId: string) => AgyTimingTable;
 }
 
 export interface SnapshotOptions {
@@ -602,8 +837,32 @@ export class ContextMonitor {
 
   private readonly _clock: () => Date;
   private readonly _analyzeStdout: typeof analyzeStdout;
+  private readonly _agyTimingReader:
+    | ((conversationId: string) => AgyTimingTable)
+    | null;
   private readonly _transcriptCache = new Map<string, { signature: { mtimeNs: bigint; size: number }; steps: Dict[] }>();
   private readonly _convCache = new Map<string, { key: string; data: Dict }>();
+  /**
+   * Projected trajectory turns and stats keyed by the conversation object.
+   *
+   * `_convCache` reuses the same object while the transcript signature is
+   * unchanged, so a WeakMap hit means the projection is still valid. Both the
+   * trajectory and stats tabs read this, which removes a repeated full
+   * re-projection of every transcript row on each tab switch.
+   */
+  private static readonly _trajectoryProjectionCache =
+    new WeakMap<Dict, { turns: TrajectoryTurn[]; stats: TrajectoryStats }>();
+  /**
+   * On-disk mirror of the projection cache. A transcript is append-only, so
+   * when its signature is unchanged the projected turns are still valid across
+   * process restarts. Only the conversation currently being rebuilt is
+   * serialized, and a corrupt or stale file falls back to a fresh projection.
+   */
+  private readonly _trajectoryDiskCache = new Map<
+    string,
+    { key: string; turns: TrajectoryTurn[]; stats: TrajectoryStats }
+  >();
+  private readonly _trajectoryDiskCacheDir: string;
   private readonly _jobMetaCache = new Map<
     string,
     { signature: { mtimeNs: bigint; size: number }; data: Dict }
@@ -680,6 +939,8 @@ export class ContextMonitor {
       return new Date(Number.NaN);
     };
     this._analyzeStdout = options.analyzeStdout ?? analyzeStdout;
+    this._agyTimingReader = options.agyTiming ?? null;
+    this._trajectoryDiskCacheDir = path.join(this.stateDir, "trajectory-cache");
   }
 
   // -- settings ----------------------------------------------------------
@@ -704,7 +965,7 @@ export class ContextMonitor {
     return this.settingsPath;
   }
 
-  loadSettings(): MonitorSettings {
+  loadSettings(): MonitorSettingsV2 {
     let raw: Dict = {};
     try {
       const data = JSON.parse(fs.readFileSync(this.settingsPath, "utf8"));
@@ -714,17 +975,34 @@ export class ContextMonitor {
     } catch {
       raw = {};
     }
-    return this._coerceSettings(raw, DEFAULT_SETTINGS);
+    const monitorSettings = this._coerceSettings(raw, DEFAULT_SETTINGS);
+    let unified;
+    try {
+      unified = readUnifiedSettings(this.stateDir);
+    } catch {
+      // A malformed env override must not make Context Monitor snapshots fail.
+      unified = readUnifiedSettings(this.stateDir, { env: {} });
+    }
+    // `env_overrides` names process-level locks; it must never be persisted as
+    // monitor state or leak into the legacy monitor settings shape.
+    const { env_overrides: _envOverrides, ...unifiedSettings } = unified;
+    return {
+      ...monitorSettings,
+      ...unifiedSettings,
+      // Keep the legacy compact warning visible for older consumers; alert
+      // thresholds themselves are driven by the percentage settings below.
+      compact_warn_tokens: monitorSettings.compact_warn_tokens,
+    };
   }
 
-  load_settings(): MonitorSettings {
+  load_settings(): MonitorSettingsV2 {
     return this.loadSettings();
   }
 
-  private _coerceSettings(raw: unknown, base: MonitorSettings): MonitorSettings {
+  private _coerceSettings(raw: unknown, base: MonitorSettingsV2): MonitorSettingsV2 {
     const merged: Dict = { ...base };
     if (!isRecord(raw)) {
-      return merged as MonitorSettings;
+      return merged as MonitorSettingsV2;
     }
     for (const [key, bounds] of Object.entries(SETTINGS_BOUNDS)) {
       if (!(key in raw)) {
@@ -735,6 +1013,23 @@ export class ContextMonitor {
         continue;
       }
       merged[key] = Math.max(bounds[0], Math.min(bounds[1], Math.trunc(value)));
+    }
+    const warn = Number(merged.context_warn_pct);
+    const minimum = Math.max(Math.trunc(warn) + 5, 40);
+    const criticalCandidate =
+      typeof raw.context_critical_pct === "number" &&
+      Number.isFinite(raw.context_critical_pct)
+        ? raw.context_critical_pct
+        : Number(merged.context_critical_pct);
+    merged.context_critical_pct = Math.max(
+      minimum,
+      Math.min(98, Math.trunc(criticalCandidate)),
+    );
+    if (typeof raw.ttl_warning_enabled === "boolean") {
+      merged.ttl_warning_enabled = raw.ttl_warning_enabled;
+    }
+    if (raw.language === "auto" || raw.language === "zh" || raw.language === "en") {
+      merged.language = raw.language;
     }
     const mode = raw.reset_mode;
     if (typeof mode === "string" && (mode === "weekly" || mode === "custom")) {
@@ -748,26 +1043,86 @@ export class ContextMonitor {
     if (theme === "auto" || theme === "light" || theme === "dark") {
       merged.theme = theme;
     }
-    return merged as MonitorSettings;
+    return merged as MonitorSettingsV2;
   }
 
-  updateSettings(changes?: Dict | null): MonitorSettings {
+  updateSettings(changes?: Dict | null): MonitorSettingsV2 {
+    const patch = changes ?? {};
+    // Unified keys are validated strictly and persisted to config.json; wrong
+    // types surface as errors so app_job_action can return `_isError`.
+    const unifiedPatch = pickUnifiedSettingsPatch(patch);
+    if (Object.keys(unifiedPatch).length > 0) {
+      updateUnifiedSettings(this.stateDir, unifiedPatch, { env: {} });
+    }
     const current = this.loadSettings();
-    const updated = this._coerceSettings(changes ?? {}, current);
+    const updated = this._coerceSettings(patch, current);
     fs.mkdirSync(this.stateDir, { recursive: true });
     try {
-      atomicWriteJson(this.settingsPath, updated);
+      const { env_overrides: _envOverrides, ...persisted } = updated as Dict;
+      atomicWriteJson(this.settingsPath, persisted);
     } catch {
       // Persistence is best-effort, matching the Python monitor.
     }
-    return updated;
+    return this.loadSettings();
   }
 
-  update_settings(changes?: Dict | null): MonitorSettings {
+  update_settings(changes?: Dict | null): MonitorSettingsV2 {
     return this.updateSettings(changes);
   }
 
   // -- transcript parsing ------------------------------------------------
+
+  private _agyTiming(conversationId: string): AgyTimingTable {
+    if (this._agyTimingReader !== null) {
+      return this._agyTimingReader(conversationId);
+    }
+    return readAgyTiming(
+      path.join(this.antigravityDir, "conversations", `${conversationId}.db`),
+    );
+  }
+
+  private _agyTimingSignature(conversationId: string): string {
+    return (
+      timingSignature(
+        path.join(this.antigravityDir, "conversations", `${conversationId}.db`),
+      ) ?? "missing"
+    );
+  }
+
+  private _brainConversationDirs(): Array<{
+    id: string;
+    dir: string;
+    transcript: string;
+    mtimeMs: number;
+  }> {
+    const brain = path.join(this.antigravityDir, "brain");
+    if (!isDir(brain)) return [];
+    let conversationIds: string[];
+    try {
+      conversationIds = fs.readdirSync(brain);
+    } catch {
+      return [];
+    }
+    const entries: Array<{ id: string; dir: string; transcript: string; mtimeMs: number }> = [];
+    for (const conversationId of conversationIds) {
+      const dir = path.join(brain, conversationId);
+      if (!isDir(dir)) continue;
+      const transcript = path.join(dir, ".system_generated", "logs", "transcript.jsonl");
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(dir).mtimeMs;
+      } catch {
+        continue;
+      }
+      const transcriptSig = statSignature(transcript);
+      if (transcriptSig) {
+        // `statSignature` only exposes nanosecond mtime; reconstruct ms.
+        mtimeMs = Math.max(mtimeMs, Number(transcriptSig.mtimeNs / 1_000_000n));
+      }
+      entries.push({ id: conversationId, dir, transcript, mtimeMs });
+    }
+    return entries.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  }
 
   private _transcriptPaths(): string[] {
     const brain = path.join(this.antigravityDir, "brain");
@@ -838,12 +1193,17 @@ export class ContextMonitor {
         input_tokens: Math.max(0, asInt(raw.input_tokens)),
         cache_read_tokens: Math.max(0, asInt(raw.cache_read_tokens)),
         output_tokens: Math.max(0, asInt(raw.output_tokens)),
+        has_token_data:
+          "input_tokens" in raw ||
+          "cache_read_tokens" in raw ||
+          "output_tokens" in raw,
         content: text(raw.content),
         content_truncated:
           Array.isArray(raw.truncated_fields) &&
           raw.truncated_fields.some((entry: unknown) => text(entry) === "content"),
         thinking: text(raw.thinking),
         tool_calls: normalizeToolCalls(raw.tool_calls),
+        error: text(raw.error),
       });
     }
     let model = "";
@@ -917,26 +1277,88 @@ export class ContextMonitor {
     return candidates;
   }
 
-  private _inferProject(steps: Dict[], jobRoots: string[]): string | null {
+  private _inferProject(
+    steps: Dict[],
+    jobRoots: string[],
+    conversationId?: string | null,
+    jobs: Dict[] = [],
+  ): string | null {
+    // Job metadata records the workspace a conversation actually dispatched
+    // work into. It survives a repo rename even when the old file paths remain
+    // in the transcript and the old directory no longer exists.
+    if (conversationId) {
+      const related = jobs
+        .filter(
+          (job) =>
+            text(job.origin_conversation_id) === conversationId &&
+            text(job.project_root),
+        )
+        .sort((left, right) => asInt(right.start_epoch) - asInt(left.start_epoch));
+      const live = related.find((job) => isDir(normPath(job.project_root)));
+      if (live) {
+        return normPath(live.project_root);
+      }
+    }
+
     const candidates = ContextMonitor._projectCandidates(steps);
     if (candidates.length === 0) {
       return null;
     }
-    for (const candidate of candidates) {
+
+    const rootFor = (candidate: string): string | null => {
+      const normalized = normPath(candidate);
       for (const root of jobRoots) {
-        const normalized = normPath(candidate);
         if (normalized === root || normalized.startsWith(`${root}/`)) {
           return root;
         }
+      }
+      return null;
+    };
+
+    // Prefer a candidate under a job root that still exists on disk. A stale
+    // job root from a renamed project must not pin the conversation to a dead
+    // path when the transcript also references the current checkout.
+    for (const candidate of candidates) {
+      const root = rootFor(candidate);
+      if (root !== null && isDir(root)) {
+        return root;
+      }
+    }
+    for (const candidate of candidates) {
+      if (!isDir(candidate) && !isFile(candidate)) {
+        continue;
+      }
+      const root = rootFor(candidate);
+      return root ?? candidate;
+    }
+
+    for (const candidate of candidates) {
+      const root = rootFor(candidate);
+      if (root !== null) {
+        return root;
       }
     }
     return candidates[0];
   }
 
-  private _scanConversations(jobRoots: string[]): Dict[] {
+  private _scanConversations(jobRoots: string[], jobs: Dict[] = []): Dict[] {
     const conversations: Dict[] = [];
+    const seenConversationIds = new Set<string>();
     const livePaths = new Set<string>();
-    const rootsKey = jobRoots.join("|");
+    // Project inference now also reads job metadata, so a newly dispatched job
+    // must invalidate the cached conversation even when its transcript has not
+    // changed yet (for example, right after a workspace rename).
+    const rootsKey = [
+      ...jobRoots,
+      ...jobs
+        .filter((job) => job.origin_conversation_id)
+        .map(
+          (job) =>
+            `${text(job.origin_conversation_id)}:${text(job.project_root)}:${asInt(
+              job.start_epoch,
+            )}`,
+        ),
+    ].join("|");
     for (const target of this._transcriptPaths()) {
       livePaths.add(target);
       if (conversations.length >= MAX_CONVERSATIONS * 2) {
@@ -951,10 +1373,12 @@ export class ContextMonitor {
       const conversationId = path.basename(path.dirname(path.dirname(path.dirname(target))));
       const annotationPath = path.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
       const annotationSig = statSignature(annotationPath);
-      const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
+      const timingSig = this._agyTimingSignature(conversationId);
+      const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${timingSig}:${rootsKey}`;
       const cachedConv = this._convCache.get(target);
       if (cachedConv && cachedConv.key === cacheKey) {
         conversations.push(cachedConv.data);
+        seenConversationIds.add(conversationId);
         continue;
       }
       const cachedSteps = this._transcriptCache.get(target);
@@ -965,11 +1389,36 @@ export class ContextMonitor {
       if (steps.length === 0) {
         continue;
       }
-      const conversation = this._buildConversation(conversationId, target, steps, jobRoots);
+      const conversation = this._buildConversation(
+        conversationId,
+        target,
+        steps,
+        jobRoots,
+        jobs,
+      );
       if (conversation !== null) {
+        conversation._trajectoryCacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${timingSig}`;
         this._convCache.set(target, { key: cacheKey, data: conversation });
         conversations.push(conversation);
+        seenConversationIds.add(conversationId);
       }
+    }
+    // A brand-new `brain/<uuid>` directory may have no transcript yet (or an
+    // empty one). It is still the freshest active conversation and must be able
+    // to take focus instead of leaving the panel on the previous session.
+    for (const entry of this._brainConversationDirs()) {
+      if (seenConversationIds.has(entry.id)) continue;
+      if (!UUID_CONVERSATION_RE.test(entry.id)) continue;
+      const conversation = this._buildConversation(entry.id, entry.transcript, [], jobRoots, jobs);
+      if (!conversation) continue;
+      const updated = new Date(entry.mtimeMs);
+      conversation.updated_dt = updated;
+      conversation.created_dt = updated;
+      conversation.turns_count = 0;
+      conversation.title =
+        this._annotationTitle(entry.id) || `新会话 ${path.basename(entry.id).slice(0, 8)}`;
+      conversations.push(conversation);
+      seenConversationIds.add(entry.id);
     }
     for (const cachedPath of [...this._transcriptCache.keys()]) {
       if (!livePaths.has(cachedPath)) {
@@ -990,11 +1439,12 @@ export class ContextMonitor {
     target: string,
     steps: Dict[],
     jobRoots: string[],
+    jobs: Dict[],
   ): Dict | null {
     const userInputs = steps.filter((step) => step.type === "USER_INPUT");
     const firstUser = userInputs.length > 0 ? userInputs[0] : null;
     const annotation = this._annotationTitle(conversationId);
-    const projectRoot = this._inferProject(steps, jobRoots);
+    const projectRoot = this._inferProject(steps, jobRoots, conversationId, jobs);
     let model = "";
     for (const step of steps) {
       if (step.type === "PLANNER_RESPONSE" && step.model) {
@@ -1015,6 +1465,8 @@ export class ContextMonitor {
       title = annotation;
     } else if (firstUser !== null) {
       title = snippet(firstUser.content) || `对话 ${path.basename(conversationId).slice(0, 8)}`;
+    } else if (steps.length === 0) {
+      title = `新会话 ${path.basename(conversationId).slice(0, 8)}`;
     } else {
       title = `子代理会话 ${path.basename(conversationId).slice(0, 8)}`;
       for (const step of steps.slice(0, 8)) {
@@ -1065,10 +1517,1072 @@ export class ContextMonitor {
       turns_count: turns.filter((turn) => turn.kind === "turn").length,
       updated_dt: updatedDt,
       created_dt: createdDt,
+      _agyTiming: this._agyTiming(conversationId),
     };
   }
 
   // -- turns -------------------------------------------------------------
+
+  private _jobRoots(jobs: Dict[]): string[] {
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    for (const job of jobs) {
+      if (!job.project_root) {
+        continue;
+      }
+      const normalized = normPath(job.project_root);
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        roots.push(normalized);
+      }
+    }
+    return roots;
+  }
+
+  private static _trajectoryStepKind(step: Dict): TrajectoryStepKind {
+    if (step.type === "USER_INPUT") return "user";
+    if (step.type === "CHECKPOINT") return "compaction";
+    if (step.type === "SYSTEM_MESSAGE") return "system";
+    if (step.type === "ERROR_MESSAGE") return "error";
+    if (step.type === "GENERIC") return step.status === "ERROR" ? "error" : "tool";
+    if (step.status === "ERROR") return "error";
+    return "assistant";
+  }
+
+  private static _trajectoryCallParts(call: Dict): {
+    name: string;
+    label: string;
+    server: string | null;
+    tool: string | null;
+  } {
+    const name = text(call.name);
+    const args = isRecord(call.args) ? call.args : {};
+    if (name === "call_mcp_tool") {
+      const server = argValue(args, "ServerName", "server");
+      const tool = argValue(args, "ToolName", "tool_name");
+      const label = [server, tool].filter(Boolean).join(".") || "MCP 工具";
+      return { name, label, server: server || null, tool: tool || null };
+    }
+    return {
+      name,
+      label: ContextMonitor._toolLabel({ tool_calls: [call] }) || name || "工具",
+      server: null,
+      tool: null,
+    };
+  }
+
+  private static _trajectoryArgsPreview(call: Dict, limit = 160): string {
+    const args = isRecord(call.args) ? call.args : {};
+    const name = text(call.name);
+    const primary =
+      name === "call_mcp_tool"
+        ? argValue(args, "Arguments", "arguments")
+        : argValue(
+            args,
+            "CommandLine",
+            "command",
+            "Path",
+            "path",
+            "TargetFile",
+            "file_path",
+            "Query",
+            "query",
+            "Prompt",
+            "prompt",
+          );
+    const source = primary || (Object.keys(args).length ? pyJsonDumps(args) : "");
+    return snippet(source, limit);
+  }
+
+  private static _trajectoryUsage(step: Dict): TrajectoryUsage | null {
+    if (!USAGE_TYPES.has(step.type)) {
+      return null;
+    }
+    const input = Math.max(0, asInt(step.input_tokens));
+    const cacheRead = Math.max(0, asInt(step.cache_read_tokens));
+    const output = Math.max(0, asInt(step.output_tokens));
+    const prompt = input + cacheRead;
+    return {
+      input_tokens: input,
+      cache_read_tokens: cacheRead,
+      output_tokens: output,
+      total_prompt_tokens: prompt,
+      cache_hit_rate: rate(cacheRead, prompt),
+    };
+  }
+
+  private static _trajectoryCallId(step: Dict, call: Dict, index: number): string {
+    return text(call.call_id) || `s${asInt(step.step_index)}-c${index}`;
+  }
+
+  /** Strip AGY's Created/Completed banner from a tool result payload. */
+  private static _trajectoryResultText(step: Dict): string {
+    return text(step.content)
+      .replace(
+        /^(?:Created At:[^\n]*\nCompleted At:[^\n]*\n)+/,
+        "",
+      )
+      .trim();
+  }
+
+  /**
+   * Read the first explicit tool span from a GENERIC payload.
+   *
+   * AGY writes `Created At` / `Completed At` into the result body. The row's
+   * own `created_at` is the start of that span, not its completion, so using
+   * it as an end boundary overstates every tool. Some payloads repeat the
+   * pair; only the first pair belongs to this call.
+   */
+  private static _trajectoryResultSpan(step: Dict): {
+    start: Date | null;
+    end: Date | null;
+  } {
+    const match =
+      /(?:^|\n)Created At:\s*([^\n]+)\nCompleted At:\s*([^\n]+)/.exec(
+        text(step.content),
+      );
+    if (!match) {
+      return { start: null, end: null };
+    }
+    const start = parseIsoLocal(match[1].trim());
+    const end = parseIsoLocal(match[2].trim());
+    if (start === null || end === null || end.getTime() < start.getTime()) {
+      return { start, end: null };
+    }
+    return { start, end };
+  }
+
+  private static _trajectoryToolCallValue(
+    step: Dict,
+    call: Dict,
+    index: number,
+    result: Dict | null,
+    startedAt: Date | null,
+    completedAt: Date | null,
+    parentCallId: string | null,
+    depth: number,
+  ): TrajectoryToolCall {
+    const parts = ContextMonitor._trajectoryCallParts(call);
+    const callId = ContextMonitor._trajectoryCallId(step, call, index);
+    const created =
+      startedAt ??
+      (result === null ? null : ContextMonitor._trajectoryResultSpan(result).start) ??
+      (step.created_at instanceof Date ? step.created_at : null);
+    const ended =
+      completedAt ??
+      (result === null ? null : ContextMonitor._trajectoryResultSpan(result).end) ??
+      null;
+    const rawDuration =
+      created !== null && ended !== null
+        ? Math.max(0, ended.getTime() - created.getTime())
+        : null;
+    const duration =
+      rawDuration !== null &&
+      rawDuration > 0 &&
+      rawDuration <= TRAJECTORY_MAX_ACTIVITY_GAP_MS
+        ? rawDuration
+        : null;
+    const subCalls = Array.isArray(call.sub_calls) ? call.sub_calls : [];
+    return {
+      name: parts.name,
+      label: parts.label,
+      server: parts.server,
+      tool: parts.tool,
+      args_preview: ContextMonitor._trajectoryArgsPreview(call),
+      has_detail: true,
+      call_id: callId,
+      call_index: index,
+      parent_call_id: parentCallId,
+      depth,
+      status: text(result?.status) || text(call.status) || text(step.status),
+      result_step_index:
+        result !== null && Number.isFinite(asInt(result.step_index, Number.NaN))
+          ? asInt(result.step_index)
+          : null,
+      result_preview:
+        result === null
+          ? ""
+          : text(result.status) === "ERROR"
+            ? ContextMonitor._trajectoryPreview(result, "error")
+            : snippet(ContextMonitor._trajectoryResultText(result), 120),
+      // Nested dispatch has no independent start/end pair in AGY; copying the
+      // parent span onto it would invent a measurement.
+      duration_ms: depth > 0 ? null : duration,
+      duration_estimated: depth > 0 ? false : duration !== null,
+      subtools: subCalls
+        .slice(0, TRAJECTORY_MAX_CALLS)
+        .map((sub: Dict, subIndex: number) =>
+          ContextMonitor._trajectoryToolCallValue(
+            step,
+            sub,
+            subIndex,
+            null,
+            null,
+            null,
+            callId,
+            depth + 1,
+          ),
+        ),
+    };
+  }
+
+  private static _trajectoryTools(
+    step: Dict,
+    results: Dict[] = [],
+  ): TrajectoryToolCall[] {
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    return calls
+      .slice(0, TRAJECTORY_MAX_CALLS)
+      .map((call: Dict, index: number) =>
+        ContextMonitor._trajectoryToolCallValue(
+          step,
+          call,
+          index,
+          results[index] ?? null,
+          null,
+          null,
+          null,
+          0,
+        ),
+      );
+  }
+
+  private static _trajectoryStepLabel(step: Dict, kind: TrajectoryStepKind): string {
+    if (kind === "user") {
+      return ContextMonitor._trajectoryUserLabel(step);
+    }
+    if (kind === "compaction") {
+      return "上下文压缩";
+    }
+    if (kind === "system") {
+      return "系统消息";
+    }
+    if (kind === "tool") {
+      const content = ContextMonitor._trajectoryResultText(step) || text(step.content);
+      const firstLine = content.split(/\r?\n/).find((line: string) => line.trim());
+      return snippet(firstLine || "工具结果", 80);
+    }
+    if (kind === "error") {
+      return snippet(step.error || step.content, 80) || "执行失败";
+    }
+    const tools = ContextMonitor._toolLabel(step);
+    return tools || snippet(step.content, 80) || step.model || "模型响应";
+  }
+
+  private static _trajectoryRowLabel(seed: TrajectoryRowSeed): string {
+    if (seed.call === null) {
+      return ContextMonitor._trajectoryStepLabel(seed.source, seed.kind);
+    }
+    const parts = ContextMonitor._trajectoryCallParts(seed.call);
+    return parts.label || parts.name || "工具";
+  }
+
+  private static _trajectoryUserText(step: Dict): string {
+    let source = text(step.content)
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")
+      .replace(/The current local time is:[^\n]*/gi, " ");
+    const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(source);
+    if (request) {
+      source = request[1];
+    }
+    return source
+      .replace(/<\/?USER_REQUEST>/gi, " ")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  private static _trajectoryUserLabel(step: Dict): string {
+    return snippet(ContextMonitor._trajectoryUserText(step), 80) || "用户输入";
+  }
+
+  private static _trajectoryTurnLabel(step: Dict): string {
+    return snippet(ContextMonitor._trajectoryUserText(step), 48) || "用户输入";
+  }
+
+  private static _trajectoryPreview(step: Dict, kind: TrajectoryStepKind): string {
+    if (kind === "error") {
+      return snippet(step.error || step.content || "执行失败", 160);
+    }
+    if (kind === "tool") {
+      const firstLine = (ContextMonitor._trajectoryResultText(step) || text(step.content))
+        .split(/\r?\n/)
+        .map((line: string) => line.trim())
+        .find(Boolean);
+      return snippet(firstLine || "无输出", 120);
+    }
+    const source = text(step.content) || text(step.thinking);
+    return snippet(source, 160);
+  }
+
+  /**
+   * Project one ledger row. Message/ledger rows come straight from a
+   * transcript row; tool rows are one call each, with the following GENERIC
+   * rows bound to calls by index.
+   */
+  private static _trajectorySeedStep(
+    seed: TrajectoryRowSeed,
+    position: number,
+    previousBoundary: Date | null,
+    parentStepIndex: number | null,
+    nativeTiming: AgyStepTiming | null,
+  ): TrajectoryStep {
+    const step = seed.source;
+    const kind = seed.kind;
+    const created = step.created_at instanceof Date ? step.created_at : null;
+    const resultSpan =
+      seed.result === null
+        ? { start: null, end: null }
+        : ContextMonitor._trajectoryResultSpan(seed.result);
+    const resultEnd = seed.activityEnd ?? resultSpan.end;
+    // AGY's assistant timestamp is when the dispatch was recorded; its route
+    // through each tool result gives us the only measurable boundaries.
+    const startedAt =
+      kind === "tool" && seed.call !== null
+        ? seed.activityStart
+        : kind === "assistant" || kind === "error"
+          ? previousBoundary
+          : null;
+    const endedAt = kind === "tool" && seed.call !== null ? resultEnd : created;
+    const rawDuration =
+      startedAt !== null && endedAt !== null
+        ? Math.max(0, endedAt.getTime() - startedAt.getTime())
+        : null;
+    const duration =
+      rawDuration !== null &&
+      rawDuration > 0 &&
+      rawDuration <= TRAJECTORY_MAX_ACTIVITY_GAP_MS
+        ? rawDuration
+        : null;
+    const content = text(step.content);
+    const thinking = text(step.thinking);
+    const hasTools = Array.isArray(step.tool_calls) && step.tool_calls.length > 0;
+    const native =
+      kind === "assistant" && seed.call === null ? nativeTiming : null;
+    const nativeStart = native?.started_ms ?? null;
+    const nativeFirst = native?.first_token_ms ?? null;
+    const nativeFinish = native?.finished_ms ?? null;
+    const positiveSpan = (start: number | null, end: number | null): number | null =>
+      start !== null && end !== null && end > start ? end - start : null;
+    // AGY records field 6 as the first output boundary. For a text step that
+    // is the first token, so f6-f1 is TTFT and f7-f6 is decode. For a step
+    // that dispatches tools, f6 is the dispatch point: f6-f1 covers the whole
+    // generation (including reasoning and tool arguments), while f7-f6 is tool
+    // time. Tool arguments can be huge (whole files) and are copied rather than
+    // decoded at chat speed, so they must not feed the TPS ratio.
+    const nativeTtft = hasTools
+      ? null
+      : positiveSpan(nativeStart, nativeFirst);
+    const nativeDecode = hasTools
+      ? null
+      : positiveSpan(nativeFirst, nativeFinish);
+    const nativeModel = hasTools
+      ? positiveSpan(nativeStart, nativeFirst)
+      : positiveSpan(nativeStart, nativeFinish);
+    const nativeTokens = native?.usage?.output_tokens ?? 0;
+    const timingNative =
+      native !== null && (nativeModel !== null || nativeTtft !== null);
+    const calls =
+      seed.call === null
+        ? []
+        : [
+            ContextMonitor._trajectoryToolCallValue(
+              step,
+              seed.call,
+              seed.callIndex ?? 0,
+              seed.result,
+              startedAt,
+              resultEnd,
+              seed.parentCallId,
+              seed.depth,
+            ),
+          ];
+    const label = ContextMonitor._trajectoryRowLabel(seed);
+    const preview =
+      seed.result !== null
+        ? snippet(ContextMonitor._trajectoryResultText(seed.result), 160)
+        : seed.call !== null
+          ? ContextMonitor._trajectoryArgsPreview(seed.call)
+          : ContextMonitor._trajectoryPreview(step, kind);
+    // Nested calls are only expanded when the transcript explicitly carries
+    // them. AGY records no start/end pair for a sub-call, so its parent span
+    // must not be copied onto the child as if it were measured.
+    return {
+      step_index: position,
+      kind,
+      type: text(step.type),
+      source: text(step.source),
+      label,
+      preview,
+      created_at:
+        timingNative && nativeStart !== null
+          ? iso(new Date(nativeStart)) ?? ""
+          : iso(duration !== null ? startedAt : created) ?? "",
+      ended_at:
+        timingNative && nativeStart !== null && nativeModel !== null
+          ? iso(new Date(nativeStart + nativeModel))
+          : duration !== null
+            ? iso(endedAt)
+            : null,
+      // AGY only persists a completion timestamp. For a model row, the span to
+      // the next row covers inference plus tool dispatch; for an output row it
+      // covers the tool itself. The UI must show the estimate marker.
+      duration_ms:
+        seed.kind === "subtool"
+          ? null
+          : timingNative && nativeModel !== null
+            ? nativeModel
+            : duration,
+      // Every duration here is inferred from adjacent timestamps, including
+      // tool outputs; none of them is a native start/end pair.
+      duration_estimated:
+        seed.kind === "subtool"
+          ? false
+          : timingNative && nativeModel !== null
+            ? false
+            : duration !== null,
+      ttft_ms: nativeTtft,
+      model_ms: timingNative && nativeModel !== null ? nativeModel : null,
+      decode_ms: timingNative ? nativeDecode : null,
+      decode_tokens: timingNative && nativeDecode !== null ? nativeTokens : 0,
+      timing_native: timingNative,
+      model: text(step.model),
+      status:
+        kind === "error" || (seed.result !== null && text(seed.result.status) === "ERROR")
+          ? "ERROR"
+          : text(step.status),
+      usage: seed.call === null ? ContextMonitor._trajectoryUsage(step) : null,
+      tool_calls: calls,
+      text_len: seed.call === null ? content.length : 0,
+      thinking_len: thinking.length,
+      has_detail: Boolean(
+        seed.call !== null || content || thinking || step.error,
+      ),
+      source_step_index: Number.isFinite(asInt(step.step_index, Number.NaN))
+        ? asInt(step.step_index)
+        : null,
+      parent_step_index: parentStepIndex,
+      depth: seed.call === null ? 0 : seed.depth + 1,
+      call_id: seed.callId,
+      call_index: seed.callIndex,
+    };
+  }
+
+  private static _emptyUsage(): TrajectoryUsage {
+    return {
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+      total_prompt_tokens: 0,
+      cache_hit_rate: 0,
+    };
+  }
+
+  private static _addUsage(total: TrajectoryUsage, step: Dict): void {
+    const usage = ContextMonitor._trajectoryUsage(step);
+    if (usage === null) {
+      return;
+    }
+    total.input_tokens += usage.input_tokens;
+    total.cache_read_tokens += usage.cache_read_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.total_prompt_tokens += usage.total_prompt_tokens;
+  }
+
+  private static _trajectoryStepDetail(
+    turn: TrajectoryTurn,
+    step: TrajectoryStep,
+  ): TrajectoryStepStat {
+    const usage = step.usage;
+    const directCalls = turn.steps.filter(
+      (entry) =>
+        entry.kind === "tool" &&
+        entry.parent_step_index === step.step_index,
+    );
+    const toolCounts = new Map<string, number>();
+    for (const call of directCalls) {
+      const name = call.tool_calls[0]?.label || call.label;
+      toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1);
+    }
+    const isModel = step.kind === "assistant";
+    const modelMs = isModel ? step.model_ms ?? step.duration_ms : null;
+    const output = usage?.output_tokens ?? 0;
+    const decodeMs = isModel ? step.decode_ms : null;
+    const decodeTokens = isModel ? step.decode_tokens : 0;
+    const toolMs =
+      step.kind === "tool" || step.kind === "error" ? step.duration_ms : null;
+    return {
+      step_index: step.step_index,
+      kind: step.kind,
+      label: step.label,
+      detail: step.preview,
+      status: step.status,
+      started_at: step.created_at,
+      context_tokens: usage?.total_prompt_tokens ?? 0,
+      output_tokens: output,
+      cache_read_tokens: usage?.cache_read_tokens ?? 0,
+      cache_hit_rate: usage?.cache_hit_rate ?? 0,
+      ttft_ms: isModel ? step.ttft_ms : null,
+      model_ms: modelMs,
+      decode_ms: decodeMs,
+      decode_tokens: decodeTokens,
+      tps:
+        decodeMs !== null && decodeMs >= 20 && decodeTokens > 0
+          ? roundHalfEven((decodeTokens / decodeMs) * 1000, 1)
+          : null,
+      timing_native: step.timing_native,
+      tool_ms: toolMs,
+      wall_ms: step.duration_ms,
+      tool_calls: [...toolCounts.entries()].map(([name, count]) => ({ name, count })),
+      tool_errors: directCalls.filter(
+        (call) => (call.tool_calls[0]?.status ?? "").toUpperCase() === "ERROR",
+      ).length,
+      tool_pending: directCalls.filter(
+        (call) => (call.tool_calls[0]?.result_step_index ?? null) === null,
+      ).length,
+    };
+  }
+
+  /**
+   * Flatten transcript rows into DSH-shaped cells.
+   *
+   * AGY records an assistant row with `tool_calls`, then one `GENERIC` row per
+   * dispatched call. DSH renders one tool row per call, so bind those results
+   * by index and drop the now-consumed result rows. A nested dispatch is only
+   * emitted when the transcript itself carries `sub_calls`; no call hierarchy
+   * is invented for ordinary tools.
+   */
+  private static _trajectorySeeds(steps: Dict[]): TrajectoryRowSeed[] {
+    const seeds: TrajectoryRowSeed[] = [];
+    let index = 0;
+    const makeSeed = (
+      kind: TrajectoryStepKind,
+      source: Dict,
+      sourceIndex: number,
+      options: {
+        call?: Dict | null;
+        callIndex?: number | null;
+        result?: Dict | null;
+        callId?: string | null;
+        parentCallId?: string | null;
+        depth?: number;
+        parent?: TrajectoryRowSeed | null;
+        activityStart?: Date | null;
+        activityEnd?: Date | null;
+      } = {},
+    ): TrajectoryRowSeed => ({
+      kind,
+      source,
+      sourceIndex,
+      call: options.call ?? null,
+      callIndex: options.callIndex ?? null,
+      result: options.result ?? null,
+      activityStart: options.activityStart ?? null,
+      activityEnd: options.activityEnd ?? null,
+      callId: options.callId ?? null,
+      parentCallId: options.parentCallId ?? null,
+      depth: options.depth ?? 0,
+      parent: options.parent ?? null,
+    });
+    while (index < steps.length) {
+      const step = steps[index];
+      const kind = ContextMonitor._trajectoryStepKind(step);
+      if (kind !== "assistant") {
+        seeds.push(makeSeed(kind, step, index));
+        index += 1;
+        continue;
+      }
+
+      seeds.push(makeSeed(kind, step, index));
+      const assistantSeed = seeds[seeds.length - 1];
+
+      let cursor = index + 1;
+      const results: Dict[] = [];
+      while (cursor < steps.length && steps[cursor].type === "GENERIC") {
+        results.push(steps[cursor]);
+        cursor += 1;
+      }
+      const calls = (Array.isArray(step.tool_calls) ? step.tool_calls : []).slice(
+        0,
+        TRAJECTORY_MAX_CALLS,
+      );
+      // Results are persisted in dispatch order. Prefer each result's own
+      // explicit span; only fall back to the previous boundary when AGY did
+      // not record one.
+      let previousResult = step.created_at instanceof Date ? step.created_at : null;
+      calls.forEach((call: Dict, callIndex: number) => {
+        const result = results[callIndex] ?? null;
+        const span =
+          result === null
+            ? { start: null, end: null }
+            : ContextMonitor._trajectoryResultSpan(result);
+        const activityStart = span.start ?? previousResult;
+        const callId = ContextMonitor._trajectoryCallId(step, call, callIndex);
+        const seed = makeSeed("tool", step, index, {
+          call,
+          callIndex,
+          result,
+          callId,
+          parent: assistantSeed,
+          activityStart,
+          activityEnd: span.end,
+        });
+        seeds.push(seed);
+        const subCalls = Array.isArray(call.sub_calls) ? call.sub_calls : [];
+        subCalls.slice(0, TRAJECTORY_MAX_CALLS).forEach((sub: Dict, subIndex: number) => {
+          seeds.push(
+            makeSeed("subtool", step, index, {
+              call: sub,
+              callIndex: subIndex,
+              callId: ContextMonitor._trajectoryCallId(step, sub, subIndex),
+              parentCallId: callId,
+              depth: 1,
+              parent: seed,
+            }),
+          );
+        });
+        if (span.end !== null) {
+          previousResult = span.end;
+        }
+      });
+      // A call-less assistant dispatch can still leave results (for example a
+      // host-side action). Keep them visible instead of silently dropping them.
+      for (let extra = calls.length; extra < results.length; extra += 1) {
+        seeds.push(
+          makeSeed(
+            ContextMonitor._trajectoryStepKind(results[extra]),
+            results[extra],
+            cursor - results.length + extra,
+          ),
+        );
+      }
+      index = cursor;
+    }
+    return seeds;
+  }
+
+  /**
+   * Group AGY transcript rows into DSH-shaped turns.
+   *
+   * AGY writes a `USER_INPUT` row, then one `PLANNER_RESPONSE` per model step.
+   * The `GENERIC` rows that follow a planner step are tool results, so they
+   * belong to that step's turn rather than opening a new one. A `CHECKPOINT`
+   * is a compaction boundary: rows before it stay in the ledger, but only rows
+   * from the checkpoint onward sit in the live context window.
+   */
+  private static _trajectoryTurns(
+    steps: Dict[],
+    timing: AgyTimingTable | null,
+  ): TrajectoryTurn[] {
+    const turns: TrajectoryTurn[] = [];
+    const seeds = ContextMonitor._trajectorySeeds(steps);
+    const parentIndexes = new Map<TrajectoryRowSeed, number>();
+    const stepObjects: TrajectoryStep[] = [];
+    const seedByObject = new Map<TrajectoryStep, TrajectoryRowSeed>();
+    let previousBoundary: Date | null = null;
+    for (const [projected, seed] of seeds.entries()) {
+      const parent =
+        seed.parent === null ? null : parentIndexes.get(seed.parent) ?? null;
+      const sourceIndex = asInt(seed.source.step_index, Number.NaN);
+      const nativeTiming =
+        timing !== null && Number.isFinite(sourceIndex)
+          ? timing.steps.get(sourceIndex) ?? null
+          : null;
+      const step = ContextMonitor._trajectorySeedStep(
+        seed,
+        projected,
+        previousBoundary,
+        parent,
+        nativeTiming,
+      );
+      parentIndexes.set(seed, step.step_index);
+      stepObjects.push(step);
+      seedByObject.set(step, seed);
+      const resultEnd =
+        seed.activityEnd ??
+        (seed.result === null
+          ? null
+          : ContextMonitor._trajectoryResultSpan(seed.result).end);
+      const sourceCreated =
+        seed.source.created_at instanceof Date ? seed.source.created_at : null;
+      // A nested row is a structural child of the parent call, not another
+      // transcript event; advancing to its source timestamp would rewind the
+      // shared boundary to the assistant dispatch time.
+      if (seed.kind !== "subtool") {
+        if (seed.kind === "tool" && seed.call !== null) {
+          if (resultEnd !== null) previousBoundary = resultEnd;
+        } else if (seed.kind === "tool") {
+          if (sourceCreated !== null) previousBoundary = sourceCreated;
+        } else if (sourceCreated !== null) {
+          previousBoundary = sourceCreated;
+        }
+      }
+    }
+    let current: TrajectoryTurn | null = null;
+    let turnNumber = 0;
+    let pendingLabel = "";
+
+    const openTurn = (label: string, kind: "turn" | "between", at: string): TrajectoryTurn => {
+      turnNumber = kind === "turn" ? turnNumber + 1 : turnNumber;
+      const turn: TrajectoryTurn = {
+        id: kind === "turn" ? `turn-${turnNumber}` : `between-${turnNumber || 0}-${turns.length}`,
+        turn_number: turnNumber,
+        kind,
+        label,
+        started_at: at,
+        ended_at: at,
+        steps: [],
+        usage: ContextMonitor._emptyUsage(),
+        llm_ms: 0,
+        tool_ms: 0,
+        step_count: 0,
+        wall_ms: null,
+      };
+      turns.push(turn);
+      return turn;
+    };
+
+    const stepEnd = (step: TrajectoryStep): string =>
+      step.ended_at || step.created_at;
+
+    stepObjects.forEach((step) => {
+      const kind = step.kind;
+      if (kind === "compaction") {
+        // DSH records compaction as a contribution inside the turn, not as a
+        // new turn. Keep the same shape: it is a visible boundary row, and the
+        // turn's token totals still describe the whole turn.
+        if (current === null) {
+          current = openTurn("上下文压缩", "between", step.created_at);
+        }
+        current.steps.push(step);
+        current.ended_at = stepEnd(step) || current.started_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+
+      if (kind === "user") {
+        pendingLabel =
+          ContextMonitor._trajectoryTurnLabel(
+            seedByObject.get(step)?.source ?? {},
+          ) || "用户输入";
+        current = openTurn(pendingLabel, "turn", step.created_at);
+        current.steps.push(step);
+        current.ended_at = step.created_at || current.started_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+
+      if (kind === "assistant") {
+        if (current === null) {
+          current = openTurn(pendingLabel || "模型调用", "turn", step.created_at);
+        }
+        current.steps.push(step);
+        const seed = seedByObject.get(step);
+        if (seed) {
+          ContextMonitor._addUsage(current.usage, seed.source);
+        }
+        current.ended_at = stepEnd(step) || current.ended_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+
+      if (current === null) {
+        current = openTurn(kind === "system" ? "系统消息" : "工具输出", "between", step.created_at);
+      }
+      current.steps.push(step);
+      current.ended_at = stepEnd(step) || current.ended_at;
+      current.step_count = current.steps.length;
+    });
+
+    for (const turn of turns) {
+      const startedMs = Date.parse(turn.started_at);
+      const endedMs = Date.parse(turn.ended_at);
+      turn.wall_ms =
+        Number.isFinite(startedMs) && Number.isFinite(endedMs)
+          ? Math.max(0, endedMs - startedMs)
+          : null;
+      turn.usage.cache_hit_rate = rate(
+        turn.usage.cache_read_tokens,
+        turn.usage.total_prompt_tokens,
+      );
+      for (const step of turn.steps) {
+        if (step.kind === "assistant") {
+          turn.llm_ms += step.model_ms ?? step.duration_ms ?? 0;
+        } else if (
+          (step.kind === "tool" || step.kind === "subtool" || step.kind === "error") &&
+          step.duration_ms !== null
+        ) {
+          turn.tool_ms += step.duration_ms;
+        }
+      }
+    }
+    return turns;
+  }
+
+  /**
+   * Project one conversation into turns plus whole-conversation stats.
+   *
+   * A transcript only ever grows, so the projection is keyed on the transcript
+   * signature: the in-memory WeakMap covers repeat tab switches, and the
+   * on-disk mirror survives a plugin restart. Both are skipped the moment the
+   * transcript grows.
+   */
+  private _trajectoryProjection(
+    conversation: Dict,
+  ): { turns: TrajectoryTurn[]; stats: TrajectoryStats } {
+    const cached = ContextMonitor._trajectoryProjectionCache.get(conversation);
+    if (cached !== undefined) return cached;
+    const projection =
+      this._readTrajectoryDiskCache(conversation)
+      ?? (() => {
+        const timing =
+          (conversation._agyTiming as AgyTimingTable | undefined) ?? null;
+        const turns = ContextMonitor._trajectoryTurns(
+          conversation.steps as Dict[],
+          timing,
+        );
+        return { turns, stats: ContextMonitor._trajectoryStats(turns) };
+      })();
+    ContextMonitor._trajectoryProjectionCache.set(conversation, projection);
+    this._writeTrajectoryDiskCache(conversation, projection);
+    return projection;
+  }
+
+  private _trajectoryDiskCachePath(conversation: Dict): string | null {
+    const id = text(conversation.id);
+    if (!id) return null;
+    return path.join(this._trajectoryDiskCacheDir, `${id.replace(/[^\w.-]/g, "_")}.json`);
+  }
+
+  private _readTrajectoryDiskCache(
+    conversation: Dict,
+  ): { turns: TrajectoryTurn[]; stats: TrajectoryStats } | null {
+    const key = text(conversation._trajectoryCacheKey);
+    const target = this._trajectoryDiskCachePath(conversation);
+    if (!key || target === null) return null;
+    try {
+      const cached = this._trajectoryDiskCache.get(target);
+      if (cached && cached.key === key) {
+        return { turns: cached.turns, stats: cached.stats };
+      }
+      const parsed = JSON.parse(fs.readFileSync(target, "utf8")) as Dict;
+      if (parsed.v !== 2 || parsed.key !== key || !Array.isArray(parsed.turns)) {
+        return null;
+      }
+      const entry = {
+        key,
+        turns: parsed.turns as TrajectoryTurn[],
+        stats: parsed.stats as TrajectoryStats,
+      };
+      this._trajectoryDiskCache.set(target, entry);
+      return { turns: entry.turns, stats: entry.stats };
+    } catch {
+      return null;
+    }
+  }
+
+  private _writeTrajectoryDiskCache(
+    conversation: Dict,
+    projection: { turns: TrajectoryTurn[]; stats: TrajectoryStats },
+  ): void {
+    const key = text(conversation._trajectoryCacheKey);
+    const target = this._trajectoryDiskCachePath(conversation);
+    if (!key || target === null) return;
+    try {
+      fs.mkdirSync(this._trajectoryDiskCacheDir, { recursive: true });
+      // Compact JSON: this is a private cache, not user-facing state, and the
+      // pretty printer roughly doubles the size of a large projection.
+      atomicWriteText(target, `${JSON.stringify({ v: 2, key, ...projection })}\n`);
+      this._trajectoryDiskCache.set(target, { key, ...projection });
+      this._pruneTrajectoryDiskCache();
+    } catch {
+      // Cache writes are best-effort; a full or read-only state dir must not
+      // break the trajectory tab.
+    }
+  }
+
+  /** Keep the cache bounded; the newest files survive. */
+  private _pruneTrajectoryDiskCache(): void {
+    const limit = 24;
+    try {
+      const entries = fs
+        .readdirSync(this._trajectoryDiskCacheDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+        .map((entry) => {
+          const file = path.join(this._trajectoryDiskCacheDir, entry.name);
+          try {
+            return { file, mtimeMs: fs.statSync(file).mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((entry): entry is { file: string; mtimeMs: number } => entry !== null)
+        .sort((left, right) => right.mtimeMs - left.mtimeMs);
+      for (const entry of entries.slice(limit)) {
+        try {
+          fs.unlinkSync(entry.file);
+          this._trajectoryDiskCache.delete(entry.file);
+        } catch {
+          // best effort
+        }
+      }
+    } catch {
+      // best effort
+    }
+  }
+
+  private static _trajectoryStats(turns: TrajectoryTurn[]): TrajectoryStats {
+    const totals = ContextMonitor._emptyUsage();
+    const byKind: Record<string, number> = {};
+    const byTurn: TrajectoryTurnStat[] = [];
+    let steps = 0;
+    let llmMs = 0;
+    let toolMs = 0;
+    let decodeMs = 0;
+    let decodeTokens = 0;
+    let ttftMs = 0;
+    let ttftSteps = 0;
+    let nativeTiming = false;
+    let countedTurns = 0;
+
+    for (const turn of turns) {
+      if (turn.kind === "turn") {
+        countedTurns += 1;
+      }
+      for (const step of turn.steps) {
+        // DSH counts closed agent-loop steps. AGY's model step is
+        // PLANNER_RESPONSE; GENERIC rows are tool output belonging to it.
+        if (step.kind === "assistant") {
+          steps += 1;
+          if (step.timing_native) {
+            nativeTiming = true;
+          }
+        }
+        byKind[step.kind] = (byKind[step.kind] ?? 0) + 1;
+      }
+      const startedMs =
+        turn.started_at && Number.isFinite(Date.parse(turn.started_at))
+          ? Date.parse(turn.started_at)
+          : null;
+      const endedMs =
+        turn.ended_at && Number.isFinite(Date.parse(turn.ended_at))
+          ? Date.parse(turn.ended_at)
+          : null;
+      const turnWall =
+        startedMs !== null && endedMs !== null
+          ? Math.max(0, endedMs - startedMs)
+          : null;
+      totals.input_tokens += turn.usage.input_tokens;
+      totals.cache_read_tokens += turn.usage.cache_read_tokens;
+      totals.output_tokens += turn.usage.output_tokens;
+      totals.total_prompt_tokens += turn.usage.total_prompt_tokens;
+      llmMs += turn.llm_ms;
+      toolMs += turn.tool_ms;
+
+      const modelSteps = turn.steps.filter(
+        (step) => step.kind === "assistant" && step.usage !== null,
+      );
+      const turnDecodeMs = modelSteps.reduce(
+        (sum, step) =>
+          step.decode_ms !== null && step.decode_ms >= 20
+            ? sum + step.decode_ms
+            : sum,
+        0,
+      );
+      const turnDecodeTokens = modelSteps.reduce(
+        (sum, step) =>
+          step.decode_ms !== null && step.decode_ms >= 20
+            ? sum + step.decode_tokens
+            : sum,
+        0,
+      );
+      const turnTtftMs = modelSteps.reduce(
+        (sum, step) => sum + (step.ttft_ms ?? 0),
+        0,
+      );
+      const turnTtftSteps = modelSteps.filter(
+        (step) => step.ttft_ms !== null,
+      ).length;
+      decodeMs += turnDecodeMs;
+      decodeTokens += turnDecodeTokens;
+      ttftMs += turnTtftMs;
+      ttftSteps += turnTtftSteps;
+      const directCalls = turn.steps.filter(
+        (step) => step.kind === "tool" || step.kind === "subtool",
+      );
+      const toolCounts = new Map<string, number>();
+      for (const call of directCalls) {
+        const name = call.tool_calls[0]?.label || call.label || "工具";
+        toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1);
+      }
+      const visibleContext = modelSteps.reduce(
+        (last, step) => step.usage?.total_prompt_tokens ?? last,
+        0,
+      );
+
+      byTurn.push({
+        turn_number: turn.turn_number,
+        kind: turn.kind,
+        label: turn.label,
+        started_at: turn.started_at,
+        ended_at: turn.ended_at,
+        wall_ms: turnWall,
+        steps: turn.steps.length,
+        context_tokens: visibleContext,
+        context_cumulative_tokens: turn.usage.total_prompt_tokens,
+        input_tokens: turn.usage.input_tokens,
+        cache_read_tokens: turn.usage.cache_read_tokens,
+        output_tokens: turn.usage.output_tokens,
+        total_prompt_tokens: turn.usage.total_prompt_tokens,
+        cache_hit_rate: turn.usage.cache_hit_rate,
+        llm_ms: turn.llm_ms,
+        tool_ms: turn.tool_ms,
+        ttft_ms: turnTtftSteps > 0 ? turnTtftMs : null,
+        ttft_steps: turnTtftSteps,
+        decode_ms: turnDecodeMs > 0 ? turnDecodeMs : null,
+        decode_tokens: turnDecodeTokens,
+        tps:
+          turnDecodeMs > 0 && turnDecodeTokens > 0
+            ? roundHalfEven((turnDecodeTokens / turnDecodeMs) * 1000, 1)
+            : null,
+        tool_calls: [...toolCounts.entries()].map(([name, count]) => ({ name, count })),
+        tool_errors: directCalls.filter(
+          (call) => (call.tool_calls[0]?.status ?? "").toUpperCase() === "ERROR",
+        ).length,
+        events: turn.steps
+          .filter(
+            (step) =>
+              step.kind === "compaction" ||
+              step.kind === "system" ||
+              step.kind === "error",
+          )
+          .map((step) => ContextMonitor._trajectoryStepDetail(turn, step)),
+        step_details: turn.steps
+          .filter((step) => step.kind === "assistant")
+          .map((step) => ContextMonitor._trajectoryStepDetail(turn, step)),
+      });
+    }
+
+    totals.cache_hit_rate = rate(totals.cache_read_tokens, totals.total_prompt_tokens);
+    return {
+      turns: countedTurns,
+      steps,
+      llm_ms: llmMs,
+      tool_ms: toolMs,
+      ttft_ms: ttftSteps > 0 ? ttftMs : null,
+      ttft_steps: ttftSteps,
+      decode_ms: decodeMs > 0 ? decodeMs : null,
+      decode_tokens: decodeTokens,
+      input_tokens: totals.input_tokens,
+      cache_read_tokens: totals.cache_read_tokens,
+      output_tokens: totals.output_tokens,
+      total_prompt_tokens: totals.total_prompt_tokens,
+      cache_hit_rate: totals.cache_hit_rate,
+      estimated: !nativeTiming,
+      by_kind: byKind,
+      by_turn: byTurn,
+    };
+  }
 
   private static _latestUsageStep(steps: Dict[]): Dict | null {
     for (let index = steps.length - 1; index >= 0; index -= 1) {
@@ -1103,7 +2617,7 @@ export class ContextMonitor {
     steps.forEach((step, position) => {
       if (step.type === "USER_INPUT") {
         lastUserPos = position;
-        lastUserText = snippet(step.content);
+        lastUserText = ContextMonitor._trajectoryTurnLabel(step);
         return;
       }
       if (!USAGE_TYPES.has(step.type)) {
@@ -1600,8 +3114,9 @@ export class ContextMonitor {
     return total;
   }
 
-  private _emptyContext(settings: MonitorSettings): Dict {
+  private _emptyContext(settings: MonitorSettingsV2): Dict {
     const limit = windowLimitFor("", asInt(settings.context_window_override));
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
     return {
       conversation_id: null,
       title: "",
@@ -1626,6 +3141,7 @@ export class ContextMonitor {
         ["mcp_tools", "MCP 工具"],
         ["skills", "技能"],
         ["memory_files", "规则与记忆"],
+        ["host_context", "宿主上下文"],
       ].map(([key, label]) => ({
         key,
         label,
@@ -1646,12 +3162,46 @@ export class ContextMonitor {
       },
       turns: [],
       turn_summary: ContextMonitor._turnSummary([]),
+      warn_pct: settings.context_warn_pct,
+      critical_pct: settings.context_critical_pct,
+      ttl_warning_enabled: settings.ttl_warning_enabled,
+      ttl_window_sec: ttlWindowSec,
+      ttl_remaining_sec: ttlWindowSec,
+      ttl_risk: false,
+      active_project_root: null,
+      session_usage: sessionUsageFromSteps([]),
+      main_session_usage: sessionUsageFromSteps([]),
     };
+  }
+
+  /** Exact session-cumulative main-session usage for one conversation. */
+  sessionUsage(conversationId?: string | null): SessionTokenUsage {
+    const id = typeof conversationId === "string" ? conversationId.trim() : "";
+    if (id) {
+      const target = path.join(
+        this.antigravityDir,
+        "brain",
+        id,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      return sessionUsageFromSteps(this._loadTranscript(target));
+    }
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const active = this._selectActive(conversations, null, null, now);
+    return sessionUsageFromSteps(active ? active.steps : []);
+  }
+
+  session_usage(conversationId?: string | null): SessionTokenUsage {
+    return this.sessionUsage(conversationId);
   }
 
   private _buildContext(
     conversation: Dict | null,
-    settings: MonitorSettings,
+    settings: MonitorSettingsV2,
     now: Date,
   ): Dict {
     if (conversation === null) {
@@ -1722,18 +3272,17 @@ export class ContextMonitor {
       mcp_tools: mcpLoaded,
       skills: skillsTotal,
       memory_files: memoryTotal,
+      host_context: 0,
     };
     if (totalUsed > 0) {
-      const fixedKeys = ["system_prompt", "system_tools", "mcp_tools", "skills", "memory_files"];
-      let fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
-      if (fixed > totalUsed && fixed) {
-        const scale = totalUsed / fixed;
-        for (const key of fixedKeys) {
-          bucketTokens[key] = Math.trunc(bucketTokens[key] * scale);
-        }
-        fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
-      }
-      bucketTokens.messages = Math.max(0, totalUsed - fixed);
+      // `totalUsed` is the authoritative prompt occupancy from the latest
+      // PLANNER_RESPONSE (`input_tokens + cache_read_tokens`). The heuristic
+      // buckets can be a few K short (host-injected instructions, tool schemas
+      // we do not enumerate, attachments) or, after compaction, slightly over.
+      // The helper attributes the residual to `host_context` and trims fixed
+      // buckets proportionally when they exceed the authoritative total, so the
+      // returned buckets always sum to exactly `totalUsed`.
+      totalUsed = reconcileContextBuckets(bucketTokens, totalUsed);
     } else if (latestCheckpoint !== null) {
       totalUsed =
         bucketTokens.messages +
@@ -1741,7 +3290,14 @@ export class ContextMonitor {
         bucketTokens.system_tools +
         bucketTokens.mcp_tools +
         bucketTokens.skills +
-        bucketTokens.memory_files;
+        bucketTokens.memory_files +
+        bucketTokens.host_context;
+    } else {
+      // A pending first turn has no authoritative prompt usage yet: report a
+      // clean zero rather than inventing heuristic buckets.
+      for (const key of Object.keys(bucketTokens)) {
+        bucketTokens[key] = 0;
+      }
     }
 
     const definitions: Array<[string, string, number, boolean, boolean]> = [
@@ -1751,6 +3307,7 @@ export class ContextMonitor {
       ["mcp_tools", "MCP 工具", mcp.loaded_count, true, true],
       ["skills", "技能", skills.total_count, true, true],
       ["memory_files", "规则与记忆", memoryItems.length, true, true],
+      ["host_context", "宿主上下文", 0, true, false],
     ];
     const buckets = definitions.map(([key, label, count, estimated, expandable]) => ({
       key,
@@ -1785,6 +3342,13 @@ export class ContextMonitor {
     const lastActivity: Date = conversation.updated_dt;
     const idleSec = Math.max(0, (now.getTime() - lastActivity.getTime()) / 1000);
     const freeTokens = Math.max(0, limit - totalUsed - autocompactBuffer);
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
+    const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
+    const ttlRemainingSec = Math.max(0, ttlWindowSec - idleSec);
+    const ttlRisk =
+      settings.ttl_warning_enabled !== false &&
+      totalUsed >= 100_000 &&
+      ttlRemainingSec <= ttlWarnSec;
 
     return {
       conversation_id: conversation.id,
@@ -1824,6 +3388,15 @@ export class ContextMonitor {
       },
       turns: publicTurns,
       turn_summary: ContextMonitor._turnSummary(turns),
+      warn_pct: settings.context_warn_pct,
+      critical_pct: settings.context_critical_pct,
+      ttl_warning_enabled: settings.ttl_warning_enabled !== false,
+      ttl_window_sec: ttlWindowSec,
+      ttl_remaining_sec: roundHalfEven(ttlRemainingSec, 1),
+      ttl_risk: ttlRisk,
+      active_project_root: conversation.project_root ?? null,
+      session_usage: sessionUsageFromSteps(steps),
+      main_session_usage: sessionUsageFromSteps(steps),
     };
   }
 
@@ -1870,7 +3443,7 @@ export class ContextMonitor {
   private _buildAlerts(
     conversation: Dict | null,
     context: Dict,
-    settings: MonitorSettings,
+    settings: MonitorSettingsV2,
     now: Date,
   ): Dict[] {
     const alerts: Dict[] = [];
@@ -1879,10 +3452,15 @@ export class ContextMonitor {
     }
     const totalUsed: number = context.total_used_tokens;
     const limit: number = context.window_limit;
-    const warnTokens = asInt(settings.compact_warn_tokens, 150_000);
-    const criticalLine = Math.max(warnTokens * 2, Math.trunc(limit * 0.7));
+    const warnPct = Math.max(30, Math.min(90, asInt(settings.context_warn_pct, 60)));
+    const criticalPct = Math.max(
+      Math.max(warnPct + 5, 40),
+      Math.min(98, asInt(settings.context_critical_pct, 80)),
+    );
+    const warnTokens = Math.max(0, roundHalfEven(limit * (warnPct / 100)));
+    const criticalLine = Math.max(0, roundHalfEven(limit * (criticalPct / 100)));
 
-    if (totalUsed >= criticalLine || totalUsed >= 350_000) {
+    if (totalUsed >= criticalLine && criticalLine > 0) {
       alerts.push({
         id: "context_critical",
         severity: "critical",
@@ -1923,7 +3501,16 @@ export class ContextMonitor {
     if (latestTurn !== null && latestTurn.dt instanceof Date) {
       idleSec = Math.max(0, (this._clock().getTime() - latestTurn.dt.getTime()) / 1000);
     }
-    if (totalUsed >= 100_000 && idleSec >= 240 && idleSec <= 3600) {
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
+    const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
+    const ttlRemainingSec = Math.max(0, ttlWindowSec - idleSec);
+    if (
+      settings.ttl_warning_enabled !== false &&
+      totalUsed >= 100_000 &&
+      idleSec >= 240 &&
+      idleSec <= 3600 &&
+      ttlRemainingSec <= ttlWarnSec
+    ) {
       const minutes = Math.trunc(idleSec / 60);
       const severity = totalUsed >= 150_000 ? "warning" : "info";
       alerts.push({
@@ -1932,7 +3519,9 @@ export class ContextMonitor {
         title: `上下文较重且已静默 ${minutes} 分钟，缓存可能即将失效`,
         detail:
           `当前上下文 ${formatCommaInt(totalUsed)} tokens，距上一轮已 ${minutes} 分钟。` +
-          "缓存 TTL 通常为 5~60 分钟，过期后继续会全量重算提示词。",
+          `估算缓存 TTL 窗口为 ${Math.round(ttlWindowSec / 60)} 分钟，剩余约 ${Math.round(
+            ttlRemainingSec,
+          )} 秒。`,
         action_hint: "继续前建议 /compact，或在缓存过期后重新开始任务。",
       });
     }
@@ -1963,9 +3552,19 @@ export class ContextMonitor {
     projectRoot: string | null,
     now: Date,
   ): Dict | null {
-    if (conversationId && conversationId !== "auto" && conversationId !== "__auto__") {
-      const exact = conversations.find((conversation) => conversation.id === conversationId);
-      if (exact) {
+    const wantsAllProjects = projectRoot === "__all__";
+    const requestedId =
+      conversationId && conversationId !== "auto" && conversationId !== "__auto__"
+        ? conversationId
+        : null;
+    if (!wantsAllProjects && requestedId) {
+      const exact = conversations.find((conversation) => conversation.id === requestedId);
+      if (
+        exact &&
+        // An explicitly requested id is authoritative even before the monitor
+        // has inferred its project (a brand-new 0-message conversation).
+        (!projectRoot || !exact.project_root || ContextMonitor._projectMatches(exact.project_root, projectRoot))
+      ) {
         return exact;
       }
     }
@@ -1976,18 +3575,28 @@ export class ContextMonitor {
     if (candidates.length === 0) {
       return null;
     }
-    if (projectRoot) {
-      const matched = candidates.find(
+    if (projectRoot && projectRoot !== "__all__") {
+      const matching = candidates.filter((conversation) =>
+        ContextMonitor._projectMatches(conversation.project_root, projectRoot),
+      );
+      const matched = matching.find(
         (conversation) =>
-          ContextMonitor._projectMatches(conversation.project_root, projectRoot) &&
           (now.getTime() - conversation.updated_dt.getTime()) / 1000 <= 86_400,
       );
       // A brand-new active conversation without inferred project paths yet
-      // should immediately take focus instead of leaving the panel on a stale thread.
+      // should immediately take focus instead of leaving the panel on a stale
+      // thread — but only when it is the explicitly requested conversation, or
+      // when the target project has no conversation of its own. An unprojected
+      // conversation from another project must never replace this project's.
       const newest = conversations[0];
-      if (
+      const unprojectedAllowed =
         newest &&
         !newest.project_root &&
+        (newest.turns_count > 0 ||
+          (requestedId && newest.id === requestedId) ||
+          (!requestedId && matching.length === 0));
+      if (
+        unprojectedAllowed &&
         (now.getTime() - newest.updated_dt.getTime()) / 1000 <= 300 &&
         (!matched || newest.updated_dt.getTime() > matched.updated_dt.getTime())
       ) {
@@ -1996,13 +3605,17 @@ export class ContextMonitor {
       if (matched) {
         return matched;
       }
+      if (matching.length) {
+        return matching[0];
+      }
+      return null;
     }
     return candidates[0];
   }
 
   private _conversationSummaries(
     conversations: Dict[],
-    settings: MonitorSettings,
+    settings: MonitorSettingsV2,
     activeContext?: Dict | null,
   ): Dict[] {
     return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => {
@@ -2117,6 +3730,7 @@ export class ContextMonitor {
         model: text(meta.resolved_model) || text(meta.model) || text(meta.requested_model),
         project_root: text(meta.project_root) || null,
         project_name: text(meta.project_name),
+        origin_conversation_id: text(meta.origin_conversation_id) || null,
         status: text(meta.status),
         start_epoch: startEpoch,
         telemetry: this._jobTelemetry(jobDir, meta, executor),
@@ -2633,6 +4247,431 @@ export class ContextMonitor {
 
   // -- public snapshot ---------------------------------------------------
 
+  private static _trajectoryConversationRefs(conversations: Dict[]): TrajectoryConversationRef[] {
+    return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => ({
+      id: text(conversation.id),
+      title: text(conversation.title),
+      project_name: text(conversation.project_name),
+      updated_at: iso(conversation.updated_dt) ?? "",
+      turns_count: asInt(conversation.turns_count),
+    }));
+  }
+
+  /**
+   * Local executor jobs are the second half of the loop: the AGY transcript
+   * says what the product agent decided, job stdout/stderr says what the
+   * worker actually did. Keep the list shallow; full logs load on demand.
+   */
+  private _trajectoryExecutors(projectRoot: string | null): TrajectoryExecutorRef[] {
+    const jobsDir = path.join(this.stateDir, "jobs");
+    if (!isDir(jobsDir)) {
+      return [];
+    }
+    const out: TrajectoryExecutorRef[] = [];
+    const names = sortedEntries(jobsDir, (entry) => isDir(path.join(jobsDir, entry))).reverse();
+    for (const name of names) {
+      if (out.length >= 40) break;
+      const jobDir = path.join(jobsDir, name);
+      let metaPath = path.join(jobDir, "meta.json");
+      if (!isFile(metaPath)) metaPath = path.join(jobDir, "job.json");
+      const meta = this._readJsonCached(metaPath);
+      if (!meta || Object.keys(meta).length === 0) continue;
+      const jobRoot = text(meta.project_root) || null;
+      if (
+        projectRoot &&
+        projectRoot !== "__all__" &&
+        !ContextMonitor._projectMatches(jobRoot, projectRoot)
+      ) {
+        continue;
+      }
+      const telemetry = this._jobTelemetry(jobDir, meta, text(meta.executor));
+      const stdoutPath = text(meta.stdout_path) || path.join(jobDir, "stdout.log");
+      const stderrPath = text(meta.stderr_path) || path.join(jobDir, "stderr.log");
+      const stdout = ContextMonitor._readLogTail(stdoutPath, 4_000);
+      const stderr = ContextMonitor._readLogTail(stderrPath, 2_000);
+      const created = epoch(meta.created_at);
+      const finished = epoch(meta.finished_at);
+      const duration =
+        created !== null && finished !== null
+          ? Math.max(0, Math.round((finished - created) * 1000))
+          : null;
+      const events = stdout
+        .split(/\r?\n/)
+        .filter((line) => line.trim().startsWith("{"))
+        .length;
+      out.push({
+        job_id: text(meta.job_id) || name,
+        title: text(meta.task_title) || text(meta.title) || name,
+        executor: text(meta.executor) || name.split("-")[0],
+        model: text(meta.resolved_model) || text(meta.model) || "",
+        status: text(meta.status),
+        project_name: text(meta.project_name) || (jobRoot ? path.basename(jobRoot) : ""),
+        project_root: jobRoot,
+        created_at: created !== null ? iso(new Date(created * 1000)) ?? "" : "",
+        finished_at: finished !== null ? iso(new Date(finished * 1000)) ?? "" : "",
+        duration_ms: duration,
+        exit_code: typeof meta.exit_code === "number" ? meta.exit_code : null,
+        input_tokens: asInt(telemetry.input_tokens),
+        cache_read_tokens:
+          asInt(telemetry.cached_input_tokens) || asInt(telemetry.cache_read_tokens),
+        cache_creation_tokens: asInt(telemetry.cache_creation_tokens),
+        output_tokens: asInt(telemetry.output_tokens),
+        total_tokens:
+          asInt(telemetry.total_tokens) ||
+          asInt(telemetry.input_tokens) +
+            asInt(telemetry.output_tokens) +
+            asInt(telemetry.cached_input_tokens),
+        stdout_preview: snippet(stdout, 180),
+        stderr_preview: snippet(stderr, 160),
+        stdout_lines: stdout ? ContextMonitor._countLines(stdoutPath) : 0,
+        stderr_lines: stderr ? ContextMonitor._countLines(stderrPath) : 0,
+        event_count: events,
+      });
+    }
+    return out;
+  }
+
+  private static _countLines(target: string): number {
+    try {
+      const content = fs.readFileSync(target, "utf8");
+      return content ? content.split(/\r?\n/).length - (content.endsWith("\n") ? 1 : 0) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private static _readLogTail(target: string, limit: number): string {
+    try {
+      const content = fs.readFileSync(target, "utf8");
+      if (content.length <= limit) return content;
+      return content.slice(content.length - limit);
+    } catch {
+      return "";
+    }
+  }
+
+  private static _readWholeLog(target: string): string {
+    try {
+      return fs.readFileSync(target, "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  trajectoryExecutorDetail(
+    jobId: string,
+    maxChars = TRAJECTORY_DETAIL_CHARS,
+  ): TrajectoryExecutorDetail | null {
+    const jobsDir = path.join(this.stateDir, "jobs");
+    const jobDir = path.join(jobsDir, jobId);
+    if (!jobId || !isDir(jobDir)) return null;
+    let metaPath = path.join(jobDir, "meta.json");
+    if (!isFile(metaPath)) metaPath = path.join(jobDir, "job.json");
+    const meta = this._readJsonCached(metaPath);
+    if (!meta) return null;
+    const limit = Math.max(1_000, Math.min(maxChars, TRAJECTORY_DETAIL_CHARS * 2));
+    const stdoutPath = text(meta.stdout_path) || path.join(jobDir, "stdout.log");
+    const stderrPath = text(meta.stderr_path) || path.join(jobDir, "stderr.log");
+    const stdout = ContextMonitor._clipTrajectoryDetail(
+      ContextMonitor._readWholeLog(stdoutPath),
+      limit,
+    );
+    const stderr = ContextMonitor._clipTrajectoryDetail(
+      ContextMonitor._readWholeLog(stderrPath),
+      limit,
+    );
+    return {
+      surface: "trajectory_executor",
+      job_id: jobId,
+      stdout: stdout.text,
+      stderr: stderr.text,
+      truncated: stdout.truncated || stderr.truncated,
+    };
+  }
+
+  private static _trajectoryPaginate(
+    turns: TrajectoryTurn[],
+    limit: number,
+    beforeStep: number | null,
+  ): { turns: TrajectoryTurn[]; returned: number } {
+    const entries: Array<{ turn: TrajectoryTurn; step: TrajectoryStep }> = [];
+    for (const turn of turns) {
+      for (const step of turn.steps) {
+        if (beforeStep !== null && step.step_index >= beforeStep) {
+          continue;
+        }
+        entries.push({ turn, step });
+      }
+    }
+    const selected = entries.slice(Math.max(0, entries.length - limit));
+    const grouped = new Map<string, TrajectoryTurn>();
+    for (const entry of selected) {
+      let turn = grouped.get(entry.turn.id);
+      if (!turn) {
+        turn = { ...entry.turn, steps: [] };
+        grouped.set(entry.turn.id, turn);
+      }
+      turn.steps.push(entry.step);
+    }
+    const paginated: TrajectoryTurn[] = [];
+    for (const turn of turns) {
+      const subset = grouped.get(turn.id);
+      if (!subset || subset.steps.length === 0) {
+        continue;
+      }
+      subset.step_count = subset.steps.length;
+      // A step's `created_at` is its start. The turn must close on the last
+      // measured end (or the source end when the step has no end boundary),
+      // otherwise paging silently shortens every turn.
+      const lastStep = subset.steps[subset.steps.length - 1];
+      subset.ended_at = lastStep.ended_at || lastStep.created_at || turn.ended_at;
+      subset.usage = ContextMonitor._emptyUsage();
+      subset.llm_ms = 0;
+      subset.tool_ms = 0;
+      for (const step of subset.steps) {
+        if (step.usage !== null) {
+          subset.usage.input_tokens += step.usage.input_tokens;
+          subset.usage.cache_read_tokens += step.usage.cache_read_tokens;
+          subset.usage.output_tokens += step.usage.output_tokens;
+          subset.usage.total_prompt_tokens += step.usage.total_prompt_tokens;
+        }
+        if (step.kind === "assistant" && step.duration_ms !== null) {
+          subset.llm_ms += step.duration_ms;
+        } else if (
+          (step.kind === "tool" || step.kind === "subtool" || step.kind === "error") &&
+          step.duration_ms !== null
+        ) {
+          subset.tool_ms += step.duration_ms;
+        }
+      }
+      subset.usage.cache_hit_rate = rate(
+        subset.usage.cache_read_tokens,
+        subset.usage.total_prompt_tokens,
+      );
+      paginated.push(subset);
+    }
+    return { turns: paginated, returned: selected.length };
+  }
+
+  /**
+   * DSH-shaped trajectory projection over the AGY transcript.
+   *
+   * `stats` always folds the whole conversation so paging never changes the
+   * numbers. `turns` is the paged slice used for rendering.
+   */
+  trajectorySnapshot(
+    options: {
+      conversationId?: string | null;
+      conversation_id?: string | null;
+      projectRoot?: string | null;
+      project_root?: string | null;
+      limit?: number;
+      beforeStep?: number | null;
+      before_step?: number | null;
+    } = {},
+  ): TrajectoryPayload {
+    const conversationId = options.conversationId ?? options.conversation_id ?? null;
+    const projectRoot = options.projectRoot ?? options.project_root ?? null;
+    const requestedLimit = Math.trunc(Number(options.limit ?? TRAJECTORY_DEFAULT_LIMIT));
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.min(TRAJECTORY_MAX_LIMIT, Math.max(1, requestedLimit))
+      : TRAJECTORY_DEFAULT_LIMIT;
+    const rawBefore = options.beforeStep ?? options.before_step ?? null;
+    const beforeStep =
+      rawBefore === null || rawBefore === undefined || !Number.isFinite(Number(rawBefore))
+        ? null
+        : Math.trunc(Number(rawBefore));
+
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const active = this._selectActive(conversations, conversationId, projectRoot, now);
+    if (active === null) {
+      return {
+        surface: "trajectory",
+        generated_at: iso(now)!,
+        conversation_id: null,
+        title: "",
+        project_name: "",
+        project_root: null,
+        model: "",
+        total_steps: 0,
+        returned_steps: 0,
+        truncated: false,
+        turns: [],
+        stats: ContextMonitor._trajectoryStats([]),
+        conversations: ContextMonitor._trajectoryConversationRefs(conversations),
+        executors: this._trajectoryExecutors(projectRoot),
+      };
+    }
+
+    const { turns, stats } = this._trajectoryProjection(active);
+    const totalSteps = turns.reduce((total, turn) => total + turn.steps.length, 0);
+    const paged = ContextMonitor._trajectoryPaginate(turns, limit, beforeStep);
+    return {
+      surface: "trajectory",
+      generated_at: iso(now)!,
+      conversation_id: text(active.id),
+      title: text(active.title),
+      project_name: text(active.project_name),
+      project_root: active.project_root ? text(active.project_root) : null,
+      model: text(active.model),
+      total_steps: totalSteps,
+      returned_steps: paged.returned,
+      truncated: paged.returned < totalSteps,
+      turns: paged.turns,
+      stats,
+      conversations: ContextMonitor._trajectoryConversationRefs(conversations),
+      executors: this._trajectoryExecutors(active.project_root ? text(active.project_root) : projectRoot),
+    };
+  }
+
+  private static _clipTrajectoryDetail(
+    value: string,
+    limit: number,
+  ): { text: string; truncated: boolean } {
+    if (value.length <= limit) {
+      return { text: value, truncated: false };
+    }
+    return { text: value.slice(0, Math.max(0, limit)), truncated: true };
+  }
+
+  /**
+   * Full text, thinking, tool arguments and adjacent tool results for one row.
+   * Kept out of the list payload so the main session never pays for it.
+   */
+  trajectoryStepDetail(
+    conversationId: string,
+    stepIndex: number,
+    maxChars = TRAJECTORY_DETAIL_CHARS,
+  ): TrajectoryStepDetail | null {
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const conversation = conversations.find((entry) => text(entry.id) === conversationId);
+    if (!conversation) {
+      return null;
+    }
+    const rawSteps = conversation.steps as Dict[];
+    const projected = this._trajectoryProjection(conversation).turns;
+    let step: TrajectoryStep | null = null;
+    for (const turn of projected) {
+      step = turn.steps.find((entry) => entry.step_index === stepIndex) ?? null;
+      if (step !== null) break;
+    }
+    if (step === null) {
+      return null;
+    }
+    const kind = step.kind;
+    const fieldLimit = Math.max(1_000, Math.min(maxChars, TRAJECTORY_DETAIL_FIELD_CHARS));
+    const sourceIndex = step.source_step_index;
+    // `source_step_index` is the transcript's own step id, not an array
+    // offset: skipped or external rows make the two diverge. Looking up by
+    // position here silently binds another row's args/result to the detail.
+    const source =
+      sourceIndex === null
+        ? null
+        : rawSteps.find((entry) => asInt(entry.step_index, Number.NaN) === sourceIndex) ?? null;
+    const body = ContextMonitor._clipTrajectoryDetail(
+      step.kind === "assistant" || step.kind === "user" || step.kind === "system" ||
+      step.kind === "error" || step.kind === "compaction"
+        ? text(source?.content) || text(source?.error)
+        : step.preview,
+      fieldLimit,
+    );
+    const thinking = ContextMonitor._clipTrajectoryDetail(
+      text(source?.thinking),
+      fieldLimit,
+    );
+
+    let resultRow: Dict | null = null;
+    if (step.call_id !== null && step.call_index !== null && source !== null) {
+      let cursor = rawSteps.indexOf(source) + 1;
+      for (let resultIndex = 0; cursor < rawSteps.length && rawSteps[cursor].type === "GENERIC"; resultIndex += 1, cursor += 1) {
+        if (resultIndex === step.call_index) {
+          resultRow = rawSteps[cursor];
+        }
+      }
+    }
+
+    const toolCalls: TrajectoryToolCallDetail[] = [];
+    if (step.tool_calls.length > 0 && source !== null) {
+      const calls = Array.isArray(source.tool_calls) ? source.tool_calls : [];
+      for (const callInfo of step.tool_calls) {
+        const callIndex = step.call_index ?? calls.findIndex(
+          (call: Dict, index: number) =>
+            ContextMonitor._trajectoryCallId(source, call, index) === callInfo.call_id,
+        );
+        const call = calls[callIndex] ?? null;
+        if (call === null) continue;
+        const parts = ContextMonitor._trajectoryCallParts(call);
+        const args = isRecord(call.args) ? call.args : {};
+        const argsText = Object.keys(args).length ? pyJsonDumps(args) : "";
+        const clippedArgs = ContextMonitor._clipTrajectoryDetail(argsText, fieldLimit);
+        const resultText =
+          resultRow !== null
+            ? ContextMonitor._trajectoryResultText(resultRow)
+            : callInfo.result_preview;
+        const clippedResult = ContextMonitor._clipTrajectoryDetail(resultText, fieldLimit);
+        toolCalls.push({
+          name: parts.name,
+          server: parts.server,
+          tool: parts.tool,
+          args,
+          args_text: clippedArgs.text,
+          args_truncated: clippedArgs.truncated,
+          result_text: clippedResult.text,
+          result_truncated: clippedResult.truncated,
+          error:
+            resultRow !== null && text(resultRow.status) === "ERROR"
+              ? text(resultRow.error) || text(resultRow.content)
+              : null,
+          duration_ms: callInfo.duration_ms,
+          duration_estimated: callInfo.duration_estimated,
+          subtools: callInfo.subtools.map((sub) => ({
+            name: sub.name,
+            server: sub.server,
+            tool: sub.tool,
+            args: {},
+            args_text: sub.args_preview,
+            args_truncated: false,
+            result_text: sub.result_preview,
+            result_truncated: false,
+            error: sub.status === "ERROR" ? sub.result_preview : null,
+            duration_ms: sub.duration_ms,
+            duration_estimated: sub.duration_estimated,
+            subtools: [],
+          })),
+        });
+      }
+    }
+
+    return {
+      surface: "trajectory_step",
+      conversation_id: conversationId,
+      step_index: step.step_index,
+      kind,
+      type: step.type,
+      label: step.label,
+      created_at: step.created_at,
+      duration_ms: step.duration_ms,
+      duration_estimated: step.duration_estimated,
+      model: step.model || text(conversation.model),
+      status: step.status,
+      usage: step.usage,
+      text: body.text,
+      text_truncated: body.truncated,
+      thinking: thinking.text,
+      thinking_truncated: thinking.truncated,
+      tool_calls: toolCalls,
+      has_more: stepIndex + 1 < projected.reduce((total, turn) => total + turn.steps.length, 0),
+      source_step_index: step.source_step_index,
+      parent_step_index: step.parent_step_index,
+      depth: step.depth,
+      call_id: step.call_id,
+    };
+  }
+
   snapshot(
     conversationId: string | null | SnapshotOptions = null,
     window: string | null = null,
@@ -2659,7 +4698,7 @@ export class ContextMonitor {
       }
     }
 
-    const conversations = this._scanConversations(jobRoots);
+    const conversations = this._scanConversations(jobRoots, jobs);
     const active = this._selectActive(conversations, conversationId, projectRoot, now);
     const context = this._buildContext(active, settings, now);
     const alerts = this._buildAlerts(active, context, settings, now);
@@ -2684,7 +4723,7 @@ export class ContextMonitor {
       alerts,
       usage,
       settings: { ...settings },
-    } as ContextMonitorPayload;
+    } as unknown as ContextMonitorPayload;
   }
 
   /**
@@ -2732,7 +4771,7 @@ export class ContextMonitor {
       }
     }
 
-    const conversations = this._scanConversations(jobRoots);
+    const conversations = this._scanConversations(jobRoots, jobs);
     const active = this._selectActive(conversations, conversationId, projectRoot, now);
     const context = this._buildContext(active, settings, now);
     const alerts = this._buildAlerts(active, context, settings, now);
@@ -2756,7 +4795,7 @@ export class ContextMonitor {
       alerts,
       usage,
       settings: { ...settings },
-    } as ContextMonitorPayload;
+    } as unknown as ContextMonitorPayload;
 
     const windows = {} as Record<
       UsageWindow,

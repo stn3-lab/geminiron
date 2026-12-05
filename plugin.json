@@ -2,11 +2,11 @@
   "name": "geminiron",
   "displayName": "GeminIron",
   "version": "0.2.0",
-  "description": "GeminIron (com.stn3.geminiron) — iron-clad local Claude Code & Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context & Usage telemetry for Antigravity.",
+  "description": "GeminIron (com.stn3.geminiron) — iron-clad local DeepSeek Harness, Claude Code & Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context & Usage telemetry for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Use GeminIron to explore this repository and propose an implementation plan",
-    "Build this feature across parallel Claude Code and Codex worktrees with GeminIron, then review the diff",
+    "Build this feature across parallel DeepSeek Harness, Claude Code, and Codex worktrees with GeminIron, then review the diff",
     "Open the unified GeminIron Agent Flow side panel and suggest how to improve this plugin"
   ]
 }

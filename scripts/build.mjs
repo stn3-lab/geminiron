@@ -1,9 +1,5 @@
 #!/usr/bin/env node
 // Bundle GeminIron Node entrypoints and (optionally) the Node test suite.
-//
-// Wave 1 only scaffolds the build: entrypoints that do not exist yet are
-// skipped, so `npm run build` stays green while the remaining modules land in
-// later waves.
 
 import { build } from "esbuild";
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";

@@ -17,8 +17,20 @@
 import type { App, McpUiHostCapabilities } from "@modelcontextprotocol/ext-apps";
 import type { Granularity } from "../contract";
 import type { DashboardState } from "../model";
-import type { CockpitAdapter, CockpitGranularity, CockpitJobDetails, CockpitState } from "./cockpitContract";
-import { normalizeCockpitState } from "./cockpitContract";
+import type {
+  CockpitAdapter,
+  CockpitExecutorStatus,
+  CockpitGranularity,
+  CockpitJobDetails,
+  CockpitSettingsSaveResult,
+  CockpitState,
+  CockpitUiSettings,
+} from "./cockpitContract";
+import { normalizeCockpitState, normalizeExecutorStatuses } from "./cockpitContract";
+import type { SessionRequestToken } from "./sessionState";
+import { buildFileUri, isMethodNotFound } from "./fileUri";
+
+export { buildFileUri } from "./fileUri";
 
 type Json = Record<string, unknown>;
 
@@ -31,14 +43,26 @@ export interface SidePanelCockpitHost {
     projectRoot?: string | null;
     batchId?: string | null;
     selectedJobId?: string | null;
+    /** Only an explicit/host pin may be sent; auto-follow passes null. */
     conversationId?: string | null;
     window?: string | null;
     limit?: number;
+    /** Session scope (default) shows every task of the open conversation. */
+    scope?: "session" | "project";
   };
   /** Latest backend telemetry snapshot, merged with the live dashboard. */
   cockpitState?(): CockpitState | null;
-  /** Cache a fresh `get_cockpit_state` result for the next Side Panel update. */
-  applyCockpitState?(state: CockpitState): void;
+  /**
+   * Cache a fresh `get_cockpit_state` result. The host must not pin an
+   * inferred conversation from it (only `session.pinned` may pin).
+   *
+   * `token` is the selection captured before the request started. The host
+   * compares it with the live selection and returns `false` to reject a stale
+   * response after the user pinned another session.
+   */
+  applyCockpitState?(state: CockpitState, token?: SessionRequestToken): boolean | void;
+  /** Capture the live selection token for an adapter-originated read. */
+  sessionRequestToken?(): SessionRequestToken;
   hostCapabilities(): McpUiHostCapabilities | undefined;
   /** Re-run the side panel's own dashboard fetch after a mutating action. */
   refresh(): Promise<void> | void;
@@ -81,6 +105,21 @@ function parsePayload(result: unknown): unknown {
   return result;
 }
 
+/** Prefer the text summary (`_content`) so `ok`/`detail` are checked directly. */
+function parseContentPayload(result: unknown): unknown {
+  const record = asRecord(result);
+  for (const entry of asArray(record.content)) {
+    const text = asRecord(entry).text;
+    if (typeof text !== "string") continue;
+    try {
+      return JSON.parse(text);
+    } catch {
+      /* not JSON; fall back to structured content */
+    }
+  }
+  return parsePayload(result);
+}
+
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -106,22 +145,76 @@ export function dashboardToCockpitPayload(
   };
 }
 
+function settingsPatchFromRecord(raw: Json): Partial<CockpitUiSettings> {
+  const out: Partial<CockpitUiSettings> = {};
+  const granularity = raw.delegation_granularity ?? raw.delegationGranularity;
+  if (granularity === "coarse" || granularity === "balanced" || granularity === "fine") {
+    out.delegationGranularity = granularity;
+  }
+  const executor = raw.default_executor ?? raw.defaultExecutor;
+  if (typeof executor === "string" && executor) out.defaultExecutor = executor.toLowerCase();
+  const developer = raw.developer_tools_enabled ?? raw.developerToolsEnabled;
+  if (typeof developer === "boolean") out.developerToolsEnabled = developer;
+  const sidebarTitle = raw.sidebar_title_status ?? raw.sidebarTitleStatus;
+  if (typeof sidebarTitle === "boolean") out.sidebarTitleStatus = sidebarTitle;
+  const warn = raw.context_warn_pct ?? raw.contextWarnPct;
+  if (typeof warn === "number" && Number.isFinite(warn)) out.contextWarnPct = Math.round(warn);
+  const critical = raw.context_critical_pct ?? raw.contextCriticalPct;
+  if (typeof critical === "number" && Number.isFinite(critical)) out.contextCriticalPct = Math.round(critical);
+  const ttl = raw.ttl_warning_enabled ?? raw.ttlWarningEnabled;
+  if (typeof ttl === "boolean") out.ttlWarningEnabled = ttl;
+  const ttlMinutes = raw.ttl_warning_minutes ?? raw.ttlWarningMinutes;
+  if (typeof ttlMinutes === "number" && Number.isFinite(ttlMinutes)) out.ttlWarningMinutes = Math.round(ttlMinutes);
+  const language = raw.language;
+  if (language === "auto" || language === "zh" || language === "en") out.language = language;
+  const theme = raw.theme;
+  if (theme === "auto" || theme === "light" || theme === "dark") out.theme = theme;
+  return out;
+}
+
 export class SidePanelCockpitAdapter implements CockpitAdapter {
   constructor(private readonly host: SidePanelCockpitHost) {}
+
+  /**
+   * Scope forwarded with every cockpit read *and* mutation. Without this a
+   * post-action state response could silently fall back to project scope and
+   * truncate the session scorecard/attention counters.
+   */
+  private scopedArgs(): Json {
+    const scope = this.host.scope?.() ?? {};
+    const args: Json = {
+      window: scope.window ?? "5h",
+      limit: scope.limit ?? 40,
+      // The unified cockpit always opens on the whole current session.
+      scope: scope.scope ?? "session",
+    };
+    const sessionScope = (scope.scope ?? "session") === "session";
+    if (scope.conversationId) {
+      // A real pin carries its own project root so context/jobs resolve cleanly.
+      args.conversation_id = scope.conversationId;
+      if (scope.projectRoot) args.project_root = scope.projectRoot;
+    } else if (sessionScope) {
+      // Auto-follow is cross-project: never send the previous session's sticky
+      // project_root, or every later poll stays trapped in the old project.
+      args.auto_follow = true;
+    } else if (scope.projectRoot) {
+      args.project_root = scope.projectRoot;
+    }
+    if (!sessionScope) {
+      if (scope.batchId) args.batch_id = scope.batchId;
+    }
+    if (scope.selectedJobId) args.selected_job_id = scope.selectedJobId;
+    return args;
+  }
 
   async fetchState(): Promise<CockpitState | null> {
     const dashboard = this.host.dashboard();
     if (this.host.hostCapabilities()?.serverTools) {
-      const scope = this.host.scope?.() ?? {};
-      const args: Json = {
-        action: "get_cockpit_state",
-        window: scope.window ?? "5h",
-        limit: scope.limit ?? 40,
-      };
-      if (scope.projectRoot) args.project_root = scope.projectRoot;
-      if (scope.batchId) args.batch_id = scope.batchId;
-      if (scope.selectedJobId) args.selected_job_id = scope.selectedJobId;
-      if (scope.conversationId) args.conversation_id = scope.conversationId;
+      // Capture the selection before the host round-trip. A response that
+      // arrives after the user pinned another session must be rejected by the
+      // host's token check instead of repainting the old conversation.
+      const token = this.host.sessionRequestToken?.();
+      const args: Json = { action: "get_cockpit_state", ...this.scopedArgs() };
       const state = await this.callTool("app_job_action", args);
       if (state) {
         const record = asRecord(state);
@@ -129,7 +222,12 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
         const raw = Object.keys(cockpit).length ? cockpit : state;
         const live = dashboard ? { ...asRecord(raw), dashboard } : raw;
         const normalized = normalizeCockpitState(live);
-        this.host.applyCockpitState?.(normalized);
+        const accepted = this.host.applyCockpitState?.(normalized, token);
+        if (accepted === false) {
+          // Stale: return the live snapshot (if any) so the caller never
+          // repaints the old conversation over the newly pinned one.
+          return this.host.cockpitState?.() ?? null;
+        }
         return normalized;
       }
     }
@@ -213,8 +311,39 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     };
   }
 
-  async updateMonitorSettings(patch: Record<string, unknown>): Promise<void> {
+  async reportPending(ids: readonly string[]): Promise<void> {
+    await this.pendingAction("report_pending", ids);
+  }
+
+  async dismissPending(ids: readonly string[]): Promise<void> {
+    await this.pendingAction("dismiss_pending", ids);
+  }
+
+  private async pendingAction(
+    action: "report_pending" | "dismiss_pending",
+    ids: readonly string[],
+  ): Promise<void> {
     const scope = this.host.scope?.() ?? {};
+    // One merged request for the whole batch: N pending completions must never
+    // wake the main brain N times.
+    const args: Json = { action };
+    if (scope.conversationId) args.conversation_id = scope.conversationId;
+    if (ids.length > 0) args.pending_ids = ids.map((id) => String(id)).filter(Boolean);
+    const result = await this.host.app.callServerTool({ name: "app_job_action", arguments: args });
+    const payload = asRecord(parseContentPayload(result));
+    if (result.isError || payload.ok === false) {
+      const detail = typeof payload.detail === "string" && payload.detail
+        ? payload.detail
+        : typeof payload.error === "string" && payload.error
+          ? payload.error
+          : describeError(payload);
+      throw new Error(detail);
+    }
+    this.host.notify(action === "report_pending" ? "已汇报给大脑" : "已忽略待接续", "success");
+    await this.host.refresh();
+  }
+
+  async updateMonitorSettings(patch: Record<string, unknown>): Promise<void> {    const scope = this.host.scope?.() ?? {};
     const requestArgs: Json = {
       action: "update_settings",
       settings: patch,
@@ -239,7 +368,122 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     await this.host.refresh();
   }
 
+  async updateSettings(patch: Record<string, unknown>): Promise<CockpitSettingsSaveResult> {
+    const args: Json = {
+      action: "update_settings",
+      settings: patch,
+      ...this.scopedArgs(),
+    };
+    const result = await this.host.app.callServerTool({ name: "app_job_action", arguments: args });
+    const summary = asRecord(parseContentPayload(result));
+    if (result.isError || summary.ok === false) {
+      throw new Error(describeError(summary));
+    }
+    const structured = asRecord(parsePayload(result));
+    const nested = asRecord(
+      structured.cockpit_state ?? structured.cockpit ?? structured.state,
+    );
+    const snapshot = Object.keys(nested).length > 0 ? nested : structured;
+    const looksLikeSnapshot =
+      "priority_state" in snapshot ||
+      "scorecard" in snapshot ||
+      ("nodes" in snapshot && "context" in snapshot);
+    const dashboard = this.host.dashboard();
+    const normalized = looksLikeSnapshot
+      ? normalizeCockpitState(
+          dashboard ? { ...snapshot, dashboard } : snapshot,
+        )
+      : null;
+    if (normalized) {
+      this.host.applyCockpitState?.(normalized, this.host.sessionRequestToken?.());
+    }
+    // The mutation response is authoritative. A dashboard refresh may still be
+    // useful for other surfaces, but it must never block the settings promise.
+    try {
+      void Promise.resolve(this.host.refresh()).catch(() => undefined);
+    } catch {
+      /* ignore a host refresh that throws synchronously */
+    }
+    const settings = normalized?.settings ?? settingsPatchFromRecord(
+      asRecord(structured.settings ?? summary.settings),
+    );
+    return { settings, state: normalized };
+  }
+
+  async probeExecutors(): Promise<CockpitExecutorStatus[]> {
+    const result = await this.host.app.callServerTool({
+      name: "app_job_action",
+      arguments: { action: "probe_executors", ...this.scopedArgs() },
+    });
+    const payload = asRecord(parseContentPayload(result));
+    if (result.isError) throw new Error(describeError(payload));
+    const executors = normalizeExecutorStatuses(
+      payload.executors ?? asRecord(payload._content).executors,
+      this.host.cockpitState?.()?.settings.defaultExecutor ?? "dsh",
+    );
+    const cached = this.host.cockpitState?.();
+    if (cached) {
+      this.host.applyCockpitState?.(
+        { ...cached, executors },
+        this.host.sessionRequestToken?.(),
+      );
+    }
+    // Fire-and-forget like updateSettings: the probe result is already applied
+    // locally, so a host refresh that never settles must not hang Re-check.
+    try {
+      void Promise.resolve(this.host.refresh()).catch(() => undefined);
+    } catch {
+      /* ignore a host refresh that throws synchronously */
+    }
+    return executors;
+  }
+
+  async dismissAttention(jobId: string): Promise<void> {
+    const args: Json = {
+      action: "dismiss_attention",
+      job_id: jobId,
+      // The server can only resolve the folded root when the UI sends it. Keep
+      // the explicit polled conversation too, so a null/out-of-sync hook
+      // binding does not make the dismissal a silent no-op.
+      node_id: this.foldedNodeId(jobId),
+      ...this.scopedArgs(),
+    };
+    const result = await this.host.app.callServerTool({
+      name: "app_job_action",
+      arguments: args,
+    });
+    const payload = asRecord(parseContentPayload(result));
+    if (result.isError || payload.ok === false) throw new Error(describeError(payload));
+    this.host.notify("已标记为已解决", "success");
+    await this.host.refresh();
+  }
+
+  /** Folded topology node id (chain root) for any attempt id. */
+  private foldedNodeId(jobId: string): string {
+    const node = this.host
+      .cockpitState?.()
+      ?.nodes.find(
+        (candidate) =>
+          candidate.id === jobId ||
+          candidate.jobId === jobId ||
+          candidate.attempts.some((attempt) => attempt.jobId === jobId),
+      );
+    return node?.id || jobId;
+  }
+
+  async openFile(path: string, cwd?: string | null): Promise<void> {
+    const scope = this.host.scope?.() ?? {};
+    const projectRoot = cwd || scope.projectRoot || this.host.cockpitState?.()?.projectRoot || null;
+    const uri = buildFileUri(path, projectRoot);
+    if (!uri) return;
+    await this.openAuxPane({ tabType: "fileView", uri });
+  }
+
   async openFileDiff(path: string): Promise<void> {
+    await this.openFile(path);
+  }
+
+  private async openAuxPane(params: Json): Promise<void> {
     try {
       const app = this.host.app as unknown as {
         callServerTool?(params: { name: string; arguments: Json }): Promise<unknown>;
@@ -248,14 +492,16 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       // Antigravity's aux-pane toggle is a host request; some versions expose it
       // through `callServerTool` with a namespaced name instead.
       if (app.request) {
-        await app.request({ method: "com.google.antigravity/toggle-aux-pane", params: { path } });
+        await app.request({ method: "com.google.antigravity/toggle-aux-pane", params });
         return;
       }
-      await app.callServerTool?.({ name: "com.google.antigravity/toggle-aux-pane", arguments: { path } });
+      await app.callServerTool?.({
+        name: "com.google.antigravity/toggle-aux-pane",
+        arguments: params,
+      });
     } catch (error) {
-      const message = describeError(error);
-      if (/32601|method not found|not supported/i.test(message)) return;
-      this.host.notify("无法自动打开文件 Diff，请从完整任务列表中查看。", "info");
+      if (isMethodNotFound(error)) return;
+      this.host.notify("无法自动打开文件，请从完整任务列表中查看。", "info");
     }
   }
 

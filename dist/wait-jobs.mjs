@@ -52,6 +52,7 @@ function safeRealpath(targetPath) {
     }
   }
 }
+var sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 // src/wait_jobs.ts
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["completed", "failed", "timed_out", "canceled", "interrupted"]);

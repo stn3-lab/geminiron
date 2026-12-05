@@ -25,8 +25,11 @@ import {
   applyWorktreeToRepo,
   createWorktree,
   getDiffSummary,
+  invalidateDiffCache,
   removeWorktree,
 } from "../src/git_ops";
+import { classifyDshEvents, scanDshResult } from "../src/dsh";
+import { inferOutcomeFromLog } from "../src/outcome";
 import {
   MODEL_SCAN_BYTES,
   extractModel,
@@ -34,6 +37,7 @@ import {
   normalizeModelName,
   orbState,
   orbStatusText,
+  parseStdout,
   parseText,
   summarizeActivity,
   unwrapCommand,
@@ -393,6 +397,217 @@ test("codex jsonl dedupes items and unwraps commands", () => {
   assert.equal(snapshot.current_step, "Turn completed");
 });
 
+test("dsh jsonl tracks session, status, tools, text, and final", () => {
+  const raw = jsonl(
+    { type: "session", sessionId: "session-123", cwd: "/tmp/project" },
+    { type: "status", phase: "turn_start", turn: 1 },
+    { type: "status", phase: "step_start", turn: 1, step: 1 },
+    { type: "thinking", text: "Inspecting the repository" },
+    { type: "tool_call", callId: "call-1", tool: "bash", input: { command: "pytest -q" } },
+    { type: "tool_result", callId: "call-1", status: "completed", result: "2 passed\n" },
+    { type: "tool_call", callId: "call-2", tool: "bash", input: { command: "false" } },
+    { type: "tool_result", callId: "call-2", status: "completed", result: "[exit code: 1]\n" },
+    { type: "text", text: "Implemented the fix." },
+    { type: "status", phase: "step_end", turn: 1, step: 1, usage: { inputTokens: 57, outputTokens: 56, totalTokens: 6001, cacheReadTokens: 5888 } },
+    { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+    { type: "final", sessionId: "session-123", reason: { kind: "completed" }, text: "Implemented the fix." },
+  );
+  const snapshot = parseText(raw);
+
+  assert.equal(snapshot.session_id, "session-123");
+  assert.equal(snapshot.last_event, "final");
+  assert.equal(snapshot.last_text, "Implemented the fix.");
+  assert.equal(snapshot.is_error, false);
+  const tools = snapshot.steps.filter((step) => step.kind === "tool_use");
+  assert.equal(tools.length, 2);
+  assert.equal(tools[0].status, "completed");
+  assert.equal(tools[1].status, "failed");
+  assert.ok(tools[0].detail.includes("2 passed"));
+  assert.ok(snapshot.steps.some((step) => step.kind === "thinking"));
+  assert.ok(snapshot.steps.some((step) => step.kind === "text"));
+  assert.ok(snapshot.steps.some((step) => step.kind === "result"));
+});
+
+test("dsh failed final reason and error status set is_error", () => {
+  const failedFinal = parseText(
+    jsonl(
+      { type: "session", sessionId: "session-fail", cwd: "/tmp/project" },
+      { type: "status", phase: "turn_end", turn: 1, reason: { kind: "error" } },
+      { type: "final", sessionId: "session-fail", reason: { kind: "error" }, text: "Failed." },
+    ),
+  );
+  assert.equal(failedFinal.is_error, true);
+  assert.equal(failedFinal.steps[failedFinal.steps.length - 1].status, "failed");
+
+  const failedTool = parseText(
+    jsonl(
+      { type: "tool_call", callId: "c-err", tool: "shell", input: { command: "npm test" } },
+      { type: "tool_result", callId: "c-err", status: "failed", isError: true, result: "boom" },
+    ),
+  );
+  assert.equal(failedTool.steps.find((step) => step.kind === "tool_use")?.status, "failed");
+
+  const failedBySecondaryFlag = parseText(
+    jsonl(
+      { type: "tool_call", callId: "c-flag", tool: "shell", input: { command: "npm test" } },
+      {
+        type: "tool_result",
+        callId: "c-flag",
+        status: "completed",
+        isError: false,
+        is_error: true,
+        result: "boom",
+      },
+    ),
+  );
+  assert.equal(
+    failedBySecondaryFlag.steps.find((step) => step.kind === "tool_use")?.status,
+    "failed",
+  );
+});
+
+test("classifyDshEvents separates semantic failures from recovered tool errors", () => {
+  const recovered = classifyDshEvents([
+    { type: "session", sessionId: "rec" },
+    { type: "tool_call", callId: "c1", tool: "bash", input: { command: "npm test" } },
+    { type: "tool_result", callId: "c1", status: "completed", result: "[exit code: 1]\n" },
+    { type: "text", text: "Fixed it." },
+    { type: "status", phase: "turn_end", reason: { kind: "completed" } },
+    { type: "final", reason: { kind: "completed" }, text: "Fixed it." },
+  ]);
+  assert.equal(recovered.failed, false);
+  assert.equal(recovered.failureReason, null);
+  assert.equal(recovered.summary, "Fixed it.");
+
+  const failedFinal = classifyDshEvents([
+    { type: "session", sessionId: "bad" },
+    { type: "status", phase: "turn_end", reason: { kind: "completed" } },
+    { type: "final", reason: { kind: "error" }, text: "Boom" },
+  ]);
+  assert.equal(failedFinal.failed, true);
+  assert.match(String(failedFinal.failureReason), /final:error/);
+
+  const denied = classifyDshEvents([
+    { type: "session", sessionId: "denied" },
+    { type: "tool_result", callId: "r", status: "completed", result: "AUTO_REVIEW_DENIED: policy" },
+    { type: "final", reason: { kind: "completed" }, text: "done?" },
+  ]);
+  assert.equal(denied.failed, true);
+  assert.equal(denied.failureReason, "AUTO_REVIEW_DENIED");
+
+  // The marker inside ordinary output (tests/source dumps) is not a verdict.
+  const markerInOutput = classifyDshEvents([
+    { type: "session", sessionId: "marker" },
+    {
+      type: "tool_result",
+      callId: "tests",
+      status: "completed",
+      result: "$ npm test\nassert AUTO_REVIEW_DENIED appears in a fixture\n42 tests passed",
+    },
+    { type: "final", reason: { kind: "completed" }, text: "green" },
+  ]);
+  assert.equal(markerInOutput.failed, false);
+  assert.equal(markerInOutput.failureReason, null);
+
+  // Structured review verdicts still fail.
+  const structuredDenied = classifyDshEvents([
+    { type: "tool_result", callId: "r", review: { decision: "denied" }, result: "rejected" },
+    { type: "final", reason: { kind: "completed" }, text: "done" },
+  ]);
+  assert.equal(structuredDenied.failed, true);
+  assert.equal(structuredDenied.failureReason, "AUTO_REVIEW_DENIED");
+  const statusDenied = classifyDshEvents([
+    { type: "tool_result", callId: "r", status: "denied", result: "rejected" },
+  ]);
+  assert.equal(statusDenied.failed, true);
+  assert.equal(statusDenied.failureReason, "AUTO_REVIEW_DENIED");
+
+  // A failed terminal final followed by a clean one must not be reset.
+  const sticky = classifyDshEvents([
+    { type: "final", reason: { kind: "error" }, text: "first" },
+    { type: "final", reason: { kind: "completed" }, text: "second" },
+  ]);
+  assert.equal(sticky.failed, true);
+});
+
+test("scanDshResult reads bounded head and tail on multi-MB logs", () => {
+  const dir = tmpDir();
+  try {
+    const target = path.join(dir, "stdout.log");
+    const sessionLine = JSON.stringify({ type: "session", sessionId: "session-big" });
+    const padding = Array.from({ length: 4000 }, (_, index) =>
+      JSON.stringify({ type: "thinking", text: `pad-${index}-${"x".repeat(900)}` }),
+    ).join("\n");
+    const tailLines = jsonl(
+      { type: "tool_call", callId: "c1", tool: "bash", input: { command: "npm test" } },
+      { type: "tool_result", callId: "c1", status: "completed", result: "[exit code: 1]" },
+      { type: "status", phase: "turn_end", reason: { kind: "error" } },
+      { type: "final", reason: { kind: "error" }, text: "final failure text" },
+    );
+    fs.writeFileSync(target, `${sessionLine}\n${padding}\n${tailLines}\n`, "utf8");
+    assert.ok(fs.statSync(target).size > 3 * 1024 * 1024);
+
+    const result = scanDshResult(target);
+    assert.equal(result.sessionId, "session-big");
+    assert.equal(result.summary, "final failure text");
+    assert.equal(result.failed, true);
+    assert.match(String(result.failureReason), /final:error/);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("inferOutcomeFromLog applies dsh semantic failure rules", () => {
+  const dir = tmpDir();
+  try {
+    const log = path.join(dir, "stdout.log");
+    fs.writeFileSync(
+      log,
+      `${jsonl(
+        { type: "session", sessionId: "orphan" },
+        { type: "final", reason: { kind: "error" }, text: "orphan failed" },
+      )}\n`,
+      "utf8",
+    );
+    assert.deepEqual(inferOutcomeFromLog(dir, "dsh"), { status: "failed", exitCode: 1 });
+    assert.equal(
+      fs.readFileSync(path.join(dir, "last_message.md"), "utf8"),
+      "orphan failed",
+    );
+
+    fs.writeFileSync(
+      log,
+      `${jsonl(
+        { type: "tool_result", callId: "c", status: "completed", result: "[exit code: 1]" },
+        { type: "final", reason: { kind: "completed" }, text: "orphan ok" },
+      )}\n`,
+      "utf8",
+    );
+    fs.rmSync(path.join(dir, "last_message.md"), { force: true });
+    assert.deepEqual(inferOutcomeFromLog(dir, "dsh"), { status: "completed", exitCode: 0 });
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("invalidateDiffCache refreshes a diff cached while a job was running", () => {
+  const repo = initRepo();
+  try {
+    const primed = getDiffSummary(repo, false, 250, 60_000);
+    assert.deepEqual(primed.changed_file_stats ?? [], []);
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\ntwo\n", "utf8");
+    const stale = getDiffSummary(repo, false, 250, 60_000);
+    assert.deepEqual(stale.changed_file_stats ?? [], []);
+
+    invalidateDiffCache(repo);
+    const fresh = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(fresh.changed_file_stats?.[0]?.path, "a.txt");
+    assert.equal(fresh.changed_file_stats?.[0]?.additions, 1);
+  } finally {
+    cleanup(repo);
+  }
+});
+
 test("codex failures and bounded steps", () => {
   const events: Dict[] = [{ type: "thread.started", thread_id: "thread-err" }];
   for (let index = 0; index < 60; index += 1) {
@@ -528,16 +743,48 @@ test("extract model prefers init and reads bounded prefix", () => {
 test("vendor and model provider", () => {
   assert.equal(vendor("claude"), "anthropic");
   assert.equal(vendor("codex"), "openai");
+  assert.equal(vendor("dsh"), "deepseek");
+  assert.equal(vendor("deepseek"), "deepseek");
   assert.equal(vendor("agy"), "google");
   assert.equal(vendor("gemini"), "google");
   assert.equal(vendor("other-cli"), "other");
 
   assert.equal(modelProvider("deepseek-v4.1-flash", "anthropic"), "deepseek");
+  assert.equal(modelProvider("deepseek-v4.1-flash", vendor("dsh")), "deepseek");
   assert.equal(modelProvider("claude-opus-4", "anthropic"), "anthropic");
   assert.equal(modelProvider("gpt-5-codex", "openai"), "openai");
   assert.equal(modelProvider("o3-mini", "openai"), "openai");
   assert.equal(modelProvider("gemini-2.5-pro", "google"), "google");
   assert.equal(modelProvider(null, "other"), "other");
+});
+
+test("extract model tolerates dsh event shapes without crashing", () => {
+  const dir = tmpDir();
+  try {
+    const stdout = path.join(dir, "stdout.log");
+    fs.writeFileSync(
+      stdout,
+      jsonl(
+        { type: "session", sessionId: "session-model", cwd: "/tmp/project" },
+        { type: "status", phase: "turn_start", turn: 1, model: "auto/deepseek-v4.1-flash[1m]" },
+        {
+          type: "tool_call",
+          callId: "call",
+          tool: "bash",
+          input: { command: "echo hi" },
+        },
+        {
+          type: "tool_result",
+          callId: "call",
+          status: "completed",
+          result: "hi",
+        },
+      ),
+    );
+    assert.equal(extractModel(stdout, "dsh"), "deepseek-v4.1-flash");
+  } finally {
+    cleanup(dir);
+  }
 });
 
 test("orb state transitions", () => {
@@ -577,4 +824,58 @@ test("unwrapCommand strips the shell wrapper", () => {
   assert.equal(unwrapCommand("/bin/zsh -lc 'pytest -q'"), "pytest -q");
   assert.equal(unwrapCommand("/usr/bin/bash -lc \"echo hi\""), "echo hi");
   assert.equal(unwrapCommand("plain command"), "plain command");
+});
+
+test("parseStdout memoizes by (size, mtime) and survives appends", () => {
+  const dir = tmpDir();
+  try {
+    const log = path.join(dir, "stdout.log");
+    fs.writeFileSync(log, jsonl({ type: "system", subtype: "init", session_id: "s1" }), "utf8");
+
+    const first = parseStdout(log, "claude");
+    assert.equal(first.session_id, "s1");
+    // Mutating the returned copy must not corrupt what the cache hands out.
+    first.steps.push({ index: 999 } as never);
+
+    const second = parseStdout(log, "claude");
+    assert.equal(second.session_id, "s1");
+    assert.ok(second.steps.every((step) => step.index !== 999));
+
+    fs.appendFileSync(
+      log,
+      "\n" + JSON.stringify({ type: "result", subtype: "success", session_id: "s1", result: "Done." }),
+      "utf8",
+    );
+    const third = parseStdout(log, "claude");
+    assert.equal(third.last_text, "Done.");
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("getDiffSummary honours its cache TTL", () => {
+  const dir = tmpDir();
+  try {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "t@example.com"]);
+    git(repo, ["config", "user.name", "t"]);
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-qm", "init"]);
+
+    const cached = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(cached.changed_files_total, 0);
+
+    fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+    const stillCached = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(stillCached.changed_files_total, 0);
+
+    const fresh = getDiffSummary(repo, false, 250, 0);
+    assert.equal(fresh.changed_files_total, 1);
+    assert.ok(fresh.changed_files[0].includes("a.txt"));
+  } finally {
+    cleanup(dir);
+  }
 });

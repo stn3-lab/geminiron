@@ -1,61 +1,228 @@
 /**
- * V2.1 Minimalist Animated Thinking-Orb Topology.
+ * Phase 3 two-tier constellation Star Map.
  *
- * Reuses the real `thinking-orbs` engine through `ui/src/orbs.ts`: every node is
- * a live canvas with the shared RAF loop and a preserved animation clock, so a
- * 2.5s background poll never restarts a sphere mid-phase.
+ * Primary Stage: Brain Orb + full-size active subagent orbs + medium unresolved
+ * attention orbs. Settled Zone: every settled task (succeeded, cancelled,
+ * retry/downstream superseded or dismissed) renders as a luminous micro-gem in
+ * tidy wrapped rows. Clicking anywhere in the settled zone opens the Git Graph.
  *
- * Incremental DOM discipline: node buttons are keyed and patched in place, the
- * SVG edges are redrawn cheaply from measured canvas centers, and the selected
- * node / expanded log tail / scroll positions live on this instance — polling
- * replaces the *data*, never the interaction state.
+ * Interaction is 150ms hover-intent with a pure read-only preview. Clicking a
+ * node opens the inline Git Graph; the popover never pins or mutates state.
  */
 
 import { escapeHtml as _escape } from "../format";
 import { mountOrbs, renderOrb, updateOrb } from "../orbs";
 import type { OrbState, OrbVendor } from "../orbs";
+import { brainOrbPalette, modelBadgeSvg, modelDisplayName } from "../orbFamily";
+import { contextBucketLabel, t } from "../i18n";
+import { failureBannerMarkup } from "./failureDiagnostics";
 import {
-  standaloneReadinessHint,
-  type CockpitAdapter,
-  type CockpitNode,
-  type CockpitState,
+  computeStarMapLayout,
+  starConnectedComponent,
+  starDependencyEdges,
+  starBrainTetherStart,
+  starMapPartition,
+  starTetherPath,
+  starTierFor,
+  STAR_BRIDGE_SIZE,
+  type StarMapLayout,
+  type StarTier,
+} from "./topoLayout";
+import type {
+  CockpitAdapter,
+  CockpitContext,
+  CockpitNode,
+  CockpitPendingCompletion,
+  CockpitState,
 } from "./cockpitContract";
 
-const ORB_SIZE = 32;
-const ORB_SIZE_COMPACT = 28;
-/** Ultra-compact active canvas height (px) in the embedded side panel. */
-const CANVAS_HEIGHT_COMPACT = 96;
-const CANVAS_HEIGHT_COMPACT_EXPANDED = 104;
-const CANVAS_HEIGHT_FULL = 148;
-/** Column centers as a fraction of the canvas width: brain · workers · review. */
-const TOPO_COLS = [0.16, 0.5, 0.84] as const;
-const ORB_ANCHOR_GAP = 16;
-
-interface NodeRefs {
-  button: HTMLButtonElement;
-  canvas: HTMLCanvasElement;
-  dot: HTMLElement;
-  signature: string;
-}
+export const HOVER_INTENT_MS = 150;
+export const COMPLETION_HALO_MS = 2000;
+/** Same proportional warning band as `context_monitor` / `cockpit_bridge`. */
+export const TTL_WARNING_RATIO = 0.35;
+export const TTL_WARNING_MAX_SEC = 90;
+const TTL_HEAVY_CONTEXT_TOKENS = 100_000;
 
 export interface MiniTopoOptions {
   adapter?: CockpitAdapter;
-  /** Called when the user asks for the full Agent Flow view. */
-  onOpenFull?: () => void;
-  /** Compact spacing for the embedded side panel. */
+  /** Opens the inline Git Graph; an id reveals that task row. */
+  onOpenFull?: (nodeId?: string) => void;
   compact?: boolean;
-  /** Render the progress row; off when the host already owns a footer. */
   showFooter?: boolean;
-  /** Auto-select (and reveal) a tripped / warn node when nothing is selected. */
   autoFocusHotspot?: boolean;
+  onNotify?: (message: string) => void;
+  /** Optional inbox snapshot for hosts that don't pass a full CockpitState. */
+  pendingCompletions?: readonly CockpitPendingCompletion[];
+  /** Report one or more pending completions (0-token action). */
+  onReportPending?: (ids: readonly string[]) => Promise<void> | void;
+  /** Dismiss one or more pending completions (0-token action). */
+  onDismissPending?: (ids: readonly string[]) => Promise<void> | void;
 }
 
 function esc(value: string): string {
   return _escape(value);
 }
 
-function safeState(value: OrbState): OrbState {
-  return value;
+/** `mm:ss` (or `h:mm:ss` past an hour) for a live per-agent timer. */
+export function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** Compact summary title for labels; the full title stays in the popover. */
+export function shortNodeTitle(raw: string, cjkLimit = 7, asciiLimit = 12): string {
+  const title = raw.split(" · ").slice(-1)[0]?.trim() || raw.trim();
+  if (!title) return t("common.unknown");
+  const hasCjk = /[\u3400-\u9fff]/.test(title);
+  const limit = hasCjk ? cjkLimit : asciiLimit;
+  const chars = Array.from(title);
+  if (chars.length <= limit) return title;
+  return `${chars.slice(0, Math.max(1, limit - 1)).join("").trimEnd()}…`;
+}
+
+/**
+ * Pending Action Capsule rendered directly inside the Star Map stage.
+ *
+ * Pure and exported so the stored-XSS regression can assert every task title is
+ * escaped before it reaches `innerHTML`. The capsule is a normal-flow HUD strip
+ * (never absolutely over the canvas), so at 360px it can never cover the Brain
+ * or any subagent orb.
+ */
+export function pendingCapsuleMarkup(
+  items: readonly CockpitPendingCompletion[],
+  options: { expanded?: boolean; busy?: ReadonlySet<string> } = {},
+): string {
+  if (items.length === 0) return "";
+  const expanded = items.length > 1 && options.expanded === true;
+  const busy = options.busy ?? new Set<string>();
+  const disabled = busy.size > 0 ? " disabled" : "";
+  const titleOf = (item: CockpitPendingCompletion): string =>
+    item.title.trim() || t("pending.untitled");
+  const single = items[0] as CockpitPendingCompletion;
+  const summary =
+    items.length === 1
+      ? t("pending.item")
+      : t("pending.summary", { n: items.length });
+  const pulse = `<span class="gi-star-pending-pulse" aria-hidden="true">🔔</span>`;
+
+  // Single item: a strict two-row layout so a long summary/title can never
+  // paint underneath the Report/Dismiss buttons, even at 320px. Row 1 is
+  // bell + summary + ×, row 2 is title + Report.
+  let body: string;
+  if (items.length === 1) {
+    body = `<div class="gi-star-pending-single" data-star-pending-single>
+      <div class="gi-star-pending-single-head">
+        ${pulse}
+        <span class="gi-star-pending-title" title="${esc(summary)}">${esc(summary)}</span>
+        <button class="gi-star-pending-dismiss" type="button" data-pending-act="dismiss" data-pending-id="${esc(single.id)}" aria-label="${esc(t("pending.dismissItem"))}" title="${esc(t("pending.dismissItem"))}"${disabled}>${busy.has(`${single.id}:dismiss`) ? "…" : "×"}</button>
+      </div>
+      <div class="gi-star-pending-single-body">
+        <span class="gi-star-pending-name" title="${esc(titleOf(single))}">${esc(titleOf(single))}</span>
+        <button class="gi-btn is-primary gi-star-pending-report" type="button" data-pending-act="report" data-pending-id="${esc(single.id)}"${disabled}>${esc(busy.has(`${single.id}:report`) ? "…" : t("pending.report"))}</button>
+      </div>
+    </div>`;
+  } else {
+    const copy =
+      `<span class="gi-star-pending-copy">` +
+      `<span class="gi-star-pending-title">${esc(summary)}</span>` +
+      `</span>`;
+    body = `<div class="gi-star-pending-bar">` +
+      `<button class="gi-star-pending-summary" type="button" data-pending-toggle aria-expanded="${expanded}" aria-label="${esc(expanded ? t("pending.collapse") : t("pending.expand"))}" title="${esc(expanded ? t("pending.collapse") : t("pending.expand"))}">${pulse}${copy}<span class="gi-star-pending-chevron" aria-hidden="true">${expanded ? "▴" : "▾"}</span></button>` +
+      `</div>`;
+  }
+
+  let list = "";
+  if (expanded) {
+    const rows = items
+      .map(
+        (item) =>
+          `<div class="gi-star-pending-item" role="listitem">
+            <span class="gi-star-pending-item-title" title="${esc(titleOf(item))}">${esc(titleOf(item))}</span>
+            <span class="gi-star-pending-item-actions">
+              <button class="gi-btn quiet" type="button" data-pending-act="report" data-pending-id="${esc(item.id)}"${disabled}>${esc(busy.has(`${item.id}:report`) ? "…" : t("pending.reportShort"))}</button>
+              <button class="gi-star-pending-dismiss" type="button" data-pending-act="dismiss" data-pending-id="${esc(item.id)}" aria-label="${esc(t("pending.dismissItem"))}" title="${esc(t("pending.dismissItem"))}"${disabled}>${busy.has(`${item.id}:dismiss`) ? "…" : "×"}</button>
+            </span>
+          </div>`,
+      )
+      .join("");
+    list = `<div class="gi-star-pending-list" role="list">${rows}</div>
+      <div class="gi-star-pending-foot">
+        <button class="gi-btn quiet" type="button" data-pending-act="report" data-pending-all="1"${disabled}>${esc(busy.has("all:report") ? "…" : t("pending.reportAll"))}</button>
+        <button class="gi-btn quiet" type="button" data-pending-act="dismiss" data-pending-all="1"${disabled}>${esc(busy.has("all:dismiss") ? "…" : t("pending.dismissAll"))}</button>
+      </div>`;
+  }
+
+  return `<div class="gi-star-pending${busy.size > 0 ? " is-busy" : ""}${items.length === 1 ? " is-single" : " is-multi"}" data-star-pending-card role="region" aria-label="${esc(t("pending.title"))}" aria-busy="${busy.size > 0}" aria-live="polite">
+    ${body}
+    ${list}
+  </div>`;
+}
+
+const LIVE_STATUS = /running|active|executing|working|in_progress|in-progress|started|dispatching|verifying/;
+
+export function isLiveNode(node: { status: string; tone: string }): boolean {
+  return node.tone === "run" || node.tone === "verify" || LIVE_STATUS.test(node.status);
+}
+
+export function compactTokenText(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 0 : 1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
+  return String(Math.round(tokens));
+}
+
+function cacheText(hit: number | null): string {
+  return hit === null ? "--" : `${Math.round(hit)}%`;
+}
+
+export function statusLabel(node: CockpitNode): string {
+  const attention = node.attention;
+  if (attention.active) return attention.code === "stalled" ? t("status.attention") : t("status.attention");
+  if (attention.resolved) {
+    if (attention.resolvedBy === "superseded") return t("status.superseded");
+    if (attention.resolvedBy === "dismissed") return t("status.archived");
+    if (attention.resolvedBy === "retry") return t("status.retry");
+    if (attention.resolvedBy === "downstream") return t("status.downstream");
+    return t("status.resolved");
+  }
+  if (node.review?.status === "approved") {
+    return node.review.crossReviewed ? t("status.crossApproved") : t("status.approved");
+  }
+  if (node.review?.status === "rejected") {
+    return node.review.crossReviewed ? t("status.crossRejected") : t("status.changesRequested");
+  }
+  if (node.review?.status === "pending") return t("status.pendingReview");
+  if (node.tone === "run") return t("status.running");
+  if (node.tone === "verify") return t("status.verifying");
+  if (node.tone === "queued") return t("status.queued");
+  if (node.tone === "pass") return t("status.succeeded");
+  if (node.tone === "fail") return t("status.failed");
+  if (node.tone === "warn") return t("status.attention");
+  const raw = node.status.toLowerCase();
+  if (/cancel/.test(raw)) return t("status.cancelled");
+  if (/fail|error/.test(raw)) return t("status.failed");
+  if (/done|complete|success/.test(raw)) return t("status.succeeded");
+  return node.status || t("common.unknown");
+}
+
+export function gemColor(provider: string): string {
+  switch (provider) {
+    case "anthropic":
+      return "var(--gi-terracotta, #d97757)";
+    case "openai":
+      return "var(--gi-emerald, #10b981)";
+    case "deepseek":
+      return "var(--gi-sky, #38bdf8)";
+    case "google":
+      return "var(--gi-accent, #60a5fa)";
+    default:
+      return "var(--gi-ink-faint, #94a3b8)";
+  }
 }
 
 function toneFor(state: string): string {
@@ -67,806 +234,1339 @@ function toneFor(state: string): string {
   return "run";
 }
 
+interface NodeRefs {
+  button: HTMLButtonElement;
+  canvas: HTMLCanvasElement;
+  badge: HTMLElement;
+  title: HTMLElement;
+  timer: HTMLElement;
+  signature: string;
+}
+
+function syntheticBrain(): CockpitNode {
+  return {
+    id: "brain",
+    title: "AGY 大脑",
+    subtitle: "AGY",
+    vendor: "agy",
+    provider: "google",
+    model: "gemini",
+    orbState: "queued",
+    tone: "queued",
+    pill: t("status.queued"),
+    col: 0,
+    row: 0,
+    jobId: "",
+    status: "idle",
+    gateStatus: "missing",
+    diffStat: "",
+    elapsedSec: 0,
+    tokens: 0,
+    cacheHit: null,
+    attemptCount: 1,
+    attempts: [],
+    activity: "",
+    note: "",
+    gates: [],
+    review: null,
+    files: [],
+    logTail: [],
+    summary: "",
+    effectiveCwd: "",
+    projectRoot: "",
+    attention: {
+      active: false,
+      code: "",
+      sourceJobId: "",
+      resolved: false,
+      resolvedBy: "",
+      resolvedByJobId: "",
+      resolvedAt: null,
+    },
+    dependsOn: [],
+    createdAt: null,
+    startedAt: null,
+    endedAt: null,
+    batchId: "",
+    finishedAt: null,
+    failure_code: null,
+    failure_duration_sec: null,
+    failure_touched_files: false,
+    failure_detail: null,
+  };
+}
+
+function pendingJobIds(items: readonly CockpitPendingCompletion[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.id) ids.add(item.id);
+    if (item.jobId) ids.add(item.jobId);
+  }
+  return ids;
+}
+
 export class MiniTopology {
   private readonly root: HTMLElement;
-  private readonly adapter: CockpitAdapter | undefined;
-  private readonly onOpenFull: (() => void) | undefined;
+  private readonly onOpenFull: ((nodeId?: string) => void) | undefined;
   private readonly compact: boolean;
-  private readonly autoFocusHotspot: boolean;
-  private readonly orbSize: number;
+  private readonly onReportPending:
+    | ((ids: readonly string[]) => Promise<void> | void)
+    | undefined;
+  private readonly onDismissPending:
+    | ((ids: readonly string[]) => Promise<void> | void)
+    | undefined;
+  private readonly onNotify: ((message: string) => void) | undefined;
+  private readonly pendingCompletionsOption:
+    | readonly CockpitPendingCompletion[]
+    | undefined;
 
   private readonly canvasEl: HTMLElement;
   private readonly svg: SVGSVGElement;
-  private readonly idleEl: HTMLElement;
-  private readonly idleOrbBtn: HTMLButtonElement;
-  private readonly idleCanvas: HTMLCanvasElement;
-  private readonly standbyEl: HTMLElement;
-  private readonly standbyText: HTMLElement;
-  private readonly standbyOrb: HTMLCanvasElement;
-  private readonly standbyToggle: HTMLButtonElement;
-  private readonly hoverTip: HTMLElement;
-  private readonly card: HTMLElement;
-  private readonly cardTitle: HTMLElement;
-  private readonly cardPill: HTMLElement;
-  private readonly cardSub: HTMLElement;
-  private readonly cardGates: HTMLElement;
-  private readonly cardFiles: HTMLElement;
-  private readonly cardNote: HTMLElement;
-  private readonly cardLog: HTMLElement;
-  private readonly cardActions: HTMLElement;
+  private readonly primaryEl: HTMLElement;
+  private readonly settledEl: HTMLElement;
+  private readonly gemsEl: HTMLElement;
+  private readonly settledLabel: HTMLElement;
+  private readonly settledHint: HTMLElement;
+  private readonly emptyEl: HTMLElement;
+  private readonly pendingEl: HTMLElement;
+  private readonly brainButton: HTMLButtonElement;
+  private readonly brainCanvas: HTMLCanvasElement;
+  private readonly brainArc: SVGCircleElement;
+  private readonly brainBadge: HTMLElement;
+  private readonly brainTtl: HTMLElement;
+  private readonly popover: HTMLElement;
 
-  private readonly nodeRefs = new Map<string, NodeRefs>();
   private state: CockpitState | null = null;
-  private selected: string | null = null;
-  private logOpen: string | null = null;
-  private summaryOpen: string | null = null;
-  private confirmKey: string | null = null;
-  private confirmTimer: number | undefined;
-  private cardSignature = "";
-  private filesSignature = "";
-  private actionsSignature = "";
-  private gatesSignature = "";
-  private resizeObserver: ResizeObserver | null = null;
+  private layout: StarMapLayout | null = null;
+  private readonly nodeRefs = new Map<string, NodeRefs>();
+  private readonly gemRefs = new Map<string, HTMLButtonElement>();
+  private pendingJobIds = new Set<string>();
+  private pendingSignature = "";
+  private pendingOpen = false;
+  private readonly pendingBusy = new Set<string>();
+  private readonly tiers = new Map<string, StarTier>();
+  /** Tier override for settled ancestors promoted to in-stage bridge micro-orbs. */
+  private readonly stageTiers = new Map<string, StarTier>();
+  private readonly justSettled = new Set<string>();
+  private hoverId: string | null = null;
+  private hoverHighlightId: string | null = null;
+  private hoverRelated = new Set<string>();
+  private hoverTimer: number | undefined;
+  private closeTimer: number | undefined;
+  private haloTimers = new Map<string, number>();
+  private timerInterval: number | undefined;
+  private timerAnchor = 0;
   private frame = 0;
+  private layoutFrame = 0;
   private disposed = false;
-  /** Idle standby strip collapsed by user (or auto) — expands on demand. */
-  private standbyExpanded = false;
-  /** Last auto-highlighted node id, so a manual close is not instantly undone. */
-  private autoFocusKey = "";
+  /** Last width used for BOTH the layout and the SVG viewBox (one system). */
+  private measuredWidth = 0;
+  private lastLayoutWidth = 0;
+  private readonly resizeObserver: ResizeObserver | null = null;
+
+  private readonly onWindowResize = (): void => {
+    this.observeWidth();
+  };
+
+  private readonly onKey = (event: KeyboardEvent): void => {
+    if (event.key === "Escape" && this.pendingOpen) {
+      event.preventDefault();
+      this.pendingOpen = false;
+      this.syncPendingHud();
+      return;
+    }
+    if (event.key === "Escape" && this.hoverId) {
+      event.preventDefault();
+      this.closePopover();
+    }
+  };
+  private readonly onStarClick = (event: Event): void => this.onCanvasClick(event);
+  private readonly onPendingClick = (event: Event): void => {
+    void this.handlePendingClick(event);
+  };
+  private readonly onStarHoverIn = (event: Event): void => this.onHoverIn(event);
+  private readonly onStarHoverOut = (event: Event): void => this.onHoverOut(event);
+  private readonly onPopoverEnter = (): void => this.cancelClose();
+  private readonly onPopoverLeave = (): void => this.scheduleClose();
+  private readonly onCanvasBlankClick = (event: Event): void => this.onBlankClick(event);
+  private readonly onCanvasKeyDown = (event: KeyboardEvent): void => {
+    this.handleKey(event);
+  };
+  private readonly onRootOpenFullClick = (event: Event): void => {
+    if (event.target instanceof HTMLElement && event.target.closest("[data-star-open-full]")) {
+      this.onOpenFull?.();
+    }
+  };
 
   constructor(root: HTMLElement, options: MiniTopoOptions = {}) {
     this.root = root;
-    this.adapter = options.adapter;
     this.onOpenFull = options.onOpenFull;
     this.compact = Boolean(options.compact);
-    this.autoFocusHotspot = options.autoFocusHotspot ?? this.compact;
-    this.orbSize = this.compact ? ORB_SIZE_COMPACT : ORB_SIZE;
-    root.classList.add("gi-topo");
-    if (options.compact) root.classList.add("is-compact");
+    this.onReportPending = options.onReportPending;
+    this.onDismissPending = options.onDismissPending;
+    this.onNotify = options.onNotify;
+    this.pendingCompletionsOption = options.pendingCompletions;
+    root.classList.add("gi-star-map");
+    if (this.compact) root.classList.add("is-compact");
     root.innerHTML = `
-      <div class="gi-topo-standby" data-topo-standby hidden>
-        <span class="gi-standby-orb-wrap" aria-hidden="true">
-          <canvas class="gi-standby-orb" width="28" height="28" data-orb data-standby-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-size="28"></canvas>
-        </span>
-        <span class="gi-standby-copy">
-          <span class="gi-standby-title" data-standby-title>待命 · 就绪调度</span>
-          <span class="gi-standby-sub" data-standby-sub>等待需求</span>
-        </span>
-        <button class="gi-standby-toggle" type="button" data-standby-toggle aria-expanded="false" title="展开拓扑画布">⌄</button>
-      </div>
-      <div class="gi-topo-canvas" data-topo-canvas tabindex="0" role="group" aria-label="调度拓扑">
-        <svg class="gi-topo-svg" aria-hidden="true"></svg>
-        <div class="gi-topo-idle" data-topo-idle hidden>
-          <button class="gi-orb-node is-static is-quiet" type="button" data-orb-node="brain" aria-label="AGY 大脑 · 随时待命">
-            <span class="orb" style="--orb-size:${this.orbSize + 10}px" aria-hidden="true">
-              <canvas class="orb-canvas" data-orb data-idle-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-key="topo:idle" data-orb-size="${this.orbSize + 10}"></canvas>
-            </span>
-          </button>
+      <div class="gi-star" data-star>
+        <div class="gi-star-canvas" data-star-canvas tabindex="0" role="group" aria-label="${esc(t("view.starMapShort"))}">
+          <svg class="gi-star-svg" aria-hidden="true"></svg>
+          <div class="gi-star-primary" data-star-primary></div>
+          <div class="gi-star-settled" data-star-settled hidden>
+            <button class="gi-star-settled-bar" type="button" data-star-settled-open aria-label="${esc(t("star.openGraph"))}">
+              <span class="gi-star-settled-label" data-star-settled-label>${esc(t("star.settled"))}</span>
+              <span class="gi-star-settled-hint" data-star-settled-hint>${esc(t("star.openGraph"))}</span>
+            </button>
+            <div class="gi-star-gems" data-star-gems></div>
+          </div>
+          <div class="gi-star-empty" data-star-empty hidden>
+            <span>${esc(t("star.empty"))}</span>
+            <button class="gi-btn quiet" type="button" data-star-open-full>${esc(t("view.graph"))}</button>
+          </div>
         </div>
-      </div>
-      <div class="gi-orb-hover-tip" data-orb-tip hidden role="tooltip"></div>
-      <div class="gi-topo-card" data-topo-card hidden>
-        <div class="gi-node-card-head">
-          <span class="gi-node-card-title" data-card-title></span>
-          <span class="gi-pill" data-card-pill></span>
-          <span class="gi-node-card-sub mono" data-card-sub></span>
-          <button class="gi-node-card-close" type="button" data-act="close-card" aria-label="收起节点卡">×</button>
-        </div>
-        <div class="gi-node-gate-line" data-card-gates></div>
-        <div class="gi-node-files" data-card-files></div>
-        <div class="gi-node-note" data-card-note></div>
-        <pre class="gi-log-tail mono" data-card-log hidden></pre>
-        <div class="gi-node-actions" data-card-actions></div>
-      </div>
-      ${options.showFooter === false ? "" : `<div class="gi-topo-foot">
-        <span data-topo-progress></span>
-        <button class="gi-btn quiet" type="button" data-act="open-full">在 Agent Flow 展开全图 ↗</button>
-      </div>`}`;
+        <div class="gi-star-pending-host" data-star-pending hidden></div>
+        <div class="gi-star-popover" data-star-popover hidden role="dialog"></div>
+      </div>`;
 
-    this.canvasEl = root.querySelector<HTMLElement>("[data-topo-canvas]")!;
-    this.svg = root.querySelector<SVGSVGElement>(".gi-topo-svg")!;
-    this.idleEl = root.querySelector<HTMLElement>("[data-topo-idle]")!;
-    this.idleOrbBtn = this.idleEl.querySelector<HTMLButtonElement>("[data-orb-node]")!;
-    this.idleCanvas = root.querySelector<HTMLCanvasElement>("[data-idle-orb]")!;
-    this.standbyEl = root.querySelector<HTMLElement>("[data-topo-standby]")!;
-    this.standbyText = root.querySelector<HTMLElement>("[data-standby-sub]")!;
-    this.standbyOrb = root.querySelector<HTMLCanvasElement>("[data-standby-orb]")!;
-    this.standbyToggle = root.querySelector<HTMLButtonElement>("[data-standby-toggle]")!;
-    this.hoverTip = root.querySelector<HTMLElement>("[data-orb-tip]")!;
-    this.card = root.querySelector<HTMLElement>("[data-topo-card]")!;
-    this.cardTitle = root.querySelector<HTMLElement>("[data-card-title]")!;
-    this.cardPill = root.querySelector<HTMLElement>("[data-card-pill]")!;
-    this.cardSub = root.querySelector<HTMLElement>("[data-card-sub]")!;
-    this.cardGates = root.querySelector<HTMLElement>("[data-card-gates]")!;
-    this.cardFiles = root.querySelector<HTMLElement>("[data-card-files]")!;
-    this.cardNote = root.querySelector<HTMLElement>("[data-card-note]")!;
-    this.cardLog = root.querySelector<HTMLElement>("[data-card-log]")!;
-    this.cardActions = root.querySelector<HTMLElement>("[data-card-actions]")!;
+    this.canvasEl = root.querySelector<HTMLElement>("[data-star-canvas]")!;
+    this.svg = root.querySelector<SVGSVGElement>(".gi-star-svg")!;
+    this.primaryEl = root.querySelector<HTMLElement>("[data-star-primary]")!;
+    this.settledEl = root.querySelector<HTMLElement>("[data-star-settled]")!;
+    this.gemsEl = root.querySelector<HTMLElement>("[data-star-gems]")!;
+    this.settledLabel = root.querySelector<HTMLElement>("[data-star-settled-label]")!;
+    this.settledHint = root.querySelector<HTMLElement>("[data-star-settled-hint]")!;
+    this.emptyEl = root.querySelector<HTMLElement>("[data-star-empty]")!;
+    this.pendingEl = root.querySelector<HTMLElement>("[data-star-pending]")!;
+    this.popover = root.querySelector<HTMLElement>("[data-star-popover]")!;
 
-    this.canvasEl.addEventListener("click", (event) => this.onCanvasClick(event));
-    this.canvasEl.addEventListener("mouseover", (event) => this.onCanvasHover(event));
-    this.canvasEl.addEventListener("mouseout", (event) => this.onCanvasLeave(event));
-    this.canvasEl.addEventListener("focusin", (event) => this.onCanvasHover(event));
-    this.canvasEl.addEventListener("focusout", (event) => this.onCanvasLeave(event));
-    this.card.addEventListener("click", (event) => void this.onCardClick(event));
-    this.standbyToggle.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      this.standbyExpanded = !this.standbyExpanded;
-      if (this.state) this.update(this.state);
-      else this.relayout();
-    });
-    this.root.addEventListener("click", (event) => {
-      const target = event.target;
-      if (!(target instanceof HTMLElement)) return;
-      if (target.closest('[data-act="open-full"]')) {
-        this.onOpenFull?.();
-      }
-    });
-    this.canvasEl.addEventListener("keydown", (event) => this.handleKey(event));
-    this.mountIdle();
+    const brain = document.createElement("button");
+    brain.type = "button";
+    brain.className = "gi-star-brain";
+    brain.dataset.starNode = "brain";
+    brain.setAttribute("aria-label", t("context.arc"));
+    brain.innerHTML = `
+      <span class="gi-star-brain-ring" aria-hidden="true">
+        <svg viewBox="0 0 68 68" class="gi-context-arc-svg">
+          <circle class="gi-context-arc-track" cx="34" cy="34" r="31"></circle>
+          <circle class="gi-context-arc" data-brain-arc cx="34" cy="34" r="31"></circle>
+        </svg>
+        <canvas class="gi-star-brain-canvas" width="58" height="58" data-orb data-brain-orb data-orb-state="queued" data-orb-vendor="agy" data-orb-brain-state="idle" data-orb-size="58"></canvas>
+      </span>
+      <span class="gi-context-badge mono" data-context-badge>0% · 0</span>
+      <span class="gi-context-ttl" data-context-ttl hidden></span>`;
+    this.primaryEl.appendChild(brain);
+    this.brainButton = brain;
+    this.brainCanvas = brain.querySelector<HTMLCanvasElement>("[data-brain-orb]")!;
+    this.brainArc = brain.querySelector<SVGCircleElement>("[data-brain-arc]")!;
+    this.brainBadge = brain.querySelector<HTMLElement>("[data-context-badge]")!;
+    this.brainTtl = brain.querySelector<HTMLElement>("[data-context-ttl]")!;
+
+    this.primaryEl.addEventListener("click", this.onStarClick);
+    this.settledEl.addEventListener("click", this.onStarClick);
+    this.primaryEl.addEventListener("mouseover", this.onStarHoverIn);
+    this.settledEl.addEventListener("mouseover", this.onStarHoverIn);
+    this.primaryEl.addEventListener("mouseout", this.onStarHoverOut);
+    this.settledEl.addEventListener("mouseout", this.onStarHoverOut);
+    this.primaryEl.addEventListener("focusin", this.onStarHoverIn);
+    this.settledEl.addEventListener("focusin", this.onStarHoverIn);
+    this.primaryEl.addEventListener("focusout", this.onStarHoverOut);
+    this.settledEl.addEventListener("focusout", this.onStarHoverOut);
+    this.popover.addEventListener("mouseenter", this.onPopoverEnter);
+    this.popover.addEventListener("mouseleave", this.onPopoverLeave);
+    this.canvasEl.addEventListener("click", this.onCanvasBlankClick);
+    this.canvasEl.addEventListener("keydown", this.onCanvasKeyDown);
+    this.root.addEventListener("keydown", this.onKey);
+    document.addEventListener("keydown", this.onKey);
+    this.root.addEventListener("click", this.onRootOpenFullClick);
+    this.root.addEventListener("click", this.onPendingClick);
+
+    mountOrbs(brain);
+    updateOrb(this.brainCanvas, { orbState: "queued", vendor: "agy", brainState: "idle" });
 
     if (typeof ResizeObserver === "function") {
-      this.resizeObserver = new ResizeObserver(() => this.relayout());
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const observed = entries[0]?.contentRect?.width;
+        this.observeWidth(observed);
+      });
       this.resizeObserver.observe(this.canvasEl);
     }
     window.addEventListener("resize", this.onWindowResize);
   }
 
-  private readonly onWindowResize = (): void => {
-    this.relayout();
-  };
-
-  /**
-   * Re-run the column spread against the live canvas width. The drawer/side
-   * panel can be resized (or mounted hidden and sized later), so positions
-   * baked at the first paint would otherwise bunch the columns to the left.
-   */
-  private relayout(): void {
-    if (this.disposed) return;
-    const nodes = this.state?.nodes ?? [];
-    this.canvasEl.classList.toggle("is-narrow", this.canvasEl.clientWidth < 380);
-    this.layoutNodes(nodes);
-    this.scheduleEdges();
-  }
-
-  /** Mount the idle placeholder orb (called once after the first paint). */
-  mountIdle(): void {
-    mountOrbs(this.idleEl);
-    updateOrb(this.idleCanvas, { orbState: "queued", vendor: "agy" });
-    mountOrbs(this.standbyEl);
-    updateOrb(this.standbyOrb, { orbState: "queued", vendor: "agy" });
-  }
-
   dispose(): void {
     this.disposed = true;
-    if (this.confirmTimer !== undefined) window.clearTimeout(this.confirmTimer);
-    if (this.frame !== 0) window.cancelAnimationFrame(this.frame);
+    if (this.hoverTimer !== undefined) {
+      window.clearTimeout(this.hoverTimer);
+      this.hoverTimer = undefined;
+    }
+    if (this.closeTimer !== undefined) {
+      window.clearTimeout(this.closeTimer);
+      this.closeTimer = undefined;
+    }
+    if (this.timerInterval !== undefined) {
+      window.clearInterval(this.timerInterval);
+      this.timerInterval = undefined;
+    }
+    for (const timer of this.haloTimers.values()) window.clearTimeout(timer);
+    this.haloTimers.clear();
+    if (this.frame !== 0) {
+      window.cancelAnimationFrame(this.frame);
+      this.frame = 0;
+    }
+    if (this.layoutFrame !== 0) {
+      window.cancelAnimationFrame(this.layoutFrame);
+      this.layoutFrame = 0;
+    }
     this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
     window.removeEventListener("resize", this.onWindowResize);
+    this.root.removeEventListener("keydown", this.onKey);
+    document.removeEventListener("keydown", this.onKey);
+    this.primaryEl.removeEventListener("click", this.onStarClick);
+    this.settledEl.removeEventListener("click", this.onStarClick);
+    this.primaryEl.removeEventListener("mouseover", this.onStarHoverIn);
+    this.settledEl.removeEventListener("mouseover", this.onStarHoverIn);
+    this.primaryEl.removeEventListener("mouseout", this.onStarHoverOut);
+    this.settledEl.removeEventListener("mouseout", this.onStarHoverOut);
+    this.primaryEl.removeEventListener("focusin", this.onStarHoverIn);
+    this.settledEl.removeEventListener("focusin", this.onStarHoverIn);
+    this.primaryEl.removeEventListener("focusout", this.onStarHoverOut);
+    this.settledEl.removeEventListener("focusout", this.onStarHoverOut);
+    this.popover.removeEventListener("mouseenter", this.onPopoverEnter);
+    this.popover.removeEventListener("mouseleave", this.onPopoverLeave);
+    this.canvasEl.removeEventListener("click", this.onCanvasBlankClick);
+    this.canvasEl.removeEventListener("keydown", this.onCanvasKeyDown);
+    this.root.removeEventListener("click", this.onRootOpenFullClick);
+    this.root.removeEventListener("click", this.onPendingClick);
   }
 
-  /* ---------------------------- render ---------------------------- */
+  /* ---------------------------- update ---------------------------- */
 
   update(state: CockpitState): void {
     if (this.disposed) return;
-    this.state = state;
-    const nodes = state.nodes;
-    const visible = new Set(nodes.map((node) => node.id));
-    if (this.selected && !visible.has(this.selected)) this.selected = null;
-    if (this.logOpen && !this.selected) this.logOpen = null;
-
-    const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
-    // Idle auto-collapse: only the *session* lifecycle drives it, never a
-    // leftover failure state. `done` still shows the finished topology.
-    const standby = idle && state.lifecycle === "idle";
-    const collapsed = standby && !this.standbyExpanded;
-    this.root.classList.toggle("is-standby", standby);
-    this.root.classList.toggle("is-standby-collapsed", collapsed);
-    this.standbyEl.hidden = !standby;
-    this.canvasEl.hidden = collapsed;
-    this.standbyToggle.setAttribute("aria-expanded", String(this.standbyExpanded));
-    this.standbyToggle.title = this.standbyExpanded ? "收起为待命条" : "展开拓扑画布";
-    if (standby) {
-      const brain = nodes[0];
-      updateOrb(this.standbyOrb, { orbState: brain?.orbState ?? "queued", vendor: brain?.vendor ?? "agy" });
-      const sub = this.standbyExpanded
-        ? "画布已展开 · 当前无活跃任务"
-        : standaloneReadinessHint(state) || state.progress || "待命 · 就绪调度";
-      if (this.standbyText.textContent !== sub) this.standbyText.textContent = sub;
-    }
-
-    this.canvasEl.classList.toggle("is-idle", idle);
-    this.canvasEl.classList.toggle("is-narrow", this.canvasEl.clientWidth < 380);
-    if (idle) {
-      this.idleEl.hidden = false;
-      const brain = nodes[0];
-      updateOrb(this.idleCanvas, {
-        orbState: brain?.orbState ?? "queued",
-        vendor: brain?.vendor ?? "agy",
+    // The cockpit passes the full polled state; standalone embedders may pass
+    // an inbox snapshot via options instead.
+    this.state =
+      state.pendingCompletions.length === 0 && this.pendingCompletionsOption?.length
+        ? { ...state, pendingCompletions: [...this.pendingCompletionsOption] }
+        : state;
+    const all = this.activeNodes(state.nodes);
+    const brain = all.find((node) => node.id === "brain") ?? syntheticBrain();
+    const partition = starMapPartition(all);
+    const activeIds = new Set(partition.active.map((entry) => entry.id));
+    const alertIds = new Set(partition.alerts.map((entry) => entry.id));
+    const bridgeIds = new Set(partition.bridges.map((entry) => entry.id));
+    const trayIds = new Set(partition.settled.map((entry) => entry.id));
+    const active = all.filter((node) => activeIds.has(node.id));
+    const alerts = all.filter((node) => alertIds.has(node.id));
+    const bridged = all.filter((node) => bridgeIds.has(node.id));
+    const settled = all
+      .filter((node) => trayIds.has(node.id))
+      .sort((left, right) => {
+        const finish = (right.finishedAt ?? 0) - (left.finishedAt ?? 0);
+        if (finish !== 0) return finish;
+        return right.elapsedSec - left.elapsedSec;
       });
-      this.idleOrbBtn.dataset.orbNode = brain?.id || "brain";
-    } else {
-      this.idleEl.hidden = true;
-    }
 
-    this.syncAutoFocus(nodes);
-    this.syncNodes(nodes);
-    // Card first: the compact canvas height depends on whether the inspector is
-    // open (it sits directly below), so layout must see the final card state.
-    this.syncCard();
-    this.layoutNodes(nodes);
-    this.scheduleEdges();
-    this.syncProgress(state);
+    this.stageTiers.clear();
+    for (const id of bridgeIds) this.stageTiers.set(id, "bridge");
+    this.syncBrain(brain, state.context, state.brain.state);
+    // Mark tier transitions before painting so a chain that just settled gets
+    // its completion halo on the very first tray frame.
+    this.markTransitions([...active, ...alerts, ...bridged, ...settled]);
+    this.syncPrimaryNodes([...active, ...alerts, ...bridged]);
+    this.syncGems(settled);
+    this.pendingJobIds = pendingJobIds(this.state.pendingCompletions);
+    this.applyPendingHighlights();
+    this.syncPendingHud();
+    this.updateContextBadge(state.context);
+    this.layoutCanvas(state, brain, active, alerts, partition.bridges, settled);
+    this.emptyEl.hidden = state.nodes.length > 0;
+    const emptyHtml = `<span>${esc(t("star.empty"))}</span><button class="gi-btn quiet" type="button" data-star-open-full>${esc(t("view.graph"))}</button>`;
+    if (this.emptyEl.innerHTML !== emptyHtml) this.emptyEl.innerHTML = emptyHtml;
+    this.settledEl.hidden = settled.length === 0;
+    this.settledLabel.textContent = settled.length > 0
+      ? t("star.settledCount", { n: settled.length })
+      : t("star.settled");
+    this.settledHint.textContent = t("star.openGraph");
+    this.syncTimers(active);
+    if (this.hoverId) this.renderPopover(this.hoverId);
+    this.timerAnchor = Date.now();
   }
 
   /**
-   * Automatically reveal the problem child: when the batch is tripped/warned and
-   * the user has not picked a node, expand the matching tripped → warn node so
-   * the compact canvas still surfaces what needs attention.
+   * Effective Star Map tier. The pure partition owns the active/alert/settled
+   * decision; a settled upstream ancestor promoted to the primary stage is
+   * reported as `bridge` so the view can render the compact micro-orb without
+   * duplicating it in the bottom tray.
    */
-  private syncAutoFocus(nodes: readonly CockpitNode[]): void {
-    if (!this.autoFocusHotspot || this.selected) return;
-    const target =
-      nodes.find((node) => node.tone === "fail" && node.jobId) ??
-      nodes.find((node) => node.tone === "warn" && node.jobId) ??
-      null;
-    if (!target) {
-      this.autoFocusKey = "";
-      return;
-    }
-    if (this.autoFocusKey === target.id) return; // user closed it manually
-    this.autoFocusKey = target.id;
-    this.selected = target.id;
-    this.logOpen = null;
-    this.summaryOpen = null;
-    this.cardSignature = "";
+  private tierOf(node: CockpitNode): StarTier {
+    const override = this.stageTiers.get(node.id);
+    if (override) return override;
+    return starTierFor(node);
   }
 
-  private syncNodes(nodes: readonly CockpitNode[]): void {
-    const present = new Set<string>();
-    const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
+  private activeNodes(nodes: readonly CockpitNode[]): readonly CockpitNode[] {
+    if (nodes.some((node) => node.id === "brain")) return nodes;
+    return [syntheticBrain(), ...nodes];
+  }
+
+  private nodeById(id: string | null): CockpitNode | null {
+    if (!id || !this.state) return null;
+    return this.activeNodes(this.state.nodes).find((node) => node.id === id) ?? null;
+  }
+
+  /* ------------------------ brain & context ----------------------- */
+
+  private syncBrain(
+    brain: CockpitNode,
+    context: CockpitContext,
+    brainState: CockpitState["brain"]["state"],
+  ): void {
+    const palette = brainOrbPalette(brainState);
+    const orbState: OrbState =
+      brainState === "working"
+        ? brain.tone === "run"
+          ? "executing"
+          : "thinking"
+        : brainState === "warning"
+          ? "slow_warn"
+          : brainState === "error"
+            ? "failed"
+            : "queued";
+    this.brainButton.dataset.brainState = palette.state;
+    this.brainButton.style.setProperty("--brain-hue", palette.hue);
+    this.brainButton.style.setProperty("--brain-accent", palette.accent);
+    this.brainButton.style.setProperty("--brain-glow", palette.glow);
+    this.brainButton.style.setProperty("--brain-arc", palette.arc);
+    updateOrb(this.brainCanvas, {
+      orbState,
+      vendor: brain.vendor as OrbVendor,
+      modelProvider: brain.model || brain.provider,
+      brainState: palette.state,
+    });
+    const pct = Math.max(0, Math.min(100, context.usedPct));
+    const circumference = 2 * Math.PI * 31;
+    this.brainArc.style.strokeDasharray = `${(circumference * pct) / 100} ${circumference}`;
+    const tone =
+      pct >= context.criticalPct ? "critical" : pct >= context.warnPct ? "warn" : "calm";
+    this.brainButton.dataset.contextTone = tone;
+    this.brainButton.title = `${t("context.arc")} · ${Math.round(pct)}%`;
+    this.brainButton.setAttribute("aria-label", t("context.arc"));
+    this.brainButton.dataset.starNode = "brain";
+  }
+
+  private updateContextBadge(context: CockpitContext): void {
+    const pct = Math.max(0, Math.min(100, Math.round(context.usedPct)));
+    this.brainBadge.textContent = t("context.badge", {
+      pct,
+      tokens: compactTokenText(context.totalUsedTokens || context.tokens),
+    });
+    const heavy = (context.totalUsedTokens || context.tokens) >= TTL_HEAVY_CONTEXT_TOKENS;
+    const warningWindow = Math.min(
+      TTL_WARNING_MAX_SEC,
+      context.ttlWindowSec * TTL_WARNING_RATIO,
+    );
+    const ttlRisk =
+      context.ttlRisk ||
+      (context.ttlWarningEnabled && heavy && context.ttlRemainingSec <= warningWindow);
+    this.brainTtl.hidden = !(context.ttlWarningEnabled && ttlRisk);
+    if (!this.brainTtl.hidden) {
+      const minutes = Math.max(0, Math.round(context.ttlRemainingSec / 60));
+      this.brainTtl.textContent = t("context.ttlPill", { n: minutes });
+    }
+  }
+
+  /* ----------------------------- nodes ---------------------------- */
+
+  /** Inner markup for a primary-stage node; bridges swap in the micro-orb skin. */
+  private primaryNodeMarkup(node: CockpitNode, tier: StarTier): string {
+    const isBridge = tier === "bridge";
+    const orbSize = isBridge ? STAR_BRIDGE_SIZE : tier === "alert" ? 42 : 58;
+    const orb = renderOrb({
+      state: (isBridge ? "completed" : (node.orbState ?? "queued")) as OrbState,
+      vendor: node.vendor as OrbVendor,
+      provider: node.provider,
+      size: orbSize,
+      key: `star:${node.id}`,
+    });
+    if (isBridge) {
+      // No caption/badge: a compact glowing ring must not steal canvas area.
+      return `${orb}<span class="gi-star-bridge-ring" aria-hidden="true"></span><span class="gi-star-bridge-glow" aria-hidden="true"></span>`;
+    }
+    return `${orb}<span class="gi-star-model" data-star-model hidden></span><span class="gi-star-caption"><span class="gi-star-title" data-star-title></span><span class="gi-star-timer mono" data-star-timer hidden></span></span>`;
+  }
+
+  private syncPrimaryNodes(nodes: readonly CockpitNode[]): void {
+    const want = new Set(nodes.map((node) => node.id));
+    for (const [id, refs] of this.nodeRefs) {
+      if (want.has(id)) continue;
+      refs.button.remove();
+      this.nodeRefs.delete(id);
+    }
     for (const node of nodes) {
-      if (idle) continue;
-      present.add(node.id);
+      const tier = this.tierOf(node);
+      const isBridge = tier === "bridge";
+      const variant = isBridge ? "bridge" : tier;
       const signature = [
         node.tone,
         node.orbState,
         node.vendor,
-        node.pill,
+        node.provider,
+        node.model,
         node.title,
-        node.subtitle,
-        this.selected === node.id ? "1" : "0",
+        node.attention.active ? "a" : "",
+        node.attention.resolvedBy,
+        String(node.attemptCount),
       ].join("|");
       let refs = this.nodeRefs.get(node.id);
       if (!refs) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "gi-orb-node is-icon-only";
-        button.dataset.orbNode = node.id;
-        button.style.setProperty("--orb-size", `${this.orbSize}px`);
-        button.setAttribute("aria-label", `${node.title} · ${node.pill}`);
-        button.innerHTML = `${renderOrb({ state: safeState(node.orbState), vendor: node.vendor as OrbVendor, size: this.orbSize, key: `topo:${node.id}` })}<span class="gi-orb-dot" aria-hidden="true"></span>`;
-        this.canvasEl.appendChild(button);
-        const canvas = button.querySelector<HTMLCanvasElement>("canvas[data-orb]")!;
-        const dot = button.querySelector<HTMLElement>(".gi-orb-dot")!;
-        refs = { button, canvas, dot, signature: "" };
+        button.className = "gi-star-node";
+        button.dataset.starNode = node.id;
+        this.primaryEl.appendChild(button);
+        refs = {
+          button,
+          canvas: button as unknown as HTMLCanvasElement,
+          badge: button,
+          title: button,
+          timer: button,
+          signature: "",
+        };
         this.nodeRefs.set(node.id, refs);
-        mountOrbs(button);
       }
+      // A live orb can settle into a bridge while its descendant still runs, so
+      // the markup variant (caption stack vs. micro-orb ring) must be rebuilt.
+      if (refs.button.dataset.variant !== variant) {
+        refs.button.dataset.variant = variant;
+        refs.button.innerHTML = this.primaryNodeMarkup(node, tier);
+        refs.canvas = refs.button.querySelector<HTMLCanvasElement>("canvas[data-orb]")!;
+        refs.badge = refs.button.querySelector<HTMLElement>("[data-star-model]") ?? refs.button;
+        refs.title = refs.button.querySelector<HTMLElement>("[data-star-title]") ?? refs.button;
+        refs.timer = refs.button.querySelector<HTMLElement>("[data-star-timer]") ?? refs.button;
+        refs.signature = "";
+        mountOrbs(refs.button);
+      }
+      refs.button.dataset.tier = tier;
+      refs.button.dataset.tone = toneFor(node.tone);
+      refs.button.classList.toggle("is-alert", tier === "alert");
+      refs.button.classList.toggle("is-active", tier === "active");
+      refs.button.classList.toggle("is-bridge", isBridge);
+      refs.button.classList.toggle("just-settled", this.justSettled.has(node.id));
+      if (isBridge) {
+        refs.button.title = `${node.title} · ${statusLabel(node)}`;
+      } else {
+        refs.button.removeAttribute("title");
+        refs.title.textContent = shortNodeTitle(node.title);
+        refs.title.title = node.title;
+        refs.timer.hidden = !node.jobId;
+        refs.timer.textContent = formatElapsed(node.elapsedSec);
+        refs.badge.innerHTML = modelBadgeSvg(node.provider);
+        refs.badge.hidden = false;
+        refs.badge.title = `${modelDisplayName(node.provider)}${node.model ? ` · ${node.model}` : ""}`;
+      }
+      refs.button.setAttribute(
+        "aria-label",
+        isBridge
+          ? `${node.title} · ${statusLabel(node)} · ${t("popover.dependsOn")}`
+          : `${node.title} · ${statusLabel(node)} · ${node.subtitle || modelDisplayName(node.provider)}`,
+      );
       if (refs.signature !== signature) {
         refs.signature = signature;
-        updateOrb(refs.canvas, { orbState: node.orbState, vendor: node.vendor, modelProvider: "" });
-        refs.dot.className = `gi-orb-dot is-${toneFor(node.tone)}`;
-        refs.button.classList.toggle("is-selected", this.selected === node.id);
-        refs.button.classList.toggle("is-quiet", node.tone === "queued");
-        refs.button.dataset.tone = node.tone;
-        refs.button.setAttribute("aria-label", `${node.title} · ${node.pill}`);
+        updateOrb(refs.canvas, {
+          orbState: isBridge ? "completed" : node.orbState,
+          vendor: node.vendor,
+          modelProvider: node.model || node.provider,
+        });
       }
     }
+  }
+
+  private syncGems(settled: readonly CockpitNode[]): void {
+    this.settledEl.hidden = settled.length === 0;
+    const want = new Set(settled.map((node) => node.id));
+    for (const [id, button] of this.gemRefs) {
+      if (want.has(id)) continue;
+      button.remove();
+      this.gemRefs.delete(id);
+    }
+    for (const node of settled) {
+      let button = this.gemRefs.get(node.id);
+      if (!button) {
+        button = document.createElement("button");
+        button.type = "button";
+        button.className = "gi-star-gem";
+        button.dataset.starNode = node.id;
+        button.innerHTML = `${renderOrb({
+          state: "completed",
+          vendor: node.vendor as OrbVendor,
+          provider: node.provider,
+          size: 14,
+          key: `gem:${node.id}`,
+        })}<span class="gi-star-gem-glow" aria-hidden="true"></span>`;
+        this.gemsEl.appendChild(button);
+        this.gemRefs.set(node.id, button);
+        mountOrbs(button);
+      }
+      const isResolvedFailure =
+        node.attention.resolved === true &&
+        (node.attention.code === "failed" ||
+          node.attention.resolvedBy === "superseded" ||
+          node.tone === "fail" ||
+          /fail|error|cancel/.test((node.status || "").toLowerCase()));
+      button.dataset.provider = node.provider;
+      button.dataset.resolvedBy = node.attention.resolvedBy || "";
+      button.dataset.resolvedFailure = isResolvedFailure ? "1" : "0";
+      button.classList.toggle("is-resolved-failure", isResolvedFailure);
+      button.classList.toggle("just-settled", this.justSettled.has(node.id));
+      button.style.setProperty("--gem-color", isResolvedFailure ? "#b45a5a" : gemColor(node.provider));
+      button.title = `${node.title} · ${statusLabel(node)}`;
+      button.setAttribute("aria-label", `${node.title} · ${statusLabel(node)}`);
+    }
+  }
+
+  /* ------------------------- pending completions ------------------ */
+
+  private nodeNeedsPending(node: CockpitNode): boolean {
+    if (this.pendingJobIds.has(node.id) || this.pendingJobIds.has(node.jobId)) {
+      return true;
+    }
+    return node.attempts.some((attempt) => this.pendingJobIds.has(attempt.jobId));
+  }
+
+  /**
+   * Distinct pulsing amber halo/dot on every orb (primary stage, bridge, or
+   * settled gem) whose job is waiting for Report/Dismiss.
+   */
+  private applyPendingHighlights(): void {
     for (const [id, refs] of this.nodeRefs) {
-      if (present.has(id)) continue;
-      refs.button.remove();
-      this.nodeRefs.delete(id);
+      const node = this.nodeById(id);
+      refs.button.classList.toggle("has-pending", Boolean(node && this.nodeNeedsPending(node)));
+    }
+    for (const [id, button] of this.gemRefs) {
+      const node = this.nodeById(id);
+      button.classList.toggle("has-pending", Boolean(node && this.nodeNeedsPending(node)));
     }
   }
 
-  private layoutNodes(nodes: readonly CockpitNode[]): void {
-    const height = this.compact
-      ? this.card.hidden
-        ? CANVAS_HEIGHT_COMPACT
-        : CANVAS_HEIGHT_COMPACT_EXPANDED
-      : nodes.length > 1
-        ? CANVAS_HEIGHT_FULL
-        : 140;
-    const idle = nodes.length === 0 || (nodes.length === 1 && nodes[0]?.id === "brain");
-    if (idle) return;
-    const byCol = new Map<number, CockpitNode[]>();
-    for (const node of nodes) {
-      const list = byCol.get(node.col) ?? [];
-      list.push(node);
-      byCol.set(node.col, list);
-    }
-    for (const [col, list] of byCol) {
-      const xPct = TOPO_COLS[Math.min(2, Math.max(0, col))] ?? 0.5;
-      list.forEach((node, index) => {
-        const refs = this.nodeRefs.get(node.id);
-        if (!refs) return;
-        const yPct = list.length === 1 ? 0.5 : 0.3 + index * (0.4 / (list.length - 1));
-        // Width-relative x: the canvas can be resized (side panel → wide drawer)
-        // without a stale pixel column bunching everything to the left.
-        refs.button.style.left = `${(xPct * 100).toFixed(2)}%`;
-        refs.button.style.top = `${(height * yPct).toFixed(1)}px`;
-        refs.button.dataset.col = String(col);
-        refs.button.dataset.row = String(index);
-      });
-    }
-  }
-
-  /* --------------------------- hover tip -------------------------- */
-
-  private onCanvasHover(event: Event): void {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
-    const button = target.closest<HTMLElement>("[data-orb-node]");
-    if (!button) return;
-    const id = button.dataset.orbNode ?? "";
-    const node = this.nodeById(id) ?? (id === "brain"
-      ? {
-          id: "brain",
-          col: 0,
-          row: 0,
-          title: "AGY 大脑",
-          subtitle: "随时待命",
-          pill: "就绪",
-          tone: "queued" as const,
-          orbState: "queued" as const,
-          vendor: "agy" as const,
-          status: "idle",
-          activity: "提出需求后按需拆解调度",
-          jobId: "",
-          gateStatus: "pending",
-          gates: [],
-          review: null,
-          files: [],
-          diffStat: "",
-          logTail: [],
-          note: "",
-          summary: "",
-          elapsedSec: 0,
-        }
-      : null);
-    if (!node) return;
-    this.showHoverTip(button, node);
-  }
-
-  private onCanvasLeave(event: Event): void {
-    const related = (event as MouseEvent | FocusEvent).relatedTarget;
-    if (related instanceof HTMLElement && related.closest("[data-orb-node]") && this.canvasEl.contains(related)) {
+  private syncPendingHud(force = false): void {
+    const items = this.state?.pendingCompletions ?? [];
+    if (items.length === 0) {
+      this.pendingOpen = false;
+      this.pendingBusy.clear();
+      this.pendingSignature = "";
+      this.pendingEl.hidden = true;
+      if (this.pendingEl.innerHTML !== "") this.pendingEl.innerHTML = "";
       return;
     }
-    this.hideHoverTip();
+    if (items.length <= 1) this.pendingOpen = false;
+    const html = pendingCapsuleMarkup(items, {
+      expanded: this.pendingOpen,
+      busy: this.pendingBusy,
+    });
+    this.pendingEl.hidden = false;
+    if (force || html !== this.pendingSignature) {
+      this.pendingSignature = html;
+      this.pendingEl.innerHTML = html;
+    }
   }
 
-  private showHoverTip(button: HTMLElement, node: CockpitNode): void {
-    const detail = node.activity || node.note || node.subtitle;
-    this.hoverTip.innerHTML = `
-      <div class="gi-orb-tip-head">
-        <strong>${esc(node.title)}</strong>
-        <span class="gi-pill is-${toneFor(node.tone)}">${esc(node.pill)}</span>
-      </div>
-      ${detail ? `<div class="gi-orb-tip-sub">${esc(detail)}</div>` : ""}
-      ${node.jobId ? `<div class="gi-orb-tip-hint">点击展开或收起节点详情</div>` : ""}`;
-    this.hoverTip.hidden = false;
-    const hostRect = this.root.getBoundingClientRect();
-    const btnRect = button.getBoundingClientRect();
-    const tipWidth = this.hoverTip.offsetWidth || 190;
-    const center = btnRect.left - hostRect.left + btnRect.width / 2;
-    const left = Math.min(Math.max(center, tipWidth / 2 + 6), Math.max(tipWidth / 2 + 6, hostRect.width - tipWidth / 2 - 6));
-    const aboveTop = btnRect.top - hostRect.top - 8;
-    const placeBelow = aboveTop < 68;
-    this.hoverTip.classList.toggle("is-below", placeBelow);
-    this.hoverTip.style.left = `${left.toFixed(1)}px`;
-    this.hoverTip.style.top = placeBelow
-      ? `${(btnRect.bottom - hostRect.top + 8).toFixed(1)}px`
-      : `${aboveTop.toFixed(1)}px`;
+  private async handlePendingClick(event: Event): Promise<void> {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const toggle = target.closest<HTMLElement>("[data-pending-toggle]");
+    if (toggle) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pendingOpen = !this.pendingOpen;
+      this.syncPendingHud(true);
+      return;
+    }
+    const button = target.closest<HTMLElement>("[data-pending-act]");
+    if (!button) return;
+    const action = button.dataset.pendingAct;
+    if (action !== "report" && action !== "dismiss") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (this.pendingBusy.size > 0) return;
+    const items = this.state?.pendingCompletions ?? [];
+    const id = button.dataset.pendingId ?? "";
+    const all = button.dataset.pendingAll === "1" || !id;
+    const ids = all ? items.map((item) => item.id) : [id];
+    if (ids.length === 0) return;
+    const handler = action === "report" ? this.onReportPending : this.onDismissPending;
+    if (!handler) {
+      this.onNotify?.(
+        t(action === "report" ? "pending.failedReport" : "pending.failedDismiss"),
+      );
+      return;
+    }
+    const key = `${all ? "all" : id}:${action}`;
+    this.pendingBusy.add(key);
+    this.syncPendingHud(true);
+    try {
+      await handler(ids);
+    } catch {
+      // The capsule stays actionable; surface the same toast as the old inbox.
+      this.onNotify?.(
+        t(action === "report" ? "pending.failedReport" : "pending.failedDismiss"),
+      );
+    } finally {
+      this.pendingBusy.delete(key);
+      this.pendingOpen = false;
+      this.syncPendingHud(true);
+    }
   }
 
-  private hideHoverTip(): void {
-    this.hoverTip.hidden = true;
+  private markTransitions(nodes: readonly CockpitNode[]): void {
+    const now = new Map<string, StarTier>();
+    for (const node of nodes) {
+      const tier = this.tierOf(node);
+      now.set(node.id, tier);
+      const previous = this.tiers.get(node.id);
+      if (tier === "settled" && previous !== undefined && previous !== "settled") {
+        this.justSettled.add(node.id);
+        const existing = this.haloTimers.get(node.id);
+        if (existing !== undefined) window.clearTimeout(existing);
+        const timer = window.setTimeout(() => {
+          this.justSettled.delete(node.id);
+          this.haloTimers.delete(node.id);
+          this.nodeRefs.get(node.id)?.button.classList.remove("just-settled");
+          this.gemRefs.get(node.id)?.classList.remove("just-settled");
+        }, COMPLETION_HALO_MS);
+        this.haloTimers.set(node.id, timer);
+      }
+    }
+    this.tiers.clear();
+    for (const [id, tier] of now) this.tiers.set(id, tier);
   }
 
-  /* ---------------------------- edges ----------------------------- */
+  /* ---------------------------- layout ---------------------------- */
+
+  /**
+   * Resolve the canvas width from live layout, never a baked fallback.
+   *
+   * The old `clientWidth || root.clientWidth || 440` fallback put `cx = 220px`
+   * inside a ~360px aux pane and shifted every orb right while the SVG used the
+   * real rect. Height is real, width must be real too.
+   */
+  private measureWidth(observed?: number): number {
+    const valid = (value: unknown): value is number =>
+      typeof value === "number" && Number.isFinite(value) && value > 0;
+    // 1. `ResizeObserver` contentRect: exactly the box absolutely-positioned
+    //    orbs and the SVG are laid out in.
+    if (valid(observed)) return observed;
+    // 2. Live client width (content + padding, no border): matches contentRect.
+    if (valid(this.canvasEl.clientWidth)) return this.canvasEl.clientWidth;
+    // 3. getBoundingClientRect includes the 1px border, which is NOT part of the
+    //    positioned children's coordinate space; subtract it to stay exact.
+    const rect = this.canvasEl.getBoundingClientRect();
+    if (valid(rect.width)) {
+      const style = window.getComputedStyle(this.canvasEl);
+      const border =
+        (Number.parseFloat(style.borderLeftWidth) || 0) +
+        (Number.parseFloat(style.borderRightWidth) || 0);
+      return Math.max(0, rect.width - border);
+    }
+    // 4. Root fallback for a canvas that has not been laid out yet.
+    const rootRect = this.root.getBoundingClientRect();
+    if (valid(rootRect.width)) return rootRect.width;
+    // Hidden first paint (0 width): keep the previous measurement if any, else
+    // defer. Returning a fake 440 here is exactly the horizontal-shift bug.
+    return this.measuredWidth > 0 ? this.measuredWidth : 0;
+  }
+
+  private observeWidth(observed?: number): void {
+    if (this.disposed) return;
+    const width = this.measureWidth(observed);
+    if (width <= 0) {
+      // Initial hidden render: schedule a frame so a later layout pass measures
+      // for real instead of locking in a wrong width.
+      this.scheduleRelayout();
+      return;
+    }
+    this.measuredWidth = width;
+    if (Math.abs(width - this.lastLayoutWidth) < 1 && this.layout !== null) return;
+    this.scheduleRelayout();
+  }
+
+  private scheduleRelayout(): void {
+    if (this.disposed || this.layoutFrame !== 0) return;
+    this.layoutFrame = window.requestAnimationFrame(() => {
+      this.layoutFrame = 0;
+      // Re-measure inside the frame: the element may have gained width since
+      // the schedule call.
+      const width = this.measureWidth();
+      if (width > 0) this.measuredWidth = width;
+      this.relayout();
+    });
+  }
+
+  private layoutCanvas(
+    state: CockpitState,
+    brain: CockpitNode,
+    active: readonly CockpitNode[],
+    alerts: readonly CockpitNode[],
+    bridges: readonly { id: string; layer?: number; dependsOn?: readonly string[] }[],
+    settled: readonly CockpitNode[],
+  ): void {
+    const measured = this.measureWidth();
+    if (measured > 0) this.measuredWidth = measured;
+    // One measured width feeds BOTH the layout and the SVG viewBox, so DOM orbs
+    // and SVG tethers share an identical coordinate system.
+    const width = this.measuredWidth;
+    if (width <= 0) {
+      // Still hidden. Do not compute (or cache) a guessed layout; retry next frame.
+      this.scheduleRelayout();
+      return;
+    }
+    this.lastLayoutWidth = width;
+    const settledInput = settled.map((node) => ({ id: node.id, tier: "settled" as const }));
+    this.layout = computeStarMapLayout({
+      width,
+      brain: { id: brain.id, tier: "brain" },
+      active: active.map((node) => ({
+        id: node.id,
+        tier: "active" as const,
+        dependsOn: node.dependsOn,
+      })),
+      alerts: alerts.map((node) => ({
+        id: node.id,
+        tier: "alert" as const,
+        dependsOn: node.dependsOn,
+      })),
+      bridges: bridges.map((node) => ({
+        id: node.id,
+        tier: "bridge" as const,
+        layer: node.layer,
+        dependsOn: node.dependsOn,
+      })),
+      settled: settledInput,
+    });
+    const layout = this.layout;
+    this.canvasEl.style.height = `${layout.height}px`;
+    this.canvasEl.dataset.safeLeft = String(layout.safe.left);
+    this.canvasEl.dataset.safeRight = String(layout.safe.right);
+    this.canvasEl.dataset.safeTop = String(layout.safe.top);
+    this.canvasEl.dataset.safeBottom = String(layout.safe.bottom);
+
+    const brainPlaced = layout.nodes.find((node) => node.tier === "brain");
+    if (brainPlaced) {
+      this.brainButton.style.left = `${brainPlaced.x.toFixed(1)}px`;
+      this.brainButton.style.top = `${brainPlaced.y.toFixed(1)}px`;
+      this.brainButton.dataset.safeLeft = brainPlaced.bounds.left.toFixed(1);
+      this.brainButton.dataset.safeRight = brainPlaced.bounds.right.toFixed(1);
+      this.brainButton.dataset.safeTop = brainPlaced.bounds.top.toFixed(1);
+      this.brainButton.dataset.safeBottom = brainPlaced.bounds.bottom.toFixed(1);
+      this.brainButton.style.width = `${brainPlaced.size}px`;
+      this.brainButton.style.height = `${brainPlaced.size}px`;
+    }
+    for (const placed of layout.nodes) {
+      if (placed.tier === "brain") continue;
+      const refs = this.nodeRefs.get(placed.id);
+      const gem = this.gemRefs.get(placed.id);
+      const button = refs?.button ?? gem;
+      if (!button) continue;
+      button.style.left = `${placed.x.toFixed(1)}px`;
+      button.style.top = `${placed.y.toFixed(1)}px`;
+      button.style.setProperty("--star-size", `${placed.size}px`);
+      button.dataset.safeLeft = placed.bounds.left.toFixed(1);
+      button.dataset.safeRight = placed.bounds.right.toFixed(1);
+      button.dataset.safeTop = placed.bounds.top.toFixed(1);
+      button.dataset.safeBottom = placed.bounds.bottom.toFixed(1);
+    }
+    this.settledEl.style.setProperty(
+      "--settled-header-y",
+      `${Math.max(0, layout.settledHeaderY - 10).toFixed(1)}px`,
+    );
+    void state;
+    this.scheduleEdges();
+  }
+
+  private relayout(): void {
+    if (this.disposed || !this.state) return;
+    const all = this.activeNodes(this.state.nodes);
+    const brain = all.find((node) => node.id === "brain") ?? syntheticBrain();
+    const partition = starMapPartition(all);
+    const activeIds = new Set(partition.active.map((entry) => entry.id));
+    const alertIds = new Set(partition.alerts.map((entry) => entry.id));
+    const trayIds = new Set(partition.settled.map((entry) => entry.id));
+    const active = all.filter((node) => activeIds.has(node.id));
+    const alerts = all.filter((node) => alertIds.has(node.id));
+    const settled = all
+      .filter((node) => trayIds.has(node.id))
+      .sort((left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0));
+    this.layoutCanvas(this.state, brain, active, alerts, partition.bridges, settled);
+  }
 
   private scheduleEdges(): void {
     if (this.disposed || this.frame !== 0) return;
     this.frame = window.requestAnimationFrame(() => {
       this.frame = 0;
-      this.drawEdges();
+      this.drawTethers();
     });
   }
 
-  private drawEdges(): void {
-    const state = this.state;
-    if (!state) return;
+  private drawTethers(): void {
+    const layout = this.layout;
+    if (!layout || !this.state) return;
     const hostRect = this.canvasEl.getBoundingClientRect();
-    if (!hostRect.width || !hostRect.height) return;
-    const width = Math.round(hostRect.width);
-    const height = Math.round(hostRect.height);
+    if (!hostRect.height) return;
+    // Exactly the layout width — never a re-measured or rounded rect. The
+    // layout is the single source of truth even below 220px, so DOM orbs and
+    // SVG tethers always share one coordinate system.
+    const width = layout.width;
+    if (!width) return;
+    const height = hostRect.height;
     this.svg.setAttribute("width", String(width));
-    this.svg.setAttribute("height", String(height));
-    this.svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-
-    const positions = new Map<string, { x: number; y: number }>();
-    for (const [id, refs] of this.nodeRefs) {
-      const rect = refs.canvas.getBoundingClientRect();
-      positions.set(id, {
-        x: rect.left - hostRect.left + rect.width / 2,
-        y: rect.top - hostRect.top + rect.height / 2,
-      });
+    this.svg.setAttribute("height", String(Math.round(height)));
+    this.svg.setAttribute("viewBox", `0 0 ${width} ${Math.round(height)}`);
+    const brain = layout.nodes.find((node) => node.tier === "brain");
+    if (!brain) {
+      this.svg.innerHTML = "";
+      return;
     }
+    const placed = new Map(layout.nodes.map((node) => [node.id, node]));
+    const nodes = this.activeNodes(this.state.nodes);
+    const component = this.hoverRelated;
+    const edgeClass = (base: string, from: string, to: string): string => {
+      if (component.size === 0) return base;
+      return component.has(from) && component.has(to)
+        ? `${base} is-highlight`
+        : `${base} is-dimmed`;
+    };
     const parts: string[] = [];
-    for (const edge of state.edges) {
-      const source = positions.get(edge.from);
-      const to = positions.get(edge.to);
-      if (!source || !to) continue;
-      const ax = source.x + ORB_ANCHOR_GAP;
-      const bx = to.x - ORB_ANCHOR_GAP;
-      if (bx <= ax) continue;
-      const mid = (ax + bx) / 2;
-      const d = `M${ax.toFixed(1)},${source.y.toFixed(1)} C${mid.toFixed(1)},${source.y.toFixed(1)} ${mid.toFixed(1)},${to.y.toFixed(1)} ${bx.toFixed(1)},${to.y.toFixed(1)}`;
-      parts.push(`<path class="gi-edge is-${edge.tone}" d="${d}"></path>`);
-      if (edge.tone === "run" || edge.tone === "verify") {
-        parts.push(`<path class="gi-edge-flow" pathLength="100" d="${d}"></path>`);
+    // The Brain's bounds already include the context/TTL badge below it.
+    const brainBottom = starBrainTetherStart(brain);
+    const stageNodes = layout.nodes.filter(
+      (node) => node.tier === "active" || node.tier === "alert" || node.tier === "bridge",
+    );
+    const stageIds = new Set(stageNodes.map((node) => node.id));
+    // One classification source for the pure layout and the renderer. Using
+    // starDependencyEdges here guarantees the SVG can never draw an edge the
+    // layout omitted (or draw it in the opposite direction).
+    const incoming = new Map<string, ReturnType<typeof starDependencyEdges>>();
+    for (const edge of starDependencyEdges(nodes, layout)) {
+      if (!stageIds.has(edge.to)) continue;
+      const list = incoming.get(edge.to) ?? [];
+      list.push(edge);
+      incoming.set(edge.to, list);
+    }
+    const drawn = new Set<string>();
+
+    for (const target of stageNodes) {
+      const edges = incoming.get(target.id) ?? [];
+      if (edges.length > 0) {
+        for (const edge of edges) {
+          const source = placed.get(edge.from);
+          if (!source || drawn.has(`${edge.from}->${target.id}`)) continue;
+          drawn.add(`${edge.from}->${target.id}`);
+          const base =
+            edge.kind === "primary"
+              ? "gi-star-tether is-dependency"
+              : "gi-star-tether is-lineage";
+          const cls = edgeClass(base, source.id, target.id);
+          const tight = target.tier === "bridge" || source.tier === "bridge";
+          // starTetherPath chooses up/down from the placed coordinates, so a
+          // live node feeding a promoted bridge above it can never render as a
+          // backwards/inverted primary curve.
+          const d = starTetherPath(source, target, tight);
+          parts.push(
+            `<path class="${cls}" data-edge-from="${esc(source.id)}" data-edge-to="${esc(target.id)}" d="${d}"></path>`,
+          );
+        }
+        // Dependency lineage replaces the old direct brain tether.
+        continue;
       }
+      // No in-stage upstream: a root bridge micro-orb still hangs off the Brain
+      // so the promoted chain stays visually connected.
+      const endY = target.y - target.size / 2 - 4;
+      const midY = (brainBottom + endY) / 2;
+      const d = `M${brain.x.toFixed(1)},${brainBottom.toFixed(1)} C${brain.x.toFixed(1)},${midY.toFixed(1)} ${target.x.toFixed(1)},${midY.toFixed(1)} ${target.x.toFixed(1)},${endY.toFixed(1)}`;
+      const tight = target.tier === "bridge";
+      const base = tight
+        ? "gi-star-tether is-lineage is-brain-bridge"
+        : target.tier === "alert"
+          ? "gi-star-tether is-alert"
+          : "gi-star-tether is-active";
+      const cls = edgeClass(base, "brain", target.id);
+      parts.push(
+        `<path class="${cls}" data-edge-from="brain" data-edge-to="${esc(target.id)}" d="${d}"></path>`,
+      );
     }
     this.svg.innerHTML = parts.join("");
   }
 
-  /* ------------------------- node card ---------------------------- */
+  /* --------------------------- interaction ------------------------ */
 
-  private nodeById(id: string | null): CockpitNode | null {
-    if (!id || !this.state) return null;
-    return this.state.nodes.find((node) => node.id === id) ?? null;
+  private canvasTarget(target: EventTarget | null): { id: string; el: HTMLElement } | null {
+    if (!(target instanceof HTMLElement)) return null;
+    const node = target.closest<HTMLElement>("[data-star-node]");
+    if (!node?.dataset.starNode) return null;
+    return { id: node.dataset.starNode, el: node };
   }
 
-  private revealCardOnSelect = false;
+  private onHoverIn(event: Event): void {
+    const target = this.canvasTarget(event.target);
+    if (!target) return;
+    this.setHoverHighlight(target.id);
+    this.cancelClose();
+    if (this.hoverTimer !== undefined) window.clearTimeout(this.hoverTimer);
+    this.hoverTimer = window.setTimeout(() => {
+      this.hoverId = target.id;
+      this.renderPopover(target.id);
+      this.positionPopover(target.el);
+    }, HOVER_INTENT_MS);
+  }
+
+  private onHoverOut(event: Event): void {
+    const related = (event as MouseEvent | FocusEvent).relatedTarget;
+    if (related instanceof HTMLElement && related.closest("[data-star-popover]")) return;
+    if (this.hoverTimer !== undefined) {
+      window.clearTimeout(this.hoverTimer);
+      this.hoverTimer = undefined;
+    }
+    this.setHoverHighlight(null);
+    this.scheduleClose();
+  }
+
+  private scheduleClose(): void {
+    if (this.closeTimer !== undefined) window.clearTimeout(this.closeTimer);
+    this.closeTimer = window.setTimeout(() => this.closePopover(), 180);
+  }
+
+  private cancelClose(): void {
+    if (this.closeTimer !== undefined) {
+      window.clearTimeout(this.closeTimer);
+      this.closeTimer = undefined;
+    }
+  }
 
   private onCanvasClick(event: Event): void {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
-    const button = target.closest<HTMLElement>("[data-orb-node]");
-    if (!button) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const id = button.dataset.orbNode ?? "";
-    this.selected = this.selected === id ? null : id;
-    this.logOpen = null;
-    this.summaryOpen = null;
-    this.cardSignature = "";
-    this.armCancel(null);
-    this.syncNodes(this.state?.nodes ?? []);
-    this.syncCard();
-    this.revealCardOnSelect = this.selected !== null;
-  }
-
-  private syncCard(): void {
-    const node = this.nodeById(this.selected);
-    // While the idle standby strip is collapsed, the one-line strip is the whole
-    // topology section; re-expanding restores any prior selection.
-    const collapsed = this.root.classList.contains("is-standby-collapsed");
-    this.card.hidden = node === null || collapsed;
-    if (!node) {
-      this.cardSignature = "";
+    const target = this.canvasTarget(event.target);
+    if (!target) {
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest("[data-star-settled-open]")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closePopover();
+        // No node id: toggle the inline graph accordion.
+        this.onOpenFull?.();
+      }
       return;
     }
-    const jobCard = Boolean(node.jobId);
-    const gateSignature = node.gates.map((gate) => `${gate.key}:${gate.status}`).join(",") + `${node.review?.status ?? ""}${node.tone}`;
-    if (gateSignature !== this.gatesSignature) {
-      this.gatesSignature = gateSignature;
-      this.cardGates.innerHTML = this.gatesHtml(node);
-    }
-    const filesSig = node.files.map((file) => `${file.path}:${file.additions}:${file.deletions}:${file.outside}`).join("|");
-    if (filesSig !== this.filesSignature) {
-      this.filesSignature = filesSig;
-      this.cardFiles.innerHTML = node.files.length ? this.filesHtml(node) : "";
-    }
-    const actionSig = [node.id, node.tone, node.status, this.logOpen === node.jobId, this.summaryOpen === node.jobId, this.confirmKey ?? ""].join("|");
-    if (actionSig !== this.actionsSignature) {
-      this.actionsSignature = actionSig;
-      this.cardActions.innerHTML = this.actionsHtml(node, jobCard);
-    }
-    const signature = [node.id, node.title, node.pill, node.tone, node.jobId, node.activity].join("|");
-    if (signature !== this.cardSignature) {
-      this.cardSignature = signature;
-      this.cardTitle.textContent = node.title;
-      this.cardPill.textContent = node.pill;
-      this.cardPill.className = `gi-pill is-${toneFor(node.tone)}`;
-      this.cardSub.textContent = node.jobId;
-      this.cardSub.hidden = !node.jobId;
-      this.cardNote.textContent = node.activity || node.note;
-      this.cardNote.className = `gi-node-note${node.tone === "fail" ? " is-fail" : node.tone === "warn" ? " is-warn" : node.tone === "pass" ? " is-pass" : ""}`;
-    }
-    if (this.revealCardOnSelect) {
-      this.revealCardOnSelect = false;
-      // Only nudge the drawer when the freshly opened card sits below the fold,
-      // and never steal scroll while the user is reading a log tail.
-      this.card.scrollIntoView({ block: "nearest" });
-    }
-    const showingLog = jobCard && this.logOpen === node.jobId;
-    this.cardLog.hidden = !showingLog;
-    if (showingLog) {
-      const text = node.logTail.slice(-8).join("\n") || "（暂无日志输出）";
-      if (this.cardLog.textContent !== text) {
-        const prevScroll = this.cardLog.scrollTop;
-        this.cardLog.textContent = text;
-        this.cardLog.scrollTop = prevScroll;
-      }
-    }
+    event.preventDefault();
+    event.stopPropagation();
+    this.closePopover();
+    // Every orb/gem (including the Brain and settled micro-gems) opens the
+    // inline graph and reveals that exact task row.
+    this.onOpenFull?.(target.id);
   }
 
-  private gatesHtml(node: CockpitNode): string {
-    if (node.gates.length === 0) {
-      return node.review
-        ? `<span class="gi-review is-${node.review.status}">${esc(node.review.summary || "跨引擎审查")}</span>`
-        : "";
-    }
-    const mark: Record<string, string> = { pass: "✓", fail: "✕", warn: "!", pending: "…", missing: "–" };
-    const pills = node.gates
-      .map((gate) => `<span class="gi-gate-pill is-${gate.status}">${mark[gate.status] ?? "–"} ${esc(gate.label)}</span>`)
-      .join("");
-    let review = "";
-    if (node.review) {
-      const label =
-        node.review.status === "approved"
-          ? `${node.review.implementer} 实施 · ${node.review.reviewer} 跨审通过`
-          : node.review.status === "rejected"
-            ? `${node.review.implementer} 实施 · ${node.review.reviewer} 跨审打回`
-            : `${node.review.implementer} 实施 · 待 ${node.review.reviewer} 跨审`;
-      review = `<span class="gi-review is-${node.review.status}">${esc(label)}</span>`;
-    }
-    return pills + review;
+  private onBlankClick(event: Event): void {
+    if (this.canvasTarget(event.target)) return;
+    if (event.target instanceof HTMLElement && event.target.closest("[data-star-popover]")) return;
+    this.closePopover();
   }
 
-  private filesHtml(node: CockpitNode): string {
-    return node.files
-      .map(
-        (file) =>
-          `<button class="gi-file-chip${file.outside ? " is-outside" : ""}" type="button" data-file="${esc(file.path)}" title="在右侧打开 ${esc(file.path)} 的 Diff"><span class="gi-fpath">${esc(file.path)}</span><span class="gi-add">+${file.additions}</span><span class="gi-del">-${file.deletions}</span>${file.outside ? "<span>!</span>" : ""}</button>`,
-      )
-      .join("");
+  private closePopover(): void {
+    this.cancelClose();
+    this.hoverId = null;
+    this.hoverHighlightId = null;
+    this.hoverRelated = new Set<string>();
+    this.popover.hidden = true;
+    this.popover.innerHTML = "";
+    for (const refs of this.nodeRefs.values()) {
+      refs.button.classList.remove("is-hovered", "is-related");
+    }
+    for (const button of this.gemRefs.values()) {
+      button.classList.remove("is-hovered", "is-related");
+    }
+    this.scheduleEdges();
   }
 
-  private actionsHtml(node: CockpitNode, jobCard: boolean): string {
-    if (!jobCard) {
-      return `<span class="gi-track-tag is-brain">大脑决策</span>
-        <button class="gi-btn" type="button" data-act="takeover" data-job="${esc(node.jobId)}">让大脑接管修复</button>`;
+  /** Clear hover/popover and transient highlight state on session changes. */
+  resetTransient(): void {
+    if (this.hoverTimer !== undefined) {
+      window.clearTimeout(this.hoverTimer);
+      this.hoverTimer = undefined;
     }
-    const running = node.tone === "run" || node.tone === "verify" || node.tone === "warn" || node.tone === "fail";
-    const armed = this.confirmKey === `cancel:${node.jobId}`;
-    const buttons: string[] = [];
-    if (running) {
-      buttons.push(`<span class="gi-track-tag is-zero">0 Token 直连</span>`);
-      buttons.push(`<button class="gi-btn" type="button" data-act="log" data-job="${esc(node.jobId)}">${this.logOpen === node.jobId ? "收起日志尾" : "查看日志尾"}</button>`);
-      if (node.tone !== "run" && node.tone !== "verify") {
-        buttons.push(`<span class="gi-track-tag is-brain">大脑预填</span>`);
-        buttons.push(`<button class="gi-btn" type="button" data-act="takeover" data-job="${esc(node.jobId)}">让大脑接管修复</button>`);
+    this.closePopover();
+    this.justSettled.clear();
+  }
+
+  /**
+   * Symmetric, undirected connected-component highlight: hovering any node in
+   * a causal chain rings the exact same group. Isolated nodes ring only
+   * themselves.
+   */
+  private setHoverHighlight(id: string | null): void {
+    for (const refs of this.nodeRefs.values()) {
+      refs.button.classList.remove("is-hovered", "is-related");
+    }
+    for (const button of this.gemRefs.values()) {
+      button.classList.remove("is-hovered", "is-related");
+    }
+    this.hoverHighlightId = id && id !== "brain" ? id : null;
+    this.hoverRelated = new Set<string>();
+    if (!this.hoverHighlightId || !this.state) {
+      this.scheduleEdges();
+      return;
+    }
+    const nodes = this.activeNodes(this.state.nodes);
+    if (!nodes.some((node) => node.id === this.hoverHighlightId)) {
+      this.hoverHighlightId = null;
+      this.scheduleEdges();
+      return;
+    }
+    const component = starConnectedComponent(nodes, this.hoverHighlightId);
+    this.hoverRelated = component;
+    for (const componentId of component) {
+      if (componentId === this.hoverHighlightId) {
+        this.nodeRefs.get(componentId)?.button.classList.add("is-hovered");
+        this.gemRefs.get(componentId)?.classList.add("is-hovered");
+      } else {
+        this.nodeRefs.get(componentId)?.button.classList.add("is-related");
+        this.gemRefs.get(componentId)?.classList.add("is-related");
       }
-      buttons.push(
-        `<button class="gi-btn${armed ? " is-armed" : ""}" type="button" data-act="cancel" data-job="${esc(node.jobId)}">${armed ? "确认中止?" : "中止"}</button>`,
-      );
-      if (node.tone !== "run" && node.tone !== "verify") {
-        buttons.push(`<span class="gi-node-hint">中止需 1.5s 内二次点击确认</span>`);
-      }
+    }
+    this.scheduleEdges();
+  }
+
+  /* ---------------------------- popover --------------------------- */
+
+  private currentAttempt(node: CockpitNode): { node: CockpitNode; index: number } {
+    const attempts = node.attempts;
+    if (attempts.length <= 1) return { node, index: 0 };
+    const index = attempts.length - 1;
+    const attempt = attempts[index];
+    if (!attempt) return { node, index };
+    return {
+      node: {
+        ...node,
+        jobId: attempt.jobId,
+        status: attempt.status,
+        tone: attempt.tone,
+        pill: attempt.pill,
+        orbState: attempt.orbState,
+        provider: attempt.provider,
+        model: attempt.model,
+        elapsedSec: attempt.elapsedSec,
+        activity: attempt.activity,
+        gateStatus: attempt.gateStatus,
+        gates: attempt.gates,
+        review: attempt.review,
+        files: attempt.files,
+        diffStat: attempt.diffStat,
+        summary: attempt.summary,
+        finishedAt: attempt.finishedAt,
+        failure_code: attempt.failure_code,
+        failure_duration_sec: attempt.failure_duration_sec,
+        failure_touched_files: attempt.failure_touched_files,
+        failure_detail: attempt.failure_detail,
+      },
+      index,
+    };
+  }
+
+  private renderPopover(id: string): void {
+    const state = this.state;
+    if (!state) return;
+    if (id === "brain") {
+      this.popover.innerHTML = this.contextPopoverHtml(state.context);
     } else {
-      buttons.push(`<span class="gi-track-tag is-zero">0 Token 直连</span>`);
-      buttons.push(`<button class="gi-btn" type="button" data-act="summary" data-job="${esc(node.jobId)}">${this.summaryOpen === node.jobId ? "收起产出简报" : "产出简报"}</button>`);
-      buttons.push(`<span class="gi-node-hint">点击文件芯片打开 Diff</span>`);
-    }
-    if (this.summaryOpen === node.jobId) {
-      buttons.push(`<div class="gi-node-note is-pass">${esc(node.summary || node.activity || "该节点已完成全部验收，结果已交回大脑汇总。")}</div>`);
-    }
-    return buttons.join("");
-  }
-
-  private async onCardClick(event: Event): Promise<void> {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
-    const fileChip = target.closest<HTMLElement>("[data-file]");
-    if (fileChip?.dataset.file) {
-      event.preventDefault();
-      const path = fileChip.dataset.file;
-      if (this.adapter?.openFileDiff) {
-        try {
-          await this.adapter.openFileDiff(path);
-        } catch {
-          /* host may not expose a diff pane; ignore */
-        }
-      }
-      return;
-    }
-    const action = target.closest<HTMLElement>("[data-act]");
-    if (!action?.dataset.act) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const act = action.dataset.act;
-    const jobId = action.dataset.job ?? "";
-    const node = this.nodeById(this.selected);
-    if (act === "close-card") {
-      this.selected = null;
-      this.logOpen = null;
-      // `autoFocusKey` still holds this node, so the next poll will not
-      // immediately re-open the card the user just dismissed.
-      this.syncNodes(this.state?.nodes ?? []);
-      this.syncCard();
-      return;
-    }
-    if (act === "log") {
-      if (!node) return;
-      this.logOpen = this.logOpen === jobId ? null : jobId;
-      if (this.logOpen && this.adapter) {
-        try {
-          const details = await this.adapter.getJobDetails(jobId);
-          const lines = [details?.stdout_tail, details?.stderr_tail]
-            .filter((value): value is string => Boolean(value))
-            .join("\n")
-            .split(/\r?\n/)
-            .filter(Boolean);
-          if (lines.length) {
-            node.logTail = lines.slice(-8);
-          }
-        } catch {
-          /* keep the tail already present in the topology payload */
-        }
-      }
-      this.syncCard();
-      return;
-    }
-    if (act === "summary") {
-      this.summaryOpen = this.summaryOpen === jobId ? null : jobId;
-      this.syncCard();
-      return;
-    }
-    if (act === "cancel") {
-      const key = `cancel:${jobId}`;
-      if (this.confirmKey !== key) {
-        this.armCancel(key);
-        this.syncCard();
+      const base = this.nodeById(id);
+      if (!base) {
+        this.popover.hidden = true;
         return;
       }
-      this.armCancel(null);
-      if (this.adapter) {
-        try {
-          await this.adapter.cancelJob(jobId);
-        } catch {
-          /* surface a degraded refresh instead of throwing into the host */
-          await this.reload();
-        }
-      }
-      await this.reload();
-      return;
+      const view = this.currentAttempt(base);
+      this.popover.innerHTML = this.nodePopoverHtml(base, view.node);
     }
-    if (act === "takeover") {
-      const title = node?.title ?? jobId;
-      const text = `请接管任务 ${jobId || title}：读取它的日志尾与四项门禁结果，定位根因，给出修复方案并在原分支内实现后重新跑门禁。`;
-      if (this.adapter?.prefillOrSendPrompt) {
-        try {
-          await this.adapter.prefillOrSendPrompt(text);
-        } catch {
-          /* host refused the prefill; leave the draft untouched */
-        }
-      }
-      return;
-    }
+    this.popover.hidden = false;
+    this.popover.dataset.popId = id;
   }
 
-  private async reload(): Promise<void> {
-    if (!this.adapter) return;
-    try {
-      const next = await this.adapter.fetchState();
-      if (next) this.update(next);
-    } catch {
-      /* keep the last known good topology */
-    }
+  /** Read-only preview heading: no pin, close, or mutation controls. */
+  private popoverHead(title: string): string {
+    return `<div class="gi-pop-head"><strong>${esc(title)}</strong></div>`;
   }
 
-  private armCancel(key: string | null): void {
-    if (this.confirmTimer !== undefined) window.clearTimeout(this.confirmTimer);
-    this.confirmTimer = undefined;
-    this.confirmKey = key;
-    if (key) {
-      this.confirmTimer = window.setTimeout(() => {
-        this.confirmKey = null;
-        this.confirmTimer = undefined;
-        this.syncCard();
-      }, 1500);
-    }
+  private relationshipHtml(node: CockpitNode): string {
+    const nodes = this.state ? this.activeNodes(this.state.nodes) : [];
+    const upstream = node.dependsOn
+      .map((id) => nodes.find((candidate) => candidate.id === id))
+      .filter((candidate): candidate is CockpitNode => Boolean(candidate));
+    const downstream = nodes.filter(
+      (candidate) => candidate.id !== node.id && candidate.dependsOn.includes(node.id),
+    );
+    if (upstream.length === 0 && downstream.length === 0) return "";
+    const rows = (items: readonly CockpitNode[], key: string): string =>
+      items.length === 0
+        ? ""
+        : `<div class="gi-pop-rel-group"><span class="gi-pop-section-title">${esc(t(key))}</span>${items
+            .map(
+              (item) =>
+                `<span class="gi-pop-rel"><span>${esc(item.title)}</span><em>${esc(statusLabel(item))}</em></span>`,
+            )
+            .join("")}</div>`;
+    return `<div class="gi-pop-relations">${rows(upstream, "popover.dependsOn")}${rows(downstream, "popover.blocks")}</div>`;
   }
 
-  private syncProgress(state: CockpitState): void {
-    const label = this.root.querySelector<HTMLElement>("[data-topo-progress]");
-    if (label && label.textContent !== state.progress) label.textContent = state.progress;
+  private contextPopoverHtml(context: CockpitContext): string {
+    const used = context.totalUsedTokens || context.tokens;
+    const pct = Math.max(0, Math.min(100, Math.round(context.usedPct)));
+    const tone = pct >= context.criticalPct ? "critical" : pct >= context.warnPct ? "warn" : "calm";
+    const buckets =
+      context.buckets.length > 0
+        ? context.buckets
+            .map(
+              (bucket) =>
+                `<div class="gi-pop-bucket"><span>${esc(contextBucketLabel(bucket))}</span><span class="mono">${compactTokenText(bucket.tokens)}</span><span class="gi-pop-bucket-bar"><i style="width:${Math.min(100, bucket.pct).toFixed(1)}%"></i></span></div>`,
+            )
+            .join("")
+        : `<div class="gi-pop-empty">${esc(t("context.noData"))}</div>`;
+    const recommendation =
+      pct >= context.warnPct
+        ? `<div class="gi-pop-recommend is-${tone}">${esc(pct >= context.criticalPct ? t("context.compactCritical") : t("context.compact"))}</div>`
+        : "";
+    // TTL is a subtle row/pill only: it must never tint the Brain Orb yellow.
+    const ttl = context.ttlWarningEnabled
+      ? `<div class="gi-pop-kv gi-pop-ttl${context.ttlRisk ? " is-alert" : ""}"><span>${esc(t("context.ttlRemaining"))}</span><strong class="mono">${context.ttlRemainingSec <= 0 ? esc(t("context.ttlExpired")) : `${Math.max(0, Math.round(context.ttlRemainingSec / 60))}m`}</strong></div>`
+      : "";
+    return `${this.popoverHead(`${t("scorecard.brain")} · ${t("context.used")} ${pct}%`)}
+      <div class="gi-pop-kv-grid">
+        <div class="gi-pop-kv"><span>${esc(t("context.used"))}</span><strong class="mono">${compactTokenText(used)} / ${compactTokenText(context.windowLimit)}</strong></div>
+        <div class="gi-pop-kv"><span>${esc(t("context.warnThreshold"))}</span><strong class="mono">${Math.round(context.warnPct)}%</strong></div>
+        <div class="gi-pop-kv"><span>${esc(t("context.criticalThreshold"))}</span><strong class="mono">${Math.round(context.criticalPct)}%</strong></div>
+        ${ttl}
+      </div>
+      <div class="gi-pop-section-title">${esc(t("context.buckets"))}</div>
+      <div class="gi-pop-buckets">${buckets}</div>
+      ${recommendation}`;
+  }
+
+  private nodePopoverHtml(base: CockpitNode, node: CockpitNode): string {
+    const status = statusLabel(node);
+    const pending = this.nodeNeedsPending(base) || this.nodeNeedsPending(node);
+    const review = node.review
+      ? `<span class="gi-pop-review is-${node.review.status}">${esc(status)}</span>`
+      : "";
+    const attempts =
+      base.attempts.length > 1
+        ? `<div class="gi-pop-attempts" title="${esc(t("graph.runsTitle", { n: base.attempts.length }))}"><em class="mono">${esc(t("graph.runs", { n: base.attempts.length }))}</em></div>`
+        : "";
+    const files = node.files;
+    const add = files.reduce((total, file) => total + file.additions, 0);
+    const del = files.reduce((total, file) => total + file.deletions, 0);
+    const filesSummary = files.length
+      ? t("popover.filesSummary", { add, del, n: files.length })
+      : t("popover.noFiles");
+    return `${this.popoverHead(base.title)}
+      ${failureBannerMarkup(node, "popover")}
+      <div class="gi-pop-tags">
+        <span class="gi-pill is-${toneFor(node.tone)}">${esc(status)}</span>
+        <span class="gi-pop-executor">${esc(node.subtitle || modelDisplayName(node.provider))}</span>
+        ${review}
+        ${base.attemptCount > 1 ? `<span class="gi-pop-attempt-count mono" title="${esc(t("graph.runsTitle", { n: base.attemptCount }))}">${esc(t("graph.runs", { n: base.attemptCount }))}</span>` : ""}
+      </div>
+      ${pending ? `<div class="gi-pop-pending"><span class="gi-pop-pending-dot" aria-hidden="true"></span>${esc(t("pending.awaitingShort"))}</div>` : ""}
+      <div class="gi-pop-kv-grid">
+        <div class="gi-pop-kv"><span>${esc(t("popover.elapsed"))}</span><strong class="mono">${formatElapsed(node.elapsedSec)}</strong></div>
+        <div class="gi-pop-kv"><span>${esc(t("popover.tokens"))}</span><strong class="mono">${compactTokenText(node.tokens)}</strong></div>
+        <div class="gi-pop-kv"><span>${esc(t("popover.cache"))}</span><strong class="mono">${cacheText(node.cacheHit)}</strong></div>
+        <div class="gi-pop-kv"><span>${esc(t("popover.model"))}</span><strong class="mono">${esc(node.model || modelDisplayName(node.provider))}</strong></div>
+      </div>
+      ${attempts}
+      ${this.relationshipHtml(base)}
+      <div class="gi-pop-section-title">${esc(t("popover.summary"))}</div>
+      <div class="gi-pop-summary">${esc(node.summary || node.activity || t("popover.noSummary"))}</div>
+      <div class="gi-pop-files-summary"><span>${esc(t("popover.files"))}</span><span class="mono">${esc(filesSummary)}</span></div>`;
+  }
+
+  private positionPopover(anchor: HTMLElement): void {
+    if (this.popover.hidden) return;
+    const hostRect = this.root.getBoundingClientRect();
+    if (!hostRect.width || !hostRect.height) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const popRect = this.popover.getBoundingClientRect();
+    const width = popRect.width || 240;
+    const height = popRect.height || 200;
+    const margin = 8;
+    // Clamp against the panel viewport, not just the canvas box: the popover may
+    // safely overlay the inbox below the map, but never leave the visible panel.
+    const viewportLeft = -hostRect.left + margin;
+    const viewportRight = window.innerWidth - hostRect.left - margin;
+    const viewportTop = -hostRect.top + margin;
+    const viewportBottom = window.innerHeight - hostRect.top - margin;
+    let left = anchorRect.left - hostRect.left + anchorRect.width / 2 - width / 2;
+    let top = anchorRect.bottom - hostRect.top + 8;
+    const maxLeft = Math.max(viewportLeft, viewportRight - width);
+    left = Math.min(Math.max(left, viewportLeft), maxLeft);
+    const maxTop = Math.max(viewportTop, viewportBottom - height);
+    if (top > maxTop) top = Math.max(viewportTop, anchorRect.top - hostRect.top - height - 8);
+    top = Math.min(Math.max(top, viewportTop), maxTop);
+    this.popover.style.left = `${left.toFixed(1)}px`;
+    this.popover.style.top = `${top.toFixed(1)}px`;
+  }
+
+  /* --------------------------- timers ----------------------------- */
+
+  private syncTimers(active: readonly CockpitNode[]): void {
+    if (this.disposed) return;
+    const hasLive = active.some((node) => isLiveNode(node));
+    if (hasLive && this.timerInterval === undefined) {
+      this.timerInterval = window.setInterval(() => this.tickTimers(), 1000);
+    } else if (!hasLive && this.timerInterval !== undefined) {
+      window.clearInterval(this.timerInterval);
+      this.timerInterval = undefined;
+    }
+    this.tickTimers();
+  }
+
+  private tickTimers(): void {
+    if (this.disposed) return;
+    const now = Date.now();
+    const nodes = this.activeNodes(this.state?.nodes ?? []);
+    for (const [id, refs] of this.nodeRefs) {
+      const node = nodes.find((candidate) => candidate.id === id);
+      // Bridge micro-orbs render no timer/caption; their refs alias the button.
+      if (!node || this.tierOf(node) === "bridge" || refs.timer.hidden) continue;
+      const elapsed = Math.max(0, node.elapsedSec + (isLiveNode(node) ? (now - this.timerAnchor) / 1000 : 0));
+      const text = formatElapsed(elapsed);
+      if (refs.timer.textContent !== text) refs.timer.textContent = text;
+      refs.timer.classList.toggle("is-live", isLiveNode(node));
+    }
   }
 
   /* --------------------------- keyboard --------------------------- */
 
-  /** Arrow-key spatial navigation, Enter to toggle, Esc to close. */
   handleKey(event: KeyboardEvent): boolean {
-    const state = this.state;
-    if (!state) return false;
-    const nodes = state.nodes;
     if (event.key === "Escape") {
-      if (this.logOpen) {
-        this.logOpen = null;
-        this.syncCard();
+      if (this.pendingOpen) {
+        this.pendingOpen = false;
+        this.syncPendingHud();
         return true;
       }
-      if (this.selected) {
-        this.selected = null;
-        this.syncNodes(nodes);
-        this.syncCard();
+      if (this.hoverId) {
+        this.closePopover();
         return true;
       }
       return false;
     }
-    if (nodes.length === 0) return false;
-    const dir =
-      event.key === "ArrowRight"
-        ? [1, 0]
-        : event.key === "ArrowLeft"
-          ? [-1, 0]
-          : event.key === "ArrowDown"
-            ? [0, 1]
-            : event.key === "ArrowUp"
-              ? [0, -1]
-              : null;
-    if (!dir) {
-      if (event.key === "Enter" && this.selected) {
-        const node = this.nodeById(this.selected);
-        if (node?.jobId && (node.tone === "run" || node.tone === "verify")) {
-          event.preventDefault();
-          this.logOpen = this.logOpen === node.jobId ? null : node.jobId;
-          this.syncCard();
-          return true;
-        }
-        if (node?.jobId) {
-          event.preventDefault();
-          this.summaryOpen = this.summaryOpen === node.jobId ? null : node.jobId;
-          this.syncCard();
-          return true;
-        }
-      }
-      return false;
-    }
+    if (event.key !== "Enter" && event.key !== " ") return false;
+    const focused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement.closest<HTMLElement>("[data-star-node]")
+        : null;
+    const id = focused?.dataset.starNode ?? this.hoverId ?? [ "brain", ...this.nodeRefs.keys() ][0];
+    if (!id) return false;
     event.preventDefault();
-    const current = this.nodeById(this.selected);
-    if (!current) {
-      this.selected = nodes[0]?.id ?? null;
-    } else {
-      const cx = current.col;
-      const cy = current.row;
-      let best: CockpitNode | null = null;
-      let bestScore = Number.POSITIVE_INFINITY;
-      for (const candidate of nodes) {
-        if (candidate.id === current.id) continue;
-        const dx = candidate.col - cx;
-        const dy = candidate.row - cy;
-        if (dir[0] !== 0 && (dx === 0 || Math.sign(dx) !== Math.sign(dir[0]))) continue;
-        if (dir[1] !== 0 && (dy === 0 || Math.sign(dy) !== Math.sign(dir[1]))) continue;
-        const score = dir[0] !== 0 ? Math.abs(dx) * 10 + Math.abs(dy) * 3 : Math.abs(dy) * 10 + Math.abs(dx) * 3;
-        if (score < bestScore) {
-          bestScore = score;
-          best = candidate;
-        }
-      }
-      if (best) this.selected = best.id;
-    }
-    this.logOpen = null;
-    this.summaryOpen = null;
-    this.armCancel(null);
-    this.syncNodes(nodes);
-    this.syncCard();
+    this.closePopover();
+    this.onOpenFull?.(id);
     return true;
   }
 

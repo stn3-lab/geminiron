@@ -9,6 +9,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { classifyDshEvents } from "./dsh";
+
 type Dict = Record<string, any>;
 
 function isDict(value: unknown): value is Dict {
@@ -90,6 +92,42 @@ export function inferOutcomeFromLog(
         summary = lastAssistantText(event);
       }
       continue;
+    }
+    if (executor === "dsh") {
+      // Reuse the same semantic classifier as live finalization so an orphaned
+      // job is judged exactly like a job whose owner was still alive.
+      const events: Dict[] = [];
+      let lastEvent: Dict | null = null;
+      for (const tailLine of lines) {
+        const trimmed = tailLine.trim();
+        if (!trimmed.startsWith("{")) continue;
+        let ev: Dict;
+        try {
+          ev = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (!isDict(ev)) continue;
+        events.push(ev);
+        lastEvent = ev;
+      }
+      if (!lastEvent) break;
+      const lastType = String(lastEvent.type ?? "");
+      const terminal =
+        lastType === "final" ||
+        lastType === "error" ||
+        (lastType === "status" && lastEvent.phase === "turn_end");
+      // A non-terminal trailing event means the process died mid-turn.
+      if (!terminal) break;
+      const classified = classifyDshEvents(events);
+      if (classified.summary) {
+        summary = classified.summary;
+      }
+      return finish(
+        classified.failed
+          ? { status: "failed", exitCode: 1 }
+          : { status: "completed", exitCode: 0 },
+      );
     }
     // codex (and generic JSONL streams that follow its shape)
     if (type === "turn.completed") {

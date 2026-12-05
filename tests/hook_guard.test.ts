@@ -117,28 +117,33 @@ test("denies tail stderr log via run_command camel case", () => {
   );
 });
 
-test("allows direct code edits by default", () => {
-  assertAllowed(payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }));
-  assertAllowed(payload("write_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }));
-  assertAllowed(payload("write_to_file", { path: path.join(PROJECT_ROOT, "config", "app.json") }));
+test("denies direct code and config edits by default", () => {
+  for (const value of [
+    path.join(PROJECT_ROOT, "server", "jobs.py"),
+    path.join(PROJECT_ROOT, "ui", "src", "flow.ts"),
+    path.join(PROJECT_ROOT, "config", "app.json"),
+  ]) {
+    const output = assertDenied(payload("edit_file", { Path: value }));
+    assert.ok(String(output.reason).includes("GEMINIRON_STRICT_DELEGATE=0"));
+    assert.ok(String(output.reason).includes("GEMINIRON_DIRECT_EDIT_EMERGENCY=1"));
+    assert.ok(String(output.reason).includes("dispatch_task"));
+  }
+  assertDenied(payload("write_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }));
+  assertDenied(
+    payload("WriteToFile", { path: path.join(PROJECT_ROOT, "server", "wait_jobs.py") }),
+  );
 });
 
-test("strict delegate opt-in denies code and config edits", () => {
-  for (const value of ["1", "true", "TRUE"]) {
-    const output = assertDenied(
+test("strict delegate opt-out allows direct edits", () => {
+  for (const value of ["0", "false", "off", "no", "FALSE", "Off"]) {
+    assertAllowed(
       payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }),
       { GEMINIRON_STRICT_DELEGATE: value },
     );
-    assert.ok(String(output.reason).includes("GEMINIRON_STRICT_DELEGATE=1"));
-    assert.ok(String(output.reason).includes("dispatch_task"));
   }
-  assertDenied(
+  assertAllowed(
     payload("write_to_file", { path: path.join(PROJECT_ROOT, "ui", "src", "flow.ts") }),
-    { GEMINIRON_STRICT_DELEGATE: "1" },
-  );
-  assertDenied(
-    payload("WriteToFile", { path: path.join(PROJECT_ROOT, "server", "wait_jobs.py") }),
-    { GEMINIRON_STRICT_DELEGATE: "1" },
+    { GEMINIRON_STRICT_DELEGATE: "0" },
   );
 });
 
@@ -146,6 +151,7 @@ test("allows artifact writes under brain", () => {
   assertAllowed(payload("write_file", { Path: ARTIFACT }));
   assertAllowed(payload("edit_file", { path: ARTIFACT }));
   assertAllowed(payload("write_file", { Path: ARTIFACT }), { GEMINIRON_STRICT_DELEGATE: "1" });
+  assertAllowed(payload("write_file", { Path: ARTIFACT }), { GEMINIRON_STRICT_DELEGATE: "0" });
 });
 
 test("allows antigravity cli brain artifacts", () => {
@@ -178,7 +184,7 @@ test("edit emergency env bypasses strict edit guard", () => {
   for (const key of ["GEMINIRON_DIRECT_EDIT_EMERGENCY", "AGY_DIRECT_EDIT_EMERGENCY"]) {
     assertAllowed(
       payload("edit_file", { Path: path.join(PROJECT_ROOT, "server", "jobs.py") }),
-      { GEMINIRON_STRICT_DELEGATE: "1", [key]: "1" },
+      { [key]: "1" },
     );
   }
 });
@@ -312,6 +318,24 @@ test("denies schedule prompt that only names a job id", () => {
     }),
     env,
   );
+});
+
+test("recognises dsh job ids in schedule and details guards", () => {
+  const env = stateWithRunningJob();
+  const dshJobId = "dsh-143132-43c75a";
+  assertDenied(
+    payload("schedule", {
+      DurationSeconds: 90,
+      Prompt: `Check completion of job ${dshJobId}`,
+    }),
+    env,
+  );
+  const stateDir = env.PLUGIN_DATA;
+  writeJobMeta(stateDir, dshJobId, "running");
+  assertAllowed(detailsCall(dshJobId), {
+    PLUGIN_DATA: stateDir,
+    GEMINIRON_POLL_GUARD_STATE: pollStatePath(),
+  });
 });
 
 test("denies schedule prompt that polls or watches a job by plain wording", () => {
@@ -580,4 +604,133 @@ test("Stop hook records AGY's own fullyIdle verdict per conversation", () => {
 
   // A Stop hook never denies; it must only inform the notifier.
   assert.equal(readStopState(stateDir, "55555555-5555-4555-8555-555555555555"), null);
+});
+
+function readPanelSession(stateDir: string): Record<string, any> | null {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(stateDir, "panel_active_session.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+test("only a human PreInvocation updates panel_active_session; Stop/tool calls never do", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-panel-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const bound = "66666666-6666-4666-8666-666666666666";
+  const fresh = "77777777-7777-4777-8777-777777777777";
+
+  // A real GeminIron dispatch establishes the wake-routing binding.
+  const dispatch = {
+    ...lockPayload("call_mcp_tool", {
+      ServerName: "geminiron_geminiron_bridge",
+      ToolName: "dispatch_task",
+      Arguments: JSON.stringify({ executor: "codex", prompt: "do work" }),
+    }),
+    conversationId: bound,
+  };
+  assertAllowed(dispatch, env);
+  assert.equal(readBinding(stateDir), bound);
+
+  // Talking in a brand-new conversation without calling any GeminIron tool
+  // must move the panel tracker and leave the wake binding alone. The brain
+  // artifact directory is not a workspace and must never become project_root.
+  assertAllowed(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: fresh,
+      artifactDirectoryPath: "/home/tester/.gemini/antigravity/brain/new",
+    },
+    env,
+  );
+  const afterPre = readPanelSession(stateDir);
+  assert.equal(afterPre?.latest?.conversation_id, fresh);
+  assert.equal(afterPre?.latest?.source, "hook");
+  assert.equal(
+    afterPre?.latest?.project_root,
+    null,
+    "artifactDirectoryPath must never be recorded as project_root",
+  );
+  assert.equal(readBinding(stateDir), bound, "PreInvocation must not steal wake routing");
+
+  assert.equal(
+    afterPre?.latest?.cause,
+    "user_prompt",
+    "only genuine human prompts carry the eligible cause",
+  );
+
+  // Stop is lifecycle-only: it must NOT write the human-prompt tracker.
+  assertAllowed({ hookEventName: "Stop", conversationId: fresh, fullyIdle: true }, env);
+  assert.equal(readPanelSession(stateDir)?.latest?.conversation_id, fresh);
+  assert.equal(readBinding(stateDir), bound, "Stop must not steal wake routing");
+  const beforeStop = readPanelSession(stateDir)?.latest?.updated_at;
+  assertAllowed(
+    { hookEventName: "Stop", conversationId: bound, fullyIdle: true },
+    env,
+  );
+  assert.equal(
+    readPanelSession(stateDir)?.latest?.conversation_id,
+    fresh,
+    "another session's Stop must not hijack the panel tracker",
+  );
+  assert.equal(readPanelSession(stateDir)?.latest?.updated_at, beforeStop);
+
+  // A model tool call (even with an explicit conversation_id) is not human
+  // activity: it must not overwrite the tracker either.
+  assertAllowed(
+    {
+      ...lockPayload("call_mcp_tool", {
+        ServerName: "geminiron_geminiron_bridge",
+        ToolName: "open_side_panel",
+        Arguments: JSON.stringify({ conversation_id: bound }),
+      }),
+      conversationId: fresh,
+    },
+    env,
+  );
+  assert.equal(readPanelSession(stateDir)?.latest?.conversation_id, fresh);
+  assert.equal(readPanelSession(stateDir)?.latest?.source, "hook");
+});
+
+test("B4 project_root comes from workspace fields and exact values are preserved", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-panel-root-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const conversation = "88888888-8888-4888-8888-888888888888";
+
+  // A payload that carries both a real workspace and the artifact directory
+  // must keep the workspace path exactly and ignore the brain store.
+  assertAllowed(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: conversation,
+      workspaceRoot: PROJECT_ROOT,
+      artifactDirectoryPath: `${ARTIFACT.slice(0, ARTIFACT.indexOf("/scratch/"))}`,
+    },
+    env,
+  );
+  assert.equal(readPanelSession(stateDir)?.latest?.project_root, PROJECT_ROOT);
+
+  // `cwd` / `workingDirectory` are also valid workspace roots.
+  assertAllowed(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: conversation,
+      cwd: PROJECT_ROOT,
+      artifact_directory_path: `${ARTIFACT.slice(0, ARTIFACT.indexOf("/scratch/"))}`,
+    },
+    env,
+  );
+  assert.equal(readPanelSession(stateDir)?.latest?.project_root, PROJECT_ROOT);
+
+  // Only a brain artifact directory: leave project_root null so downstream
+  // job/transcript resolution can match the workspace cleanly.
+  assertAllowed(
+    {
+      hookEventName: "PreInvocation",
+      conversationId: conversation,
+      artifactDirectoryPath: `${PROJECT_ROOT}/.gemini/antigravity/brain/${conversation}`,
+    },
+    env,
+  );
+  assert.equal(readPanelSession(stateDir)?.latest?.project_root, null);
 });

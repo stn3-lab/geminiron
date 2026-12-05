@@ -19,6 +19,13 @@
         "command": "node ./dist/hook-guard.mjs",
         "timeout": 10
       }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook-guard.mjs",
+        "timeout": 10
+      }
     ]
   }
 }

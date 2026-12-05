@@ -2,6 +2,7 @@ import type { Job, StatusKind } from "./model";
 import type { Granularity } from "./contract";
 import type { OrbVendor } from "./orbs";
 import { formatElapsed } from "./format";
+import { executorBadge } from "./executorRegistry";
 
 export const DONE_STATUSES = new Set(["done", "completed", "success", "succeeded"]);
 export const RUNNING_STATUSES = new Set(["running", "active", "queued", "pending", "starting", "in_progress"]);
@@ -52,9 +53,7 @@ export function jobTitle(job: Job): string {
 }
 
 export function vendorLabel(vendor: OrbVendor): string {
-  if (vendor === "claude") return "Claude";
-  if (vendor === "agy") return "AGY";
-  return "Codex";
+  return executorBadge(vendor);
 }
 
 export function orbStatusLabel(job: Job): string {

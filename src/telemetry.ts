@@ -144,6 +144,8 @@ export function analyzeStdout(path: string, executor: string | null | undefined)
   let analysis: { telemetry: Dict; checks: Dict };
   if (executor === "claude") {
     analysis = parseClaude(text);
+  } else if (executor === "dsh") {
+    analysis = parseDsh(text);
   } else if (executor === "codex") {
     analysis = parseCodex(text);
   } else {
@@ -527,6 +529,114 @@ function parseCodex(text: string): { telemetry: Dict; checks: Dict } {
 
   const turns = turnCompleted ? turnCompleted : turnStarted;
   return { telemetry: acc.finalizeCodex(turns), checks: acc.checks };
+}
+
+function dshToolResultFailed(event: Dict): boolean {
+  const status = String(firstTruthy(event.status, "")).trim().toLowerCase();
+  const resultText = pyString(firstTruthy(event.result, event.output, event.text, ""));
+  return (
+    (status !== "" && !["completed", "success", "ok"].includes(status)) ||
+    Boolean(firstTruthy(event.isError, event.is_error, event.error)) ||
+    /\[exit code:\s*[1-9]\d*\]/i.test(resultText)
+  );
+}
+
+function parseDsh(text: string): { telemetry: Dict; checks: Dict } {
+  const acc = new Accumulator();
+  const toolCommands = new Map<string, string>();
+  let turnStarted = 0;
+  let turnEnded = 0;
+
+  for (const event of iterEvents(text)) {
+    const eventType = event.type;
+    if (eventType === "status") {
+      const phase = String(firstTruthy(event.phase, "")).trim().toLowerCase();
+      if (phase === "turn_start") {
+        turnStarted += 1;
+        acc.markData();
+      } else if (phase === "turn_end") {
+        turnEnded += 1;
+        acc.markData();
+        const reason = isDict(event.reason) ? event.reason.kind : event.reason;
+        const kind = String(firstTruthy(reason, "")).trim().toLowerCase();
+        if (kind && !["completed", "success", "ok"].includes(kind)) {
+          acc.telemetry.total_errors += 1;
+          acc.telemetry.consecutive_errors += 1;
+        }
+      } else if (phase === "step_end") {
+        acc.markData();
+        const usage = event.usage;
+        if (isDict(usage)) {
+          const uncached = toInt(firstTruthy(usage.inputTokens, usage.input_tokens, 0));
+          const cached = toInt(
+            firstTruthy(usage.cacheReadTokens, usage.cache_read_tokens, usage.cached_input_tokens, 0),
+          );
+          const creation = toInt(
+            firstTruthy(
+              usage.cacheWriteTokens,
+              usage.cache_write_tokens,
+              usage.cacheCreationTokens,
+              usage.cache_creation_input_tokens,
+              usage.cache_creation_tokens,
+              0,
+            ),
+          );
+          const output = toInt(firstTruthy(usage.outputTokens, usage.output_tokens, 0));
+          acc.liveUncached += uncached;
+          acc.liveCached += cached;
+          acc.liveCreation += creation;
+          acc.liveOutput += output;
+        }
+      }
+      continue;
+    }
+
+    if (eventType === "tool_call") {
+      acc.markData();
+      acc.telemetry.tool_calls += 1;
+      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const tool = String(firstTruthy(event.tool, event.name, "")).trim().toLowerCase();
+      const input = event.input;
+      const command = isDict(input) ? input.command : null;
+      if (callId && command && ["bash", "shell", "pwsh"].includes(tool)) {
+        toolCommands.set(callId, unwrapCommand(command));
+      }
+      continue;
+    }
+
+    if (eventType === "tool_result") {
+      acc.markData();
+      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const output = pyString(firstTruthy(event.result, event.output, event.text, ""));
+      const failed = dshToolResultFailed(event);
+      const command = toolCommands.get(callId);
+      if (command) {
+        recordCheck(acc.checks, command, !failed, output);
+      }
+      if (failed) {
+        acc.telemetry.total_errors += 1;
+        acc.telemetry.consecutive_errors += 1;
+      } else {
+        acc.telemetry.consecutive_errors = 0;
+      }
+      continue;
+    }
+
+    if (eventType === "error") {
+      acc.markData();
+      acc.telemetry.total_errors += 1;
+      acc.telemetry.consecutive_errors += 1;
+    }
+  }
+
+  const tele = acc.telemetry;
+  tele.input_tokens = acc.liveUncached + acc.liveCached + acc.liveCreation;
+  tele.cached_input_tokens = acc.liveCached;
+  tele.cache_creation_tokens = acc.liveCreation;
+  tele.output_tokens = acc.liveOutput;
+  tele.turns = turnEnded > 0 ? turnEnded : turnStarted;
+  tele.cost_usd = null;
+  return { telemetry: finalizeTelemetry(tele), checks: acc.checks };
 }
 
 function parseGeneric(): { telemetry: Dict; checks: Dict } {

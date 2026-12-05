@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import * as fs11 from "node:fs";
-import * as path10 from "node:path";
+import * as fs21 from "node:fs";
+import * as path19 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import * as readline from "node:readline";
 
 // src/context_monitor.ts
-import * as fs3 from "node:fs";
-import * as os from "node:os";
-import * as path2 from "node:path";
-import { fileURLToPath } from "node:url";
+import * as fs5 from "node:fs";
+import * as os2 from "node:os";
+import * as path4 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/telemetry.ts
 import * as fs2 from "node:fs";
@@ -94,8 +94,58 @@ function safeRealpath(targetPath) {
     }
   }
 }
+var sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(milliseconds) {
+  Atomics.wait(sleepCell, 0, 0, milliseconds);
+}
+function withFileLock(filePath, action) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  const staleMs = 5e3;
+  const deadline = Date.now() + 1e4;
+  for (; ; ) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, `${process.pid}
+${Date.now()}
+`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        throw error;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for file lock: ${lockPath}`);
+      }
+      sleepSync(10);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+    }
+  }
+}
 function atomicWriteText(filePath, content) {
   const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
   const tempPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
@@ -127,7 +177,7 @@ function isPidAlive(pid) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve7) => setTimeout(resolve7, ms));
+  return new Promise((resolve8) => setTimeout(resolve8, ms));
 }
 function signalGroup(pid, signal) {
   try {
@@ -169,6 +219,49 @@ function fileStatSig(filePath) {
     return { size: Number(stat.size), mtimeNs: stat.mtimeNs };
   } catch {
     return null;
+  }
+}
+function readTailBytes(filePath, maxBytes) {
+  const signature = fileStatSig(filePath);
+  if (!signature) {
+    return null;
+  }
+  const start = Math.max(0, signature.size - Math.max(0, maxBytes));
+  const length = signature.size - start;
+  if (length <= 0) {
+    return { text: "", truncatedFromStart: 0 };
+  }
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = fs.readSync(fd, buffer, offset, length - offset, start + offset);
+      if (read <= 0) {
+        break;
+      }
+      offset += read;
+    }
+    let text2 = buffer.subarray(0, offset).toString("utf8");
+    let truncatedFromStart = start;
+    if (start > 0) {
+      const newline = text2.indexOf("\n");
+      if (newline >= 0) {
+        truncatedFromStart += Buffer.byteLength(text2.slice(0, newline + 1));
+        text2 = text2.slice(newline + 1);
+      }
+    }
+    return { text: text2, truncatedFromStart };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+      }
+    }
   }
 }
 function pyStringify(value) {
@@ -313,20 +406,22 @@ function readBounded(filePath, maxBytes = MAX_SCAN_BYTES) {
     }
   }
 }
-function analyzeStdout(path11, executor) {
-  const signature = fileStatSig(path11);
+function analyzeStdout(path20, executor) {
+  const signature = fileStatSig(path20);
   if (!signature) {
     return emptyAnalysis();
   }
-  const key = String(path11);
+  const key = String(path20);
   const cached = CACHE.get(key);
   if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
     return cached.analysis;
   }
-  const text2 = readBounded(path11);
+  const text2 = readBounded(path20);
   let analysis;
   if (executor === "claude") {
     analysis = parseClaude(text2);
+  } else if (executor === "dsh") {
+    analysis = parseDsh(text2);
   } else if (executor === "codex") {
     analysis = parseCodex(text2);
   } else {
@@ -335,8 +430,8 @@ function analyzeStdout(path11, executor) {
   CACHE.set(key, { size: signature.size, mtimeNs: signature.mtimeNs, analysis });
   return analysis;
 }
-function readTelemetry(path11, executor) {
-  return { ...analyzeStdout(path11, executor).telemetry };
+function readTelemetry(path20, executor) {
+  return { ...analyzeStdout(path20, executor).telemetry };
 }
 function isDict(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -664,6 +759,103 @@ function parseCodex(text2) {
   const turns = turnCompleted ? turnCompleted : turnStarted;
   return { telemetry: acc.finalizeCodex(turns), checks: acc.checks };
 }
+function dshToolResultFailed(event) {
+  const status = String(firstTruthy(event.status, "")).trim().toLowerCase();
+  const resultText = pyString(firstTruthy(event.result, event.output, event.text, ""));
+  return status !== "" && !["completed", "success", "ok"].includes(status) || Boolean(firstTruthy(event.isError, event.is_error, event.error)) || /\[exit code:\s*[1-9]\d*\]/i.test(resultText);
+}
+function parseDsh(text2) {
+  const acc = new Accumulator();
+  const toolCommands = /* @__PURE__ */ new Map();
+  let turnStarted = 0;
+  let turnEnded = 0;
+  for (const event of iterEvents(text2)) {
+    const eventType = event.type;
+    if (eventType === "status") {
+      const phase = String(firstTruthy(event.phase, "")).trim().toLowerCase();
+      if (phase === "turn_start") {
+        turnStarted += 1;
+        acc.markData();
+      } else if (phase === "turn_end") {
+        turnEnded += 1;
+        acc.markData();
+        const reason = isDict(event.reason) ? event.reason.kind : event.reason;
+        const kind = String(firstTruthy(reason, "")).trim().toLowerCase();
+        if (kind && !["completed", "success", "ok"].includes(kind)) {
+          acc.telemetry.total_errors += 1;
+          acc.telemetry.consecutive_errors += 1;
+        }
+      } else if (phase === "step_end") {
+        acc.markData();
+        const usage = event.usage;
+        if (isDict(usage)) {
+          const uncached = toInt(firstTruthy(usage.inputTokens, usage.input_tokens, 0));
+          const cached = toInt(
+            firstTruthy(usage.cacheReadTokens, usage.cache_read_tokens, usage.cached_input_tokens, 0)
+          );
+          const creation = toInt(
+            firstTruthy(
+              usage.cacheWriteTokens,
+              usage.cache_write_tokens,
+              usage.cacheCreationTokens,
+              usage.cache_creation_input_tokens,
+              usage.cache_creation_tokens,
+              0
+            )
+          );
+          const output = toInt(firstTruthy(usage.outputTokens, usage.output_tokens, 0));
+          acc.liveUncached += uncached;
+          acc.liveCached += cached;
+          acc.liveCreation += creation;
+          acc.liveOutput += output;
+        }
+      }
+      continue;
+    }
+    if (eventType === "tool_call") {
+      acc.markData();
+      acc.telemetry.tool_calls += 1;
+      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const tool = String(firstTruthy(event.tool, event.name, "")).trim().toLowerCase();
+      const input = event.input;
+      const command = isDict(input) ? input.command : null;
+      if (callId && command && ["bash", "shell", "pwsh"].includes(tool)) {
+        toolCommands.set(callId, unwrapCommand(command));
+      }
+      continue;
+    }
+    if (eventType === "tool_result") {
+      acc.markData();
+      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const output = pyString(firstTruthy(event.result, event.output, event.text, ""));
+      const failed = dshToolResultFailed(event);
+      const command = toolCommands.get(callId);
+      if (command) {
+        recordCheck(acc.checks, command, !failed, output);
+      }
+      if (failed) {
+        acc.telemetry.total_errors += 1;
+        acc.telemetry.consecutive_errors += 1;
+      } else {
+        acc.telemetry.consecutive_errors = 0;
+      }
+      continue;
+    }
+    if (eventType === "error") {
+      acc.markData();
+      acc.telemetry.total_errors += 1;
+      acc.telemetry.consecutive_errors += 1;
+    }
+  }
+  const tele = acc.telemetry;
+  tele.input_tokens = acc.liveUncached + acc.liveCached + acc.liveCreation;
+  tele.cached_input_tokens = acc.liveCached;
+  tele.cache_creation_tokens = acc.liveCreation;
+  tele.output_tokens = acc.liveOutput;
+  tele.turns = turnEnded > 0 ? turnEnded : turnStarted;
+  tele.cost_usd = null;
+  return { telemetry: finalizeTelemetry(tele), checks: acc.checks };
+}
 function parseGeneric() {
   return { telemetry: emptyTelemetry(), checks: {} };
 }
@@ -827,12 +1019,12 @@ function diffScopePaths(changedFiles) {
   }
   return paths;
 }
-function matchesPrefix(path11, prefix) {
+function matchesPrefix(path20, prefix) {
   const cleaned = prefix.trim().replace(/^\/+|\/+$/g, "");
   if (!cleaned || cleaned === ".") {
     return true;
   }
-  return path11 === cleaned || path11.startsWith(`${cleaned}/`);
+  return path20 === cleaned || path20.startsWith(`${cleaned}/`);
 }
 function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const paths = diffScopePaths(changedFiles ?? []);
@@ -850,9 +1042,9 @@ function buildDiffScope(changedFiles, filesChanged, diffStat, allowedPaths) {
   const outside = [];
   const prefixes = (allowedPaths ?? []).filter((p) => typeof p === "string" && p.trim());
   if (prefixes.length > 0) {
-    for (const path11 of paths) {
-      if (!prefixes.some((prefix) => matchesPrefix(path11, prefix))) {
-        outside.push(path11);
+    for (const path20 of paths) {
+      if (!prefixes.some((prefix) => matchesPrefix(path20, prefix))) {
+        outside.push(path20);
       }
     }
   }
@@ -922,20 +1114,20 @@ function computeGateStatus(input) {
 function buildVerification(input) {
   const finalChecks = input.checks.map((check) => ({ ...check }));
   finalChecks.push(diffCheck(input.diffScope));
-  const reviewInfo = input.review || notRequiredReview();
+  const reviewInfo2 = input.review || notRequiredReview();
   return {
     gate_status: computeGateStatus({
       status: input.status,
       checks: finalChecks,
       diffScope: input.diffScope,
-      review: reviewInfo,
+      review: reviewInfo2,
       loopHealth: input.loopHealth ?? "ok",
       role: input.role,
       mode: input.mode
     }),
     checks: finalChecks,
     diff_scope: input.diffScope,
-    review: reviewInfo
+    review: reviewInfo2
   };
 }
 function peerSummary(meta) {
@@ -1165,6 +1357,580 @@ function summarizeHealth(jobs) {
   };
 }
 
+// src/agy_timing.ts
+import * as fs3 from "node:fs";
+import { createRequire } from "node:module";
+var require2 = createRequire(import.meta.url);
+function emptyTable() {
+  return { steps: /* @__PURE__ */ new Map(), signature: null };
+}
+var sqliteModule;
+var sqliteWarningShown = false;
+var timingCache = /* @__PURE__ */ new Map();
+var TIMING_CACHE_LIMIT = 32;
+function loadSqlite() {
+  if (sqliteModule !== void 0) {
+    return sqliteModule;
+  }
+  try {
+    sqliteModule = require2("node:sqlite");
+  } catch {
+    sqliteModule = null;
+    if (!sqliteWarningShown) {
+      sqliteWarningShown = true;
+      process.emitWarning(
+        "node:sqlite unavailable; AGY step timing will fall back to transcript timestamps"
+      );
+    }
+  }
+  return sqliteModule;
+}
+function readVarint(buffer, offset) {
+  let value = 0;
+  let shift = 0;
+  let index = offset;
+  while (index < buffer.length) {
+    const byte = buffer[index];
+    index += 1;
+    value += (byte & 127) * 2 ** shift;
+    if ((byte & 128) === 0) {
+      return [value, index];
+    }
+    shift += 7;
+    if (shift > 49) {
+      return null;
+    }
+  }
+  return null;
+}
+function scanFields(buffer) {
+  const fields = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const tag = readVarint(buffer, offset);
+    if (tag === null) return null;
+    const key = tag[0];
+    offset = tag[1];
+    const field = Math.floor(key / 8);
+    if (field <= 0) return null;
+    const wire = key % 8;
+    if (wire === 0) {
+      const varint = readVarint(buffer, offset);
+      if (varint === null) return null;
+      fields.push({
+        number: field,
+        wire,
+        value: varint[0],
+        start: offset,
+        end: varint[1]
+      });
+      offset = varint[1];
+    } else if (wire === 2) {
+      const length = readVarint(buffer, offset);
+      if (length === null) return null;
+      const start = length[1];
+      const end = start + length[0];
+      if (end > buffer.length) return null;
+      fields.push({ number: field, wire, value: length[0], start, end });
+      offset = end;
+    } else if (wire === 1) {
+      offset += 8;
+    } else if (wire === 5) {
+      offset += 4;
+    } else {
+      return null;
+    }
+    if (offset > buffer.length) return null;
+  }
+  return fields;
+}
+function timestampMs(buffer) {
+  const fields = scanFields(buffer);
+  if (fields === null) return null;
+  let seconds = null;
+  let nanos = null;
+  for (const field of fields) {
+    if (field.wire !== 0) continue;
+    if (field.number === 1) seconds = field.value;
+    if (field.number === 2) nanos = field.value;
+  }
+  if (seconds === null || seconds <= 0) return null;
+  return seconds * 1e3 + Math.floor((nanos ?? 0) / 1e6);
+}
+function usageFrom(buffer) {
+  const fields = scanFields(buffer);
+  if (fields === null) return null;
+  const values = /* @__PURE__ */ new Map();
+  for (const field of fields) {
+    if (field.wire !== 0) continue;
+    values.set(field.number, field.value);
+  }
+  const output = values.get(3) ?? 0;
+  const text2 = values.get(10) ?? 0;
+  const thinking = values.get(9) ?? 0;
+  if (output <= 0 && (values.get(2) ?? 0) <= 0) {
+    return null;
+  }
+  return {
+    input_tokens: values.get(2) ?? 0,
+    output_tokens: output,
+    cache_read_tokens: values.get(5) ?? 0,
+    text_tokens: text2,
+    thinking_tokens: thinking
+  };
+}
+function decodeStepMetadata(metadata) {
+  let started = null;
+  let firstToken = null;
+  let finished = null;
+  let usage = null;
+  const top = scanFields(metadata);
+  if (top === null) return null;
+  for (const field of top) {
+    if (field.wire !== 2) continue;
+    const payload = metadata.subarray(field.start, field.end);
+    if (field.number === 1) started = timestampMs(payload);
+    else if (field.number === 6) firstToken = timestampMs(payload);
+    else if (field.number === 7) finished = timestampMs(payload);
+    else if (field.number === 9) usage = usageFrom(payload);
+  }
+  if (started === null) return null;
+  return {
+    // A partial write can leave a timestamp pair out of order; never surface
+    // a negative span.
+    started_ms: started,
+    first_token_ms: firstToken !== null && firstToken >= started ? firstToken : null,
+    finished_ms: finished !== null && finished >= started ? finished : null,
+    usage
+  };
+}
+function timingSignature(dbPath) {
+  try {
+    const stat = fs3.statSync(dbPath);
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return null;
+  }
+}
+function readAgyTiming(dbPath) {
+  const signature = timingSignature(dbPath);
+  if (signature === null) return emptyTable();
+  const cached = timingCache.get(dbPath);
+  if (cached !== void 0 && cached.signature === signature) {
+    return cached;
+  }
+  const sqlite = loadSqlite();
+  if (sqlite === null) return emptyTable();
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL").all();
+    const steps = /* @__PURE__ */ new Map();
+    for (const row of rows) {
+      if (row.metadata === null || row.metadata === void 0) continue;
+      const index = Number(row.idx);
+      if (!Number.isFinite(index)) continue;
+      const decoded = decodeStepMetadata(
+        Buffer.isBuffer(row.metadata) ? row.metadata : Buffer.from(row.metadata)
+      );
+      if (decoded !== null) steps.set(index, decoded);
+    }
+    const table = { steps, signature };
+    if (timingCache.size >= TIMING_CACHE_LIMIT) {
+      const oldest = timingCache.keys().next().value;
+      if (oldest !== void 0) timingCache.delete(oldest);
+    }
+    timingCache.set(dbPath, table);
+    return table;
+  } catch {
+    return emptyTable();
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+}
+
+// src/settings.ts
+import * as fs4 from "node:fs";
+import * as path3 from "node:path";
+
+// src/constants.ts
+import * as os from "node:os";
+import * as path2 from "node:path";
+import { fileURLToPath } from "node:url";
+var PACKAGE_ID = "com.stn3.geminiron";
+var SERVER_NAME = "geminiron";
+var SERVER_VERSION = "0.2.0";
+var PLUGIN_ROOT = path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..");
+function canonicalDefaultStateDir() {
+  return path2.resolve(os.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
+}
+var DEFAULT_STATE_DIR = canonicalDefaultStateDir();
+function conversationBindingPath(stateDir = DEFAULT_STATE_DIR) {
+  return path2.join(stateDir, "active_conversation.json");
+}
+function pendingCompletionsPath(stateDir = DEFAULT_STATE_DIR) {
+  return path2.join(stateDir, "pending_completions.json");
+}
+function conversationIdlePath(conversationId, stateDir = DEFAULT_STATE_DIR) {
+  return path2.join(stateDir, "conversation_state", `${conversationId}.json`);
+}
+function resolveStateDir(env = process.env) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
+    const value = env[key];
+    if (value && !value.includes("${")) {
+      const expanded = value.startsWith("~") ? path2.join(os.homedir(), value.slice(1).replace(/^[/\\]/, "")) : value;
+      return safeRealpath(path2.resolve(expanded));
+    }
+  }
+  return canonicalDefaultStateDir();
+}
+
+// src/settings.ts
+var EXECUTOR_NAMES = ["dsh", "claude", "codex"];
+var GRANULARITIES = ["coarse", "balanced", "fine"];
+var LANGUAGES = ["auto", "zh", "en"];
+var DEFAULT_UNIFIED_SETTINGS = {
+  delegation_granularity: "balanced",
+  default_executor: "dsh",
+  context_warn_pct: 60,
+  context_critical_pct: 80,
+  ttl_warning_enabled: true,
+  ttl_warning_minutes: 5,
+  language: "auto",
+  developer_tools_enabled: false,
+  sidebar_title_status: true,
+  env_overrides: {}
+};
+var SETTINGS_LIMITS = {
+  context_warn_pct: [30, 90],
+  context_critical_pct: [40, 98],
+  ttl_warning_minutes: [1, 30]
+};
+var EXECUTOR_SET = new Set(EXECUTOR_NAMES);
+var GRANULARITY_SET = new Set(GRANULARITIES);
+var LANGUAGE_SET = new Set(LANGUAGES);
+function isDict2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function clampInt(value, minimum, maximum) {
+  return Math.max(minimum, Math.min(maximum, Math.trunc(value)));
+}
+function readJsonObject(target) {
+  try {
+    const parsed = JSON.parse(fs4.readFileSync(target, "utf8"));
+    return isDict2(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function configPath(stateDir) {
+  return path3.join(stateDir, "config.json");
+}
+function readConfig(stateDir) {
+  return readJsonObject(configPath(stateDir));
+}
+function normalizeExecutor(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  return EXECUTOR_SET.has(normalized) ? normalized : null;
+}
+function normalizeGranularity(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  return GRANULARITY_SET.has(normalized) ? normalized : null;
+}
+function normalizeLanguage(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  return LANGUAGE_SET.has(normalized) ? normalized : null;
+}
+var TRUTHY_ENV = /* @__PURE__ */ new Set(["1", "true", "yes", "on"]);
+var FALSY_ENV = /* @__PURE__ */ new Set(["0", "false", "no", "off"]);
+function normalizeBooleanSetting(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (TRUTHY_ENV.has(normalized)) return true;
+  if (FALSY_ENV.has(normalized)) return false;
+  return null;
+}
+function readPluginConfig(pluginRoot) {
+  if (!pluginRoot) {
+    return {};
+  }
+  try {
+    return readJsonObject(safeRealpath(path3.join(pluginRoot, "config.json")));
+  } catch {
+    return {};
+  }
+}
+function resolveGranularity(stateDir, options = {}) {
+  const env = options.env ?? process.env;
+  const envValue2 = normalizeGranularity(env.GEMINIRON_GRANULARITY);
+  if (envValue2) {
+    return envValue2;
+  }
+  const stateValue = normalizeGranularity(
+    readConfig(stateDir).delegation_granularity
+  );
+  if (stateValue) {
+    return stateValue;
+  }
+  const pluginValue = normalizeGranularity(
+    readPluginConfig(options.pluginRoot ?? PLUGIN_ROOT).delegation_granularity
+  );
+  if (pluginValue) {
+    return pluginValue;
+  }
+  return DEFAULT_UNIFIED_SETTINGS.delegation_granularity;
+}
+function resolveDefaultExecutor(pluginRoot = PLUGIN_ROOT, stateDir, env = process.env) {
+  const explicit = typeof env.GEMINIRON_DEFAULT_EXECUTOR === "string" ? env.GEMINIRON_DEFAULT_EXECUTOR.trim().toLowerCase() : "";
+  if (explicit) {
+    if (EXECUTOR_SET.has(explicit)) {
+      return explicit;
+    }
+    throw new Error(
+      `Invalid default executor '${explicit}' from GEMINIRON_DEFAULT_EXECUTOR. Expected one of ${JSON.stringify(EXECUTOR_NAMES)}.`
+    );
+  }
+  if (stateDir) {
+    const stateValue = normalizeExecutor(readConfig(stateDir).default_executor);
+    if (stateValue) {
+      return stateValue;
+    }
+  }
+  const pluginValue = normalizeExecutor(readPluginConfig(pluginRoot).default_executor);
+  if (pluginValue) {
+    return pluginValue;
+  }
+  return "dsh";
+}
+function resolveDefaultExecutorSafe(pluginRoot = PLUGIN_ROOT, stateDir, env = process.env) {
+  try {
+    return resolveDefaultExecutor(pluginRoot, stateDir, env);
+  } catch {
+    return "dsh";
+  }
+}
+function validCriticalRange(warn) {
+  const minimum = Math.max(Math.trunc(warn) + 5, SETTINGS_LIMITS.context_critical_pct[0]);
+  const maximum = SETTINGS_LIMITS.context_critical_pct[1];
+  return [minimum, Math.max(minimum, maximum)];
+}
+function resolveSidebarTitleStatus(stateDir, options = {}) {
+  const env = options.env ?? process.env;
+  const envValue2 = normalizeBooleanSetting(env.GEMINIRON_SIDEBAR_TITLE_STATUS);
+  if (envValue2 !== null) return envValue2;
+  const stateValue = readConfig(stateDir).sidebar_title_status;
+  return typeof stateValue === "boolean" ? stateValue : DEFAULT_UNIFIED_SETTINGS.sidebar_title_status;
+}
+function settingsEnvOverrides(env = process.env) {
+  const overrides = {};
+  if (normalizeGranularity(env.GEMINIRON_GRANULARITY)) {
+    overrides.delegation_granularity = "GEMINIRON_GRANULARITY";
+  }
+  if (typeof env.GEMINIRON_DEFAULT_EXECUTOR === "string" && env.GEMINIRON_DEFAULT_EXECUTOR.trim()) {
+    overrides.default_executor = "GEMINIRON_DEFAULT_EXECUTOR";
+  }
+  if (normalizeBooleanSetting(env.GEMINIRON_SIDEBAR_TITLE_STATUS) !== null) {
+    overrides.sidebar_title_status = "GEMINIRON_SIDEBAR_TITLE_STATUS";
+  }
+  return overrides;
+}
+function readUnifiedSettings(stateDir, options = {}) {
+  const config = readConfig(stateDir);
+  const warnRaw = config.context_warn_pct;
+  const warn = typeof warnRaw === "number" && Number.isFinite(warnRaw) ? clampInt(
+    warnRaw,
+    SETTINGS_LIMITS.context_warn_pct[0],
+    SETTINGS_LIMITS.context_warn_pct[1]
+  ) : DEFAULT_UNIFIED_SETTINGS.context_warn_pct;
+  const criticalDefault = clampInt(
+    DEFAULT_UNIFIED_SETTINGS.context_critical_pct,
+    ...validCriticalRange(warn)
+  );
+  const criticalRaw = config.context_critical_pct;
+  const critical = typeof criticalRaw === "number" && Number.isFinite(criticalRaw) ? clampInt(criticalRaw, ...validCriticalRange(warn)) : criticalDefault;
+  const ttlMinutesRaw = config.ttl_warning_minutes;
+  const ttlMinutes = typeof ttlMinutesRaw === "number" && Number.isFinite(ttlMinutesRaw) ? clampInt(
+    ttlMinutesRaw,
+    SETTINGS_LIMITS.ttl_warning_minutes[0],
+    SETTINGS_LIMITS.ttl_warning_minutes[1]
+  ) : DEFAULT_UNIFIED_SETTINGS.ttl_warning_minutes;
+  return {
+    delegation_granularity: resolveGranularity(stateDir, options),
+    default_executor: resolveDefaultExecutor(
+      options.pluginRoot ?? PLUGIN_ROOT,
+      stateDir,
+      options.env ?? process.env
+    ),
+    context_warn_pct: warn,
+    context_critical_pct: critical,
+    ttl_warning_enabled: typeof config.ttl_warning_enabled === "boolean" ? config.ttl_warning_enabled : DEFAULT_UNIFIED_SETTINGS.ttl_warning_enabled,
+    ttl_warning_minutes: ttlMinutes,
+    language: normalizeLanguage(config.language) ?? DEFAULT_UNIFIED_SETTINGS.language,
+    developer_tools_enabled: typeof config.developer_tools_enabled === "boolean" ? config.developer_tools_enabled : DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
+    sidebar_title_status: resolveSidebarTitleStatus(stateDir, options),
+    env_overrides: settingsEnvOverrides(options.env ?? process.env)
+  };
+}
+var UNIFIED_KEYS = /* @__PURE__ */ new Set([
+  "delegation_granularity",
+  "default_executor",
+  "context_warn_pct",
+  "context_critical_pct",
+  "ttl_warning_enabled",
+  "ttl_warning_minutes",
+  "language",
+  "developer_tools_enabled",
+  "sidebar_title_status"
+]);
+function pickUnifiedSettingsPatch(patch) {
+  if (!isDict2(patch)) {
+    throw new Error("settings must be an object.");
+  }
+  const picked = {};
+  for (const key of Object.keys(patch)) {
+    if (UNIFIED_KEYS.has(key)) {
+      picked[key] = patch[key];
+    }
+  }
+  return picked;
+}
+function requireNumber(value, key) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${key} must be a finite number.`);
+  }
+  return value;
+}
+function requireBoolean(value, key) {
+  if (typeof value !== "boolean") {
+    throw new Error(`${key} must be a boolean.`);
+  }
+  return value;
+}
+function validateSettingsPatch(patch, current = DEFAULT_UNIFIED_SETTINGS) {
+  const updated = {};
+  if ("delegation_granularity" in patch) {
+    const value = normalizeGranularity(patch.delegation_granularity);
+    if (value === null) {
+      throw new Error(
+        `Invalid granularity '${String(patch.delegation_granularity)}'. Expected one of ${JSON.stringify(GRANULARITIES)}.`
+      );
+    }
+    updated.delegation_granularity = value;
+  }
+  if ("default_executor" in patch) {
+    const value = normalizeExecutor(patch.default_executor);
+    if (value === null) {
+      throw new Error(
+        `Invalid default executor '${String(patch.default_executor)}'. Expected one of ${JSON.stringify(EXECUTOR_NAMES)}.`
+      );
+    }
+    updated.default_executor = value;
+  }
+  let warn = current.context_warn_pct;
+  if ("context_warn_pct" in patch) {
+    warn = clampInt(
+      requireNumber(patch.context_warn_pct, "context_warn_pct"),
+      SETTINGS_LIMITS.context_warn_pct[0],
+      SETTINGS_LIMITS.context_warn_pct[1]
+    );
+    updated.context_warn_pct = warn;
+  }
+  if ("context_critical_pct" in patch) {
+    const critical = requireNumber(patch.context_critical_pct, "context_critical_pct");
+    updated.context_critical_pct = clampInt(critical, ...validCriticalRange(warn));
+  }
+  if ("ttl_warning_enabled" in patch) {
+    updated.ttl_warning_enabled = requireBoolean(
+      patch.ttl_warning_enabled,
+      "ttl_warning_enabled"
+    );
+  }
+  if ("ttl_warning_minutes" in patch) {
+    updated.ttl_warning_minutes = clampInt(
+      requireNumber(patch.ttl_warning_minutes, "ttl_warning_minutes"),
+      SETTINGS_LIMITS.ttl_warning_minutes[0],
+      SETTINGS_LIMITS.ttl_warning_minutes[1]
+    );
+  }
+  if ("language" in patch) {
+    const value = normalizeLanguage(patch.language);
+    if (value === null) {
+      throw new Error(
+        `Invalid language '${String(patch.language)}'. Expected one of ${JSON.stringify(
+          LANGUAGES
+        )}.`
+      );
+    }
+    updated.language = value;
+  }
+  if ("developer_tools_enabled" in patch) {
+    updated.developer_tools_enabled = requireBoolean(
+      patch.developer_tools_enabled,
+      "developer_tools_enabled"
+    );
+  }
+  if ("sidebar_title_status" in patch) {
+    updated.sidebar_title_status = requireBoolean(
+      patch.sidebar_title_status,
+      "sidebar_title_status"
+    );
+  }
+  return updated;
+}
+function updateUnifiedSettings(stateDir, patch, options = {}) {
+  return withFileLock(configPath(stateDir), () => {
+    const current = readUnifiedSettings(stateDir, options);
+    const validated = validateSettingsPatch(patch, current);
+    if (Object.keys(validated).length > 0) {
+      const existing = readConfig(stateDir);
+      fs4.mkdirSync(stateDir, { recursive: true });
+      atomicWriteJson(configPath(stateDir), { ...existing, ...validated });
+    }
+    return readUnifiedSettings(stateDir, options);
+  });
+}
+function setDefaultExecutor(stateDir, executor, options = {}) {
+  const normalized = normalizeExecutor(executor);
+  if (normalized === null) {
+    throw new Error(
+      `Invalid default executor '${String(executor)}'. Expected one of ${JSON.stringify(EXECUTOR_NAMES)}.`
+    );
+  }
+  updateUnifiedSettings(
+    stateDir,
+    { default_executor: normalized },
+    { ...options, env: options.env ?? {} }
+  );
+  return normalizeExecutor(readConfig(stateDir).default_executor) ?? normalized;
+}
+function setDelegationGranularity(stateDir, granularity, options = {}) {
+  const normalized = normalizeGranularity(granularity);
+  if (normalized === null) {
+    throw new Error(
+      `Invalid granularity '${String(granularity)}'. Expected one of ${JSON.stringify(GRANULARITIES)}.`
+    );
+  }
+  updateUnifiedSettings(
+    stateDir,
+    { delegation_granularity: normalized },
+    { ...options, env: options.env ?? {} }
+  );
+  return normalizeGranularity(readConfig(stateDir).delegation_granularity) ?? normalized;
+}
+
 // src/context_monitor.ts
 var SURFACE = "context_monitor";
 var DEFAULT_WINDOW = "since_reset";
@@ -1176,13 +1942,25 @@ var DEFAULT_SETTINGS = {
   weekly_reset_hour: 6,
   custom_reset_iso: "",
   context_window_override: 0,
-  theme: "auto"
+  theme: "auto",
+  context_warn_pct: DEFAULT_UNIFIED_SETTINGS.context_warn_pct,
+  context_critical_pct: DEFAULT_UNIFIED_SETTINGS.context_critical_pct,
+  ttl_warning_enabled: DEFAULT_UNIFIED_SETTINGS.ttl_warning_enabled,
+  ttl_warning_minutes: DEFAULT_UNIFIED_SETTINGS.ttl_warning_minutes,
+  language: DEFAULT_UNIFIED_SETTINGS.language,
+  delegation_granularity: DEFAULT_UNIFIED_SETTINGS.delegation_granularity,
+  default_executor: DEFAULT_UNIFIED_SETTINGS.default_executor,
+  developer_tools_enabled: DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
+  sidebar_title_status: DEFAULT_UNIFIED_SETTINGS.sidebar_title_status
 };
 var SETTINGS_BOUNDS = {
   compact_warn_tokens: [2e4, 9e5],
   weekly_reset_weekday: [0, 6],
   weekly_reset_hour: [0, 23],
-  context_window_override: [0, 2e6]
+  context_window_override: [0, 2e6],
+  context_warn_pct: [30, 90],
+  context_critical_pct: [40, 98],
+  ttl_warning_minutes: [1, 30]
 };
 var WEEKDAY_CN = ["\u5468\u4E00", "\u5468\u4E8C", "\u5468\u4E09", "\u5468\u56DB", "\u5468\u4E94", "\u5468\u516D", "\u5468\u65E5"];
 var KNOWN_STEP_TYPES = /* @__PURE__ */ new Set([
@@ -1190,15 +1968,25 @@ var KNOWN_STEP_TYPES = /* @__PURE__ */ new Set([
   "PLANNER_RESPONSE",
   "CHECKPOINT",
   "SYSTEM_MESSAGE",
-  "GENERIC"
+  "GENERIC",
+  "ERROR_MESSAGE"
 ]);
 var MODEL_TURN_TYPES = /* @__PURE__ */ new Set(["PLANNER_RESPONSE"]);
 var USAGE_TYPES = /* @__PURE__ */ new Set(["PLANNER_RESPONSE", "CHECKPOINT"]);
 var DEFAULT_STATIC_OVERHEAD = 12e3;
+var DEFAULT_CONTEXT_WINDOW = 512e3;
+var CLAUDE_CONTEXT_WINDOW = 2e5;
 var AUTOCOMPACT_RATIO = 0.05;
 var MAX_TURNS = 120;
 var MAX_CONVERSATIONS = 60;
 var MAX_FILES = 400;
+var UUID_CONVERSATION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var TRAJECTORY_DEFAULT_LIMIT = 160;
+var TRAJECTORY_MAX_LIMIT = 800;
+var TRAJECTORY_MAX_CALLS = 40;
+var TRAJECTORY_DETAIL_CHARS = 12e4;
+var TRAJECTORY_DETAIL_FIELD_CHARS = 6e4;
+var TRAJECTORY_MAX_ACTIVITY_GAP_MS = 10 * 6e4;
 var CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/gu;
 var FILE_URI_RE = /file:\/\/([^"'\\\s\]\},]+)/g;
 var TITLE_RE = /title:\s*"((?:\\.|[^"\\])*)"/;
@@ -1415,7 +2203,91 @@ function windowLimitFor(model, override) {
   if (override > 0) {
     return Math.trunc(override);
   }
-  return model.toLowerCase().includes("claude") ? 2e5 : 1e6;
+  return model.toLowerCase().includes("claude") ? CLAUDE_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW;
+}
+var CONTEXT_FIXED_BUCKET_KEYS = [
+  "system_prompt",
+  "system_tools",
+  "mcp_tools",
+  "skills",
+  "memory_files"
+];
+function reconcileContextBuckets(bucketTokens, totalUsed) {
+  const target = Math.max(
+    0,
+    Math.trunc(Number.isFinite(totalUsed) ? totalUsed : 0)
+  );
+  const keys = ["messages", "host_context", ...CONTEXT_FIXED_BUCKET_KEYS];
+  for (const key of keys) {
+    const value = bucketTokens[key];
+    bucketTokens[key] = Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  }
+  const fixedSum = () => CONTEXT_FIXED_BUCKET_KEYS.reduce((sum2, key) => sum2 + bucketTokens[key], 0);
+  let fixed = fixedSum();
+  if (fixed > target) {
+    const scale = target / fixed;
+    for (const key of CONTEXT_FIXED_BUCKET_KEYS) {
+      bucketTokens[key] = Math.floor(bucketTokens[key] * scale);
+    }
+    fixed = fixedSum();
+    bucketTokens.messages = 0;
+    bucketTokens.host_context = Math.max(0, target - fixed);
+  } else {
+    const messageBudget = Math.max(0, target - fixed);
+    bucketTokens.messages = Math.min(bucketTokens.messages, messageBudget);
+    bucketTokens.host_context = Math.max(
+      0,
+      messageBudget - bucketTokens.messages
+    );
+  }
+  let sum = keys.reduce((total, key) => total + bucketTokens[key], 0);
+  if (sum > target) {
+    let excess = sum - target;
+    for (const key of ["messages", "host_context", ...CONTEXT_FIXED_BUCKET_KEYS]) {
+      const trim = Math.min(bucketTokens[key], excess);
+      bucketTokens[key] -= trim;
+      excess -= trim;
+      if (excess === 0) break;
+    }
+  } else if (sum < target) {
+    bucketTokens.host_context += target - sum;
+  }
+  sum = keys.reduce((total, key) => total + bucketTokens[key], 0);
+  return sum;
+}
+function sessionUsageFromSteps(steps) {
+  let uncached = 0;
+  let cached = 0;
+  let output = 0;
+  let calls = 0;
+  for (const step of steps) {
+    if (step.type !== "PLANNER_RESPONSE") {
+      continue;
+    }
+    const stepInput = Math.max(0, asInt(step.input_tokens));
+    const stepCached = Math.max(0, asInt(step.cache_read_tokens));
+    const stepOutput = Math.max(0, asInt(step.output_tokens));
+    const explicit = step.has_token_data === true || stepInput > 0 || stepCached > 0 || stepOutput > 0;
+    if (!explicit) {
+      continue;
+    }
+    calls += 1;
+    uncached += stepInput;
+    cached += stepCached;
+    output += stepOutput;
+  }
+  const inputTotal = uncached + cached;
+  const total = inputTotal + output;
+  return {
+    uncached_input_tokens: uncached,
+    cached_tokens: cached,
+    output_tokens: output,
+    input_total_tokens: inputTotal,
+    total_tokens: total,
+    cache_hit_rate: inputTotal > 0 ? roundHalfEven(cached / inputTotal, 4) : null,
+    calls,
+    has_data: calls > 0
+  };
 }
 function average(values) {
   if (values.length === 0) {
@@ -1499,10 +2371,10 @@ function argValue(args, ...names) {
 }
 function expandUser(value) {
   if (value === "~") {
-    return os.homedir();
+    return os2.homedir();
   }
   if (value.startsWith("~/")) {
-    return path2.join(os.homedir(), value.slice(2));
+    return path4.join(os2.homedir(), value.slice(2));
   }
   return value;
 }
@@ -1567,7 +2439,14 @@ function normalizeToolCalls(value) {
     if (!isRecord(args)) {
       args = {};
     }
-    calls.push({ name, args });
+    const subCalls = item.sub_calls ?? item.subCalls ?? item.subtools ?? item.children;
+    calls.push({
+      name,
+      args,
+      call_id: text(item.call_id ?? item.callId ?? item.id) || null,
+      status: text(item.status),
+      sub_calls: normalizeToolCalls(subCalls)
+    });
   }
   return calls;
 }
@@ -1577,21 +2456,21 @@ function normalizeStepType(raw) {
 }
 function isDir(target) {
   try {
-    return fs3.statSync(target).isDirectory();
+    return fs5.statSync(target).isDirectory();
   } catch {
     return false;
   }
 }
 function isFile(target) {
   try {
-    return fs3.statSync(target).isFile();
+    return fs5.statSync(target).isFile();
   } catch {
     return false;
   }
 }
 function statSignature(target) {
   try {
-    const stat = fs3.statSync(target, { bigint: true });
+    const stat = fs5.statSync(target, { bigint: true });
     return { mtimeNs: stat.mtimeNs, size: Number(stat.size) };
   } catch {
     return null;
@@ -1599,7 +2478,7 @@ function statSignature(target) {
 }
 function readDirSafe(target) {
   try {
-    return fs3.readdirSync(target);
+    return fs5.readdirSync(target);
   } catch {
     return [];
   }
@@ -1618,8 +2497,26 @@ var ContextMonitor = class _ContextMonitor {
   stateDir;
   _clock;
   _analyzeStdout;
+  _agyTimingReader;
   _transcriptCache = /* @__PURE__ */ new Map();
   _convCache = /* @__PURE__ */ new Map();
+  /**
+   * Projected trajectory turns and stats keyed by the conversation object.
+   *
+   * `_convCache` reuses the same object while the transcript signature is
+   * unchanged, so a WeakMap hit means the projection is still valid. Both the
+   * trajectory and stats tabs read this, which removes a repeated full
+   * re-projection of every transcript row on each tab switch.
+   */
+  static _trajectoryProjectionCache = /* @__PURE__ */ new WeakMap();
+  /**
+   * On-disk mirror of the projection cache. A transcript is append-only, so
+   * when its signature is unchanged the projected turns are still valid across
+   * process restarts. Only the conversation currently being rebuilt is
+   * serialized, and a corrupt or stale file falls back to a fresh projection.
+   */
+  _trajectoryDiskCache = /* @__PURE__ */ new Map();
+  _trajectoryDiskCacheDir;
   _jobMetaCache = /* @__PURE__ */ new Map();
   _stdoutCache = /* @__PURE__ */ new Map();
   _mcpSig = null;
@@ -1636,28 +2533,28 @@ var ContextMonitor = class _ContextMonitor {
         clock
       };
     }
-    const home = os.homedir();
-    const managerState = options.jobManager?.stateDir instanceof URL ? fileURLToPath(options.jobManager.stateDir) : options.jobManager?.stateDir;
-    this.antigravityDir = path2.resolve(
+    const home = os2.homedir();
+    const managerState = options.jobManager?.stateDir instanceof URL ? fileURLToPath2(options.jobManager.stateDir) : options.jobManager?.stateDir;
+    this.antigravityDir = path4.resolve(
       expandUser(
         firstNonEmpty(
           options.antigravityDir,
           process.env.ANTIGRAVITY_DIR,
-          path2.join(home, ".gemini", "antigravity")
+          path4.join(home, ".gemini", "antigravity")
         )
       )
     );
-    this.pluginsDir = path2.resolve(
+    this.pluginsDir = path4.resolve(
       expandUser(
         firstNonEmpty(
           options.pluginsDir,
           process.env.ANTIGRAVITY_PLUGINS_DIR,
-          path2.join(home, ".gemini", "config", "plugins")
+          path4.join(home, ".gemini", "config", "plugins")
         )
       )
     );
-    const defaultStateDir = path2.join(this.antigravityDir, "plugin_data", "geminiron");
-    this.stateDir = path2.resolve(
+    const defaultStateDir = path4.join(this.antigravityDir, "plugin_data", "geminiron");
+    this.stateDir = path4.resolve(
       expandUser(
         firstNonEmpty(
           options.stateDir,
@@ -1680,6 +2577,8 @@ var ContextMonitor = class _ContextMonitor {
       return new Date(Number.NaN);
     };
     this._analyzeStdout = options.analyzeStdout ?? analyzeStdout;
+    this._agyTimingReader = options.agyTiming ?? null;
+    this._trajectoryDiskCacheDir = path4.join(this.stateDir, "trajectory-cache");
   }
   // -- settings ----------------------------------------------------------
   get antigravity_dir() {
@@ -1692,7 +2591,7 @@ var ContextMonitor = class _ContextMonitor {
     return this.stateDir;
   }
   get settingsPath() {
-    return path2.join(this.stateDir, "monitor_settings.json");
+    return path4.join(this.stateDir, "monitor_settings.json");
   }
   get settings_path() {
     return this.settingsPath;
@@ -1700,14 +2599,28 @@ var ContextMonitor = class _ContextMonitor {
   loadSettings() {
     let raw = {};
     try {
-      const data = JSON.parse(fs3.readFileSync(this.settingsPath, "utf8"));
+      const data = JSON.parse(fs5.readFileSync(this.settingsPath, "utf8"));
       if (isRecord(data)) {
         raw = data;
       }
     } catch {
       raw = {};
     }
-    return this._coerceSettings(raw, DEFAULT_SETTINGS);
+    const monitorSettings = this._coerceSettings(raw, DEFAULT_SETTINGS);
+    let unified;
+    try {
+      unified = readUnifiedSettings(this.stateDir);
+    } catch {
+      unified = readUnifiedSettings(this.stateDir, { env: {} });
+    }
+    const { env_overrides: _envOverrides, ...unifiedSettings } = unified;
+    return {
+      ...monitorSettings,
+      ...unifiedSettings,
+      // Keep the legacy compact warning visible for older consumers; alert
+      // thresholds themselves are driven by the percentage settings below.
+      compact_warn_tokens: monitorSettings.compact_warn_tokens
+    };
   }
   load_settings() {
     return this.loadSettings();
@@ -1727,6 +2640,19 @@ var ContextMonitor = class _ContextMonitor {
       }
       merged[key] = Math.max(bounds[0], Math.min(bounds[1], Math.trunc(value)));
     }
+    const warn = Number(merged.context_warn_pct);
+    const minimum = Math.max(Math.trunc(warn) + 5, 40);
+    const criticalCandidate = typeof raw.context_critical_pct === "number" && Number.isFinite(raw.context_critical_pct) ? raw.context_critical_pct : Number(merged.context_critical_pct);
+    merged.context_critical_pct = Math.max(
+      minimum,
+      Math.min(98, Math.trunc(criticalCandidate))
+    );
+    if (typeof raw.ttl_warning_enabled === "boolean") {
+      merged.ttl_warning_enabled = raw.ttl_warning_enabled;
+    }
+    if (raw.language === "auto" || raw.language === "zh" || raw.language === "en") {
+      merged.language = raw.language;
+    }
     const mode = raw.reset_mode;
     if (typeof mode === "string" && (mode === "weekly" || mode === "custom")) {
       merged.reset_mode = mode;
@@ -1742,33 +2668,80 @@ var ContextMonitor = class _ContextMonitor {
     return merged;
   }
   updateSettings(changes) {
+    const patch = changes ?? {};
+    const unifiedPatch = pickUnifiedSettingsPatch(patch);
+    if (Object.keys(unifiedPatch).length > 0) {
+      updateUnifiedSettings(this.stateDir, unifiedPatch, { env: {} });
+    }
     const current = this.loadSettings();
-    const updated = this._coerceSettings(changes ?? {}, current);
-    fs3.mkdirSync(this.stateDir, { recursive: true });
+    const updated = this._coerceSettings(patch, current);
+    fs5.mkdirSync(this.stateDir, { recursive: true });
     try {
-      atomicWriteJson(this.settingsPath, updated);
+      const { env_overrides: _envOverrides, ...persisted } = updated;
+      atomicWriteJson(this.settingsPath, persisted);
     } catch {
     }
-    return updated;
+    return this.loadSettings();
   }
   update_settings(changes) {
     return this.updateSettings(changes);
   }
   // -- transcript parsing ------------------------------------------------
+  _agyTiming(conversationId) {
+    if (this._agyTimingReader !== null) {
+      return this._agyTimingReader(conversationId);
+    }
+    return readAgyTiming(
+      path4.join(this.antigravityDir, "conversations", `${conversationId}.db`)
+    );
+  }
+  _agyTimingSignature(conversationId) {
+    return timingSignature(
+      path4.join(this.antigravityDir, "conversations", `${conversationId}.db`)
+    ) ?? "missing";
+  }
+  _brainConversationDirs() {
+    const brain = path4.join(this.antigravityDir, "brain");
+    if (!isDir(brain)) return [];
+    let conversationIds;
+    try {
+      conversationIds = fs5.readdirSync(brain);
+    } catch {
+      return [];
+    }
+    const entries = [];
+    for (const conversationId of conversationIds) {
+      const dir = path4.join(brain, conversationId);
+      if (!isDir(dir)) continue;
+      const transcript = path4.join(dir, ".system_generated", "logs", "transcript.jsonl");
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs5.statSync(dir).mtimeMs;
+      } catch {
+        continue;
+      }
+      const transcriptSig = statSignature(transcript);
+      if (transcriptSig) {
+        mtimeMs = Math.max(mtimeMs, Number(transcriptSig.mtimeNs / 1000000n));
+      }
+      entries.push({ id: conversationId, dir, transcript, mtimeMs });
+    }
+    return entries.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  }
   _transcriptPaths() {
-    const brain = path2.join(this.antigravityDir, "brain");
+    const brain = path4.join(this.antigravityDir, "brain");
     if (!isDir(brain)) {
       return [];
     }
     let conversationIds;
     try {
-      conversationIds = fs3.readdirSync(brain);
+      conversationIds = fs5.readdirSync(brain);
     } catch {
       return [];
     }
     const paths = [];
     for (const conversationId of conversationIds) {
-      const candidate = path2.join(
+      const candidate = path4.join(
         brain,
         conversationId,
         ".system_generated",
@@ -1791,7 +2764,7 @@ var ContextMonitor = class _ContextMonitor {
   _parseTranscript(target, signature) {
     let content;
     try {
-      content = fs3.readFileSync(target, "utf8");
+      content = fs5.readFileSync(target, "utf8");
     } catch {
       return [];
     }
@@ -1820,10 +2793,12 @@ var ContextMonitor = class _ContextMonitor {
         input_tokens: Math.max(0, asInt(raw.input_tokens)),
         cache_read_tokens: Math.max(0, asInt(raw.cache_read_tokens)),
         output_tokens: Math.max(0, asInt(raw.output_tokens)),
+        has_token_data: "input_tokens" in raw || "cache_read_tokens" in raw || "output_tokens" in raw,
         content: text(raw.content),
         content_truncated: Array.isArray(raw.truncated_fields) && raw.truncated_fields.some((entry) => text(entry) === "content"),
         thinking: text(raw.thinking),
-        tool_calls: normalizeToolCalls(raw.tool_calls)
+        tool_calls: normalizeToolCalls(raw.tool_calls),
+        error: text(raw.error)
       });
     }
     let model = "";
@@ -1850,10 +2825,10 @@ var ContextMonitor = class _ContextMonitor {
     return this._parseTranscript(target, signature);
   }
   _annotationTitle(conversationId) {
-    const target = path2.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
+    const target = path4.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
     let content;
     try {
-      content = fs3.readFileSync(target, "utf8");
+      content = fs5.readFileSync(target, "utf8");
     } catch {
       return "";
     }
@@ -1893,25 +2868,62 @@ var ContextMonitor = class _ContextMonitor {
     }
     return candidates;
   }
-  _inferProject(steps, jobRoots) {
+  _inferProject(steps, jobRoots, conversationId, jobs = []) {
+    if (conversationId) {
+      const related = jobs.filter(
+        (job) => text(job.origin_conversation_id) === conversationId && text(job.project_root)
+      ).sort((left, right) => asInt(right.start_epoch) - asInt(left.start_epoch));
+      const live = related.find((job) => isDir(normPath(job.project_root)));
+      if (live) {
+        return normPath(live.project_root);
+      }
+    }
     const candidates = _ContextMonitor._projectCandidates(steps);
     if (candidates.length === 0) {
       return null;
     }
-    for (const candidate of candidates) {
+    const rootFor = (candidate) => {
+      const normalized = normPath(candidate);
       for (const root of jobRoots) {
-        const normalized = normPath(candidate);
         if (normalized === root || normalized.startsWith(`${root}/`)) {
           return root;
         }
       }
+      return null;
+    };
+    for (const candidate of candidates) {
+      const root = rootFor(candidate);
+      if (root !== null && isDir(root)) {
+        return root;
+      }
+    }
+    for (const candidate of candidates) {
+      if (!isDir(candidate) && !isFile(candidate)) {
+        continue;
+      }
+      const root = rootFor(candidate);
+      return root ?? candidate;
+    }
+    for (const candidate of candidates) {
+      const root = rootFor(candidate);
+      if (root !== null) {
+        return root;
+      }
     }
     return candidates[0];
   }
-  _scanConversations(jobRoots) {
+  _scanConversations(jobRoots, jobs = []) {
     const conversations = [];
+    const seenConversationIds = /* @__PURE__ */ new Set();
     const livePaths = /* @__PURE__ */ new Set();
-    const rootsKey = jobRoots.join("|");
+    const rootsKey = [
+      ...jobRoots,
+      ...jobs.filter((job) => job.origin_conversation_id).map(
+        (job) => `${text(job.origin_conversation_id)}:${text(job.project_root)}:${asInt(
+          job.start_epoch
+        )}`
+      )
+    ].join("|");
     for (const target of this._transcriptPaths()) {
       livePaths.add(target);
       if (conversations.length >= MAX_CONVERSATIONS * 2) {
@@ -1923,13 +2935,15 @@ var ContextMonitor = class _ContextMonitor {
         this._convCache.delete(target);
         continue;
       }
-      const conversationId = path2.basename(path2.dirname(path2.dirname(path2.dirname(target))));
-      const annotationPath = path2.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
+      const conversationId = path4.basename(path4.dirname(path4.dirname(path4.dirname(target))));
+      const annotationPath = path4.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
       const annotationSig = statSignature(annotationPath);
-      const cacheKey2 = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${rootsKey}`;
+      const timingSig = this._agyTimingSignature(conversationId);
+      const cacheKey2 = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${timingSig}:${rootsKey}`;
       const cachedConv = this._convCache.get(target);
       if (cachedConv && cachedConv.key === cacheKey2) {
         conversations.push(cachedConv.data);
+        seenConversationIds.add(conversationId);
         continue;
       }
       const cachedSteps = this._transcriptCache.get(target);
@@ -1937,11 +2951,32 @@ var ContextMonitor = class _ContextMonitor {
       if (steps.length === 0) {
         continue;
       }
-      const conversation = this._buildConversation(conversationId, target, steps, jobRoots);
+      const conversation = this._buildConversation(
+        conversationId,
+        target,
+        steps,
+        jobRoots,
+        jobs
+      );
       if (conversation !== null) {
+        conversation._trajectoryCacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${timingSig}`;
         this._convCache.set(target, { key: cacheKey2, data: conversation });
         conversations.push(conversation);
+        seenConversationIds.add(conversationId);
       }
+    }
+    for (const entry of this._brainConversationDirs()) {
+      if (seenConversationIds.has(entry.id)) continue;
+      if (!UUID_CONVERSATION_RE.test(entry.id)) continue;
+      const conversation = this._buildConversation(entry.id, entry.transcript, [], jobRoots, jobs);
+      if (!conversation) continue;
+      const updated = new Date(entry.mtimeMs);
+      conversation.updated_dt = updated;
+      conversation.created_dt = updated;
+      conversation.turns_count = 0;
+      conversation.title = this._annotationTitle(entry.id) || `\u65B0\u4F1A\u8BDD ${path4.basename(entry.id).slice(0, 8)}`;
+      conversations.push(conversation);
+      seenConversationIds.add(entry.id);
     }
     for (const cachedPath of [...this._transcriptCache.keys()]) {
       if (!livePaths.has(cachedPath)) {
@@ -1956,11 +2991,11 @@ var ContextMonitor = class _ContextMonitor {
     conversations.sort((left, right) => right.updated_dt.getTime() - left.updated_dt.getTime());
     return conversations;
   }
-  _buildConversation(conversationId, target, steps, jobRoots) {
+  _buildConversation(conversationId, target, steps, jobRoots, jobs) {
     const userInputs = steps.filter((step) => step.type === "USER_INPUT");
     const firstUser = userInputs.length > 0 ? userInputs[0] : null;
     const annotation = this._annotationTitle(conversationId);
-    const projectRoot = this._inferProject(steps, jobRoots);
+    const projectRoot = this._inferProject(steps, jobRoots, conversationId, jobs);
     let model = "";
     for (const step of steps) {
       if (step.type === "PLANNER_RESPONSE" && step.model) {
@@ -1979,9 +3014,11 @@ var ContextMonitor = class _ContextMonitor {
     if (annotation) {
       title = annotation;
     } else if (firstUser !== null) {
-      title = snippet(firstUser.content) || `\u5BF9\u8BDD ${path2.basename(conversationId).slice(0, 8)}`;
+      title = snippet(firstUser.content) || `\u5BF9\u8BDD ${path4.basename(conversationId).slice(0, 8)}`;
+    } else if (steps.length === 0) {
+      title = `\u65B0\u4F1A\u8BDD ${path4.basename(conversationId).slice(0, 8)}`;
     } else {
-      title = `\u5B50\u4EE3\u7406\u4F1A\u8BDD ${path2.basename(conversationId).slice(0, 8)}`;
+      title = `\u5B50\u4EE3\u7406\u4F1A\u8BDD ${path4.basename(conversationId).slice(0, 8)}`;
       for (const step of steps.slice(0, 8)) {
         if (step.type === "PLANNER_RESPONSE" && step.content) {
           const summarized = snippet(step.content);
@@ -2000,7 +3037,7 @@ var ContextMonitor = class _ContextMonitor {
       createdDt = new Date(Math.min(...timestamps.map((value) => value.getTime())));
     } else {
       try {
-        updatedDt = createdDt = new Date(fs3.statSync(target).mtimeMs);
+        updatedDt = createdDt = new Date(fs5.statSync(target).mtimeMs);
       } catch {
         updatedDt = createdDt = this._clock();
       }
@@ -2013,7 +3050,7 @@ var ContextMonitor = class _ContextMonitor {
       path: target,
       title,
       project_root: projectRoot,
-      project_name: projectRoot ? path2.basename(projectRoot) : "",
+      project_name: projectRoot ? path4.basename(projectRoot) : "",
       model,
       model_tier: modelTier(model),
       steps,
@@ -2024,10 +3061,792 @@ var ContextMonitor = class _ContextMonitor {
       latest_cache_hit_rate: latestTurn ? latestTurn.cache_hit_rate : 0,
       turns_count: turns.filter((turn) => turn.kind === "turn").length,
       updated_dt: updatedDt,
-      created_dt: createdDt
+      created_dt: createdDt,
+      _agyTiming: this._agyTiming(conversationId)
     };
   }
   // -- turns -------------------------------------------------------------
+  _jobRoots(jobs) {
+    const roots = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const job of jobs) {
+      if (!job.project_root) {
+        continue;
+      }
+      const normalized = normPath(job.project_root);
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        roots.push(normalized);
+      }
+    }
+    return roots;
+  }
+  static _trajectoryStepKind(step) {
+    if (step.type === "USER_INPUT") return "user";
+    if (step.type === "CHECKPOINT") return "compaction";
+    if (step.type === "SYSTEM_MESSAGE") return "system";
+    if (step.type === "ERROR_MESSAGE") return "error";
+    if (step.type === "GENERIC") return step.status === "ERROR" ? "error" : "tool";
+    if (step.status === "ERROR") return "error";
+    return "assistant";
+  }
+  static _trajectoryCallParts(call) {
+    const name = text(call.name);
+    const args = isRecord(call.args) ? call.args : {};
+    if (name === "call_mcp_tool") {
+      const server = argValue(args, "ServerName", "server");
+      const tool = argValue(args, "ToolName", "tool_name");
+      const label = [server, tool].filter(Boolean).join(".") || "MCP \u5DE5\u5177";
+      return { name, label, server: server || null, tool: tool || null };
+    }
+    return {
+      name,
+      label: _ContextMonitor._toolLabel({ tool_calls: [call] }) || name || "\u5DE5\u5177",
+      server: null,
+      tool: null
+    };
+  }
+  static _trajectoryArgsPreview(call, limit = 160) {
+    const args = isRecord(call.args) ? call.args : {};
+    const name = text(call.name);
+    const primary = name === "call_mcp_tool" ? argValue(args, "Arguments", "arguments") : argValue(
+      args,
+      "CommandLine",
+      "command",
+      "Path",
+      "path",
+      "TargetFile",
+      "file_path",
+      "Query",
+      "query",
+      "Prompt",
+      "prompt"
+    );
+    const source = primary || (Object.keys(args).length ? pyJsonDumps(args) : "");
+    return snippet(source, limit);
+  }
+  static _trajectoryUsage(step) {
+    if (!USAGE_TYPES.has(step.type)) {
+      return null;
+    }
+    const input = Math.max(0, asInt(step.input_tokens));
+    const cacheRead = Math.max(0, asInt(step.cache_read_tokens));
+    const output = Math.max(0, asInt(step.output_tokens));
+    const prompt = input + cacheRead;
+    return {
+      input_tokens: input,
+      cache_read_tokens: cacheRead,
+      output_tokens: output,
+      total_prompt_tokens: prompt,
+      cache_hit_rate: rate(cacheRead, prompt)
+    };
+  }
+  static _trajectoryCallId(step, call, index) {
+    return text(call.call_id) || `s${asInt(step.step_index)}-c${index}`;
+  }
+  /** Strip AGY's Created/Completed banner from a tool result payload. */
+  static _trajectoryResultText(step) {
+    return text(step.content).replace(
+      /^(?:Created At:[^\n]*\nCompleted At:[^\n]*\n)+/,
+      ""
+    ).trim();
+  }
+  /**
+   * Read the first explicit tool span from a GENERIC payload.
+   *
+   * AGY writes `Created At` / `Completed At` into the result body. The row's
+   * own `created_at` is the start of that span, not its completion, so using
+   * it as an end boundary overstates every tool. Some payloads repeat the
+   * pair; only the first pair belongs to this call.
+   */
+  static _trajectoryResultSpan(step) {
+    const match = /(?:^|\n)Created At:\s*([^\n]+)\nCompleted At:\s*([^\n]+)/.exec(
+      text(step.content)
+    );
+    if (!match) {
+      return { start: null, end: null };
+    }
+    const start = parseIsoLocal(match[1].trim());
+    const end = parseIsoLocal(match[2].trim());
+    if (start === null || end === null || end.getTime() < start.getTime()) {
+      return { start, end: null };
+    }
+    return { start, end };
+  }
+  static _trajectoryToolCallValue(step, call, index, result, startedAt, completedAt, parentCallId, depth) {
+    const parts = _ContextMonitor._trajectoryCallParts(call);
+    const callId = _ContextMonitor._trajectoryCallId(step, call, index);
+    const created = startedAt ?? (result === null ? null : _ContextMonitor._trajectoryResultSpan(result).start) ?? (step.created_at instanceof Date ? step.created_at : null);
+    const ended = completedAt ?? (result === null ? null : _ContextMonitor._trajectoryResultSpan(result).end) ?? null;
+    const rawDuration = created !== null && ended !== null ? Math.max(0, ended.getTime() - created.getTime()) : null;
+    const duration = rawDuration !== null && rawDuration > 0 && rawDuration <= TRAJECTORY_MAX_ACTIVITY_GAP_MS ? rawDuration : null;
+    const subCalls = Array.isArray(call.sub_calls) ? call.sub_calls : [];
+    return {
+      name: parts.name,
+      label: parts.label,
+      server: parts.server,
+      tool: parts.tool,
+      args_preview: _ContextMonitor._trajectoryArgsPreview(call),
+      has_detail: true,
+      call_id: callId,
+      call_index: index,
+      parent_call_id: parentCallId,
+      depth,
+      status: text(result?.status) || text(call.status) || text(step.status),
+      result_step_index: result !== null && Number.isFinite(asInt(result.step_index, Number.NaN)) ? asInt(result.step_index) : null,
+      result_preview: result === null ? "" : text(result.status) === "ERROR" ? _ContextMonitor._trajectoryPreview(result, "error") : snippet(_ContextMonitor._trajectoryResultText(result), 120),
+      // Nested dispatch has no independent start/end pair in AGY; copying the
+      // parent span onto it would invent a measurement.
+      duration_ms: depth > 0 ? null : duration,
+      duration_estimated: depth > 0 ? false : duration !== null,
+      subtools: subCalls.slice(0, TRAJECTORY_MAX_CALLS).map(
+        (sub, subIndex) => _ContextMonitor._trajectoryToolCallValue(
+          step,
+          sub,
+          subIndex,
+          null,
+          null,
+          null,
+          callId,
+          depth + 1
+        )
+      )
+    };
+  }
+  static _trajectoryTools(step, results = []) {
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    return calls.slice(0, TRAJECTORY_MAX_CALLS).map(
+      (call, index) => _ContextMonitor._trajectoryToolCallValue(
+        step,
+        call,
+        index,
+        results[index] ?? null,
+        null,
+        null,
+        null,
+        0
+      )
+    );
+  }
+  static _trajectoryStepLabel(step, kind) {
+    if (kind === "user") {
+      return _ContextMonitor._trajectoryUserLabel(step);
+    }
+    if (kind === "compaction") {
+      return "\u4E0A\u4E0B\u6587\u538B\u7F29";
+    }
+    if (kind === "system") {
+      return "\u7CFB\u7EDF\u6D88\u606F";
+    }
+    if (kind === "tool") {
+      const content = _ContextMonitor._trajectoryResultText(step) || text(step.content);
+      const firstLine = content.split(/\r?\n/).find((line) => line.trim());
+      return snippet(firstLine || "\u5DE5\u5177\u7ED3\u679C", 80);
+    }
+    if (kind === "error") {
+      return snippet(step.error || step.content, 80) || "\u6267\u884C\u5931\u8D25";
+    }
+    const tools = _ContextMonitor._toolLabel(step);
+    return tools || snippet(step.content, 80) || step.model || "\u6A21\u578B\u54CD\u5E94";
+  }
+  static _trajectoryRowLabel(seed) {
+    if (seed.call === null) {
+      return _ContextMonitor._trajectoryStepLabel(seed.source, seed.kind);
+    }
+    const parts = _ContextMonitor._trajectoryCallParts(seed.call);
+    return parts.label || parts.name || "\u5DE5\u5177";
+  }
+  static _trajectoryUserText(step) {
+    let source = text(step.content).replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ").replace(/The current local time is:[^\n]*/gi, " ");
+    const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(source);
+    if (request) {
+      source = request[1];
+    }
+    return source.replace(/<\/?USER_REQUEST>/gi, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  static _trajectoryUserLabel(step) {
+    return snippet(_ContextMonitor._trajectoryUserText(step), 80) || "\u7528\u6237\u8F93\u5165";
+  }
+  static _trajectoryTurnLabel(step) {
+    return snippet(_ContextMonitor._trajectoryUserText(step), 48) || "\u7528\u6237\u8F93\u5165";
+  }
+  static _trajectoryPreview(step, kind) {
+    if (kind === "error") {
+      return snippet(step.error || step.content || "\u6267\u884C\u5931\u8D25", 160);
+    }
+    if (kind === "tool") {
+      const firstLine = (_ContextMonitor._trajectoryResultText(step) || text(step.content)).split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+      return snippet(firstLine || "\u65E0\u8F93\u51FA", 120);
+    }
+    const source = text(step.content) || text(step.thinking);
+    return snippet(source, 160);
+  }
+  /**
+   * Project one ledger row. Message/ledger rows come straight from a
+   * transcript row; tool rows are one call each, with the following GENERIC
+   * rows bound to calls by index.
+   */
+  static _trajectorySeedStep(seed, position, previousBoundary, parentStepIndex, nativeTiming) {
+    const step = seed.source;
+    const kind = seed.kind;
+    const created = step.created_at instanceof Date ? step.created_at : null;
+    const resultSpan = seed.result === null ? { start: null, end: null } : _ContextMonitor._trajectoryResultSpan(seed.result);
+    const resultEnd = seed.activityEnd ?? resultSpan.end;
+    const startedAt = kind === "tool" && seed.call !== null ? seed.activityStart : kind === "assistant" || kind === "error" ? previousBoundary : null;
+    const endedAt = kind === "tool" && seed.call !== null ? resultEnd : created;
+    const rawDuration = startedAt !== null && endedAt !== null ? Math.max(0, endedAt.getTime() - startedAt.getTime()) : null;
+    const duration = rawDuration !== null && rawDuration > 0 && rawDuration <= TRAJECTORY_MAX_ACTIVITY_GAP_MS ? rawDuration : null;
+    const content = text(step.content);
+    const thinking = text(step.thinking);
+    const hasTools = Array.isArray(step.tool_calls) && step.tool_calls.length > 0;
+    const native = kind === "assistant" && seed.call === null ? nativeTiming : null;
+    const nativeStart = native?.started_ms ?? null;
+    const nativeFirst = native?.first_token_ms ?? null;
+    const nativeFinish = native?.finished_ms ?? null;
+    const positiveSpan = (start, end) => start !== null && end !== null && end > start ? end - start : null;
+    const nativeTtft = hasTools ? null : positiveSpan(nativeStart, nativeFirst);
+    const nativeDecode = hasTools ? null : positiveSpan(nativeFirst, nativeFinish);
+    const nativeModel = hasTools ? positiveSpan(nativeStart, nativeFirst) : positiveSpan(nativeStart, nativeFinish);
+    const nativeTokens = native?.usage?.output_tokens ?? 0;
+    const timingNative = native !== null && (nativeModel !== null || nativeTtft !== null);
+    const calls = seed.call === null ? [] : [
+      _ContextMonitor._trajectoryToolCallValue(
+        step,
+        seed.call,
+        seed.callIndex ?? 0,
+        seed.result,
+        startedAt,
+        resultEnd,
+        seed.parentCallId,
+        seed.depth
+      )
+    ];
+    const label = _ContextMonitor._trajectoryRowLabel(seed);
+    const preview = seed.result !== null ? snippet(_ContextMonitor._trajectoryResultText(seed.result), 160) : seed.call !== null ? _ContextMonitor._trajectoryArgsPreview(seed.call) : _ContextMonitor._trajectoryPreview(step, kind);
+    return {
+      step_index: position,
+      kind,
+      type: text(step.type),
+      source: text(step.source),
+      label,
+      preview,
+      created_at: timingNative && nativeStart !== null ? iso(new Date(nativeStart)) ?? "" : iso(duration !== null ? startedAt : created) ?? "",
+      ended_at: timingNative && nativeStart !== null && nativeModel !== null ? iso(new Date(nativeStart + nativeModel)) : duration !== null ? iso(endedAt) : null,
+      // AGY only persists a completion timestamp. For a model row, the span to
+      // the next row covers inference plus tool dispatch; for an output row it
+      // covers the tool itself. The UI must show the estimate marker.
+      duration_ms: seed.kind === "subtool" ? null : timingNative && nativeModel !== null ? nativeModel : duration,
+      // Every duration here is inferred from adjacent timestamps, including
+      // tool outputs; none of them is a native start/end pair.
+      duration_estimated: seed.kind === "subtool" ? false : timingNative && nativeModel !== null ? false : duration !== null,
+      ttft_ms: nativeTtft,
+      model_ms: timingNative && nativeModel !== null ? nativeModel : null,
+      decode_ms: timingNative ? nativeDecode : null,
+      decode_tokens: timingNative && nativeDecode !== null ? nativeTokens : 0,
+      timing_native: timingNative,
+      model: text(step.model),
+      status: kind === "error" || seed.result !== null && text(seed.result.status) === "ERROR" ? "ERROR" : text(step.status),
+      usage: seed.call === null ? _ContextMonitor._trajectoryUsage(step) : null,
+      tool_calls: calls,
+      text_len: seed.call === null ? content.length : 0,
+      thinking_len: thinking.length,
+      has_detail: Boolean(
+        seed.call !== null || content || thinking || step.error
+      ),
+      source_step_index: Number.isFinite(asInt(step.step_index, Number.NaN)) ? asInt(step.step_index) : null,
+      parent_step_index: parentStepIndex,
+      depth: seed.call === null ? 0 : seed.depth + 1,
+      call_id: seed.callId,
+      call_index: seed.callIndex
+    };
+  }
+  static _emptyUsage() {
+    return {
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+      total_prompt_tokens: 0,
+      cache_hit_rate: 0
+    };
+  }
+  static _addUsage(total, step) {
+    const usage = _ContextMonitor._trajectoryUsage(step);
+    if (usage === null) {
+      return;
+    }
+    total.input_tokens += usage.input_tokens;
+    total.cache_read_tokens += usage.cache_read_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.total_prompt_tokens += usage.total_prompt_tokens;
+  }
+  static _trajectoryStepDetail(turn, step) {
+    const usage = step.usage;
+    const directCalls = turn.steps.filter(
+      (entry) => entry.kind === "tool" && entry.parent_step_index === step.step_index
+    );
+    const toolCounts = /* @__PURE__ */ new Map();
+    for (const call of directCalls) {
+      const name = call.tool_calls[0]?.label || call.label;
+      toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1);
+    }
+    const isModel = step.kind === "assistant";
+    const modelMs = isModel ? step.model_ms ?? step.duration_ms : null;
+    const output = usage?.output_tokens ?? 0;
+    const decodeMs = isModel ? step.decode_ms : null;
+    const decodeTokens = isModel ? step.decode_tokens : 0;
+    const toolMs = step.kind === "tool" || step.kind === "error" ? step.duration_ms : null;
+    return {
+      step_index: step.step_index,
+      kind: step.kind,
+      label: step.label,
+      detail: step.preview,
+      status: step.status,
+      started_at: step.created_at,
+      context_tokens: usage?.total_prompt_tokens ?? 0,
+      output_tokens: output,
+      cache_read_tokens: usage?.cache_read_tokens ?? 0,
+      cache_hit_rate: usage?.cache_hit_rate ?? 0,
+      ttft_ms: isModel ? step.ttft_ms : null,
+      model_ms: modelMs,
+      decode_ms: decodeMs,
+      decode_tokens: decodeTokens,
+      tps: decodeMs !== null && decodeMs >= 20 && decodeTokens > 0 ? roundHalfEven(decodeTokens / decodeMs * 1e3, 1) : null,
+      timing_native: step.timing_native,
+      tool_ms: toolMs,
+      wall_ms: step.duration_ms,
+      tool_calls: [...toolCounts.entries()].map(([name, count]) => ({ name, count })),
+      tool_errors: directCalls.filter(
+        (call) => (call.tool_calls[0]?.status ?? "").toUpperCase() === "ERROR"
+      ).length,
+      tool_pending: directCalls.filter(
+        (call) => (call.tool_calls[0]?.result_step_index ?? null) === null
+      ).length
+    };
+  }
+  /**
+   * Flatten transcript rows into DSH-shaped cells.
+   *
+   * AGY records an assistant row with `tool_calls`, then one `GENERIC` row per
+   * dispatched call. DSH renders one tool row per call, so bind those results
+   * by index and drop the now-consumed result rows. A nested dispatch is only
+   * emitted when the transcript itself carries `sub_calls`; no call hierarchy
+   * is invented for ordinary tools.
+   */
+  static _trajectorySeeds(steps) {
+    const seeds = [];
+    let index = 0;
+    const makeSeed = (kind, source, sourceIndex, options = {}) => ({
+      kind,
+      source,
+      sourceIndex,
+      call: options.call ?? null,
+      callIndex: options.callIndex ?? null,
+      result: options.result ?? null,
+      activityStart: options.activityStart ?? null,
+      activityEnd: options.activityEnd ?? null,
+      callId: options.callId ?? null,
+      parentCallId: options.parentCallId ?? null,
+      depth: options.depth ?? 0,
+      parent: options.parent ?? null
+    });
+    while (index < steps.length) {
+      const step = steps[index];
+      const kind = _ContextMonitor._trajectoryStepKind(step);
+      if (kind !== "assistant") {
+        seeds.push(makeSeed(kind, step, index));
+        index += 1;
+        continue;
+      }
+      seeds.push(makeSeed(kind, step, index));
+      const assistantSeed = seeds[seeds.length - 1];
+      let cursor = index + 1;
+      const results = [];
+      while (cursor < steps.length && steps[cursor].type === "GENERIC") {
+        results.push(steps[cursor]);
+        cursor += 1;
+      }
+      const calls = (Array.isArray(step.tool_calls) ? step.tool_calls : []).slice(
+        0,
+        TRAJECTORY_MAX_CALLS
+      );
+      let previousResult = step.created_at instanceof Date ? step.created_at : null;
+      calls.forEach((call, callIndex) => {
+        const result = results[callIndex] ?? null;
+        const span = result === null ? { start: null, end: null } : _ContextMonitor._trajectoryResultSpan(result);
+        const activityStart = span.start ?? previousResult;
+        const callId = _ContextMonitor._trajectoryCallId(step, call, callIndex);
+        const seed = makeSeed("tool", step, index, {
+          call,
+          callIndex,
+          result,
+          callId,
+          parent: assistantSeed,
+          activityStart,
+          activityEnd: span.end
+        });
+        seeds.push(seed);
+        const subCalls = Array.isArray(call.sub_calls) ? call.sub_calls : [];
+        subCalls.slice(0, TRAJECTORY_MAX_CALLS).forEach((sub, subIndex) => {
+          seeds.push(
+            makeSeed("subtool", step, index, {
+              call: sub,
+              callIndex: subIndex,
+              callId: _ContextMonitor._trajectoryCallId(step, sub, subIndex),
+              parentCallId: callId,
+              depth: 1,
+              parent: seed
+            })
+          );
+        });
+        if (span.end !== null) {
+          previousResult = span.end;
+        }
+      });
+      for (let extra = calls.length; extra < results.length; extra += 1) {
+        seeds.push(
+          makeSeed(
+            _ContextMonitor._trajectoryStepKind(results[extra]),
+            results[extra],
+            cursor - results.length + extra
+          )
+        );
+      }
+      index = cursor;
+    }
+    return seeds;
+  }
+  /**
+   * Group AGY transcript rows into DSH-shaped turns.
+   *
+   * AGY writes a `USER_INPUT` row, then one `PLANNER_RESPONSE` per model step.
+   * The `GENERIC` rows that follow a planner step are tool results, so they
+   * belong to that step's turn rather than opening a new one. A `CHECKPOINT`
+   * is a compaction boundary: rows before it stay in the ledger, but only rows
+   * from the checkpoint onward sit in the live context window.
+   */
+  static _trajectoryTurns(steps, timing) {
+    const turns = [];
+    const seeds = _ContextMonitor._trajectorySeeds(steps);
+    const parentIndexes = /* @__PURE__ */ new Map();
+    const stepObjects = [];
+    const seedByObject = /* @__PURE__ */ new Map();
+    let previousBoundary = null;
+    for (const [projected, seed] of seeds.entries()) {
+      const parent = seed.parent === null ? null : parentIndexes.get(seed.parent) ?? null;
+      const sourceIndex = asInt(seed.source.step_index, Number.NaN);
+      const nativeTiming = timing !== null && Number.isFinite(sourceIndex) ? timing.steps.get(sourceIndex) ?? null : null;
+      const step = _ContextMonitor._trajectorySeedStep(
+        seed,
+        projected,
+        previousBoundary,
+        parent,
+        nativeTiming
+      );
+      parentIndexes.set(seed, step.step_index);
+      stepObjects.push(step);
+      seedByObject.set(step, seed);
+      const resultEnd = seed.activityEnd ?? (seed.result === null ? null : _ContextMonitor._trajectoryResultSpan(seed.result).end);
+      const sourceCreated = seed.source.created_at instanceof Date ? seed.source.created_at : null;
+      if (seed.kind !== "subtool") {
+        if (seed.kind === "tool" && seed.call !== null) {
+          if (resultEnd !== null) previousBoundary = resultEnd;
+        } else if (seed.kind === "tool") {
+          if (sourceCreated !== null) previousBoundary = sourceCreated;
+        } else if (sourceCreated !== null) {
+          previousBoundary = sourceCreated;
+        }
+      }
+    }
+    let current = null;
+    let turnNumber = 0;
+    let pendingLabel = "";
+    const openTurn = (label, kind, at) => {
+      turnNumber = kind === "turn" ? turnNumber + 1 : turnNumber;
+      const turn = {
+        id: kind === "turn" ? `turn-${turnNumber}` : `between-${turnNumber || 0}-${turns.length}`,
+        turn_number: turnNumber,
+        kind,
+        label,
+        started_at: at,
+        ended_at: at,
+        steps: [],
+        usage: _ContextMonitor._emptyUsage(),
+        llm_ms: 0,
+        tool_ms: 0,
+        step_count: 0,
+        wall_ms: null
+      };
+      turns.push(turn);
+      return turn;
+    };
+    const stepEnd = (step) => step.ended_at || step.created_at;
+    stepObjects.forEach((step) => {
+      const kind = step.kind;
+      if (kind === "compaction") {
+        if (current === null) {
+          current = openTurn("\u4E0A\u4E0B\u6587\u538B\u7F29", "between", step.created_at);
+        }
+        current.steps.push(step);
+        current.ended_at = stepEnd(step) || current.started_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+      if (kind === "user") {
+        pendingLabel = _ContextMonitor._trajectoryTurnLabel(
+          seedByObject.get(step)?.source ?? {}
+        ) || "\u7528\u6237\u8F93\u5165";
+        current = openTurn(pendingLabel, "turn", step.created_at);
+        current.steps.push(step);
+        current.ended_at = step.created_at || current.started_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+      if (kind === "assistant") {
+        if (current === null) {
+          current = openTurn(pendingLabel || "\u6A21\u578B\u8C03\u7528", "turn", step.created_at);
+        }
+        current.steps.push(step);
+        const seed = seedByObject.get(step);
+        if (seed) {
+          _ContextMonitor._addUsage(current.usage, seed.source);
+        }
+        current.ended_at = stepEnd(step) || current.ended_at;
+        current.step_count = current.steps.length;
+        return;
+      }
+      if (current === null) {
+        current = openTurn(kind === "system" ? "\u7CFB\u7EDF\u6D88\u606F" : "\u5DE5\u5177\u8F93\u51FA", "between", step.created_at);
+      }
+      current.steps.push(step);
+      current.ended_at = stepEnd(step) || current.ended_at;
+      current.step_count = current.steps.length;
+    });
+    for (const turn of turns) {
+      const startedMs = Date.parse(turn.started_at);
+      const endedMs = Date.parse(turn.ended_at);
+      turn.wall_ms = Number.isFinite(startedMs) && Number.isFinite(endedMs) ? Math.max(0, endedMs - startedMs) : null;
+      turn.usage.cache_hit_rate = rate(
+        turn.usage.cache_read_tokens,
+        turn.usage.total_prompt_tokens
+      );
+      for (const step of turn.steps) {
+        if (step.kind === "assistant") {
+          turn.llm_ms += step.model_ms ?? step.duration_ms ?? 0;
+        } else if ((step.kind === "tool" || step.kind === "subtool" || step.kind === "error") && step.duration_ms !== null) {
+          turn.tool_ms += step.duration_ms;
+        }
+      }
+    }
+    return turns;
+  }
+  /**
+   * Project one conversation into turns plus whole-conversation stats.
+   *
+   * A transcript only ever grows, so the projection is keyed on the transcript
+   * signature: the in-memory WeakMap covers repeat tab switches, and the
+   * on-disk mirror survives a plugin restart. Both are skipped the moment the
+   * transcript grows.
+   */
+  _trajectoryProjection(conversation) {
+    const cached = _ContextMonitor._trajectoryProjectionCache.get(conversation);
+    if (cached !== void 0) return cached;
+    const projection = this._readTrajectoryDiskCache(conversation) ?? (() => {
+      const timing = conversation._agyTiming ?? null;
+      const turns = _ContextMonitor._trajectoryTurns(
+        conversation.steps,
+        timing
+      );
+      return { turns, stats: _ContextMonitor._trajectoryStats(turns) };
+    })();
+    _ContextMonitor._trajectoryProjectionCache.set(conversation, projection);
+    this._writeTrajectoryDiskCache(conversation, projection);
+    return projection;
+  }
+  _trajectoryDiskCachePath(conversation) {
+    const id = text(conversation.id);
+    if (!id) return null;
+    return path4.join(this._trajectoryDiskCacheDir, `${id.replace(/[^\w.-]/g, "_")}.json`);
+  }
+  _readTrajectoryDiskCache(conversation) {
+    const key = text(conversation._trajectoryCacheKey);
+    const target = this._trajectoryDiskCachePath(conversation);
+    if (!key || target === null) return null;
+    try {
+      const cached = this._trajectoryDiskCache.get(target);
+      if (cached && cached.key === key) {
+        return { turns: cached.turns, stats: cached.stats };
+      }
+      const parsed = JSON.parse(fs5.readFileSync(target, "utf8"));
+      if (parsed.v !== 2 || parsed.key !== key || !Array.isArray(parsed.turns)) {
+        return null;
+      }
+      const entry = {
+        key,
+        turns: parsed.turns,
+        stats: parsed.stats
+      };
+      this._trajectoryDiskCache.set(target, entry);
+      return { turns: entry.turns, stats: entry.stats };
+    } catch {
+      return null;
+    }
+  }
+  _writeTrajectoryDiskCache(conversation, projection) {
+    const key = text(conversation._trajectoryCacheKey);
+    const target = this._trajectoryDiskCachePath(conversation);
+    if (!key || target === null) return;
+    try {
+      fs5.mkdirSync(this._trajectoryDiskCacheDir, { recursive: true });
+      atomicWriteText(target, `${JSON.stringify({ v: 2, key, ...projection })}
+`);
+      this._trajectoryDiskCache.set(target, { key, ...projection });
+      this._pruneTrajectoryDiskCache();
+    } catch {
+    }
+  }
+  /** Keep the cache bounded; the newest files survive. */
+  _pruneTrajectoryDiskCache() {
+    const limit = 24;
+    try {
+      const entries = fs5.readdirSync(this._trajectoryDiskCacheDir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".json")).map((entry) => {
+        const file = path4.join(this._trajectoryDiskCacheDir, entry.name);
+        try {
+          return { file, mtimeMs: fs5.statSync(file).mtimeMs };
+        } catch {
+          return null;
+        }
+      }).filter((entry) => entry !== null).sort((left, right) => right.mtimeMs - left.mtimeMs);
+      for (const entry of entries.slice(limit)) {
+        try {
+          fs5.unlinkSync(entry.file);
+          this._trajectoryDiskCache.delete(entry.file);
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
+  static _trajectoryStats(turns) {
+    const totals = _ContextMonitor._emptyUsage();
+    const byKind = {};
+    const byTurn = [];
+    let steps = 0;
+    let llmMs = 0;
+    let toolMs = 0;
+    let decodeMs = 0;
+    let decodeTokens = 0;
+    let ttftMs = 0;
+    let ttftSteps = 0;
+    let nativeTiming = false;
+    let countedTurns = 0;
+    for (const turn of turns) {
+      if (turn.kind === "turn") {
+        countedTurns += 1;
+      }
+      for (const step of turn.steps) {
+        if (step.kind === "assistant") {
+          steps += 1;
+          if (step.timing_native) {
+            nativeTiming = true;
+          }
+        }
+        byKind[step.kind] = (byKind[step.kind] ?? 0) + 1;
+      }
+      const startedMs = turn.started_at && Number.isFinite(Date.parse(turn.started_at)) ? Date.parse(turn.started_at) : null;
+      const endedMs = turn.ended_at && Number.isFinite(Date.parse(turn.ended_at)) ? Date.parse(turn.ended_at) : null;
+      const turnWall = startedMs !== null && endedMs !== null ? Math.max(0, endedMs - startedMs) : null;
+      totals.input_tokens += turn.usage.input_tokens;
+      totals.cache_read_tokens += turn.usage.cache_read_tokens;
+      totals.output_tokens += turn.usage.output_tokens;
+      totals.total_prompt_tokens += turn.usage.total_prompt_tokens;
+      llmMs += turn.llm_ms;
+      toolMs += turn.tool_ms;
+      const modelSteps = turn.steps.filter(
+        (step) => step.kind === "assistant" && step.usage !== null
+      );
+      const turnDecodeMs = modelSteps.reduce(
+        (sum, step) => step.decode_ms !== null && step.decode_ms >= 20 ? sum + step.decode_ms : sum,
+        0
+      );
+      const turnDecodeTokens = modelSteps.reduce(
+        (sum, step) => step.decode_ms !== null && step.decode_ms >= 20 ? sum + step.decode_tokens : sum,
+        0
+      );
+      const turnTtftMs = modelSteps.reduce(
+        (sum, step) => sum + (step.ttft_ms ?? 0),
+        0
+      );
+      const turnTtftSteps = modelSteps.filter(
+        (step) => step.ttft_ms !== null
+      ).length;
+      decodeMs += turnDecodeMs;
+      decodeTokens += turnDecodeTokens;
+      ttftMs += turnTtftMs;
+      ttftSteps += turnTtftSteps;
+      const directCalls = turn.steps.filter(
+        (step) => step.kind === "tool" || step.kind === "subtool"
+      );
+      const toolCounts = /* @__PURE__ */ new Map();
+      for (const call of directCalls) {
+        const name = call.tool_calls[0]?.label || call.label || "\u5DE5\u5177";
+        toolCounts.set(name, (toolCounts.get(name) ?? 0) + 1);
+      }
+      const visibleContext = modelSteps.reduce(
+        (last, step) => step.usage?.total_prompt_tokens ?? last,
+        0
+      );
+      byTurn.push({
+        turn_number: turn.turn_number,
+        kind: turn.kind,
+        label: turn.label,
+        started_at: turn.started_at,
+        ended_at: turn.ended_at,
+        wall_ms: turnWall,
+        steps: turn.steps.length,
+        context_tokens: visibleContext,
+        context_cumulative_tokens: turn.usage.total_prompt_tokens,
+        input_tokens: turn.usage.input_tokens,
+        cache_read_tokens: turn.usage.cache_read_tokens,
+        output_tokens: turn.usage.output_tokens,
+        total_prompt_tokens: turn.usage.total_prompt_tokens,
+        cache_hit_rate: turn.usage.cache_hit_rate,
+        llm_ms: turn.llm_ms,
+        tool_ms: turn.tool_ms,
+        ttft_ms: turnTtftSteps > 0 ? turnTtftMs : null,
+        ttft_steps: turnTtftSteps,
+        decode_ms: turnDecodeMs > 0 ? turnDecodeMs : null,
+        decode_tokens: turnDecodeTokens,
+        tps: turnDecodeMs > 0 && turnDecodeTokens > 0 ? roundHalfEven(turnDecodeTokens / turnDecodeMs * 1e3, 1) : null,
+        tool_calls: [...toolCounts.entries()].map(([name, count]) => ({ name, count })),
+        tool_errors: directCalls.filter(
+          (call) => (call.tool_calls[0]?.status ?? "").toUpperCase() === "ERROR"
+        ).length,
+        events: turn.steps.filter(
+          (step) => step.kind === "compaction" || step.kind === "system" || step.kind === "error"
+        ).map((step) => _ContextMonitor._trajectoryStepDetail(turn, step)),
+        step_details: turn.steps.filter((step) => step.kind === "assistant").map((step) => _ContextMonitor._trajectoryStepDetail(turn, step))
+      });
+    }
+    totals.cache_hit_rate = rate(totals.cache_read_tokens, totals.total_prompt_tokens);
+    return {
+      turns: countedTurns,
+      steps,
+      llm_ms: llmMs,
+      tool_ms: toolMs,
+      ttft_ms: ttftSteps > 0 ? ttftMs : null,
+      ttft_steps: ttftSteps,
+      decode_ms: decodeMs > 0 ? decodeMs : null,
+      decode_tokens: decodeTokens,
+      input_tokens: totals.input_tokens,
+      cache_read_tokens: totals.cache_read_tokens,
+      output_tokens: totals.output_tokens,
+      total_prompt_tokens: totals.total_prompt_tokens,
+      cache_hit_rate: totals.cache_hit_rate,
+      estimated: !nativeTiming,
+      by_kind: byKind,
+      by_turn: byTurn
+    };
+  }
   static _latestUsageStep(steps) {
     for (let index = steps.length - 1; index >= 0; index -= 1) {
       const step = steps[index];
@@ -2056,7 +3875,7 @@ var ContextMonitor = class _ContextMonitor {
     steps.forEach((step, position) => {
       if (step.type === "USER_INPUT") {
         lastUserPos = position;
-        lastUserText = snippet(step.content);
+        lastUserText = _ContextMonitor._trajectoryTurnLabel(step);
         return;
       }
       if (!USAGE_TYPES.has(step.type)) {
@@ -2129,13 +3948,13 @@ var ContextMonitor = class _ContextMonitor {
       if (["read_file", "read", "view_file", "open_file"].includes(name)) {
         const target = argValue(args, "Path", "path", "TargetFile", "file_path");
         if (target) {
-          return snippet(`\u8BFB\u53D6: ${path2.basename(target)}`, 60);
+          return snippet(`\u8BFB\u53D6: ${path4.basename(target)}`, 60);
         }
       }
       if (["write_file", "edit_file", "replace_file_content"].includes(name)) {
         const target = argValue(args, "Path", "path", "TargetFile", "file_path");
         if (target) {
-          return snippet(`\u7F16\u8F91: ${path2.basename(target)}`, 60);
+          return snippet(`\u7F16\u8F91: ${path4.basename(target)}`, 60);
         }
       }
       if (["run_command", "bash", "shell"].includes(name)) {
@@ -2152,7 +3971,7 @@ var ContextMonitor = class _ContextMonitor {
   }
   // -- MCP tools ---------------------------------------------------------
   _scanMcp() {
-    const root = path2.join(this.antigravityDir, "mcp");
+    const root = path4.join(this.antigravityDir, "mcp");
     const rootSignature = isDir(root) ? statSignature(root) : null;
     const signature = `${root}|${rootSignature?.mtimeNs ?? 0n}`;
     if (this._mcpSig === signature) {
@@ -2160,25 +3979,25 @@ var ContextMonitor = class _ContextMonitor {
     }
     const servers = [];
     if (isDir(root)) {
-      for (const serverName of sortedEntries(root, (entry) => isDir(path2.join(root, entry)))) {
-        const serverDir = path2.join(root, serverName);
+      for (const serverName of sortedEntries(root, (entry) => isDir(path4.join(root, entry)))) {
+        const serverDir = path4.join(root, serverName);
         const tools = [];
         const schemaNames = sortedEntries(
           serverDir,
-          (entry) => entry.endsWith(".json") && isFile(path2.join(serverDir, entry))
+          (entry) => entry.endsWith(".json") && isFile(path4.join(serverDir, entry))
         );
         for (const schemaName of schemaNames) {
-          const schemaPath = path2.join(serverDir, schemaName);
+          const schemaPath = path4.join(serverDir, schemaName);
           let data;
           try {
-            data = JSON.parse(fs3.readFileSync(schemaPath, "utf8"));
+            data = JSON.parse(fs5.readFileSync(schemaPath, "utf8"));
           } catch {
             continue;
           }
           if (!isRecord(data)) {
             continue;
           }
-          const name = text(data.name) || path2.basename(schemaName, path2.extname(schemaName));
+          const name = text(data.name) || path4.basename(schemaName, path4.extname(schemaName));
           const tokens = Math.max(25, estimateTokens(pyJsonDumps(data))) + 12;
           tools.push({ name, tokens, path: schemaPath });
         }
@@ -2272,10 +4091,10 @@ var ContextMonitor = class _ContextMonitor {
   // -- Skills ------------------------------------------------------------
   _skillPaths() {
     const entries = [];
-    const builtin = path2.join(this.antigravityDir, "builtin", "skills");
+    const builtin = path4.join(this.antigravityDir, "builtin", "skills");
     if (isDir(builtin)) {
-      for (const name of sortedEntries(builtin, (entry) => isDir(path2.join(builtin, entry)))) {
-        const candidate = path2.join(builtin, name, "SKILL.md");
+      for (const name of sortedEntries(builtin, (entry) => isDir(path4.join(builtin, entry)))) {
+        const candidate = path4.join(builtin, name, "SKILL.md");
         if (isFile(candidate)) {
           entries.push([candidate, "builtin"]);
         }
@@ -2284,17 +4103,17 @@ var ContextMonitor = class _ContextMonitor {
     if (isDir(this.pluginsDir)) {
       for (const pluginName of sortedEntries(
         this.pluginsDir,
-        (entry) => isDir(path2.join(this.pluginsDir, entry))
+        (entry) => isDir(path4.join(this.pluginsDir, entry))
       )) {
-        const skillsDir = path2.join(this.pluginsDir, pluginName, "skills");
+        const skillsDir = path4.join(this.pluginsDir, pluginName, "skills");
         if (!isDir(skillsDir)) {
           continue;
         }
         for (const skillName of sortedEntries(
           skillsDir,
-          (entry) => isDir(path2.join(skillsDir, entry))
+          (entry) => isDir(path4.join(skillsDir, entry))
         )) {
-          const candidate = path2.join(skillsDir, skillName, "SKILL.md");
+          const candidate = path4.join(skillsDir, skillName, "SKILL.md");
           if (isFile(candidate)) {
             entries.push([candidate, "plugin"]);
           }
@@ -2316,12 +4135,12 @@ var ContextMonitor = class _ContextMonitor {
     for (const [target, source] of entries) {
       let content;
       try {
-        content = fs3.readFileSync(target, "utf8");
+        content = fs5.readFileSync(target, "utf8");
       } catch {
         continue;
       }
       const meta = _ContextMonitor._frontmatter(content);
-      const name = meta.name || path2.basename(path2.dirname(target));
+      const name = meta.name || path4.basename(path4.dirname(target));
       const description = meta.description || "";
       skills.push({
         name,
@@ -2412,7 +4231,7 @@ var ContextMonitor = class _ContextMonitor {
     }
     let content;
     try {
-      content = fs3.readFileSync(target, "utf8");
+      content = fs5.readFileSync(target, "utf8");
     } catch {
       return 0;
     }
@@ -2434,51 +4253,51 @@ var ContextMonitor = class _ContextMonitor {
     if (isDir(this.pluginsDir)) {
       for (const pluginName of sortedEntries(
         this.pluginsDir,
-        (entry) => isDir(path2.join(this.pluginsDir, entry))
+        (entry) => isDir(path4.join(this.pluginsDir, entry))
       )) {
-        const rulesDir = path2.join(this.pluginsDir, pluginName, "rules");
+        const rulesDir = path4.join(this.pluginsDir, pluginName, "rules");
         if (!isDir(rulesDir)) {
           continue;
         }
         for (const name of sortedEntries(rulesDir, (entry) => {
-          const target = path2.join(rulesDir, entry);
-          return isFile(target) && [".md", ".mdc"].includes(path2.extname(target).toLowerCase());
+          const target = path4.join(rulesDir, entry);
+          return isFile(target) && [".md", ".mdc"].includes(path4.extname(target).toLowerCase());
         })) {
-          add(path2.join(rulesDir, name), "rule");
+          add(path4.join(rulesDir, name), "rule");
         }
       }
     }
     if (projectRoot) {
       const root = expandUser(projectRoot);
       for (const name of ["AGENTS.md", "CLAUDE.md"]) {
-        const candidate = path2.join(root, name);
+        const candidate = path4.join(root, name);
         if (isFile(candidate)) {
           add(candidate, "workspace");
         }
       }
-      const rulesDir = path2.join(root, ".gemini", "rules");
+      const rulesDir = path4.join(root, ".gemini", "rules");
       if (isDir(rulesDir)) {
         for (const name of sortedEntries(rulesDir, (entry) => {
-          const target = path2.join(rulesDir, entry);
+          const target = path4.join(rulesDir, entry);
           return entry.endsWith(".md") && isFile(target);
         })) {
-          add(path2.join(rulesDir, name), "workspace");
+          add(path4.join(rulesDir, name), "workspace");
         }
       }
     }
-    const knowledge = path2.join(this.antigravityDir, "knowledge");
+    const knowledge = path4.join(this.antigravityDir, "knowledge");
     if (isDir(knowledge)) {
       const found = [];
       const walk = (directory) => {
         let names;
         try {
-          names = fs3.readdirSync(directory);
+          names = fs5.readdirSync(directory);
         } catch {
           return;
         }
         names.sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
         for (const name of names) {
-          const target = path2.join(directory, name);
+          const target = path4.join(directory, name);
           if (isDir(target)) {
             walk(target);
           } else if (name.endsWith(".md") && isFile(target)) {
@@ -2492,7 +4311,7 @@ var ContextMonitor = class _ContextMonitor {
       }
     }
     return entries.map(([target, kind]) => ({
-      name: kind === "knowledge" ? path2.relative(knowledge, target) : path2.basename(target, path2.extname(target)),
+      name: kind === "knowledge" ? path4.relative(knowledge, target) : path4.basename(target, path4.extname(target)),
       kind,
       tokens: this._cachedFileTokens(target),
       path: normPath(target)
@@ -2525,6 +4344,7 @@ var ContextMonitor = class _ContextMonitor {
   }
   _emptyContext(settings) {
     const limit = windowLimitFor("", asInt(settings.context_window_override));
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
     return {
       conversation_id: null,
       title: "",
@@ -2548,7 +4368,8 @@ var ContextMonitor = class _ContextMonitor {
         ["system_tools", "\u7CFB\u7EDF\u5DE5\u5177"],
         ["mcp_tools", "MCP \u5DE5\u5177"],
         ["skills", "\u6280\u80FD"],
-        ["memory_files", "\u89C4\u5219\u4E0E\u8BB0\u5FC6"]
+        ["memory_files", "\u89C4\u5219\u4E0E\u8BB0\u5FC6"],
+        ["host_context", "\u5BBF\u4E3B\u4E0A\u4E0B\u6587"]
       ].map(([key, label]) => ({
         key,
         label,
@@ -2568,8 +4389,40 @@ var ContextMonitor = class _ContextMonitor {
         memory_files: { total_count: 0, items: [] }
       },
       turns: [],
-      turn_summary: _ContextMonitor._turnSummary([])
+      turn_summary: _ContextMonitor._turnSummary([]),
+      warn_pct: settings.context_warn_pct,
+      critical_pct: settings.context_critical_pct,
+      ttl_warning_enabled: settings.ttl_warning_enabled,
+      ttl_window_sec: ttlWindowSec,
+      ttl_remaining_sec: ttlWindowSec,
+      ttl_risk: false,
+      active_project_root: null,
+      session_usage: sessionUsageFromSteps([]),
+      main_session_usage: sessionUsageFromSteps([])
     };
+  }
+  /** Exact session-cumulative main-session usage for one conversation. */
+  sessionUsage(conversationId) {
+    const id = typeof conversationId === "string" ? conversationId.trim() : "";
+    if (id) {
+      const target = path4.join(
+        this.antigravityDir,
+        "brain",
+        id,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl"
+      );
+      return sessionUsageFromSteps(this._loadTranscript(target));
+    }
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const active = this._selectActive(conversations, null, null, now);
+    return sessionUsageFromSteps(active ? active.steps : []);
+  }
+  session_usage(conversationId) {
+    return this.sessionUsage(conversationId);
   }
   _buildContext(conversation, settings, now) {
     if (conversation === null) {
@@ -2627,21 +4480,17 @@ var ContextMonitor = class _ContextMonitor {
       system_tools: systemTools,
       mcp_tools: mcpLoaded,
       skills: skillsTotal,
-      memory_files: memoryTotal
+      memory_files: memoryTotal,
+      host_context: 0
     };
     if (totalUsed > 0) {
-      const fixedKeys = ["system_prompt", "system_tools", "mcp_tools", "skills", "memory_files"];
-      let fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
-      if (fixed > totalUsed && fixed) {
-        const scale = totalUsed / fixed;
-        for (const key of fixedKeys) {
-          bucketTokens[key] = Math.trunc(bucketTokens[key] * scale);
-        }
-        fixed = fixedKeys.reduce((sum, key) => sum + bucketTokens[key], 0);
-      }
-      bucketTokens.messages = Math.max(0, totalUsed - fixed);
+      totalUsed = reconcileContextBuckets(bucketTokens, totalUsed);
     } else if (latestCheckpoint !== null) {
-      totalUsed = bucketTokens.messages + bucketTokens.system_prompt + bucketTokens.system_tools + bucketTokens.mcp_tools + bucketTokens.skills + bucketTokens.memory_files;
+      totalUsed = bucketTokens.messages + bucketTokens.system_prompt + bucketTokens.system_tools + bucketTokens.mcp_tools + bucketTokens.skills + bucketTokens.memory_files + bucketTokens.host_context;
+    } else {
+      for (const key of Object.keys(bucketTokens)) {
+        bucketTokens[key] = 0;
+      }
     }
     const definitions = [
       ["messages", "\u6D88\u606F", activeSteps.length, false, false],
@@ -2649,7 +4498,8 @@ var ContextMonitor = class _ContextMonitor {
       ["system_tools", "\u7CFB\u7EDF\u5DE5\u5177", 0, true, false],
       ["mcp_tools", "MCP \u5DE5\u5177", mcp.loaded_count, true, true],
       ["skills", "\u6280\u80FD", skills.total_count, true, true],
-      ["memory_files", "\u89C4\u5219\u4E0E\u8BB0\u5FC6", memoryItems.length, true, true]
+      ["memory_files", "\u89C4\u5219\u4E0E\u8BB0\u5FC6", memoryItems.length, true, true],
+      ["host_context", "\u5BBF\u4E3B\u4E0A\u4E0B\u6587", 0, true, false]
     ];
     const buckets = definitions.map(([key, label, count, estimated, expandable]) => ({
       key,
@@ -2679,6 +4529,10 @@ var ContextMonitor = class _ContextMonitor {
     const lastActivity = conversation.updated_dt;
     const idleSec = Math.max(0, (now.getTime() - lastActivity.getTime()) / 1e3);
     const freeTokens = Math.max(0, limit - totalUsed - autocompactBuffer);
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
+    const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
+    const ttlRemainingSec = Math.max(0, ttlWindowSec - idleSec);
+    const ttlRisk = settings.ttl_warning_enabled !== false && totalUsed >= 1e5 && ttlRemainingSec <= ttlWarnSec;
     return {
       conversation_id: conversation.id,
       title: conversation.title,
@@ -2715,7 +4569,16 @@ var ContextMonitor = class _ContextMonitor {
         }
       },
       turns: publicTurns,
-      turn_summary: _ContextMonitor._turnSummary(turns)
+      turn_summary: _ContextMonitor._turnSummary(turns),
+      warn_pct: settings.context_warn_pct,
+      critical_pct: settings.context_critical_pct,
+      ttl_warning_enabled: settings.ttl_warning_enabled !== false,
+      ttl_window_sec: ttlWindowSec,
+      ttl_remaining_sec: roundHalfEven(ttlRemainingSec, 1),
+      ttl_risk: ttlRisk,
+      active_project_root: conversation.project_root ?? null,
+      session_usage: sessionUsageFromSteps(steps),
+      main_session_usage: sessionUsageFromSteps(steps)
     };
   }
   static _publicTurn(turn) {
@@ -2762,9 +4625,14 @@ var ContextMonitor = class _ContextMonitor {
     }
     const totalUsed = context.total_used_tokens;
     const limit = context.window_limit;
-    const warnTokens = asInt(settings.compact_warn_tokens, 15e4);
-    const criticalLine = Math.max(warnTokens * 2, Math.trunc(limit * 0.7));
-    if (totalUsed >= criticalLine || totalUsed >= 35e4) {
+    const warnPct = Math.max(30, Math.min(90, asInt(settings.context_warn_pct, 60)));
+    const criticalPct = Math.max(
+      Math.max(warnPct + 5, 40),
+      Math.min(98, asInt(settings.context_critical_pct, 80))
+    );
+    const warnTokens = Math.max(0, roundHalfEven(limit * (warnPct / 100)));
+    const criticalLine = Math.max(0, roundHalfEven(limit * (criticalPct / 100)));
+    if (totalUsed >= criticalLine && criticalLine > 0) {
       alerts.push({
         id: "context_critical",
         severity: "critical",
@@ -2800,14 +4668,19 @@ var ContextMonitor = class _ContextMonitor {
     if (latestTurn !== null && latestTurn.dt instanceof Date) {
       idleSec = Math.max(0, (this._clock().getTime() - latestTurn.dt.getTime()) / 1e3);
     }
-    if (totalUsed >= 1e5 && idleSec >= 240 && idleSec <= 3600) {
+    const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
+    const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
+    const ttlRemainingSec = Math.max(0, ttlWindowSec - idleSec);
+    if (settings.ttl_warning_enabled !== false && totalUsed >= 1e5 && idleSec >= 240 && idleSec <= 3600 && ttlRemainingSec <= ttlWarnSec) {
       const minutes = Math.trunc(idleSec / 60);
       const severity = totalUsed >= 15e4 ? "warning" : "info";
       alerts.push({
         id: "cache_ttl_risk",
         severity,
         title: `\u4E0A\u4E0B\u6587\u8F83\u91CD\u4E14\u5DF2\u9759\u9ED8 ${minutes} \u5206\u949F\uFF0C\u7F13\u5B58\u53EF\u80FD\u5373\u5C06\u5931\u6548`,
-        detail: `\u5F53\u524D\u4E0A\u4E0B\u6587 ${formatCommaInt(totalUsed)} tokens\uFF0C\u8DDD\u4E0A\u4E00\u8F6E\u5DF2 ${minutes} \u5206\u949F\u3002\u7F13\u5B58 TTL \u901A\u5E38\u4E3A 5~60 \u5206\u949F\uFF0C\u8FC7\u671F\u540E\u7EE7\u7EED\u4F1A\u5168\u91CF\u91CD\u7B97\u63D0\u793A\u8BCD\u3002`,
+        detail: `\u5F53\u524D\u4E0A\u4E0B\u6587 ${formatCommaInt(totalUsed)} tokens\uFF0C\u8DDD\u4E0A\u4E00\u8F6E\u5DF2 ${minutes} \u5206\u949F\u3002\u4F30\u7B97\u7F13\u5B58 TTL \u7A97\u53E3\u4E3A ${Math.round(ttlWindowSec / 60)} \u5206\u949F\uFF0C\u5269\u4F59\u7EA6 ${Math.round(
+          ttlRemainingSec
+        )} \u79D2\u3002`,
         action_hint: "\u7EE7\u7EED\u524D\u5EFA\u8BAE /compact\uFF0C\u6216\u5728\u7F13\u5B58\u8FC7\u671F\u540E\u91CD\u65B0\u5F00\u59CB\u4EFB\u52A1\u3002"
       });
     }
@@ -2826,9 +4699,13 @@ var ContextMonitor = class _ContextMonitor {
     return leftNorm === rightNorm || leftNorm.startsWith(`${rightNorm}/`) || rightNorm.startsWith(`${leftNorm}/`);
   }
   _selectActive(conversations, conversationId, projectRoot, now) {
-    if (conversationId && conversationId !== "auto" && conversationId !== "__auto__") {
-      const exact = conversations.find((conversation) => conversation.id === conversationId);
-      if (exact) {
+    const wantsAllProjects = projectRoot === "__all__";
+    const requestedId = conversationId && conversationId !== "auto" && conversationId !== "__auto__" ? conversationId : null;
+    if (!wantsAllProjects && requestedId) {
+      const exact = conversations.find((conversation) => conversation.id === requestedId);
+      if (exact && // An explicitly requested id is authoritative even before the monitor
+      // has inferred its project (a brand-new 0-message conversation).
+      (!projectRoot || !exact.project_root || _ContextMonitor._projectMatches(exact.project_root, projectRoot))) {
         return exact;
       }
     }
@@ -2839,17 +4716,25 @@ var ContextMonitor = class _ContextMonitor {
     if (candidates.length === 0) {
       return null;
     }
-    if (projectRoot) {
-      const matched = candidates.find(
-        (conversation) => _ContextMonitor._projectMatches(conversation.project_root, projectRoot) && (now.getTime() - conversation.updated_dt.getTime()) / 1e3 <= 86400
+    if (projectRoot && projectRoot !== "__all__") {
+      const matching = candidates.filter(
+        (conversation) => _ContextMonitor._projectMatches(conversation.project_root, projectRoot)
+      );
+      const matched = matching.find(
+        (conversation) => (now.getTime() - conversation.updated_dt.getTime()) / 1e3 <= 86400
       );
       const newest = conversations[0];
-      if (newest && !newest.project_root && (now.getTime() - newest.updated_dt.getTime()) / 1e3 <= 300 && (!matched || newest.updated_dt.getTime() > matched.updated_dt.getTime())) {
+      const unprojectedAllowed = newest && !newest.project_root && (newest.turns_count > 0 || requestedId && newest.id === requestedId || !requestedId && matching.length === 0);
+      if (unprojectedAllowed && (now.getTime() - newest.updated_dt.getTime()) / 1e3 <= 300 && (!matched || newest.updated_dt.getTime() > matched.updated_dt.getTime())) {
         return newest;
       }
       if (matched) {
         return matched;
       }
+      if (matching.length) {
+        return matching[0];
+      }
+      return null;
     }
     return candidates[0];
   }
@@ -2902,7 +4787,7 @@ var ContextMonitor = class _ContextMonitor {
     }
     let data;
     try {
-      data = JSON.parse(fs3.readFileSync(target, "utf8"));
+      data = JSON.parse(fs5.readFileSync(target, "utf8"));
     } catch {
       return null;
     }
@@ -2917,7 +4802,7 @@ var ContextMonitor = class _ContextMonitor {
     if (isRecord(tele)) {
       return tele;
     }
-    const stdout = meta.stdout_path || path2.join(jobDir, "stdout.log");
+    const stdout = meta.stdout_path || path4.join(jobDir, "stdout.log");
     const target = String(stdout);
     const signature = statSignature(target);
     if (!signature) {
@@ -2942,17 +4827,17 @@ var ContextMonitor = class _ContextMonitor {
       return [];
     }
     const jobs = [];
-    for (const jobName of sortedEntries(jobsDir, (entry) => isDir(path2.join(jobsDir, entry)))) {
-      const jobDir = path2.join(jobsDir, jobName);
-      let metaPath = path2.join(jobDir, "meta.json");
+    for (const jobName of sortedEntries(jobsDir, (entry) => isDir(path4.join(jobsDir, entry)))) {
+      const jobDir = path4.join(jobsDir, jobName);
+      let metaPath = path4.join(jobDir, "meta.json");
       if (!isFile(metaPath)) {
-        metaPath = path2.join(jobDir, "job.json");
+        metaPath = path4.join(jobDir, "job.json");
       }
       const meta = this._readJsonCached(metaPath);
       if (!meta || Object.keys(meta).length === 0) {
         continue;
       }
-      const executor = text(meta.executor) || path2.basename(path2.dirname(metaPath)).split("-")[0];
+      const executor = text(meta.executor) || path4.basename(path4.dirname(metaPath)).split("-")[0];
       const created = epoch(meta.created_at);
       const started = epoch(meta.started_at);
       const startEpoch = started !== null ? started : created;
@@ -2962,6 +4847,7 @@ var ContextMonitor = class _ContextMonitor {
         model: text(meta.resolved_model) || text(meta.model) || text(meta.requested_model),
         project_root: text(meta.project_root) || null,
         project_name: text(meta.project_name),
+        origin_conversation_id: text(meta.origin_conversation_id) || null,
         status: text(meta.status),
         start_epoch: startEpoch,
         telemetry: this._jobTelemetry(jobDir, meta, executor)
@@ -2970,7 +4856,7 @@ var ContextMonitor = class _ContextMonitor {
     return jobs;
   }
   _scanJobs() {
-    return this._scanJobsDir(path2.join(this.stateDir, "jobs"));
+    return this._scanJobsDir(path4.join(this.stateDir, "jobs"));
   }
   // -- usage -------------------------------------------------------------
   static _weeklyReset(now, weekday, hour) {
@@ -3425,6 +5311,350 @@ var ContextMonitor = class _ContextMonitor {
     };
   }
   // -- public snapshot ---------------------------------------------------
+  static _trajectoryConversationRefs(conversations) {
+    return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => ({
+      id: text(conversation.id),
+      title: text(conversation.title),
+      project_name: text(conversation.project_name),
+      updated_at: iso(conversation.updated_dt) ?? "",
+      turns_count: asInt(conversation.turns_count)
+    }));
+  }
+  /**
+   * Local executor jobs are the second half of the loop: the AGY transcript
+   * says what the product agent decided, job stdout/stderr says what the
+   * worker actually did. Keep the list shallow; full logs load on demand.
+   */
+  _trajectoryExecutors(projectRoot) {
+    const jobsDir = path4.join(this.stateDir, "jobs");
+    if (!isDir(jobsDir)) {
+      return [];
+    }
+    const out = [];
+    const names = sortedEntries(jobsDir, (entry) => isDir(path4.join(jobsDir, entry))).reverse();
+    for (const name of names) {
+      if (out.length >= 40) break;
+      const jobDir = path4.join(jobsDir, name);
+      let metaPath = path4.join(jobDir, "meta.json");
+      if (!isFile(metaPath)) metaPath = path4.join(jobDir, "job.json");
+      const meta = this._readJsonCached(metaPath);
+      if (!meta || Object.keys(meta).length === 0) continue;
+      const jobRoot = text(meta.project_root) || null;
+      if (projectRoot && projectRoot !== "__all__" && !_ContextMonitor._projectMatches(jobRoot, projectRoot)) {
+        continue;
+      }
+      const telemetry = this._jobTelemetry(jobDir, meta, text(meta.executor));
+      const stdoutPath = text(meta.stdout_path) || path4.join(jobDir, "stdout.log");
+      const stderrPath = text(meta.stderr_path) || path4.join(jobDir, "stderr.log");
+      const stdout = _ContextMonitor._readLogTail(stdoutPath, 4e3);
+      const stderr = _ContextMonitor._readLogTail(stderrPath, 2e3);
+      const created = epoch(meta.created_at);
+      const finished = epoch(meta.finished_at);
+      const duration = created !== null && finished !== null ? Math.max(0, Math.round((finished - created) * 1e3)) : null;
+      const events = stdout.split(/\r?\n/).filter((line) => line.trim().startsWith("{")).length;
+      out.push({
+        job_id: text(meta.job_id) || name,
+        title: text(meta.task_title) || text(meta.title) || name,
+        executor: text(meta.executor) || name.split("-")[0],
+        model: text(meta.resolved_model) || text(meta.model) || "",
+        status: text(meta.status),
+        project_name: text(meta.project_name) || (jobRoot ? path4.basename(jobRoot) : ""),
+        project_root: jobRoot,
+        created_at: created !== null ? iso(new Date(created * 1e3)) ?? "" : "",
+        finished_at: finished !== null ? iso(new Date(finished * 1e3)) ?? "" : "",
+        duration_ms: duration,
+        exit_code: typeof meta.exit_code === "number" ? meta.exit_code : null,
+        input_tokens: asInt(telemetry.input_tokens),
+        cache_read_tokens: asInt(telemetry.cached_input_tokens) || asInt(telemetry.cache_read_tokens),
+        cache_creation_tokens: asInt(telemetry.cache_creation_tokens),
+        output_tokens: asInt(telemetry.output_tokens),
+        total_tokens: asInt(telemetry.total_tokens) || asInt(telemetry.input_tokens) + asInt(telemetry.output_tokens) + asInt(telemetry.cached_input_tokens),
+        stdout_preview: snippet(stdout, 180),
+        stderr_preview: snippet(stderr, 160),
+        stdout_lines: stdout ? _ContextMonitor._countLines(stdoutPath) : 0,
+        stderr_lines: stderr ? _ContextMonitor._countLines(stderrPath) : 0,
+        event_count: events
+      });
+    }
+    return out;
+  }
+  static _countLines(target) {
+    try {
+      const content = fs5.readFileSync(target, "utf8");
+      return content ? content.split(/\r?\n/).length - (content.endsWith("\n") ? 1 : 0) : 0;
+    } catch {
+      return 0;
+    }
+  }
+  static _readLogTail(target, limit) {
+    try {
+      const content = fs5.readFileSync(target, "utf8");
+      if (content.length <= limit) return content;
+      return content.slice(content.length - limit);
+    } catch {
+      return "";
+    }
+  }
+  static _readWholeLog(target) {
+    try {
+      return fs5.readFileSync(target, "utf8");
+    } catch {
+      return "";
+    }
+  }
+  trajectoryExecutorDetail(jobId, maxChars = TRAJECTORY_DETAIL_CHARS) {
+    const jobsDir = path4.join(this.stateDir, "jobs");
+    const jobDir = path4.join(jobsDir, jobId);
+    if (!jobId || !isDir(jobDir)) return null;
+    let metaPath = path4.join(jobDir, "meta.json");
+    if (!isFile(metaPath)) metaPath = path4.join(jobDir, "job.json");
+    const meta = this._readJsonCached(metaPath);
+    if (!meta) return null;
+    const limit = Math.max(1e3, Math.min(maxChars, TRAJECTORY_DETAIL_CHARS * 2));
+    const stdoutPath = text(meta.stdout_path) || path4.join(jobDir, "stdout.log");
+    const stderrPath = text(meta.stderr_path) || path4.join(jobDir, "stderr.log");
+    const stdout = _ContextMonitor._clipTrajectoryDetail(
+      _ContextMonitor._readWholeLog(stdoutPath),
+      limit
+    );
+    const stderr = _ContextMonitor._clipTrajectoryDetail(
+      _ContextMonitor._readWholeLog(stderrPath),
+      limit
+    );
+    return {
+      surface: "trajectory_executor",
+      job_id: jobId,
+      stdout: stdout.text,
+      stderr: stderr.text,
+      truncated: stdout.truncated || stderr.truncated
+    };
+  }
+  static _trajectoryPaginate(turns, limit, beforeStep) {
+    const entries = [];
+    for (const turn of turns) {
+      for (const step of turn.steps) {
+        if (beforeStep !== null && step.step_index >= beforeStep) {
+          continue;
+        }
+        entries.push({ turn, step });
+      }
+    }
+    const selected = entries.slice(Math.max(0, entries.length - limit));
+    const grouped = /* @__PURE__ */ new Map();
+    for (const entry of selected) {
+      let turn = grouped.get(entry.turn.id);
+      if (!turn) {
+        turn = { ...entry.turn, steps: [] };
+        grouped.set(entry.turn.id, turn);
+      }
+      turn.steps.push(entry.step);
+    }
+    const paginated = [];
+    for (const turn of turns) {
+      const subset = grouped.get(turn.id);
+      if (!subset || subset.steps.length === 0) {
+        continue;
+      }
+      subset.step_count = subset.steps.length;
+      const lastStep = subset.steps[subset.steps.length - 1];
+      subset.ended_at = lastStep.ended_at || lastStep.created_at || turn.ended_at;
+      subset.usage = _ContextMonitor._emptyUsage();
+      subset.llm_ms = 0;
+      subset.tool_ms = 0;
+      for (const step of subset.steps) {
+        if (step.usage !== null) {
+          subset.usage.input_tokens += step.usage.input_tokens;
+          subset.usage.cache_read_tokens += step.usage.cache_read_tokens;
+          subset.usage.output_tokens += step.usage.output_tokens;
+          subset.usage.total_prompt_tokens += step.usage.total_prompt_tokens;
+        }
+        if (step.kind === "assistant" && step.duration_ms !== null) {
+          subset.llm_ms += step.duration_ms;
+        } else if ((step.kind === "tool" || step.kind === "subtool" || step.kind === "error") && step.duration_ms !== null) {
+          subset.tool_ms += step.duration_ms;
+        }
+      }
+      subset.usage.cache_hit_rate = rate(
+        subset.usage.cache_read_tokens,
+        subset.usage.total_prompt_tokens
+      );
+      paginated.push(subset);
+    }
+    return { turns: paginated, returned: selected.length };
+  }
+  /**
+   * DSH-shaped trajectory projection over the AGY transcript.
+   *
+   * `stats` always folds the whole conversation so paging never changes the
+   * numbers. `turns` is the paged slice used for rendering.
+   */
+  trajectorySnapshot(options = {}) {
+    const conversationId = options.conversationId ?? options.conversation_id ?? null;
+    const projectRoot = options.projectRoot ?? options.project_root ?? null;
+    const requestedLimit = Math.trunc(Number(options.limit ?? TRAJECTORY_DEFAULT_LIMIT));
+    const limit = Number.isFinite(requestedLimit) ? Math.min(TRAJECTORY_MAX_LIMIT, Math.max(1, requestedLimit)) : TRAJECTORY_DEFAULT_LIMIT;
+    const rawBefore = options.beforeStep ?? options.before_step ?? null;
+    const beforeStep = rawBefore === null || rawBefore === void 0 || !Number.isFinite(Number(rawBefore)) ? null : Math.trunc(Number(rawBefore));
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const active = this._selectActive(conversations, conversationId, projectRoot, now);
+    if (active === null) {
+      return {
+        surface: "trajectory",
+        generated_at: iso(now),
+        conversation_id: null,
+        title: "",
+        project_name: "",
+        project_root: null,
+        model: "",
+        total_steps: 0,
+        returned_steps: 0,
+        truncated: false,
+        turns: [],
+        stats: _ContextMonitor._trajectoryStats([]),
+        conversations: _ContextMonitor._trajectoryConversationRefs(conversations),
+        executors: this._trajectoryExecutors(projectRoot)
+      };
+    }
+    const { turns, stats } = this._trajectoryProjection(active);
+    const totalSteps = turns.reduce((total, turn) => total + turn.steps.length, 0);
+    const paged = _ContextMonitor._trajectoryPaginate(turns, limit, beforeStep);
+    return {
+      surface: "trajectory",
+      generated_at: iso(now),
+      conversation_id: text(active.id),
+      title: text(active.title),
+      project_name: text(active.project_name),
+      project_root: active.project_root ? text(active.project_root) : null,
+      model: text(active.model),
+      total_steps: totalSteps,
+      returned_steps: paged.returned,
+      truncated: paged.returned < totalSteps,
+      turns: paged.turns,
+      stats,
+      conversations: _ContextMonitor._trajectoryConversationRefs(conversations),
+      executors: this._trajectoryExecutors(active.project_root ? text(active.project_root) : projectRoot)
+    };
+  }
+  static _clipTrajectoryDetail(value, limit) {
+    if (value.length <= limit) {
+      return { text: value, truncated: false };
+    }
+    return { text: value.slice(0, Math.max(0, limit)), truncated: true };
+  }
+  /**
+   * Full text, thinking, tool arguments and adjacent tool results for one row.
+   * Kept out of the list payload so the main session never pays for it.
+   */
+  trajectoryStepDetail(conversationId, stepIndex, maxChars = TRAJECTORY_DETAIL_CHARS) {
+    const now = this._clock();
+    const jobs = this._scanJobs();
+    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const conversation = conversations.find((entry) => text(entry.id) === conversationId);
+    if (!conversation) {
+      return null;
+    }
+    const rawSteps = conversation.steps;
+    const projected = this._trajectoryProjection(conversation).turns;
+    let step = null;
+    for (const turn of projected) {
+      step = turn.steps.find((entry) => entry.step_index === stepIndex) ?? null;
+      if (step !== null) break;
+    }
+    if (step === null) {
+      return null;
+    }
+    const kind = step.kind;
+    const fieldLimit = Math.max(1e3, Math.min(maxChars, TRAJECTORY_DETAIL_FIELD_CHARS));
+    const sourceIndex = step.source_step_index;
+    const source = sourceIndex === null ? null : rawSteps.find((entry) => asInt(entry.step_index, Number.NaN) === sourceIndex) ?? null;
+    const body = _ContextMonitor._clipTrajectoryDetail(
+      step.kind === "assistant" || step.kind === "user" || step.kind === "system" || step.kind === "error" || step.kind === "compaction" ? text(source?.content) || text(source?.error) : step.preview,
+      fieldLimit
+    );
+    const thinking = _ContextMonitor._clipTrajectoryDetail(
+      text(source?.thinking),
+      fieldLimit
+    );
+    let resultRow = null;
+    if (step.call_id !== null && step.call_index !== null && source !== null) {
+      let cursor = rawSteps.indexOf(source) + 1;
+      for (let resultIndex = 0; cursor < rawSteps.length && rawSteps[cursor].type === "GENERIC"; resultIndex += 1, cursor += 1) {
+        if (resultIndex === step.call_index) {
+          resultRow = rawSteps[cursor];
+        }
+      }
+    }
+    const toolCalls = [];
+    if (step.tool_calls.length > 0 && source !== null) {
+      const calls = Array.isArray(source.tool_calls) ? source.tool_calls : [];
+      for (const callInfo of step.tool_calls) {
+        const callIndex = step.call_index ?? calls.findIndex(
+          (call2, index) => _ContextMonitor._trajectoryCallId(source, call2, index) === callInfo.call_id
+        );
+        const call = calls[callIndex] ?? null;
+        if (call === null) continue;
+        const parts = _ContextMonitor._trajectoryCallParts(call);
+        const args = isRecord(call.args) ? call.args : {};
+        const argsText = Object.keys(args).length ? pyJsonDumps(args) : "";
+        const clippedArgs = _ContextMonitor._clipTrajectoryDetail(argsText, fieldLimit);
+        const resultText = resultRow !== null ? _ContextMonitor._trajectoryResultText(resultRow) : callInfo.result_preview;
+        const clippedResult = _ContextMonitor._clipTrajectoryDetail(resultText, fieldLimit);
+        toolCalls.push({
+          name: parts.name,
+          server: parts.server,
+          tool: parts.tool,
+          args,
+          args_text: clippedArgs.text,
+          args_truncated: clippedArgs.truncated,
+          result_text: clippedResult.text,
+          result_truncated: clippedResult.truncated,
+          error: resultRow !== null && text(resultRow.status) === "ERROR" ? text(resultRow.error) || text(resultRow.content) : null,
+          duration_ms: callInfo.duration_ms,
+          duration_estimated: callInfo.duration_estimated,
+          subtools: callInfo.subtools.map((sub) => ({
+            name: sub.name,
+            server: sub.server,
+            tool: sub.tool,
+            args: {},
+            args_text: sub.args_preview,
+            args_truncated: false,
+            result_text: sub.result_preview,
+            result_truncated: false,
+            error: sub.status === "ERROR" ? sub.result_preview : null,
+            duration_ms: sub.duration_ms,
+            duration_estimated: sub.duration_estimated,
+            subtools: []
+          }))
+        });
+      }
+    }
+    return {
+      surface: "trajectory_step",
+      conversation_id: conversationId,
+      step_index: step.step_index,
+      kind,
+      type: step.type,
+      label: step.label,
+      created_at: step.created_at,
+      duration_ms: step.duration_ms,
+      duration_estimated: step.duration_estimated,
+      model: step.model || text(conversation.model),
+      status: step.status,
+      usage: step.usage,
+      text: body.text,
+      text_truncated: body.truncated,
+      thinking: thinking.text,
+      thinking_truncated: thinking.truncated,
+      tool_calls: toolCalls,
+      has_more: stepIndex + 1 < projected.reduce((total, turn) => total + turn.steps.length, 0),
+      source_step_index: step.source_step_index,
+      parent_step_index: step.parent_step_index,
+      depth: step.depth,
+      call_id: step.call_id
+    };
+  }
   snapshot(conversationId = null, window = null, projectRoot = null) {
     if (conversationId !== null && typeof conversationId === "object") {
       const options = conversationId;
@@ -3446,7 +5676,7 @@ var ContextMonitor = class _ContextMonitor {
         }
       }
     }
-    const conversations = this._scanConversations(jobRoots);
+    const conversations = this._scanConversations(jobRoots, jobs);
     const active = this._selectActive(conversations, conversationId, projectRoot, now);
     const context = this._buildContext(active, settings, now);
     const alerts = this._buildAlerts(active, context, settings, now);
@@ -3497,7 +5727,7 @@ var ContextMonitor = class _ContextMonitor {
         }
       }
     }
-    const conversations = this._scanConversations(jobRoots);
+    const conversations = this._scanConversations(jobRoots, jobs);
     const active = this._selectActive(conversations, conversationId, projectRoot, now);
     const context = this._buildContext(active, settings, now);
     const alerts = this._buildAlerts(active, context, settings, now);
@@ -3578,34 +5808,35 @@ var ContextMonitor = class _ContextMonitor {
 
 // src/cockpit_bridge.ts
 import * as crypto from "node:crypto";
-import * as fs5 from "node:fs";
+import * as fs12 from "node:fs";
 import * as http from "node:http";
-import * as path5 from "node:path";
+import * as path11 from "node:path";
 
 // src/capabilities.ts
-import * as fs4 from "node:fs";
-import * as os2 from "node:os";
-import * as path3 from "node:path";
-var DEFAULT_CACHE_TTL_MS = 3e4;
-var defaultCache = /* @__PURE__ */ new Map();
-function envValue(env, ...keys) {
-  for (const key of keys) {
-    const value = env[key];
-    if (typeof value === "string" && value) {
-      return value;
-    }
+import { spawn, spawnSync as spawnSync3 } from "node:child_process";
+import * as fs7 from "node:fs";
+import * as os4 from "node:os";
+import * as path6 from "node:path";
+
+// src/dsh.ts
+import * as fs6 from "node:fs";
+import * as os3 from "node:os";
+import * as path5 from "node:path";
+import { spawnSync as spawnSync2 } from "node:child_process";
+function trimmedEnv(env, key) {
+  const value = env[key];
+  if (typeof value !== "string") {
+    return null;
   }
-  return "";
-}
-function homeDirFor(env, platform) {
-  return envValue(env, "HOME", "USERPROFILE") || os2.homedir();
+  const trimmed = value.trim();
+  return trimmed || null;
 }
 function isExecutableFile(filePath) {
   try {
-    if (!fs4.statSync(filePath).isFile()) {
+    if (!fs6.statSync(filePath).isFile()) {
       return false;
     }
-    fs4.accessSync(filePath, fs4.constants.X_OK);
+    fs6.accessSync(filePath, fs6.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -3617,12 +5848,12 @@ function executableNames(command, platform) {
   }
   return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
 }
-function findExecutable(command, env, platform = process.platform) {
-  const pathValue = envValue(env, "PATH", "Path", "path");
+function findOnPath(command, env, platform) {
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
   if (!pathValue) {
     return null;
   }
-  const pathApi = platform === "win32" ? path3.win32 : path3.posix;
+  const pathApi = platform === "win32" ? path5.win32 : path5.posix;
   const delimiter = platform === "win32" ? ";" : ":";
   for (const rawDir of pathValue.split(delimiter)) {
     const dir = rawDir.trim();
@@ -3638,72 +5869,1933 @@ function findExecutable(command, env, platform = process.platform) {
   }
   return null;
 }
+function dshBundleCandidates(homeDir = os3.homedir()) {
+  return [
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+    path5.join(
+      homeDir,
+      "Applications",
+      "DeepSeek Harness.app",
+      "Contents",
+      "Resources",
+      "runtime",
+      "cli",
+      "bin",
+      "dsh"
+    )
+  ];
+}
+function resolveDshBin(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? env.HOME ?? env.USERPROFILE ?? os3.homedir();
+  for (const key of ["GEMINIRON_DSH_BIN", "DSH_BIN"]) {
+    const override = trimmedEnv(env, key);
+    if (override) {
+      return isExecutableFile(override) ? override : null;
+    }
+  }
+  const onPath = findOnPath("dsh", env, platform);
+  if (onPath) {
+    return onPath;
+  }
+  if (platform === "darwin") {
+    for (const candidate of dshBundleCandidates(homeDir)) {
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+function resolveDshProfile(options = {}) {
+  const env = options.env ?? process.env;
+  return trimmedEnv(env, "GEMINIRON_DSH_PROFILE") ?? "headless";
+}
+function resolveDshPatch(options = {}) {
+  const env = options.env ?? process.env;
+  return trimmedEnv(env, "GEMINIRON_DSH_PATCH");
+}
+function parseDshModel(value) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const separator = trimmed.indexOf("::");
+  if (separator > 0) {
+    const provider = trimmed.slice(0, separator).trim();
+    const model = trimmed.slice(separator + 2).trim();
+    if (provider && model) {
+      return { provider, model };
+    }
+  }
+  return { provider: null, model: trimmed };
+}
+function yamlDoubleQuote(value) {
+  return JSON.stringify(value);
+}
+function buildDshModelPatch(model) {
+  const parsed = parseDshModel(model);
+  if (!parsed) {
+    return null;
+  }
+  const lines = [
+    "- id: agent-default-model",
+    "  config:"
+  ];
+  if (parsed.provider) {
+    lines.push(`    provider: ${yamlDoubleQuote(parsed.provider)}`);
+  }
+  lines.push(`    model: ${yamlDoubleQuote(parsed.model)}`);
+  return `${lines.join("\n")}
+`;
+}
+function writeDshModelPatch(outputPath, model) {
+  if (!model || !model.trim()) {
+    return null;
+  }
+  const patch = buildDshModelPatch(model);
+  if (patch === null) {
+    return null;
+  }
+  fs6.mkdirSync(path5.dirname(outputPath), { recursive: true });
+  fs6.writeFileSync(outputPath, patch, "utf8");
+  return outputPath;
+}
+function physicalPath(value) {
+  try {
+    return fs6.realpathSync(value);
+  } catch {
+    return safeRealpath(value);
+  }
+}
+function isInside(parent, child) {
+  const relative4 = path5.relative(parent, child);
+  return relative4 === "" || relative4 !== ".." && !relative4.startsWith(`..${path5.sep}`) && !path5.isAbsolute(relative4);
+}
+function resolveGitCommonDir(cwd) {
+  const effective = physicalPath(cwd);
+  let result;
+  try {
+    result = spawnSync2("git", ["rev-parse", "--git-common-dir"], {
+      cwd: effective,
+      encoding: "utf8",
+      timeout: 1e4
+    });
+  } catch {
+    return null;
+  }
+  if (result.status !== 0) {
+    return null;
+  }
+  const raw = String(result.stdout ?? "").trim();
+  if (!raw) {
+    return null;
+  }
+  const common = physicalPath(
+    path5.isAbsolute(raw) ? raw : path5.join(effective, raw)
+  );
+  let topLevel = "";
+  try {
+    const top = spawnSync2("git", ["rev-parse", "--show-toplevel"], {
+      cwd: effective,
+      encoding: "utf8",
+      timeout: 1e4
+    });
+    if (top.status === 0) {
+      topLevel = physicalPath(String(top.stdout ?? "").trim());
+    }
+  } catch {
+    topLevel = "";
+  }
+  let gitPointer = false;
+  if (topLevel) {
+    try {
+      const dotGit = path5.join(topLevel, ".git");
+      const stat = fs6.lstatSync(dotGit);
+      gitPointer = stat.isFile();
+    } catch {
+      gitPointer = false;
+    }
+  }
+  const commonOutside = !isInside(effective, common);
+  if (!gitPointer && !commonOutside) {
+    return null;
+  }
+  return common;
+}
+function asDict(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
+function eventText(event) {
+  const text2 = event.text ?? event.result;
+  return typeof text2 === "string" && text2.trim() ? text2 : null;
+}
+function reasonKind(value) {
+  const reason = asDict(value);
+  if (!reason) {
+    return null;
+  }
+  const kind = reason.kind;
+  return typeof kind === "string" ? kind.trim().toLowerCase() : null;
+}
+var COMPLETED_REASON_KINDS = /* @__PURE__ */ new Set(["completed", "success", "ok"]);
+function isCompletedKind(kind) {
+  return kind === null || COMPLETED_REASON_KINDS.has(kind);
+}
+var DENIAL_DECISION_RE = /^(?:denied|deny|rejected|reject|auto_review_denied|auto_review_failed)$/i;
+var DENIAL_MARKER_RE = /^(AUTO_REVIEW_DENIED|AUTO_REVIEW_FAILED)\b/;
+function reviewDenialReason(event) {
+  if (event.type !== "tool_result") {
+    return null;
+  }
+  const review = asDict(event.review);
+  const code = review ? String(review.code ?? review.reason_code ?? review.marker ?? "").trim() : "";
+  if (code === "AUTO_REVIEW_DENIED" || code === "AUTO_REVIEW_FAILED") {
+    return code;
+  }
+  if (review) {
+    const decision = String(
+      review.decision ?? review.status ?? review.verdict ?? ""
+    ).trim().toLowerCase();
+    if (DENIAL_DECISION_RE.test(decision)) {
+      if (/auto_review_failed|failed/.test(decision)) {
+        return "AUTO_REVIEW_FAILED";
+      }
+      return "AUTO_REVIEW_DENIED";
+    }
+  }
+  const raw = typeof event.result === "string" ? event.result : typeof event.text === "string" ? event.text : "";
+  const match = DENIAL_MARKER_RE.exec(raw.trimStart());
+  return match ? match[1] : null;
+}
+function classifyDshEvents(events) {
+  let sessionId = null;
+  let summary = "";
+  let lastText = "";
+  let errorText = "";
+  let sawTopLevelError = false;
+  let fatalTopLevelError = false;
+  let anyFinalFailed = false;
+  let finalFailureReason = null;
+  let cleanFinalCompleted = false;
+  let lastTurnEndFailed = false;
+  let lastTurnEndReason = null;
+  let reviewFailure = null;
+  let sawRecoverableDenial = false;
+  for (const event of events) {
+    const candidateSession = typeof event.sessionId === "string" ? event.sessionId : typeof event.session_id === "string" ? event.session_id : "";
+    if (candidateSession.trim()) {
+      sessionId = candidateSession.trim();
+    }
+    const type = typeof event.type === "string" ? event.type : "";
+    if (type === "error") {
+      sawTopLevelError = true;
+      if (event.fatal === true) {
+        fatalTopLevelError = true;
+      }
+      const text2 = eventText(event);
+      if (text2) {
+        errorText = text2;
+      }
+      continue;
+    }
+    if (type === "status" && event.phase === "turn_end") {
+      const kind = reasonKind(event.reason);
+      lastTurnEndFailed = !isCompletedKind(kind);
+      lastTurnEndReason = lastTurnEndFailed ? `turn_end:${kind ?? "error"}` : null;
+      continue;
+    }
+    if (type === "final") {
+      const kind = reasonKind(event.reason);
+      const failed2 = event.is_error === true || !isCompletedKind(kind);
+      cleanFinalCompleted = !failed2;
+      if (failed2) {
+        anyFinalFailed = true;
+        const label = event.is_error === true ? "is_error" : kind ?? "error";
+        finalFailureReason = `final:${label}`;
+      }
+      const text2 = eventText(event);
+      if (text2) {
+        summary = text2;
+      }
+      continue;
+    }
+    if (type === "tool_result") {
+      if (String(event.status ?? "").trim().toLowerCase() === "denied") {
+        sawRecoverableDenial = true;
+      }
+      const denial = reviewDenialReason(event);
+      if (denial) {
+        reviewFailure = denial;
+      }
+      continue;
+    }
+    if (type === "text") {
+      const text2 = eventText(event);
+      if (text2) {
+        lastText = text2;
+      }
+    }
+  }
+  if (!summary) {
+    summary = lastText || errorText;
+  }
+  let failed = false;
+  let failureReason = null;
+  if (reviewFailure) {
+    failed = true;
+    failureReason = reviewFailure;
+  } else if (anyFinalFailed) {
+    failed = true;
+    failureReason = finalFailureReason;
+  } else if (fatalTopLevelError) {
+    failed = true;
+    failureReason = errorText ? `error:${errorText}` : "error";
+  } else if (lastTurnEndFailed) {
+    failed = true;
+    failureReason = lastTurnEndReason;
+  } else if (sawTopLevelError && !cleanFinalCompleted) {
+    failed = true;
+    failureReason = errorText ? `error:${errorText}` : "error";
+  } else if (sawRecoverableDenial && !cleanFinalCompleted) {
+    failed = true;
+    failureReason = "AUTO_REVIEW_DENIED";
+  }
+  return { sessionId, summary, failed, failureReason };
+}
+var FULL_READ_LIMIT_BYTES = 2 * 1024 * 1024;
+var HEAD_READ_BYTES = 128 * 1024;
+var TAIL_READ_BYTES = 512 * 1024;
+function readExact(fd, start, length) {
+  const buffer = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const read = fs6.readSync(fd, buffer, offset, length - offset, start + offset);
+    if (read <= 0) {
+      break;
+    }
+    offset += read;
+  }
+  return offset === length ? buffer : buffer.subarray(0, offset);
+}
+function keepCompleteHeadLines(text2) {
+  const index = text2.lastIndexOf("\n");
+  return index >= 0 ? text2.slice(0, index + 1) : "";
+}
+function dropPartialFirstLine(text2) {
+  const index = text2.indexOf("\n");
+  return index >= 0 ? text2.slice(index + 1) : "";
+}
+function readDshLog(stdoutPath) {
+  let size;
+  try {
+    size = fs6.statSync(stdoutPath).size;
+  } catch {
+    return "";
+  }
+  if (size <= FULL_READ_LIMIT_BYTES) {
+    try {
+      return fs6.readFileSync(stdoutPath, "utf8");
+    } catch {
+      return "";
+    }
+  }
+  let fd;
+  try {
+    fd = fs6.openSync(stdoutPath, "r");
+  } catch {
+    return "";
+  }
+  try {
+    const tailStart = Math.max(0, size - TAIL_READ_BYTES);
+    const headLength = Math.min(HEAD_READ_BYTES, tailStart);
+    const head = keepCompleteHeadLines(
+      readExact(fd, 0, headLength).toString("utf8")
+    );
+    const tail = dropPartialFirstLine(
+      readExact(fd, tailStart, size - tailStart).toString("utf8")
+    );
+    return `${head}${tail}`;
+  } catch {
+    return "";
+  } finally {
+    try {
+      fs6.closeSync(fd);
+    } catch {
+    }
+  }
+}
+function scanDshResult(stdoutPath) {
+  const raw = readDshLog(stdoutPath);
+  if (!raw) {
+    return { sessionId: null, summary: "", failed: false, failureReason: null };
+  }
+  const events = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) {
+      continue;
+    }
+    try {
+      const event = asDict(JSON.parse(line));
+      if (event) {
+        events.push(event);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return classifyDshEvents(events);
+}
+function extractDshResultDetailed(stdoutPath, lastMsgPath) {
+  const result = scanDshResult(stdoutPath);
+  if (lastMsgPath && result.summary) {
+    try {
+      fs6.mkdirSync(path5.dirname(lastMsgPath), { recursive: true });
+      fs6.writeFileSync(lastMsgPath, result.summary, "utf8");
+    } catch {
+    }
+  }
+  return result;
+}
+function extractDshResult(stdoutPath, lastMsgPath) {
+  const result = extractDshResultDetailed(stdoutPath, lastMsgPath);
+  return [result.sessionId, result.summary];
+}
+
+// src/capabilities.ts
+var DEFAULT_CACHE_TTL_MS = 3e4;
+var VERSION_PROBE_TIMEOUT_MS = 2e3;
+var defaultCache = /* @__PURE__ */ new Map();
+function envValue(env, ...keys) {
+  for (const key of keys) {
+    const value = env[key];
+    if (typeof value === "string" && value) {
+      return value;
+    }
+  }
+  return "";
+}
+function homeDirFor(env, platform) {
+  return envValue(env, "HOME", "USERPROFILE") || os4.homedir();
+}
+function isExecutableFile2(filePath) {
+  try {
+    if (!fs7.statSync(filePath).isFile()) {
+      return false;
+    }
+    fs7.accessSync(filePath, fs7.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function executableNames2(command, platform) {
+  if (platform !== "win32") {
+    return [command];
+  }
+  return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
+}
+function findExecutable(command, env, platform = process.platform) {
+  const pathValue = envValue(env, "PATH", "Path", "path");
+  if (!pathValue) {
+    return null;
+  }
+  const pathApi = platform === "win32" ? path6.win32 : path6.posix;
+  const delimiter = platform === "win32" ? ";" : ":";
+  for (const rawDir of pathValue.split(delimiter)) {
+    const dir = rawDir.trim();
+    if (!dir) {
+      continue;
+    }
+    for (const name of executableNames2(command, platform)) {
+      const candidate = pathApi.join(dir, name);
+      if (isExecutableFile2(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
 function hasAgentapi(env, platform, homeDir) {
-  const pathApi = platform === "win32" ? path3.win32 : path3.posix;
+  const pathApi = platform === "win32" ? path6.win32 : path6.posix;
   const bundled = pathApi.join(homeDir, ".gemini", "antigravity", "bin");
-  for (const name of executableNames("agentapi", platform)) {
-    if (isExecutableFile(pathApi.join(bundled, name))) {
+  for (const name of executableNames2("agentapi", platform)) {
+    if (isExecutableFile2(pathApi.join(bundled, name))) {
       return true;
     }
   }
   return findExecutable("agentapi", env, platform) !== null;
 }
-function cacheKey(env, platform, homeDir) {
+function resolveExecutorPath(name, env, platform, homeDir) {
+  if (name === "dsh") {
+    return resolveDshBin({ env, platform, homeDir });
+  }
+  return findExecutable(name, env, platform);
+}
+function firstVersionLine(stdout, stderr) {
+  for (const line of `${stdout}
+${stderr}`.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      return trimmed.slice(0, 200);
+    }
+  }
+  return null;
+}
+function probeVersionSync(bin, env) {
+  try {
+    const result = spawnSync3(bin, ["--version"], {
+      env,
+      encoding: "utf8",
+      timeout: VERSION_PROBE_TIMEOUT_MS
+    });
+    return {
+      ok: result.status === 0,
+      version: firstVersionLine(String(result.stdout ?? ""), String(result.stderr ?? ""))
+    };
+  } catch {
+    return { ok: false, version: null };
+  }
+}
+function probeVersionAsync(bin, env) {
+  return new Promise((resolve8) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timer = null;
+    const finish2 = (ok) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      resolve8({ ok, version: firstVersionLine(stdout, stderr) });
+    };
+    let child;
+    try {
+      child = spawn(bin, ["--version"], {
+        env,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch {
+      resolve8({ ok: false, version: null });
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      finish2(false);
+    }, VERSION_PROBE_TIMEOUT_MS);
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 4e3) {
+        stdout += String(chunk);
+      }
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 4e3) {
+        stderr += String(chunk);
+      }
+    });
+    child.on("error", () => finish2(false));
+    child.on("close", (code) => finish2(code === 0));
+  });
+}
+function executorSpecs(env, platform, homeDir) {
+  return EXECUTOR_NAMES.map((name) => ({
+    name,
+    path: resolveExecutorPath(name, env, platform, homeDir)
+  }));
+}
+function defaultExecutorFor(options, env) {
+  const explicit = typeof options.defaultExecutor === "string" ? options.defaultExecutor.trim().toLowerCase() : "";
+  if (EXECUTOR_NAMES.includes(explicit)) {
+    return explicit;
+  }
+  return resolveDefaultExecutorSafe(
+    options.pluginRoot,
+    options.stateDir ?? resolveStateDir(env),
+    env
+  );
+}
+function buildCapabilities(statuses, env, platform, homeDir) {
+  const byName = new Map(statuses.map((status) => [status.name, status]));
+  return {
+    claude: byName.get("claude")?.available === true,
+    codex: byName.get("codex")?.available === true,
+    dsh: byName.get("dsh")?.available === true,
+    agentapi: hasAgentapi(env, platform, homeDir),
+    executors: statuses.map((status) => ({ ...status }))
+  };
+}
+function cacheKey(env, platform, homeDir, defaultExecutor) {
   const pathValue = envValue(env, "PATH", "Path", "path");
-  return `${platform}\0${homeDir}\0${pathValue}`;
+  const overrides = [
+    envValue(env, "GEMINIRON_DSH_BIN"),
+    envValue(env, "DSH_BIN")
+  ].join("\0");
+  return `${platform}\0${homeDir}\0${pathValue}\0${overrides}\0${defaultExecutor}`;
+}
+function cachedValue(cache, key, options) {
+  if (options.forceRefresh === true) {
+    return null;
+  }
+  const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  const at = now();
+  const cached = cache.get(key);
+  if (cached && at - cached.at >= 0 && at - cached.at < ttlMs) {
+    return { ...cached.value, executors: cached.value.executors?.map((item) => ({ ...item })) };
+  }
+  return null;
+}
+function cloneCapabilities(value) {
+  return {
+    ...value,
+    executors: value.executors?.map((item) => ({ ...item }))
+  };
+}
+function storeValue(cache, key, value, options) {
+  const now = options.now ?? (() => Date.now());
+  cache.set(key, { at: now(), value: cloneCapabilities(value) });
 }
 function probeEnvironmentCapabilities(options = {}) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? homeDirFor(env, platform);
   const cache = options.cache ?? defaultCache;
-  const ttlMs = options.ttlMs ?? DEFAULT_CACHE_TTL_MS;
-  const now = options.now ?? (() => Date.now());
-  const key = cacheKey(env, platform, homeDir);
-  const at = now();
-  const cached = cache.get(key);
-  if (cached && at - cached.at >= 0 && at - cached.at < ttlMs) {
-    return { ...cached.value };
+  const defaultExecutor = defaultExecutorFor(options, env);
+  const key = cacheKey(env, platform, homeDir, defaultExecutor);
+  const cached = cachedValue(cache, key, options);
+  if (cached) {
+    return cached;
   }
-  const value = {
-    claude: findExecutable("claude", env, platform) !== null,
-    codex: findExecutable("codex", env, platform) !== null,
-    agentapi: hasAgentapi(env, platform, homeDir)
-  };
-  cache.set(key, { at, value });
-  return { ...value };
+  const statuses = executorSpecs(env, platform, homeDir).map(
+    (spec) => {
+      if (!spec.path) {
+        return {
+          name: spec.name,
+          available: false,
+          path: null,
+          version: null,
+          is_default: spec.name === defaultExecutor
+        };
+      }
+      const probe = probeVersionSync(spec.path, env);
+      const available = spec.name === "dsh" ? probe.ok : true;
+      return {
+        name: spec.name,
+        available,
+        path: spec.path,
+        version: probe.version,
+        is_default: spec.name === defaultExecutor
+      };
+    }
+  );
+  const value = buildCapabilities(statuses, env, platform, homeDir);
+  storeValue(cache, key, value, options);
+  return cloneCapabilities(value);
+}
+async function probeEnvironmentCapabilitiesAsync(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? homeDirFor(env, platform);
+  const cache = options.cache ?? defaultCache;
+  const defaultExecutor = defaultExecutorFor(options, env);
+  const key = cacheKey(env, platform, homeDir, defaultExecutor);
+  const cached = cachedValue(cache, key, options);
+  if (cached) {
+    return cached;
+  }
+  const statuses = await Promise.all(
+    executorSpecs(env, platform, homeDir).map(async (spec) => {
+      if (!spec.path) {
+        return {
+          name: spec.name,
+          available: false,
+          path: null,
+          version: null,
+          is_default: spec.name === defaultExecutor
+        };
+      }
+      const probe = await probeVersionAsync(spec.path, env);
+      return {
+        name: spec.name,
+        available: spec.name === "dsh" ? probe.ok : true,
+        path: spec.path,
+        version: probe.version,
+        is_default: spec.name === defaultExecutor
+      };
+    })
+  );
+  const value = buildCapabilities(statuses, env, platform, homeDir);
+  storeValue(cache, key, value, options);
+  return cloneCapabilities(value);
+}
+function executorStatusesFromCapabilities(capabilities, defaultExecutor = "dsh") {
+  if (Array.isArray(capabilities?.executors)) {
+    return capabilities.executors.map((item) => ({
+      ...item,
+      is_default: item.name === defaultExecutor
+    }));
+  }
+  const fallback = capabilities ?? {};
+  return EXECUTOR_NAMES.map((name) => ({
+    name,
+    available: fallback[name] === true,
+    path: null,
+    version: null,
+    is_default: name === defaultExecutor
+  }));
 }
 
-// src/constants.ts
-import * as os3 from "node:os";
-import * as path4 from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
-var PACKAGE_ID = "com.stn3.geminiron";
-var SERVER_NAME = "geminiron";
-var SERVER_VERSION = "0.2.0";
-var PLUGIN_ROOT = path4.resolve(path4.dirname(fileURLToPath2(import.meta.url)), "..");
-function canonicalDefaultStateDir() {
-  return path4.resolve(os3.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
+// src/attention.ts
+import * as fs8 from "node:fs";
+import * as path7 from "node:path";
+function attentionDismissedPath(stateDir) {
+  return path7.join(stateDir, "attention_dismissed.json");
 }
-var DEFAULT_STATE_DIR = canonicalDefaultStateDir();
-function conversationBindingPath(stateDir = DEFAULT_STATE_DIR) {
-  return path4.join(stateDir, "active_conversation.json");
+function isDict3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function conversationIdlePath(conversationId, stateDir = DEFAULT_STATE_DIR) {
-  return path4.join(stateDir, "conversation_state", `${conversationId}.json`);
+function asString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function asNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function emptyStore() {
+  return { version: 1, items: {} };
+}
+function readAttentionDismissed(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs8.readFileSync(attentionDismissedPath(stateDir), "utf8"));
+  } catch {
+    return emptyStore();
+  }
+  if (!isDict3(raw)) {
+    return emptyStore();
+  }
+  const candidates = isDict3(raw.items) ? raw.items : raw;
+  const items = {};
+  for (const [key, value] of Object.entries(candidates)) {
+    if (key === "version" || !isDict3(value)) {
+      continue;
+    }
+    const nodeId = asString(value.node_id) || key;
+    const jobId = asString(value.job_id) || nodeId;
+    const dismissedAt = asNumber(value.dismissed_at) ?? asNumber(value.at) ?? 0;
+    items[key] = {
+      node_id: nodeId,
+      job_id: jobId,
+      conversation_id: asString(value.conversation_id) || null,
+      dismissed_at: dismissedAt
+    };
+  }
+  return { version: 1, items };
+}
+function storeKey(conversationId, nodeId) {
+  return `${conversationId || "_"}:${nodeId}`;
+}
+function dismissAttention(stateDir, input) {
+  const jobId = asString(input.jobId ?? input.job_id);
+  if (!jobId) {
+    throw new Error("job_id is required for dismiss_attention.");
+  }
+  const nodeId = asString(input.nodeId ?? input.node_id) || jobId;
+  const conversationId = asString(input.conversationId ?? input.conversation_id) || null;
+  const dismissedAt = asNumber(input.dismissedAt ?? input.dismissed_at) ?? Math.floor(Date.now() / 1e3);
+  const record = {
+    node_id: nodeId,
+    job_id: jobId,
+    conversation_id: conversationId,
+    dismissed_at: dismissedAt
+  };
+  const target = attentionDismissedPath(stateDir);
+  return withFileLock(target, () => {
+    const store = readAttentionDismissed(stateDir);
+    store.items[storeKey(conversationId, nodeId)] = record;
+    if (nodeId !== jobId) {
+      store.items[storeKey(conversationId, jobId)] = record;
+    }
+    fs8.mkdirSync(stateDir, { recursive: true });
+    atomicWriteJson(target, store);
+    return record;
+  });
+}
+function findAttentionDismissal(stateDir, lookup, store = readAttentionDismissed(stateDir)) {
+  const conversationId = asString(lookup.conversationId ?? lookup.conversation_id) || null;
+  const nodeId = asString(lookup.nodeId ?? lookup.node_id);
+  const jobIds = /* @__PURE__ */ new Set();
+  for (const id of lookup.jobIds ?? lookup.job_ids ?? []) {
+    const value = asString(id);
+    if (value) {
+      jobIds.add(value);
+    }
+  }
+  if (nodeId) {
+    jobIds.add(nodeId);
+  }
+  const keys = /* @__PURE__ */ new Set();
+  for (const id of jobIds) {
+    if (conversationId) {
+      keys.add(storeKey(conversationId, id));
+    }
+    keys.add(storeKey(null, id));
+  }
+  for (const key of keys) {
+    const record = store.items[key];
+    if (record) {
+      return record;
+    }
+  }
+  for (const record of Object.values(store.items)) {
+    const sameConversation = !conversationId || !record.conversation_id || record.conversation_id === conversationId;
+    const jobMatch = jobIds.has(record.job_id);
+    const nodeMatch = jobIds.has(record.node_id);
+    if (!sameConversation && !jobMatch) {
+      continue;
+    }
+    if (jobMatch || nodeMatch) {
+      return record;
+    }
+  }
+  return null;
+}
+
+// src/brain_state.ts
+import { spawnSync as spawnSync4 } from "node:child_process";
+import * as fs9 from "node:fs";
+import * as path8 from "node:path";
+var BRAIN_STATE_FILE = "brain_state.json";
+var BRAIN_HOOK_FRESH_SEC = 10 * 60;
+var BRAIN_TRANSCRIPT_FRESH_SEC = 180;
+var BRAIN_RPC_TIMEOUT_MS = 400;
+var BRAIN_RPC_CACHE_MS = 1500;
+var rpcCache = null;
+function isDict4(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asString2(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function asTimestamp(value, fallback = 0) {
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return parsed > 1e11 ? parsed / 1e3 : parsed;
+}
+function nowSec(options) {
+  const value = options.now;
+  return typeof value === "number" && Number.isFinite(value) ? value : Date.now() / 1e3;
+}
+function brainStatePath(stateDir) {
+  return path8.join(stateDir, BRAIN_STATE_FILE);
+}
+function readJsonObject2(target) {
+  try {
+    const parsed = JSON.parse(fs9.readFileSync(target, "utf8"));
+    return isDict4(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function normalizeHookState(raw, conversationId) {
+  if (!isDict4(raw)) {
+    return null;
+  }
+  const id = asString2(raw.conversation_id ?? raw.conversationId);
+  if (!id || conversationId && id !== conversationId) {
+    return null;
+  }
+  const statusText2 = asString2(raw.status).toLowerCase();
+  if (statusText2 !== "running" && statusText2 !== "idle") {
+    return null;
+  }
+  return {
+    conversation_id: id,
+    status: statusText2,
+    updated_at: asTimestamp(raw.updated_at ?? raw.updatedAt ?? raw.at)
+  };
+}
+function readBrainHookState(stateDir, conversationId) {
+  const id = asString2(conversationId) || null;
+  const document = readJsonObject2(brainStatePath(stateDir));
+  const direct = normalizeHookState(document, id);
+  if (direct) {
+    return direct;
+  }
+  if (isDict4(document.conversations)) {
+    if (id && isDict4(document.conversations[id])) {
+      return normalizeHookState(document.conversations[id], id);
+    }
+    let latest = null;
+    for (const value of Object.values(document.conversations)) {
+      const candidate = normalizeHookState(value, null);
+      if (candidate && (latest === null || candidate.updated_at > latest.updated_at)) {
+        latest = candidate;
+      }
+    }
+    if (latest) {
+      return latest;
+    }
+  }
+  if (id && isDict4(document[id])) {
+    const candidate = normalizeHookState(
+      { conversation_id: id, ...document[id] },
+      id
+    );
+    if (candidate) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function defaultTranscriptPath(conversationId, antigravityDir) {
+  return path8.join(
+    antigravityDir,
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl"
+  );
+}
+function readTranscriptTail(transcriptPath, now, maxBytes = 256 * 1024) {
+  const fallbackNow = typeof now === "number" && Number.isFinite(now) ? now : Date.now() / 1e3;
+  let stat;
+  try {
+    stat = fs9.statSync(transcriptPath);
+  } catch {
+    return { last: null, mtime: 0, age_sec: Number.POSITIVE_INFINITY, pending: false, reason: null };
+  }
+  const mtime = stat.mtimeMs / 1e3;
+  let content = "";
+  try {
+    const start = Math.max(0, stat.size - Math.max(1024, maxBytes));
+    const fd = fs9.openSync(transcriptPath, "r");
+    try {
+      const buffer = Buffer.alloc(stat.size - start);
+      fs9.readSync(fd, buffer, 0, buffer.length, start);
+      content = buffer.toString("utf8");
+    } finally {
+      fs9.closeSync(fd);
+    }
+  } catch {
+    return { last: null, mtime, age_sec: fallbackNow - mtime, pending: false, reason: null };
+  }
+  const lines = content.split(/\r?\n/);
+  let last = null;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (isDict4(parsed)) {
+        last = parsed;
+        break;
+      }
+    } catch {
+    }
+  }
+  const evaluation = evaluateTranscriptEntry(last);
+  return {
+    last,
+    mtime,
+    age_sec: fallbackNow - mtime,
+    pending: evaluation.pending,
+    reason: evaluation.reason
+  };
+}
+function transciptType(entry) {
+  const value = entry.type ?? entry.step_type ?? entry.stepType;
+  return asString2(value).toUpperCase();
+}
+function evaluateTranscriptEntry(entry) {
+  if (!entry) {
+    return { pending: false, reason: null };
+  }
+  const type = transciptType(entry);
+  if (type === "USER_INPUT") {
+    return { pending: true, reason: "USER_INPUT" };
+  }
+  const status = asString2(entry.status).toUpperCase();
+  if (["RUNNING", "IN_PROGRESS", "INPROGRESS", "PENDING", "STARTING"].includes(status)) {
+    return { pending: true, reason: `${type || "STEP"}:${status}` };
+  }
+  if (type === "PLANNER_RESPONSE") {
+    const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+    if (calls.length > 0) {
+      return { pending: true, reason: "PENDING_TOOL_CALL" };
+    }
+  }
+  if (type === "TOOL_CALL" || type === "TOOL_USE" || type === "TOOLCALL") {
+    if (entry.result === void 0 && entry.result_text === void 0) {
+      return { pending: true, reason: "PENDING_TOOL_CALL" };
+    }
+  }
+  return { pending: false, reason: null };
+}
+function resolveTranscript(options, conversationId) {
+  const explicit = asString2(options.transcriptPath ?? options.transcript_path);
+  const antigravityDir = asString2(
+    options.antigravityDir ?? options.antigravity_dir
+  );
+  let target = explicit;
+  if (!target && conversationId) {
+    const root = antigravityDir || path8.join(
+      process.env.HOME || process.env.USERPROFILE || "",
+      ".gemini",
+      "antigravity"
+    );
+    target = defaultTranscriptPath(conversationId, root);
+  }
+  if (!target) {
+    return { tail: null };
+  }
+  return {
+    tail: readTranscriptTail(target, nowSec(options))
+  };
+}
+function rpcUrl(address) {
+  const trimmed = address.trim().replace(/\/+$/, "");
+  const base = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  return `${base}/product.v1.ConversationService/GetConversation`;
+}
+function rpcConfig(env) {
+  const address = asString2(env.ANTIGRAVITY_LS_ADDRESS);
+  const token = asString2(env.ANTIGRAVITY_CSRF_TOKEN);
+  if (!address || !token) {
+    return null;
+  }
+  return { url: rpcUrl(address), token, key: `${address}|${token}` };
+}
+function runStateFromPayload(payload) {
+  if (!isDict4(payload)) {
+    return null;
+  }
+  const runState = asString2(payload.state?.runState ?? payload.runState ?? payload.state);
+  if (runState === "RUN_STATE_RUNNING") {
+    return true;
+  }
+  if (runState === "RUN_STATE_IDLE") {
+    return false;
+  }
+  return null;
+}
+function cacheRpc(key, value, nowMs) {
+  rpcCache = { key, at: nowMs, value };
+}
+function cachedRpc(key, nowMs) {
+  if (!rpcCache || rpcCache.key !== key) {
+    return void 0;
+  }
+  if (nowMs - rpcCache.at > BRAIN_RPC_CACHE_MS) {
+    return void 0;
+  }
+  return rpcCache.value;
+}
+var SYNC_RPC_SCRIPT = `
+const http = require("node:http");
+const https = require("node:https");
+const fs = require("node:fs");
+let input = "";
+try { input = fs.readFileSync(0, "utf8"); } catch { process.exit(0); }
+let request;
+try { request = JSON.parse(input); } catch { process.exit(0); }
+const body = JSON.stringify({ conversationId: request.conversationId });
+const target = new URL(request.url);
+const transport = target.protocol === "https:" ? https : http;
+const req = transport.request(target, {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "Connect-Protocol-Version": "1",
+    "x-antigravity-csrf-token": request.token,
+    "Content-Length": Buffer.byteLength(body),
+  },
+  timeout: request.timeoutMs || 400,
+}, (res) => {
+  let raw = "";
+  res.setEncoding("utf8");
+  res.on("data", (chunk) => { raw += chunk; });
+  res.on("end", () => {
+    if (res.statusCode < 200 || res.statusCode >= 300) process.exit(0);
+    try {
+      const parsed = JSON.parse(raw);
+      const state = parsed && parsed.state;
+      const runState = (state && state.runState) || (parsed && parsed.runState);
+      process.stdout.write(JSON.stringify({ runState: runState || null }));
+    } catch {}
+  });
+});
+req.on("timeout", () => { try { req.destroy(); } catch {} });
+req.on("error", () => {});
+req.end(body);
+`;
+function syncRpcProbe(conversationId, config) {
+  const nowMs = Date.now();
+  const cached = cachedRpc(`${config.key}|${conversationId}`, nowMs);
+  if (cached !== void 0) {
+    return cached;
+  }
+  let value = null;
+  try {
+    const result = spawnSync4(process.execPath, ["-e", SYNC_RPC_SCRIPT], {
+      input: JSON.stringify({
+        url: config.url,
+        token: config.token,
+        conversationId,
+        timeoutMs: BRAIN_RPC_TIMEOUT_MS
+      }),
+      encoding: "utf8",
+      timeout: BRAIN_RPC_TIMEOUT_MS + 200,
+      maxBuffer: 64 * 1024,
+      windowsHide: true
+    });
+    if (result.status === 0 && result.stdout) {
+      value = runStateFromPayload(JSON.parse(result.stdout));
+    }
+  } catch {
+    value = null;
+  }
+  cacheRpc(`${config.key}|${conversationId}`, value, Date.now());
+  return value;
+}
+function hookVerdict(stateDir, conversationId, transcript, now) {
+  if (!stateDir) {
+    return null;
+  }
+  const hook = readBrainHookState(stateDir, conversationId);
+  if (!hook || hook.conversation_id !== conversationId) {
+    return null;
+  }
+  const age = now - hook.updated_at;
+  if (!Number.isFinite(hook.updated_at) || age < -5) {
+    return null;
+  }
+  const transcriptAge = transcript?.age_sec ?? Number.POSITIVE_INFINITY;
+  if (hook.status === "running") {
+    if (age > BRAIN_HOOK_FRESH_SEC && transcriptAge > BRAIN_HOOK_FRESH_SEC) {
+      return null;
+    }
+    if (transcript && transcript.mtime > hook.updated_at + 1 && !transcript.pending) {
+      return null;
+    }
+    return { status: "running", reason: "hook:PreInvocation" };
+  }
+  if (transcript && transcript.mtime > hook.updated_at + 1) {
+    return null;
+  }
+  return { status: "idle", reason: "hook:Stop" };
+}
+function finish(brainActive, source, reason) {
+  return { brain_active: brainActive, source, reason };
+}
+function detectFromSyncSources(options, rpcResult, now) {
+  const env = options.env ?? process.env;
+  const conversationId = asString2(
+    options.conversationId ?? options.conversation_id
+  );
+  const stateDir = asString2(options.stateDir) || resolveStateDir(env);
+  if (rpcResult !== null) {
+    return rpcResult ? finish(true, "ls_rpc", "RUN_STATE_RUNNING") : finish(false, "ls_rpc", "RUN_STATE_IDLE");
+  }
+  if (!conversationId) {
+    return finish(false, "none", "no_conversation");
+  }
+  const transcript = resolveTranscript(options, conversationId).tail;
+  const hook = hookVerdict(stateDir, conversationId, transcript, now);
+  if (hook?.status === "running") {
+    return finish(true, "hook", hook.reason);
+  }
+  if (hook?.status === "idle") {
+    return finish(false, "hook", hook.reason);
+  }
+  if (transcript && transcript.pending && transcript.age_sec <= BRAIN_TRANSCRIPT_FRESH_SEC) {
+    return finish(
+      true,
+      "transcript",
+      transcript.reason ?? "transcript_pending"
+    );
+  }
+  if (transcript) {
+    return finish(
+      false,
+      "transcript",
+      transcript.age_sec > BRAIN_TRANSCRIPT_FRESH_SEC ? "transcript_stale" : "transcript_idle"
+    );
+  }
+  return finish(false, "none", "no_signal");
+}
+function detectBrainActivitySync(options = {}) {
+  const now = nowSec(options);
+  const conversationId = asString2(
+    options.conversationId ?? options.conversation_id
+  );
+  const env = options.env ?? process.env;
+  let rpcResult = null;
+  if (options.rpcResult !== void 0) {
+    rpcResult = options.rpcResult;
+  } else if (conversationId) {
+    const config = rpcConfig(env);
+    if (config) {
+      try {
+        rpcResult = syncRpcProbe(conversationId, config);
+      } catch {
+        rpcResult = null;
+      }
+    }
+  }
+  return detectFromSyncSources(options, rpcResult, now);
+}
+
+// src/pending_completions.ts
+import * as fs10 from "node:fs";
+import * as path9 from "node:path";
+import { randomBytes } from "node:crypto";
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asString3(value, fallback = "") {
+  return typeof value === "string" ? value : fallback;
+}
+function normalizeItem(raw) {
+  if (!isRecord2(raw)) return null;
+  const jobId = asString3(raw.job_id) || asString3(raw.id);
+  const conversationId = asString3(raw.conversation_id);
+  if (!jobId || !conversationId) return null;
+  const created = Number(raw.created_at);
+  const deferred = Number(raw.wake_deferred_at);
+  return {
+    id: asString3(raw.id) || jobId,
+    job_id: jobId,
+    conversation_id: conversationId,
+    batch_id: typeof raw.batch_id === "string" ? raw.batch_id : null,
+    task_title: typeof raw.task_title === "string" ? raw.task_title : null,
+    status: asString3(raw.status, "completed"),
+    summary: typeof raw.summary === "string" ? raw.summary : null,
+    message: asString3(raw.message),
+    created_at: Number.isFinite(created) ? created : Number.isFinite(deferred) ? deferred : 0,
+    wake_deferred_at: Number.isFinite(deferred) ? deferred : 0,
+    wake_deferred_reason: asString3(raw.wake_deferred_reason, "user_moved_on"),
+    confirmed_at: typeof raw.confirmed_at === "number" && Number.isFinite(raw.confirmed_at) ? raw.confirmed_at : null,
+    confirmed_by: raw.confirmed_by === "reported" || raw.confirmed_by === "dismissed" ? raw.confirmed_by : null
+  };
+}
+function readPendingCompletions(stateDir = DEFAULT_STATE_DIR) {
+  let raw;
+  try {
+    raw = JSON.parse(fs10.readFileSync(pendingCompletionsPath(stateDir), "utf8"));
+  } catch {
+    return [];
+  }
+  const items = isRecord2(raw) && Array.isArray(raw.items) ? raw.items : Array.isArray(raw) ? raw : [];
+  const result = [];
+  for (const item of items) {
+    const normalized = normalizeItem(item);
+    if (normalized) result.push(normalized);
+  }
+  return result;
+}
+function writePendingCompletions(stateDir, items) {
+  const target = pendingCompletionsPath(stateDir);
+  const payload = { version: 1, items };
+  fs10.mkdirSync(path9.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs10.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}
+`, { encoding: "utf8", mode: 384 });
+    fs10.renameSync(tmp, target);
+  } catch (error) {
+    try {
+      fs10.rmSync(tmp, { force: true });
+    } catch {
+    }
+    throw error;
+  }
+}
+var PENDING_LOCK_STALE_MS = 10 * 60 * 1e3;
+var PENDING_LOCK_WAIT_MS = 5e3;
+var PENDING_LOCK_RETRY_MS = 20;
+var LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+function pendingCompletionsLockPath(stateDir = DEFAULT_STATE_DIR) {
+  return `${pendingCompletionsPath(stateDir)}.lock`;
+}
+function releasePendingLock(lockPath) {
+  try {
+    fs10.rmSync(lockPath, { force: true });
+  } catch {
+  }
+}
+function acquirePendingLock(stateDir, waitMs = PENDING_LOCK_WAIT_MS) {
+  const lockPath = pendingCompletionsLockPath(stateDir);
+  fs10.mkdirSync(path9.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + Math.max(0, waitMs);
+  for (; ; ) {
+    try {
+      fs10.writeFileSync(lockPath, `${process.pid}
+`, {
+        encoding: "utf8",
+        mode: 384,
+        flag: "wx"
+      });
+      return lockPath;
+    } catch {
+      let stale = false;
+      try {
+        stale = Date.now() - fs10.statSync(lockPath).mtimeMs > PENDING_LOCK_STALE_MS;
+      } catch {
+      }
+      if (stale) {
+        const claimPath = `${lockPath}.stale-claim`;
+        let claimed = false;
+        try {
+          fs10.writeFileSync(claimPath, `${process.pid}
+`, {
+            encoding: "utf8",
+            mode: 384,
+            flag: "wx"
+          });
+          claimed = true;
+        } catch {
+          try {
+            if (Date.now() - fs10.statSync(claimPath).mtimeMs > PENDING_LOCK_STALE_MS) {
+              fs10.rmSync(claimPath, { force: true });
+            }
+          } catch {
+          }
+        }
+        if (claimed) {
+          try {
+            let stillStale = false;
+            try {
+              stillStale = Date.now() - fs10.statSync(lockPath).mtimeMs > PENDING_LOCK_STALE_MS;
+            } catch {
+            }
+            if (stillStale) {
+              const tomb = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+              try {
+                fs10.renameSync(lockPath, tomb);
+                fs10.rmSync(tomb, { force: true });
+              } catch {
+              }
+            }
+          } finally {
+            try {
+              fs10.rmSync(claimPath, { force: true });
+            } catch {
+            }
+          }
+        }
+        if (Date.now() >= deadline) {
+          return null;
+        }
+        Atomics.wait(LOCK_SLEEP, 0, 0, PENDING_LOCK_RETRY_MS);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        return null;
+      }
+      Atomics.wait(LOCK_SLEEP, 0, 0, PENDING_LOCK_RETRY_MS);
+    }
+  }
+}
+function withPendingLock(stateDir, fn) {
+  const lock = acquirePendingLock(stateDir);
+  if (lock === null) {
+    throw new Error("Timed out waiting for the pending completions lock");
+  }
+  try {
+    return fn();
+  } finally {
+    releasePendingLock(lock);
+  }
+}
+var changeListeners = /* @__PURE__ */ new Set();
+function onPendingCompletionsChanged(listener) {
+  changeListeners.add(listener);
+  return () => changeListeners.delete(listener);
+}
+function notifyPendingChange(stateDir, conversationIds) {
+  const ids = [...new Set(conversationIds.map((id) => asString3(id).trim()).filter(Boolean))];
+  if (ids.length === 0) return;
+  for (const listener of changeListeners) {
+    try {
+      listener(stateDir, ids);
+    } catch {
+    }
+  }
+}
+function addPendingCompletion(stateDir, item) {
+  const result = withPendingLock(stateDir, () => {
+    const items = readPendingCompletions(stateDir);
+    const index = items.findIndex(
+      (entry) => entry.id === item.id || entry.job_id === item.job_id
+    );
+    if (index >= 0) {
+      const existing = items[index];
+      if (existing.confirmed_at !== null) {
+        return { stored: existing, changed: false };
+      }
+      items[index] = { ...item, confirmed_at: null, confirmed_by: null };
+    } else {
+      items.push({ ...item, confirmed_at: null, confirmed_by: null });
+    }
+    writePendingCompletions(stateDir, items);
+    return {
+      stored: items.find((entry) => entry.id === item.id || entry.job_id === item.job_id) ?? item,
+      changed: true
+    };
+  });
+  if (result.changed) notifyPendingChange(stateDir, [result.stored.conversation_id]);
+  return result.stored;
+}
+function listPendingCompletions(stateDir, conversationId) {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) return [];
+  return readPendingCompletions(stateDir).filter((item) => item.confirmed_at === null && item.conversation_id === id).sort((left, right) => right.created_at - left.created_at);
+}
+function readConversationJobMetas(stateDir, conversationId) {
+  const jobsDir = path9.join(stateDir, "jobs");
+  let names;
+  try {
+    names = fs10.readdirSync(jobsDir);
+  } catch {
+    return [];
+  }
+  const metas = [];
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs10.readFileSync(path9.join(jobsDir, name, "meta.json"), "utf8"));
+      if (!isRecord2(raw)) continue;
+      if (asString3(raw.origin_conversation_id).trim() !== conversationId) continue;
+      const batch = asString3(raw.batch_id).trim();
+      const created = Number(raw.created_at);
+      if (!batch || !Number.isFinite(created)) continue;
+      metas.push({
+        job_id: asString3(raw.job_id),
+        conversation_id: conversationId,
+        batch_id: batch,
+        created_at: created
+      });
+    } catch {
+    }
+  }
+  return metas;
+}
+function earliestBatchTimes(jobs) {
+  const earliest = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const previous = earliest.get(job.batch_id);
+    if (previous === void 0 || job.created_at < previous) {
+      earliest.set(job.batch_id, job.created_at);
+    }
+  }
+  return earliest;
+}
+function pruneStalePendingCompletions(stateDir, conversationIdOrOptions, maybeOptions = {}) {
+  const options = conversationIdOrOptions !== null && typeof conversationIdOrOptions === "object" ? conversationIdOrOptions : maybeOptions;
+  const conversationId = typeof conversationIdOrOptions === "string" ? conversationIdOrOptions.trim() : asString3(options.conversationId).trim();
+  if (conversationIdOrOptions !== void 0 && !conversationId) return [];
+  const items = conversationId ? listPendingCompletions(stateDir, conversationId) : readPendingCompletions(stateDir).filter((item) => item.confirmed_at === null);
+  if (items.length === 0) return [];
+  const groups = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    const key = item.conversation_id;
+    if (!key) continue;
+    const list = groups.get(key) ?? [];
+    list.push(item);
+    groups.set(key, list);
+  }
+  const pruned = [];
+  for (const [id, group] of groups) {
+    const provided = Array.isArray(options.jobs) ? options.jobs : null;
+    const source = provided ?? readConversationJobMetas(stateDir, id);
+    const jobs = [];
+    for (const raw of source) {
+      if (!isRecord2(raw)) continue;
+      const batch = asString3(raw.batch_id).trim();
+      const created = Number(raw.created_at);
+      const origin = asString3(raw.origin_conversation_id).trim();
+      if (!batch || !Number.isFinite(created) || origin && origin !== id) continue;
+      jobs.push({
+        job_id: asString3(raw.job_id),
+        conversation_id: id,
+        batch_id: batch,
+        created_at: created
+      });
+    }
+    if (jobs.length === 0) continue;
+    const batches = earliestBatchTimes(jobs);
+    const staleIds = [];
+    for (const item of group) {
+      const itemBatch = asString3(item.batch_id).trim();
+      if (!itemBatch) continue;
+      const watermark = Number.isFinite(item.wake_deferred_at) && item.wake_deferred_at > 0 ? item.wake_deferred_at : item.created_at;
+      if (!Number.isFinite(watermark) || watermark <= 0) continue;
+      for (const [batch, earliest] of batches) {
+        if (batch === itemBatch) continue;
+        if (earliest > watermark) {
+          staleIds.push(item.id);
+          break;
+        }
+      }
+    }
+    if (staleIds.length === 0) continue;
+    pruned.push(
+      ...confirmPendingCompletions(stateDir, {
+        conversationId: id,
+        ids: staleIds,
+        confirmedBy: "dismissed"
+      })
+    );
+  }
+  return pruned;
+}
+function autoConfirmPendingForJob(stateDir, jobId, confirmedBy = "reported") {
+  const id = asString3(jobId).trim();
+  if (!id) return [];
+  const present = readPendingCompletions(stateDir).some(
+    (item) => item.confirmed_at === null && (item.id === id || item.job_id === id)
+  );
+  if (!present) return [];
+  return confirmPendingCompletions(stateDir, {
+    id,
+    jobId: id,
+    confirmedBy
+  });
+}
+function confirmPendingCompletions(stateDir, options) {
+  const id = typeof options.id === "string" && options.id ? options.id : null;
+  const jobId = typeof options.jobId === "string" && options.jobId ? options.jobId : null;
+  const ids = new Set(
+    (Array.isArray(options.ids) ? options.ids : []).map((value) => String(value ?? "").trim()).filter(Boolean)
+  );
+  const conversationId = typeof options.conversationId === "string" && options.conversationId.trim() ? options.conversationId.trim() : null;
+  if (!id && !jobId && ids.size === 0 && !conversationId) {
+    throw new Error(
+      "Refusing to clear the pending-completions inbox without a conversation or explicit id/ids"
+    );
+  }
+  const nowSec2 = options.nowSec ?? Date.now() / 1e3;
+  const confirmed = withPendingLock(stateDir, () => {
+    const items = readPendingCompletions(stateDir);
+    const cleared = [];
+    const remaining = [];
+    for (const item of items) {
+      if (item.confirmed_at !== null) continue;
+      if (conversationId && item.conversation_id !== conversationId) {
+        remaining.push(item);
+        continue;
+      }
+      if (id || jobId || ids.size > 0) {
+        const matchesId = id !== null && (item.id === id || item.job_id === id);
+        const matchesJob = jobId !== null && item.job_id === jobId;
+        const matchesIds = ids.has(item.id) || ids.has(item.job_id);
+        if (!matchesId && !matchesJob && !matchesIds) {
+          remaining.push(item);
+          continue;
+        }
+      }
+      item.confirmed_at = nowSec2;
+      item.confirmed_by = options.confirmedBy;
+      cleared.push({ ...item });
+    }
+    if (cleared.length > 0) {
+      writePendingCompletions(stateDir, remaining);
+    }
+    return cleared;
+  });
+  if (confirmed.length > 0) {
+    notifyPendingChange(
+      stateDir,
+      confirmed.map((item) => item.conversation_id)
+    );
+  }
+  return confirmed;
+}
+function pendingCompletionSummary(items) {
+  return items.map((item) => ({
+    id: item.id,
+    job_id: item.job_id,
+    conversation_id: item.conversation_id,
+    batch_id: item.batch_id,
+    task_title: item.task_title,
+    status: item.status,
+    summary: item.summary ? item.summary.slice(0, 280) : null,
+    created_at: item.created_at,
+    wake_deferred_at: item.wake_deferred_at,
+    wake_deferred_reason: item.wake_deferred_reason
+  }));
+}
+
+// src/conversation_id.ts
+var CONVERSATION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+function isSafeConversationId(value) {
+  if (typeof value !== "string") return false;
+  const id = value.trim();
+  if (!id || id.length > 128) return false;
+  if (id === "." || id === ".." || id.includes("..")) return false;
+  if (id.includes("/") || id.includes("\\") || id.includes("\0")) return false;
+  return CONVERSATION_UUID_RE.test(id) || SAFE_CONVERSATION_ID_RE.test(id);
+}
+function normalizeConversationId(value) {
+  if (!isSafeConversationId(value)) return null;
+  const id = value.trim();
+  if (id === "auto" || id === "__auto__") return null;
+  return id;
+}
+
+// src/panel_session.ts
+import * as fs11 from "node:fs";
+import * as path10 from "node:path";
+var EMPTY_STATE = { latest: null, by_project: {} };
+var PANEL_OPEN_INTENT_TTL_SEC = 15;
+function panelActiveSessionPath(stateDir) {
+  return path10.join(stateDir, "panel_active_session.json");
+}
+function panelOpenIntentPath(stateDir) {
+  return path10.join(stateDir, "panel_open_intent.json");
+}
+function isDict5(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function normalizeRoot(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "__all__") return null;
+  return path10.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+}
+function readEntry(value) {
+  if (!isDict5(value)) return null;
+  const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+  if (!conversationId) return null;
+  const updatedAt = Number(value.updated_at);
+  const source = value.source === "hook" || value.source === "mcp" || value.source === "host" ? value.source : "hook";
+  const cause = value.cause === "user_prompt" ? "user_prompt" : void 0;
+  return {
+    conversation_id: conversationId,
+    project_root: normalizeRoot(value.project_root),
+    updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
+    source,
+    ...cause ? { cause } : {}
+  };
+}
+function isUserPromptPanelSession(entry) {
+  return entry?.cause === "user_prompt";
+}
+function readPanelActiveSessions(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs11.readFileSync(panelActiveSessionPath(stateDir), "utf8"));
+  } catch {
+    return { ...EMPTY_STATE, by_project: {} };
+  }
+  if (!isDict5(raw)) return { ...EMPTY_STATE, by_project: {} };
+  const latest = readEntry(raw.latest) ?? readEntry(raw);
+  const byProject = {};
+  if (isDict5(raw.by_project)) {
+    for (const [root, value] of Object.entries(raw.by_project)) {
+      const entry = readEntry(value);
+      const key = normalizeRoot(root);
+      if (entry && key) byProject[key] = entry;
+    }
+  }
+  return { latest, by_project: byProject };
+}
+function selectPanelActiveSession(state, projectRoot) {
+  const target = normalizeRoot(projectRoot);
+  if (target) {
+    const scoped = state.by_project[target];
+    if (isUserPromptPanelSession(scoped)) return scoped;
+    for (const [root, entry] of Object.entries(state.by_project)) {
+      if (!isUserPromptPanelSession(entry)) continue;
+      if (root.startsWith(`${target}/`) || target.startsWith(`${root}/`)) return entry;
+    }
+  }
+  const latest = state.latest;
+  if (!isUserPromptPanelSession(latest)) return null;
+  if (!target) return latest;
+  if (!latest.project_root) return null;
+  const latestRoot = latest.project_root;
+  return latestRoot === target || latestRoot.startsWith(`${target}/`) || target.startsWith(`${latestRoot}/`) ? latest : null;
+}
+var PANEL_OPEN_INTENT_MAX_ENTRIES = 8;
+function readOpenIntent(value) {
+  if (!isDict5(value)) return null;
+  const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+  if (!conversationId) return null;
+  const updatedAt = Number(value.updated_at);
+  const batchId = typeof value.batch_id === "string" && value.batch_id.trim() ? value.batch_id.trim() : null;
+  return {
+    conversation_id: conversationId,
+    project_root: normalizeRoot(value.project_root),
+    batch_id: batchId,
+    updated_at: Number.isFinite(updatedAt) ? updatedAt : 0
+  };
+}
+function readOpenIntentEntries(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs11.readFileSync(panelOpenIntentPath(stateDir), "utf8"));
+  } catch {
+    return [];
+  }
+  if (Array.isArray(raw)) {
+    return raw.map(readOpenIntent).filter((entry) => entry !== null);
+  }
+  if (isDict5(raw) && Array.isArray(raw.intents)) {
+    return raw.intents.map(readOpenIntent).filter((entry) => entry !== null);
+  }
+  const legacy = readOpenIntent(raw);
+  return legacy ? [legacy] : [];
+}
+function writeOpenIntentEntries(stateDir, entries) {
+  const target = panelOpenIntentPath(stateDir);
+  fs11.mkdirSync(path10.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs11.writeFileSync(
+    tmp,
+    `${JSON.stringify({
+      version: 2,
+      intents: entries.map((entry) => ({
+        conversation_id: entry.conversation_id,
+        project_root: entry.project_root,
+        batch_id: entry.batch_id,
+        updated_at: entry.updated_at
+      }))
+    })}
+`,
+    { mode: 384 }
+  );
+  fs11.renameSync(tmp, target);
+}
+function pruneOpenIntentEntries(entries, now, ttlSec) {
+  const ttl = Math.max(0, ttlSec);
+  const fresh = entries.filter(
+    (entry) => entry.updated_at > 0 && now - entry.updated_at <= ttl
+  );
+  fresh.sort((left, right) => right.updated_at - left.updated_at);
+  return fresh.slice(0, PANEL_OPEN_INTENT_MAX_ENTRIES);
+}
+function projectMatches(intentRoot, targetRoot) {
+  if (!targetRoot || !intentRoot) return true;
+  return intentRoot === targetRoot || intentRoot.startsWith(`${targetRoot}/`) || targetRoot.startsWith(`${intentRoot}/`);
+}
+function freshPanelOpenIntent(stateDir, options = {}) {
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Math.floor(Date.now() / 1e3);
+  const ttl = Math.max(
+    0,
+    typeof options.ttlSec === "number" && Number.isFinite(options.ttlSec) ? options.ttlSec : PANEL_OPEN_INTENT_TTL_SEC
+  );
+  const targetRoot = normalizeRoot(options.projectRoot ?? null);
+  const targetBatch = typeof options.batchId === "string" && options.batchId.trim() ? options.batchId.trim() : null;
+  const consume = options.consume ?? Boolean(targetRoot || targetBatch);
+  const select = (entries) => {
+    const eligible = entries.filter(
+      (entry) => entry.updated_at > 0 && now - entry.updated_at <= ttl && projectMatches(entry.project_root, targetRoot)
+    );
+    if (eligible.length === 0) return null;
+    const score = (entry) => {
+      if (targetBatch && entry.batch_id === targetBatch) return 2;
+      if (targetBatch && entry.batch_id !== null) return -1;
+      if (targetRoot && entry.project_root) return 1;
+      return 0;
+    };
+    return eligible.reduce((best, entry) => {
+      const entryScore = score(entry);
+      if (entryScore < 0) return best;
+      if (!best) return entry;
+      const bestScore = score(best);
+      if (entryScore !== bestScore) return entryScore > bestScore ? entry : best;
+      return entry.updated_at > best.updated_at ? entry : best;
+    }, null);
+  };
+  try {
+    if (!consume) return select(readOpenIntentEntries(stateDir));
+    const target = panelOpenIntentPath(stateDir);
+    let claimed = null;
+    withFileLock(target, () => {
+      const entries = readOpenIntentEntries(stateDir);
+      claimed = select(entries);
+      const remaining = pruneOpenIntentEntries(
+        entries.filter(
+          (entry) => !(claimed !== null && entry.conversation_id === claimed.conversation_id && entry.updated_at === claimed.updated_at && entry.project_root === claimed.project_root)
+        ),
+        now,
+        ttl
+      );
+      writeOpenIntentEntries(stateDir, remaining);
+    });
+    return claimed;
+  } catch {
+    return null;
+  }
+}
+var UNBOUND_CONVERSATION_SENTINEL = "__unbound__";
+function userPromptPanelSessions(state) {
+  const byConversation = /* @__PURE__ */ new Map();
+  const candidates = [
+    ...state.latest ? [state.latest] : [],
+    ...Object.values(state.by_project ?? {})
+  ];
+  for (const entry of candidates) {
+    if (!isUserPromptPanelSession(entry)) continue;
+    const existing = byConversation.get(entry.conversation_id);
+    if (!existing || entry.updated_at > existing.updated_at) {
+      byConversation.set(entry.conversation_id, entry);
+    }
+  }
+  return [...byConversation.values()].sort(
+    (left, right) => right.updated_at - left.updated_at
+  );
+}
+function panelActivity(stateDir) {
+  const entries = userPromptPanelSessions(readPanelActiveSessions(stateDir));
+  return entries[0] ?? null;
+}
+function panelActivitySince(stateDir, since) {
+  if (typeof since !== "number" || !Number.isFinite(since)) return null;
+  const candidate = panelActivity(stateDir);
+  if (!candidate || candidate.updated_at <= since) return null;
+  return candidate;
+}
+var WAKE_INFLIGHT_TTL_SEC = 30;
+var WAKE_INFLIGHT_MAX_ENTRIES = 16;
+var WAKE_INFLIGHT_MAX_TOTAL = 64;
+function wakeInflightPath(stateDir) {
+  return path10.join(stateDir, "wake_inflight.json");
+}
+function readWakeInflightEntries(stateDir) {
+  let raw;
+  try {
+    raw = JSON.parse(fs11.readFileSync(wakeInflightPath(stateDir), "utf8"));
+  } catch {
+    return [];
+  }
+  if (!isDict5(raw)) return [];
+  const list = Array.isArray(raw.entries) ? raw.entries : [];
+  const entries = [];
+  for (const value of list) {
+    if (!isDict5(value)) continue;
+    const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
+    if (!conversationId) continue;
+    const legacy = Number(value.recorded_at);
+    const tsRaw = Number(value.ts);
+    const ts = Number.isFinite(tsRaw) ? tsRaw : Number.isFinite(legacy) ? legacy : 0;
+    const expiresRaw = Number(value.expires_at);
+    const expiresAt = Number.isFinite(expiresRaw) ? expiresRaw : ts + WAKE_INFLIGHT_TTL_SEC;
+    entries.push({
+      conversation_id: conversationId,
+      token: typeof value.token === "string" ? value.token : "",
+      ts: Number.isFinite(ts) ? ts : 0,
+      expires_at: Number.isFinite(expiresAt) ? expiresAt : 0
+    });
+  }
+  return entries;
+}
+function writeWakeInflightEntries(stateDir, entries) {
+  const target = wakeInflightPath(stateDir);
+  fs11.mkdirSync(path10.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs11.writeFileSync(
+    tmp,
+    `${JSON.stringify({
+      version: 2,
+      entries: entries.map((entry) => ({
+        conversation_id: entry.conversation_id,
+        token: entry.token,
+        ts: entry.ts,
+        expires_at: entry.expires_at
+      }))
+    })}
+`,
+    { mode: 384 }
+  );
+  fs11.renameSync(tmp, target);
+}
+function pruneWakeInflightEntries(entries, now) {
+  return entries.filter(
+    (entry) => entry.ts > 0 && entry.expires_at > now
+  );
+}
+function capWakeInflightEntries(entries) {
+  const perConversation = /* @__PURE__ */ new Map();
+  const keep = /* @__PURE__ */ new Set();
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry) continue;
+    const count = perConversation.get(entry.conversation_id) ?? 0;
+    if (count >= WAKE_INFLIGHT_MAX_ENTRIES) continue;
+    perConversation.set(entry.conversation_id, count + 1);
+    keep.add(entry);
+  }
+  const capped = entries.filter((entry) => keep.has(entry));
+  return capped.length <= WAKE_INFLIGHT_MAX_TOTAL ? capped : capped.slice(capped.length - WAKE_INFLIGHT_MAX_TOTAL);
+}
+function beginWakeInflight(stateDir, conversationId, nowSec2) {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) return null;
+  const now = typeof nowSec2 === "number" && Number.isFinite(nowSec2) && nowSec2 > 0 ? nowSec2 : Date.now() / 1e3;
+  const token = `${process.pid}-${Math.random().toString(36).slice(2, 10)}-${Math.floor(now * 1e3)}`;
+  try {
+    withFileLock(wakeInflightPath(stateDir), () => {
+      const entries = capWakeInflightEntries(
+        pruneWakeInflightEntries(readWakeInflightEntries(stateDir), now)
+      );
+      entries.push({
+        conversation_id: id,
+        token,
+        ts: now,
+        expires_at: now + WAKE_INFLIGHT_TTL_SEC
+      });
+      writeWakeInflightEntries(stateDir, capWakeInflightEntries(entries));
+    });
+    return token;
+  } catch {
+    return null;
+  }
+}
+function cancelWakeInflight(stateDir, conversationId, token) {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  const exact = typeof token === "string" ? token.trim() : "";
+  if (!id || !exact) return false;
+  try {
+    let removed = false;
+    withFileLock(wakeInflightPath(stateDir), () => {
+      const entries = readWakeInflightEntries(stateDir);
+      const remaining = entries.filter((entry) => {
+        if (entry.conversation_id !== id || entry.token !== exact) return true;
+        removed = true;
+        return false;
+      });
+      if (removed) writeWakeInflightEntries(stateDir, remaining);
+    });
+    return removed;
+  } catch {
+    return false;
+  }
 }
 
 // src/cockpit_bridge.ts
-var CACHE_TTL_SEC = 300;
-var TTL_WARN_SEC = 90;
 var HEAVY_CONTEXT_TOKENS = 1e5;
 var MAX_ACTION_BODY_BYTES = 64 * 1024;
 var WIDGET_RELATIVE_PATH = ["dist", "ui", "cockpit-widget.js"];
 var MIN_TOKEN_LENGTH = 32;
-function isDict2(value) {
+function isDict6(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function asNumber(value, fallback = 0) {
+function asNumber2(value, fallback = 0) {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value;
   }
@@ -3716,10 +7808,10 @@ function asNumber(value, fallback = 0) {
   return fallback;
 }
 function asInt2(value, fallback = 0) {
-  const number = asNumber(value, fallback);
+  const number = asNumber2(value, fallback);
   return Number.isFinite(number) ? Math.trunc(number) : fallback;
 }
-function asString(value, fallback = "") {
+function asString4(value, fallback = "") {
   if (typeof value === "string") {
     return value;
   }
@@ -3729,7 +7821,7 @@ function asString(value, fallback = "") {
   return fallback;
 }
 function statusText(value) {
-  return asString(value).trim().toLowerCase().replace(/-/g, "_");
+  return asString4(value).trim().toLowerCase().replace(/-/g, "_");
 }
 function percent(part, total) {
   if (!(total > 0)) {
@@ -3738,34 +7830,39 @@ function percent(part, total) {
   return roundHalfEven(part / total * 100, 1);
 }
 function compactUsage(payload) {
-  const gemini = isDict2(payload.usage?.gemini) ? payload.usage.gemini : {};
-  const executors = isDict2(payload.usage?.executors) ? payload.usage.executors : {};
+  const gemini = isDict6(payload.usage?.gemini) ? payload.usage.gemini : {};
+  const executors = isDict6(payload.usage?.executors) ? payload.usage.executors : {};
   return {
     total_tokens: asInt2(gemini.total_tokens),
     input_tokens: asInt2(gemini.total_prompt_tokens),
     output_tokens: asInt2(gemini.output_tokens),
-    cache_hit_rate: asNumber(gemini.cache_hit_rate),
+    cache_hit_rate: asNumber2(gemini.cache_hit_rate),
     cold_start_count: asInt2(gemini.cold_start_count),
     local_tokens: asInt2(executors.offloaded_total_tokens),
-    local_cost_usd: asNumber(executors.cost_usd),
+    local_cost_usd: asNumber2(executors.cost_usd),
     total_jobs: asInt2(executors.total_jobs)
   };
 }
-function jobWarning(job) {
+function jobWarning(job, suppressed = false) {
+  if (suppressed) {
+    return null;
+  }
   const loopHealth = statusText(job.loop_health);
   if (loopHealth === "tripped" || job.timeout_reason === "loop_guard") {
     return {
       severity: "critical",
-      message: asString(job.loop_warning_reason) || "\u5FAA\u73AF\u4FDD\u62A4\u5DF2\u89E6\u53D1\uFF0C\u4EFB\u52A1\u5DF2\u505C\u6B62\u3002"
+      message: asString4(job.loop_warning_reason) || "\u5FAA\u73AF\u4FDD\u62A4\u5DF2\u89E6\u53D1\uFF0C\u4EFB\u52A1\u5DF2\u505C\u6B62\u3002"
     };
   }
   const idleState2 = statusText(job.idle_state);
   const status = statusText(job.status);
-  const gateStatus = statusText(job.verification?.gate_status);
+  const verification = isDict6(job.verification) ? job.verification : {};
+  const gateStatus = statusText(verification.gate_status ?? job.gate_status);
+  const reviewStatus = reviewStatusFor(job);
   if (loopHealth === "warning") {
     return {
       severity: "warning",
-      message: asString(job.loop_warning_reason) || "\u68C0\u6D4B\u5230\u91CD\u590D\u52A8\u4F5C\u6216\u9519\u8BEF\u589E\u591A\uFF0C\u5EFA\u8BAE\u5173\u6CE8\u3002"
+      message: asString4(job.loop_warning_reason) || "\u68C0\u6D4B\u5230\u91CD\u590D\u52A8\u4F5C\u6216\u9519\u8BEF\u589E\u591A\uFF0C\u5EFA\u8BAE\u5173\u6CE8\u3002"
     };
   }
   if (idleState2 === "stalled") {
@@ -3777,21 +7874,52 @@ function jobWarning(job) {
   if (["failed", "timed_out", "timeout", "interrupted"].includes(status)) {
     return { severity: "warning", message: "\u4EFB\u52A1\u672A\u6B63\u5E38\u5B8C\u6210\uFF0C\u9700\u8981\u68C0\u67E5\u65E5\u5FD7\u3002" };
   }
+  if (reviewStatus === "changes_requested" || reviewStatus === "rejected") {
+    return { severity: "warning", message: "\u8BC4\u5BA1\u8981\u6C42\u4FEE\u6539\uFF0C\u9700\u8981\u5904\u7406\u53CD\u9988\u3002" };
+  }
   if (gateStatus === "failed" || gateStatus === "warning") {
     return { severity: "warning", message: "\u9A8C\u6536\u9879\u5B58\u5728\u672A\u901A\u8FC7\u6216\u9884\u8B66\u3002" };
   }
   return null;
 }
-function priorityFor(jobs, activeCount) {
+function lifecycleFor(jobsOrState, attention, activeCount) {
+  let jobs;
+  let attentionMap = null;
+  if (attention instanceof Map) {
+    attentionMap = attention;
+  } else if (attention && typeof attention === "object") {
+    attentionMap = new Map(
+      Object.entries(attention)
+    );
+  }
+  if (Array.isArray(jobsOrState)) {
+    jobs = jobsOrState;
+  } else {
+    const state = jobsOrState;
+    jobs = Array.isArray(state.dashboard?.jobs) ? state.dashboard.jobs : Array.isArray(state.jobs) ? state.jobs : [];
+    if (attentionMap === null && Array.isArray(state.topology?.nodes)) {
+      const derived = /* @__PURE__ */ new Map();
+      for (const node of state.topology.nodes) {
+        const id = asString4(node?.id);
+        if (id && isDict6(node.attention)) {
+          derived.set(id, node.attention);
+        }
+      }
+      attentionMap = derived;
+    }
+  }
+  const running = activeCount ?? jobs.filter((job) => statusText(job.status) === "running").length;
   if (jobs.some(
-    (job) => statusText(job.loop_health) === "tripped" || job.timeout_reason === "loop_guard"
+    (job) => (statusText(job.loop_health) === "tripped" || job.timeout_reason === "loop_guard") && !attentionResolvedForJob(job, attentionMap)
   )) {
     return "tripped";
   }
-  if (jobs.some((job) => jobWarning(job) !== null)) {
+  if (jobs.some(
+    (job) => jobWarning(job, attentionResolvedForJob(job, attentionMap)) !== null
+  )) {
     return "warn";
   }
-  if (activeCount > 0) {
+  if (running > 0) {
     return "running";
   }
   if (jobs.some((job) => statusText(job.status) === "completed")) {
@@ -3799,10 +7927,13 @@ function priorityFor(jobs, activeCount) {
   }
   return "idle";
 }
-function hotspotFor(jobs) {
+function priorityFor(jobs, activeCount, attention) {
+  return lifecycleFor(jobs, attention, activeCount);
+}
+function hotspotFor(jobs, attention) {
   let best = null;
   for (const job of jobs) {
-    const warning = jobWarning(job);
+    const warning = jobWarning(job, attentionResolvedForJob(job, attention));
     if (warning === null) {
       continue;
     }
@@ -3815,16 +7946,16 @@ function hotspotFor(jobs) {
     return null;
   }
   return {
-    job_id: asString(best.job.job_id),
-    title: asString(best.job.task_title) || asString(best.job.job_id),
+    job_id: asString4(best.job.job_id),
+    title: asString4(best.job.task_title) || asString4(best.job.job_id),
     severity: best.severity,
     message: best.message
   };
 }
-function pulseFor(jobs, priority) {
+function pulseFor(jobs, priority, attention) {
   const activeCount = jobs.filter((job) => statusText(job.status) === "running").length;
   const completedCount = jobs.filter((job) => statusText(job.status) === "completed").length;
-  const hotspot2 = hotspotFor(jobs);
+  const hotspot2 = hotspotFor(jobs, attention);
   let label;
   if (priority === "tripped") {
     label = hotspot2 ? `\u5DF2\u7194\u65AD \xB7 ${hotspot2.title}` : "\u5F02\u5E38\u7194\u65AD";
@@ -3846,60 +7977,643 @@ function pulseFor(jobs, priority) {
     hotspot: hotspot2
   };
 }
-function nodeFromJob(job) {
-  const role = statusText(job.role);
-  const verification = isDict2(job.verification) ? job.verification : {};
+function changedFileStats(job) {
+  return Array.isArray(job.changed_file_stats) ? job.changed_file_stats.map((stat) => {
+    const item = isDict6(stat) ? stat : {};
+    return {
+      path: asString4(item.path),
+      additions: asInt2(item.additions),
+      deletions: asInt2(item.deletions)
+    };
+  }).filter((stat) => stat.path) : [];
+}
+function reviewInfo(job) {
+  const verification = isDict6(job.verification) ? job.verification : {};
+  if (!isDict6(verification.review)) {
+    return null;
+  }
+  const review = { ...verification.review };
+  review.cross_reviewed = review.cross_reviewed === true;
+  return review;
+}
+function nullableTimestamp(value) {
+  const number = asNumber2(value, Number.NaN);
+  return Number.isFinite(number) ? number : null;
+}
+var FAILURE_CODES = /* @__PURE__ */ new Set([
+  "timed_out",
+  "idle_timeout",
+  "loop_guard",
+  "failed",
+  "cancelled"
+]);
+var FAILURE_DETAIL_MAX = 240;
+function conciseFailureDetail(value) {
+  const raw = asString4(value);
+  if (!raw.trim()) {
+    return null;
+  }
+  for (const line of raw.replace(/\r/g, "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^(at\s|traceback\b|file\s+"|caused by:)/i.test(trimmed)) continue;
+    const flattened = trimmed.replace(/\s+/g, " ");
+    return flattened.length > FAILURE_DETAIL_MAX ? `${flattened.slice(0, FAILURE_DETAIL_MAX - 1)}\u2026` : flattened;
+  }
+  return null;
+}
+function normalizeFailureCode(value) {
+  const text2 = statusText(value);
+  return FAILURE_CODES.has(text2) ? text2 : null;
+}
+function derivedFailureCode(job) {
+  const status = statusText(job.status);
+  const timeoutReason = statusText(job.timeout_reason);
+  const loopHealth = statusText(job.loop_health);
+  if (status === "loop_guard" || loopHealth === "tripped" || timeoutReason === "loop_guard") {
+    return "loop_guard";
+  }
+  if (status === "idle_timeout" || timeoutReason === "idle_timeout") {
+    return "idle_timeout";
+  }
+  if (status === "timed_out" || status === "timeout") {
+    return timeoutReason === "idle" ? "idle_timeout" : "timed_out";
+  }
+  if (status === "cancelled" || status === "canceled") {
+    return "cancelled";
+  }
+  if (["failed", "interrupted", "error"].includes(status)) {
+    return "failed";
+  }
+  return null;
+}
+function failureDiagnosticsFor(job) {
+  const code = derivedFailureCode(job) ?? normalizeFailureCode(job.failure_code);
+  if (code === null) {
+    return {
+      failure_code: null,
+      failure_duration_sec: null,
+      failure_touched_files: false,
+      failure_detail: null
+    };
+  }
+  const durationRaw = asNumber2(job.failure_duration_sec, Number.NaN);
+  const elapsedRaw = asNumber2(job.elapsed_sec, Number.NaN);
+  const duration = Number.isFinite(durationRaw) ? Math.max(0, durationRaw) : Number.isFinite(elapsedRaw) ? Math.max(0, elapsedRaw) : null;
+  const verification = isDict6(job.verification) ? job.verification : {};
+  const diffScope = isDict6(job.diff_scope) ? job.diff_scope : isDict6(verification.diff_scope) ? verification.diff_scope : {};
+  const touched = typeof job.failure_touched_files === "boolean" ? job.failure_touched_files : asInt2(job.changed_files_count) > 0 || asInt2(job.files_changed) > 0 || asInt2(diffScope.files_changed) > 0 || Array.isArray(job.changed_files) && job.changed_files.length > 0 || Array.isArray(diffScope.changed_files) && diffScope.changed_files.length > 0;
+  const detail = conciseFailureDetail(job.failure_detail) ?? conciseFailureDetail(job.failure_reason) ?? conciseFailureDetail(job.loop_warning_reason) ?? conciseFailureDetail(job.stderr_tail) ?? conciseFailureDetail(job.error) ?? null;
   return {
-    id: asString(job.job_id),
-    kind: role === "reviewer" ? "reviewer" : "worker",
-    title: asString(job.task_title) || asString(job.job_id),
-    executor: asString(job.executor, "unknown"),
-    status: statusText(job.status) || "unknown",
-    orb_state: asString(job.orb_state, "queued"),
-    activity: asString(job.activity_label) || asString(job.stage),
-    gate_status: asString(verification.gate_status, "unverified"),
-    checks: Array.isArray(verification.checks) ? verification.checks : [],
-    review: isDict2(verification.review) ? verification.review : null,
-    changed_files: Array.isArray(job.changed_files) ? job.changed_files.map(String) : [],
-    diff_stat: asString(job.diff_stat),
-    summary_excerpt: asString(job.summary_preview),
-    elapsed_sec: asNumber(job.elapsed_sec)
+    failure_code: code,
+    failure_duration_sec: duration === null ? null : roundHalfEven(duration, 1),
+    failure_touched_files: touched,
+    failure_detail: detail
   };
 }
-function brainNode(jobs, priority, pulse) {
-  const orbState2 = priority === "tripped" ? "failed" : priority === "warn" ? "slow_warn" : priority === "running" ? "thinking" : priority === "done" ? "completed" : "queued";
-  const status = priority === "tripped" ? "failed" : priority === "warn" ? "warning" : priority === "running" ? "running" : priority === "done" ? "completed" : "idle";
+function attemptFromJob(job, fallbackIndex) {
+  const verification = isDict6(job.verification) ? job.verification : {};
+  const attemptIndex = asNumber2(job.attempt_index, Number.NaN);
+  return {
+    job_id: asString4(job.job_id),
+    attempt_index: Number.isFinite(attemptIndex) ? Math.max(0, Math.trunc(attemptIndex)) : fallbackIndex,
+    status: statusText(job.status) || "unknown",
+    executor: asString4(job.executor, "unknown"),
+    model_provider: asString4(job.model_provider),
+    model: asString4(job.resolved_model),
+    orb_state: asString4(job.orb_state, "queued"),
+    activity: asString4(job.activity_label) || asString4(job.stage),
+    gate_status: asString4(verification.gate_status, "unverified"),
+    diff_stat: asString4(job.diff_stat),
+    summary_excerpt: asString4(job.summary_preview),
+    elapsed_sec: asNumber2(job.elapsed_sec),
+    created_at: (() => {
+      const value = asNumber2(job.created_at, Number.NaN);
+      return Number.isFinite(value) ? value : null;
+    })(),
+    finished_at: (() => {
+      const value = asNumber2(job.finished_at, Number.NaN);
+      return Number.isFinite(value) ? value : null;
+    })(),
+    changed_files: Array.isArray(job.changed_files) ? job.changed_files.map(String) : [],
+    changed_file_stats: changedFileStats(job),
+    ...failureDiagnosticsFor(job)
+  };
+}
+function nodeFromJob(job, overrides = {}) {
+  const role = statusText(job.role);
+  const verification = isDict6(job.verification) ? job.verification : {};
+  return {
+    id: overrides.id || asString4(job.job_id),
+    kind: role === "reviewer" ? "reviewer" : "worker",
+    title: asString4(job.task_title) || asString4(job.job_id),
+    job_id: asString4(job.job_id),
+    parent_job_id: asString4(job.parent_job_id) || null,
+    root_job_id: asString4(job.root_job_id) || asString4(job.job_id),
+    attempt_index: overrides.attemptIndex ?? Math.max(0, asInt2(job.attempt_index)),
+    attempt_count: Math.max(1, overrides.attemptCount ?? asInt2(job.attempt_count, 1)),
+    attempts: overrides.attempts ?? [attemptFromJob(job, 0)],
+    depends_on: (Array.isArray(job.depends_on) ? job.depends_on : []).map(String).filter(Boolean),
+    created_at: nullableTimestamp(job.created_at),
+    started_at: nullableTimestamp(job.started_at),
+    ended_at: nullableTimestamp(job.ended_at ?? job.finished_at),
+    batch_id: asString4(job.batch_id) || null,
+    executor: asString4(job.executor, "unknown"),
+    model_provider: asString4(job.model_provider),
+    model: asString4(job.resolved_model),
+    status: statusText(job.status) || "unknown",
+    orb_state: asString4(job.orb_state, "queued"),
+    activity: asString4(job.activity_label) || asString4(job.stage),
+    gate_status: asString4(verification.gate_status, "unverified"),
+    checks: Array.isArray(verification.checks) ? verification.checks : [],
+    review: reviewInfo(job),
+    changed_files: Array.isArray(job.changed_files) ? job.changed_files.map(String) : [],
+    changed_file_stats: changedFileStats(job),
+    diff_stat: asString4(job.diff_stat),
+    summary_excerpt: asString4(job.summary_preview),
+    elapsed_sec: asNumber2(job.elapsed_sec),
+    ...failureDiagnosticsFor(job),
+    effective_cwd: asString4(job.effective_cwd) || asString4(job.project_root) || null,
+    project_root: asString4(job.project_root) || null,
+    attention: neutralAttention()
+  };
+}
+function brainNode(jobs, priority, pulse, brain) {
+  const orbState2 = brain.state === "error" ? "failed" : brain.state === "warning" ? "slow_warn" : brain.state === "working" ? "thinking" : "queued";
+  const status = brain.state === "error" ? "failed" : brain.state === "warning" ? "warning" : brain.state === "working" ? "running" : "idle";
+  const activity = brain.state === "working" ? brain.brain_active ? "\u601D\u8003\u4E2D \xB7 0 Token" : pulse.label : pulse.label;
   return {
     id: "brain",
     kind: "brain",
     title: "AGY \u5927\u8111",
+    job_id: "",
+    parent_job_id: null,
+    root_job_id: "brain",
+    attempt_index: 0,
+    attempt_count: 1,
+    attempts: [],
+    depends_on: [],
+    created_at: null,
+    started_at: null,
+    ended_at: null,
+    batch_id: null,
     executor: "agy",
+    model_provider: "google",
+    model: "gemini",
     status,
     orb_state: orbState2,
-    activity: priority === "running" ? "\u8C03\u5EA6\u4E2D" : pulse.label,
+    activity,
     gate_status: "unverified",
     checks: [],
     review: null,
     changed_files: [],
+    changed_file_stats: [],
     diff_stat: "",
     summary_excerpt: pulse.label,
-    elapsed_sec: jobs.reduce((max, job) => Math.max(max, asNumber(job.elapsed_sec)), 0)
+    elapsed_sec: jobs.reduce((max, job) => Math.max(max, asNumber2(job.elapsed_sec)), 0),
+    effective_cwd: null,
+    project_root: null,
+    attention: neutralAttention(),
+    ...failureDiagnosticsFor({})
   };
 }
-function topologyFor(jobsInput, batchId, priority, pulse) {
+function chainRootId(job, byId) {
+  const startId = asString4(job.job_id);
+  let current = job;
+  const seen = /* @__PURE__ */ new Set([startId]);
+  while (true) {
+    const parentId = asString4(current.parent_job_id);
+    if (!parentId || seen.has(parentId)) break;
+    const parent = byId.get(parentId);
+    if (!parent) break;
+    seen.add(parentId);
+    current = parent;
+  }
+  const explicit = asString4(current.root_job_id) || asString4(job.root_job_id);
+  return explicit && byId.has(explicit) ? explicit : asString4(current.job_id);
+}
+function neutralAttention() {
+  return {
+    active: false,
+    code: null,
+    source_job_id: null,
+    resolved: false,
+    resolved_by: null,
+    resolved_by_job_id: null,
+    resolved_at: null
+  };
+}
+var FAILED_ATTENTION_STATUSES = /* @__PURE__ */ new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "interrupted",
+  "canceled",
+  "cancelled"
+]);
+var NON_TERMINAL_ATTENTION_STATUSES = /* @__PURE__ */ new Set([
+  "running",
+  "queued",
+  "pending",
+  "starting",
+  "in_progress"
+]);
+function isTerminalJob(job) {
+  return !NON_TERMINAL_ATTENTION_STATUSES.has(statusText(job.status));
+}
+function reviewStatusFor(job) {
+  const verification = isDict6(job.verification) ? job.verification : {};
+  const review = isDict6(verification.review) ? verification.review : isDict6(job.review) ? job.review : {};
+  return statusText(review.status);
+}
+function gateStatusFor(job) {
+  const verification = isDict6(job.verification) ? job.verification : {};
+  return statusText(verification.gate_status ?? job.gate_status);
+}
+function failureCodeFor(job) {
+  if (FAILED_ATTENTION_STATUSES.has(statusText(job.status))) {
+    return "failed";
+  }
+  const review = reviewStatusFor(job);
+  if (review === "changes_requested" || review === "rejected") {
+    return "changes_requested";
+  }
+  if (gateStatusFor(job) === "failed") {
+    return "gate_failed";
+  }
+  return null;
+}
+function isCleanTerminal(job) {
+  if (statusText(job.status) !== "completed") {
+    return false;
+  }
+  const exitCode = asNumber2(job.exit_code, Number.NaN);
+  if (Number.isFinite(exitCode) && exitCode !== 0) {
+    return false;
+  }
+  const review = reviewStatusFor(job);
+  if (review === "changes_requested" || review === "rejected") {
+    return false;
+  }
+  return gateStatusFor(job) !== "failed";
+}
+function attentionTimestamp(job, fallback) {
+  const finished = asNumber2(job.finished_at, Number.NaN);
+  if (Number.isFinite(finished)) {
+    return finished;
+  }
+  const created = asNumber2(job.created_at, Number.NaN);
+  return Number.isFinite(created) ? created : fallback;
+}
+function batchFirstTimestamp(job) {
+  const values = [job.created_at, job.started_at].map((value) => asNumber2(value, Number.NaN)).filter((value) => Number.isFinite(value));
+  return values.length > 0 ? Math.min(...values) : null;
+}
+function batchLatestTimestamp(job) {
+  const endValues = [job.finished_at, job.updated_at, job.ended_at].map((value) => asNumber2(value, Number.NaN)).filter((value) => Number.isFinite(value));
+  if (endValues.length > 0) {
+    return Math.max(...endValues);
+  }
+  return batchFirstTimestamp(job);
+}
+function attentionRoot(job, byId) {
+  const id = asString4(job.job_id);
+  return id ? chainRootId(job, byId) : "";
+}
+function resolvedByRetryAttention(earlier, latest, code, fallbackAt) {
+  return {
+    active: false,
+    code,
+    source_job_id: asString4(earlier.job_id) || null,
+    resolved: true,
+    resolved_by: "retry",
+    resolved_by_job_id: asString4(latest.job_id) || null,
+    resolved_at: attentionTimestamp(latest, fallbackAt)
+  };
+}
+function isReadOnlyExploration(job) {
+  if (statusText(job.role) !== "explorer") return false;
+  if (statusText(job.mode) !== "read_only") return false;
+  if (asInt2(job.changed_files_count) > 0) return false;
+  if (asInt2(job.files_changed) > 0) return false;
+  if (Array.isArray(job.changed_files) && job.changed_files.length > 0) return false;
+  const diffScope = isDict6(job.diff_scope) ? job.diff_scope : {};
+  if (asInt2(diffScope.files_changed) > 0) return false;
+  if (Array.isArray(diffScope.changed_files) && diffScope.changed_files.length > 0) {
+    return false;
+  }
+  return true;
+}
+function isCompletedImplementation(job) {
+  if (statusText(job.status) !== "completed") return false;
+  const role = statusText(job.role);
+  const phase = statusText(job.phase);
+  const mode = statusText(job.mode);
+  return role === "implementer" || phase === "execute" || mode === "workspace_write";
+}
+function batchProgressTimestamp(job) {
+  const values = [job.created_at, job.finished_at, job.updated_at].map((value) => asNumber2(value, Number.NaN)).filter((value) => Number.isFinite(value));
+  return values.length > 0 ? Math.max(...values) : 0;
+}
+function attentionForJobs(jobsInput, options = {}) {
   const jobs = [...jobsInput].sort(
-    (left, right) => asNumber(left.created_at) - asNumber(right.created_at)
+    (left, right) => asNumber2(left.created_at) - asNumber2(right.created_at)
   );
+  const now = asNumber2(options.now, Date.now() / 1e3);
   const byId = /* @__PURE__ */ new Map();
   for (const job of jobs) {
-    const id = asString(job.job_id);
+    const id = asString4(job.job_id);
     if (id) {
       byId.set(id, job);
     }
   }
-  const workerNodes = jobs.filter((job) => statusText(job.role) !== "reviewer").map(nodeFromJob);
-  const reviewerNodes = jobs.filter((job) => statusText(job.role) === "reviewer").map(nodeFromJob);
-  const nodes = [brainNode(jobs, priority, pulse), ...workerNodes, ...reviewerNodes];
+  const chains = /* @__PURE__ */ new Map();
+  const originalToNode = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const id = asString4(job.job_id);
+    if (!id) continue;
+    const root = attentionRoot(job, byId);
+    const chain = chains.get(root) ?? [];
+    chain.push(job);
+    chains.set(root, chain);
+    originalToNode.set(id, root);
+  }
+  const orderedChains = /* @__PURE__ */ new Map();
+  const latestByRoot = /* @__PURE__ */ new Map();
+  for (const [root, chain] of chains) {
+    const ordered = [...chain].sort((left, right) => {
+      const leftIndex = asNumber2(left.attempt_index, -1);
+      const rightIndex = asNumber2(right.attempt_index, -1);
+      if (leftIndex !== rightIndex) return leftIndex - rightIndex;
+      return asNumber2(left.created_at) - asNumber2(right.created_at);
+    });
+    orderedChains.set(root, ordered);
+    if (ordered.length > 0) {
+      latestByRoot.set(root, ordered[ordered.length - 1]);
+    }
+  }
+  const descendants = /* @__PURE__ */ new Map();
+  for (const [root, chain] of orderedChains) {
+    for (const attempt of chain) {
+      const deps = Array.isArray(attempt.depends_on) ? attempt.depends_on : [];
+      for (const rawDep of deps) {
+        const dep = originalToNode.get(asString4(rawDep)) ?? asString4(rawDep);
+        if (!dep || dep === root || !latestByRoot.has(dep)) {
+          continue;
+        }
+        const children = descendants.get(dep) ?? /* @__PURE__ */ new Set();
+        children.add(root);
+        descendants.set(dep, children);
+      }
+    }
+  }
+  let dismissedStore = null;
+  try {
+    dismissedStore = options.stateDir ? readAttentionDismissed(options.stateDir) : null;
+  } catch {
+    dismissedStore = null;
+  }
+  const batchInfo = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const key = asString4(job.batch_id).trim();
+    if (!key) continue;
+    const firstAt = batchFirstTimestamp(job);
+    const latestAt = batchLatestTimestamp(job);
+    const current = batchInfo.get(key) ?? {
+      key,
+      first_at: Number.POSITIVE_INFINITY,
+      latest_at: Number.NEGATIVE_INFINITY,
+      latest_job: null,
+      eligible: false
+    };
+    if (firstAt !== null && firstAt < current.first_at) {
+      current.first_at = firstAt;
+    }
+    if (latestAt !== null && latestAt >= current.latest_at) {
+      current.latest_at = latestAt;
+      current.latest_job = job;
+    }
+    if (statusText(job.status) === "running" || isCleanTerminal(job)) {
+      current.eligible = true;
+    }
+    batchInfo.set(key, current);
+  }
+  const result = /* @__PURE__ */ new Map();
+  for (const [root, ordered] of orderedChains) {
+    const latest = ordered[ordered.length - 1];
+    if (!isTerminalJob(latest)) {
+      result.set(root, neutralAttention());
+      continue;
+    }
+    const latestFailure = failureCodeFor(latest);
+    const brainResolved = ordered.some((job) => job.resolved_by_brain === true);
+    if (brainResolved && latestFailure !== null) {
+      const resolver = [...ordered].reverse().find((job) => job.resolved_by_brain === true);
+      const resolvedAt = asNumber2(resolver.resolved_at, Number.NaN);
+      result.set(root, {
+        active: false,
+        code: latestFailure,
+        source_job_id: asString4(latest.job_id) || null,
+        resolved: true,
+        resolved_by: "brain",
+        resolved_by_job_id: asString4(resolver.job_id) || null,
+        resolved_at: Number.isFinite(resolvedAt) ? resolvedAt : attentionTimestamp(latest, now)
+      });
+      continue;
+    }
+    const earlierFailure = latestFailure === null ? [...ordered.slice(0, -1)].reverse().find((job) => failureCodeFor(job) !== null) ?? null : null;
+    if (latestFailure === null) {
+      if (earlierFailure !== null && isCleanTerminal(latest)) {
+        result.set(
+          root,
+          resolvedByRetryAttention(
+            earlierFailure,
+            latest,
+            failureCodeFor(earlierFailure),
+            now
+          )
+        );
+      } else {
+        result.set(root, neutralAttention());
+      }
+      continue;
+    }
+    const chainIds = new Set(ordered.map((job) => asString4(job.job_id)).filter(Boolean));
+    chainIds.add(root);
+    const source = latest;
+    const sourceAt = attentionTimestamp(source, now);
+    if (isReadOnlyExploration(source)) {
+      const batchKey = asString4(source.batch_id).trim();
+      if (batchKey) {
+        const sourceAtBatch = attentionTimestamp(source, now);
+        const progressedInto = jobs.find(
+          (candidate) => asString4(candidate.batch_id).trim() === batchKey && asString4(candidate.job_id) !== asString4(source.job_id) && isCompletedImplementation(candidate) && batchProgressTimestamp(candidate) > sourceAtBatch
+        );
+        if (progressedInto) {
+          result.set(root, {
+            active: false,
+            code: latestFailure,
+            source_job_id: asString4(source.job_id) || null,
+            resolved: true,
+            resolved_by: "batch_progressed",
+            resolved_by_job_id: asString4(progressedInto.job_id) || null,
+            resolved_at: batchProgressTimestamp(progressedInto)
+          });
+          continue;
+        }
+      }
+    }
+    let downstream = null;
+    const visited = /* @__PURE__ */ new Set([root]);
+    const queue = [...descendants.get(root) ?? []];
+    while (queue.length > 0) {
+      const nodeId = queue.shift();
+      if (visited.has(nodeId)) continue;
+      visited.add(nodeId);
+      const nodeLatest = latestByRoot.get(nodeId);
+      if (nodeLatest) {
+        if (isCleanTerminal(nodeLatest) && attentionTimestamp(nodeLatest, now) + 1e-9 >= sourceAt && (downstream === null || asNumber2(nodeLatest.created_at) < asNumber2(downstream.created_at))) {
+          downstream = nodeLatest;
+        }
+        for (const child of descendants.get(nodeId) ?? []) {
+          if (!visited.has(child)) queue.push(child);
+        }
+      }
+    }
+    if (downstream !== null) {
+      result.set(root, {
+        active: false,
+        code: latestFailure,
+        source_job_id: asString4(source.job_id) || null,
+        resolved: true,
+        resolved_by: "downstream",
+        resolved_by_job_id: asString4(downstream.job_id) || null,
+        resolved_at: attentionTimestamp(downstream, now)
+      });
+      continue;
+    }
+    const sourceBatchKey = asString4(source.batch_id).trim();
+    const sourceBatch = sourceBatchKey ? batchInfo.get(sourceBatchKey) : null;
+    if (sourceBatch) {
+      let supersedingBatch = null;
+      for (const batch of batchInfo.values()) {
+        if (!batch.eligible || batch.key === sourceBatch.key) continue;
+        if (!Number.isFinite(batch.first_at) || !Number.isFinite(sourceBatch.latest_at)) {
+          continue;
+        }
+        if (!(batch.first_at > sourceBatch.latest_at)) continue;
+        if (supersedingBatch === null || batch.latest_at > supersedingBatch.latest_at || batch.latest_at === supersedingBatch.latest_at && batch.first_at > supersedingBatch.first_at) {
+          supersedingBatch = batch;
+        }
+      }
+      if (supersedingBatch !== null) {
+        const representative = supersedingBatch.latest_job;
+        result.set(root, {
+          active: false,
+          code: latestFailure,
+          source_job_id: asString4(source.job_id) || null,
+          resolved: true,
+          resolved_by: "superseded",
+          resolved_by_job_id: representative ? asString4(representative.job_id) || null : null,
+          resolved_at: supersedingBatch.latest_at
+        });
+        continue;
+      }
+    }
+    const dismissed = dismissedStore === null ? null : findAttentionDismissal(
+      String(options.stateDir),
+      {
+        conversationId: options.conversationId ?? null,
+        nodeId: root,
+        jobIds: chainIds
+      },
+      dismissedStore
+    );
+    if (dismissed !== null) {
+      result.set(root, {
+        active: false,
+        code: latestFailure,
+        source_job_id: asString4(source.job_id) || null,
+        resolved: true,
+        resolved_by: "dismissed",
+        resolved_by_job_id: dismissed.job_id || null,
+        resolved_at: dismissed.dismissed_at || now
+      });
+      continue;
+    }
+    result.set(root, {
+      active: true,
+      code: latestFailure,
+      source_job_id: asString4(source.job_id) || null,
+      resolved: false,
+      resolved_by: null,
+      resolved_by_job_id: null,
+      resolved_at: null
+    });
+  }
+  return result;
+}
+function attentionResolvedForJob(job, attention) {
+  if (!attention) {
+    return false;
+  }
+  const root = asString4(job.root_job_id) || asString4(job.job_id);
+  const entry = attention.get(root);
+  return Boolean(entry && entry.resolved && !entry.active);
+}
+function topologyFor(jobsInput, batchId, priority, pulse, attention, brain) {
+  const jobs = [...jobsInput].sort(
+    (left, right) => asNumber2(left.created_at) - asNumber2(right.created_at)
+  );
+  const byId = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const id = asString4(job.job_id);
+    if (id) {
+      byId.set(id, job);
+    }
+  }
+  const chains = /* @__PURE__ */ new Map();
+  const originalToNode = /* @__PURE__ */ new Map();
+  for (const job of jobs) {
+    const id = asString4(job.job_id);
+    if (!id) continue;
+    const root = chainRootId(job, byId);
+    const chain = chains.get(root) ?? [];
+    chain.push(job);
+    chains.set(root, chain);
+  }
+  for (const [root, attempts] of chains) {
+    for (const attempt of attempts) originalToNode.set(asString4(attempt.job_id), root);
+  }
+  const workerNodes = [];
+  const reviewerNodes = [];
+  const foldedJobs = /* @__PURE__ */ new Map();
+  for (const [root, chain] of chains) {
+    const ordered = [...chain].sort((left, right) => {
+      const leftIndex = asNumber2(left.attempt_index, -1);
+      const rightIndex = asNumber2(right.attempt_index, -1);
+      if (leftIndex !== rightIndex) return leftIndex - rightIndex;
+      return asNumber2(left.created_at) - asNumber2(right.created_at);
+    });
+    const latest = ordered[ordered.length - 1];
+    const explicitCount = ordered.reduce((maximum, attempt) => Math.max(maximum, asInt2(attempt.attempt_count, 1)), 1);
+    const attemptCount = Math.max(ordered.length, explicitCount, 1);
+    const attempts = ordered.map((attempt, index) => attemptFromJob(attempt, index));
+    const node = nodeFromJob(latest, { id: root, attemptIndex: ordered.length - 1, attemptCount, attempts });
+    node.depends_on = [
+      ...new Set(
+        (Array.isArray(latest.depends_on) ? latest.depends_on : []).map(String).map((dep) => originalToNode.get(dep) ?? dep).filter((dep) => dep !== root)
+      )
+    ];
+    const attentionEntry = attention?.get(root);
+    if (attentionEntry) {
+      node.attention = { ...attentionEntry };
+    }
+    foldedJobs.set(root, latest);
+    if (node.kind === "reviewer") reviewerNodes.push(node);
+    else workerNodes.push(node);
+  }
+  const nodes = [brainNode(jobs, priority, pulse, brain), ...workerNodes, ...reviewerNodes];
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const edges = [];
   const seenEdges = /* @__PURE__ */ new Set();
@@ -3918,61 +8632,92 @@ function topologyFor(jobsInput, batchId, priority, pulse) {
       state: nodeById.get(to)?.status ?? "unknown"
     });
   };
-  for (const job of jobs) {
-    const id = asString(job.job_id);
-    if (!id) {
-      continue;
-    }
-    const node = nodeById.get(id);
-    if (!node) {
-      continue;
-    }
-    const deps = (Array.isArray(job.depends_on) ? job.depends_on : []).map(String).filter((dep) => dep !== id && byId.has(dep));
+  for (const [root, latest] of foldedJobs) {
+    const node = nodeById.get(root);
+    if (!node) continue;
+    const deps = [
+      ...new Set(
+        (Array.isArray(latest.depends_on) ? latest.depends_on : []).map(String).map((dep) => originalToNode.get(dep) ?? dep).filter((dep) => dep !== root && nodeById.has(dep))
+      )
+    ];
     if (deps.length > 0) {
-      for (const dep of deps) {
-        addEdge(dep, id);
-      }
+      for (const dep of deps) addEdge(dep, root);
       continue;
     }
     if (node.kind === "reviewer" && workerNodes.length > 0) {
       for (const worker of workerNodes) {
-        addEdge(worker.id, id);
+        addEdge(worker.id, root);
       }
     } else {
-      addEdge("brain", id);
+      addEdge("brain", root);
     }
   }
   return { batch_id: batchId, nodes, edges };
 }
-function ttlState(context) {
-  const idleSec = Math.max(0, asNumber(context.idle_sec));
-  const remain = Math.max(0, CACHE_TTL_SEC - idleSec);
-  const total = asNumber(context.total_used_tokens);
+function ttlState(context, settings) {
+  const idleSec = Math.max(0, asNumber2(context.idle_sec));
+  const ttlMinutes = Math.max(1, Math.min(30, asInt2(settings.ttl_warning_minutes, 5)));
+  const ttlWindowSec = ttlMinutes * 60;
+  const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
+  const remain = Math.max(0, ttlWindowSec - idleSec);
+  const total = asNumber2(context.total_used_tokens);
+  const enabled = settings.ttl_warning_enabled !== false;
   return {
-    ttl_risk: total >= HEAVY_CONTEXT_TOKENS && remain <= TTL_WARN_SEC,
-    ttl_remaining_sec: roundHalfEven(remain, 1)
+    ttl_risk: enabled && total >= HEAVY_CONTEXT_TOKENS && remain <= ttlWarnSec,
+    ttl_remaining_sec: roundHalfEven(remain, 1),
+    ttl_window_sec: ttlWindowSec,
+    ttl_warning_enabled: enabled
   };
 }
-function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
-  const { primary: selectedRaw, windows } = monitor.snapshotWithWindows(
+function cockpitContext(monitor, projectRoot, window, conversationId, jobs, precomputed) {
+  const snapshot = precomputed ?? monitor.snapshotWithWindows(
     conversationId,
     window,
     projectRoot
   );
-  const selected = selectedRaw;
+  const selected = snapshot.primary;
+  const windows = snapshot.windows;
   const usageWindows = windows;
   const fiveHourSummary = usageWindows["5h"] ?? compactUsage(selected);
   const sinceResetSummary = usageWindows.since_reset ?? compactUsage(selected);
-  const context = isDict2(selected.context) ? selected.context : {};
-  const turnSummary = isDict2(context.turn_summary) ? context.turn_summary : {};
-  const settings = isDict2(selected.settings) ? selected.settings : {};
-  const ttl = ttlState(context);
+  const context = isDict6(selected.context) ? selected.context : {};
+  const turnSummary = isDict6(context.turn_summary) ? context.turn_summary : {};
+  const settings = isDict6(selected.settings) ? selected.settings : {};
+  const ttl = ttlState(context, settings);
   const usage = compactUsage(selected);
+  const warnPct = Math.max(
+    30,
+    Math.min(90, asInt2(settings.context_warn_pct ?? context.warn_pct, 60))
+  );
+  const criticalPct = Math.max(
+    Math.max(warnPct + 5, 40),
+    Math.min(98, asInt2(settings.context_critical_pct ?? context.critical_pct, 80))
+  );
+  const windowLimit = asInt2(context.window_limit);
+  const sessionUsage = isDict6(context.session_usage) ? {
+    uncached_input_tokens: asInt2(context.session_usage.uncached_input_tokens),
+    cached_tokens: asInt2(context.session_usage.cached_tokens),
+    output_tokens: asInt2(context.session_usage.output_tokens),
+    input_total_tokens: asInt2(context.session_usage.input_total_tokens),
+    total_tokens: asInt2(context.session_usage.total_tokens),
+    cache_hit_rate: context.session_usage.cache_hit_rate === null ? null : asNumber2(context.session_usage.cache_hit_rate),
+    calls: asInt2(context.session_usage.calls),
+    has_data: context.session_usage.has_data === true
+  } : {
+    uncached_input_tokens: 0,
+    cached_tokens: 0,
+    output_tokens: 0,
+    input_total_tokens: 0,
+    total_tokens: 0,
+    cache_hit_rate: null,
+    calls: 0,
+    has_data: false
+  };
   const brainTokens = usage.total_tokens;
   const localTokens = usage.local_tokens;
-  const brainTurns = isDict2(selected.usage?.gemini) ? asInt2(selected.usage.gemini.calls) : 0;
+  const brainTurns = isDict6(selected.usage?.gemini) ? asInt2(selected.usage.gemini.calls) : 0;
   const localTurns = jobs.reduce((sum, job) => {
-    const telemetry = isDict2(job.telemetry) ? job.telemetry : {};
+    const telemetry = isDict6(job.telemetry) ? job.telemetry : {};
     return sum + asInt2(telemetry.turns);
   }, 0);
   const combined = brainTokens + localTokens;
@@ -3980,27 +8725,34 @@ function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
     conversation_id: selected.active_conversation_id ?? null,
     total_tokens: asInt2(context.total_used_tokens),
     window_limit: asInt2(context.window_limit),
-    used_pct: asNumber(context.used_pct),
-    warn_tokens: asInt2(settings.compact_warn_tokens, 15e4),
-    cache_hit_rate: asNumber(turnSummary.latest_cache_hit_rate),
+    used_pct: asNumber2(context.used_pct),
+    warn_tokens: windowLimit > 0 ? Math.max(0, roundHalfEven(windowLimit * (warnPct / 100))) : asInt2(settings.compact_warn_tokens, 15e4),
+    cache_hit_rate: asNumber2(turnSummary.latest_cache_hit_rate),
     is_latest_cold_start: Boolean(turnSummary.latest_is_cold_start),
-    idle_sec: Math.max(0, asNumber(context.idle_sec)),
+    idle_sec: Math.max(0, asNumber2(context.idle_sec)),
     ttl_risk: ttl.ttl_risk,
     ttl_remaining_sec: ttl.ttl_remaining_sec,
+    ttl_warning_enabled: ttl.ttl_warning_enabled,
+    ttl_window_sec: ttl.ttl_window_sec,
+    warn_pct: warnPct,
+    critical_pct: criticalPct,
+    active_project_root: asString4(context.active_project_root) || (projectRoot && projectRoot !== "__all__" ? projectRoot : null),
+    session_usage: sessionUsage,
+    main_session_usage: sessionUsage,
     buckets: Array.isArray(context.buckets) ? context.buckets : [],
     recent_turns: Array.isArray(context.turns) ? context.turns.slice(-12) : [],
     turns: Array.isArray(context.turns) ? context.turns : [],
     turn_summary: turnSummary,
     deferred: Array.isArray(context.deferred) ? context.deferred : [],
-    details: isDict2(context.details) ? context.details : {},
+    details: isDict6(context.details) ? context.details : {},
     conversations: Array.isArray(selected.conversations) ? selected.conversations : [],
     alerts: Array.isArray(selected.alerts) ? selected.alerts : [],
     usage_5h: fiveHourSummary,
     usage_since_reset: sinceResetSummary,
     usage_windows: usageWindows,
-    usage_window: asString(selected.window, "since_reset"),
-    usage_window_label: asString(selected.window_label),
-    usage_window_start_iso: asString(selected.window_start_iso),
+    usage_window: asString4(selected.window, "since_reset"),
+    usage_window_label: asString4(selected.window_label),
+    usage_window_start_iso: asString4(selected.window_start_iso),
     brain_tokens: brainTokens,
     brain_turns: brainTurns,
     local_tokens: localTokens,
@@ -4011,48 +8763,702 @@ function cockpitContext(monitor, projectRoot, window, conversationId, jobs) {
     settings
   };
 }
+function sessionScorecardFor(jobs, context, pendingCount, measuredAt) {
+  const running = /* @__PURE__ */ new Set(["running", "queued", "pending", "starting", "in_progress"]);
+  const failed = /* @__PURE__ */ new Set(["failed", "timed_out", "timeout", "interrupted", "canceled", "cancelled"]);
+  let completedCount = 0;
+  let runningCount = 0;
+  let failedCount = 0;
+  let tokensTotal = 0;
+  let cachedTokens = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let toolCalls = 0;
+  let wallMs = 0;
+  let netNewInput = 0;
+  const byExecutor = {
+    dsh: { tasks: 0, tokens: 0, token_share: 0 },
+    claude: { tasks: 0, tokens: 0, token_share: 0 },
+    codex: { tasks: 0, tokens: 0, token_share: 0 }
+  };
+  for (const job of jobs) {
+    const status = statusText(job.status);
+    if (status === "completed") completedCount += 1;
+    else if (running.has(status)) runningCount += 1;
+    else if (failed.has(status)) failedCount += 1;
+    const telemetry = isDict6(job.telemetry) ? job.telemetry : {};
+    const tokens = Math.max(0, asInt2(telemetry.total_tokens));
+    const cached = Math.max(0, asInt2(telemetry.cached_input_tokens));
+    const input = Math.max(0, asInt2(telemetry.input_tokens));
+    const output = Math.max(0, asInt2(telemetry.output_tokens));
+    const netNew = Math.max(0, asInt2(telemetry.net_new_input_tokens));
+    tokensTotal += tokens;
+    cachedTokens += cached;
+    inputTokens += input;
+    outputTokens += output;
+    netNewInput += netNew;
+    toolCalls += Math.max(0, asInt2(telemetry.tool_calls));
+    wallMs += Math.max(0, Math.round(asNumber2(job.elapsed_sec) * 1e3));
+    const executor = statusText(job.executor);
+    if (executor === "dsh" || executor === "claude" || executor === "codex") {
+      byExecutor[executor].tasks += 1;
+      byExecutor[executor].tokens += tokens;
+    }
+  }
+  for (const key of Object.keys(byExecutor)) {
+    byExecutor[key].token_share = percent(byExecutor[key].tokens, tokensTotal);
+  }
+  const brainTokens = Math.max(0, asInt2(context.total_tokens));
+  const brainLimit = Math.max(0, asInt2(context.window_limit));
+  const combined = tokensTotal + brainTokens;
+  const mainUsage = context.session_usage;
+  const subagentTotal = inputTokens + outputTokens;
+  const comparison = {
+    main: {
+      uncached_input_tokens: mainUsage.uncached_input_tokens,
+      cached_tokens: mainUsage.cached_tokens,
+      output_tokens: mainUsage.output_tokens,
+      input_total_tokens: mainUsage.input_total_tokens,
+      total_tokens: mainUsage.total_tokens,
+      cache_hit_rate: mainUsage.cache_hit_rate,
+      calls: mainUsage.calls,
+      has_data: mainUsage.has_data
+    },
+    subagents: {
+      // `telemetry.input_tokens` already includes cached tokens, so uncached is
+      // read from `net_new_input_tokens` rather than subtracting again.
+      uncached_input_tokens: netNewInput,
+      cached_tokens: cachedTokens,
+      output_tokens: outputTokens,
+      total_tokens: subagentTotal,
+      cache_hit_rate: inputTokens > 0 ? roundHalfEven(cachedTokens / inputTokens, 4) : null,
+      job_count: jobs.length,
+      tool_calls: toolCalls,
+      has_data: jobs.length > 0 && subagentTotal > 0
+    }
+  };
+  return {
+    tasks_total: jobs.length,
+    tasks_completed: completedCount,
+    tasks_running: runningCount,
+    tasks_failed: failedCount,
+    subagent_tokens_total: tokensTotal,
+    subagent_cached_tokens: cachedTokens,
+    subagent_cache_hit_rate: inputTokens > 0 ? roundHalfEven(cachedTokens / inputTokens, 4) : 0,
+    subagent_tool_calls: toolCalls,
+    subagent_wall_ms: wallMs,
+    by_executor: {
+      dsh: { ...byExecutor.dsh },
+      claude: { ...byExecutor.claude },
+      codex: { ...byExecutor.codex }
+    },
+    brain_context_tokens: brainTokens,
+    brain_context_limit: brainLimit,
+    brain_used_pct: asNumber2(context.used_pct),
+    offload_ratio: percent(tokensTotal, combined),
+    offload_ratio_basis: "\u5B50\u4EE3\u7406\u603B token / (\u5B50\u4EE3\u7406\u603B token + \u5F53\u524D\u4F1A\u8BDD\u4E3B\u8111\u4E0A\u4E0B\u6587 token)\uFF0C\u5355\u4F4D\u767E\u5206\u6BD4\u3002",
+    estimated_brain_tokens_saved: netNewInput,
+    estimated_brain_tokens_saved_basis: "\u4FDD\u5B88\u4E0B\u9650\uFF1A\u5B50\u4EE3\u7406\u9065\u6D4B\u4E2D\u7684\u51C0\u65B0\u589E\u8F93\u5165 token \u5408\u8BA1\uFF08\u4E0D\u542B\u8F93\u51FA\u4E0E\u4E3B\u8111\u91CD\u653E\u6210\u672C\uFF09\uFF1B\u5B9E\u9645\u8282\u7701\u901A\u5E38\u66F4\u9AD8\uFF0C\u56E0\u6B64\u53EA\u4F5C\u4E3A\u53EF\u8FFD\u6EAF\u7684\u4E0B\u9650\u4F30\u7B97\u3002",
+    pending_completions_count: pendingCount,
+    comparison,
+    inputs: {
+      brain_tokens_in_window: Math.max(0, asInt2(context.brain_tokens)),
+      subagent_net_new_input_tokens: netNewInput,
+      measured_at: measuredAt
+    }
+  };
+}
+function computeBrainState(input) {
+  const brainActive = input.activity.brain_active === true;
+  const activeSubagents = Math.max(0, asInt2(input.active_subagents));
+  const attentionCount = Math.max(0, asInt2(input.attention_open_count));
+  const pendingCount = Math.max(0, asInt2(input.pending_completions_count));
+  const usedPct = Math.max(0, asNumber2(input.context_used_pct));
+  const warnPct = Math.max(0, asNumber2(input.context_warn_pct, 60));
+  const criticalPct = Math.max(
+    warnPct,
+    asNumber2(input.context_critical_pct, 80)
+  );
+  const cacheTtlAlert = input.ttl_warning_enabled !== false && input.ttl_risk === true;
+  const source = brainActive ? input.activity.source : activeSubagents > 0 ? "subagents" : input.activity.source;
+  const healthSummary = {
+    context_used_pct: usedPct,
+    context_warn_pct: warnPct,
+    context_critical_pct: criticalPct,
+    cache_ttl_alert: cacheTtlAlert,
+    cache_ttl_warning_enabled: input.ttl_warning_enabled !== false,
+    active_subagents: activeSubagents,
+    attention_open_count: attentionCount,
+    pending_completions_count: pendingCount
+  };
+  if (input.main_brain_fault === true) {
+    return {
+      state: "error",
+      brain_active: brainActive,
+      active_subagents: activeSubagents,
+      source,
+      reason: "main_brain_fault",
+      cache_ttl_alert: cacheTtlAlert,
+      health_summary: healthSummary
+    };
+  }
+  if (usedPct >= criticalPct) {
+    return {
+      state: "error",
+      brain_active: brainActive,
+      active_subagents: activeSubagents,
+      source,
+      reason: `context:${usedPct}%>=${criticalPct}%`,
+      cache_ttl_alert: cacheTtlAlert,
+      health_summary: healthSummary
+    };
+  }
+  if (usedPct >= warnPct) {
+    return {
+      state: "warning",
+      brain_active: brainActive,
+      active_subagents: activeSubagents,
+      source,
+      reason: `context:${usedPct}%>=${warnPct}%`,
+      cache_ttl_alert: cacheTtlAlert,
+      health_summary: healthSummary
+    };
+  }
+  if (brainActive) {
+    return {
+      state: "working",
+      brain_active: true,
+      active_subagents: activeSubagents,
+      source,
+      reason: input.activity.reason ?? "brain_active",
+      cache_ttl_alert: cacheTtlAlert,
+      health_summary: healthSummary
+    };
+  }
+  return {
+    state: "idle",
+    brain_active: false,
+    active_subagents: activeSubagents,
+    source,
+    reason: null,
+    cache_ttl_alert: cacheTtlAlert,
+    health_summary: healthSummary
+  };
+}
+function timestampSeconds(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 1e11 ? value / 1e3 : value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed / 1e3;
+  }
+  return 0;
+}
+function normalizedRoot(value) {
+  if (!value || value === "__all__") return null;
+  const resolved = safeRealpath(value).replace(/\\/g, "/").replace(/\/+$/, "");
+  return resolved || null;
+}
+function projectMatches2(left, right) {
+  const leftRoot = normalizedRoot(typeof left === "string" ? left : null);
+  const rightRoot = normalizedRoot(right);
+  if (!leftRoot || !rightRoot) return false;
+  return leftRoot === rightRoot || leftRoot.startsWith(`${rightRoot}/`) || rightRoot.startsWith(`${leftRoot}/`);
+}
+function monitorConversationCandidate(value) {
+  if (!isDict6(value)) return null;
+  const conversationId = normalizeConversationId(value.id ?? value.conversation_id);
+  if (!conversationId) return null;
+  return {
+    conversation_id: conversationId,
+    title: typeof value.title === "string" && value.title.trim() ? value.title.trim() : null,
+    updated_at: timestampSeconds(value.updated_at ?? value.updatedAt),
+    project_root: typeof value.project_root === "string" ? value.project_root : null,
+    project_name: typeof value.project_name === "string" && value.project_name.trim() ? value.project_name.trim() : null,
+    turns_count: asInt2(value.turns_count ?? value.turnsCount)
+  };
+}
+function pickMonitorConversation(conversations, projectRoot, linkedConversationIds = /* @__PURE__ */ new Set()) {
+  const list = conversations.map(monitorConversationCandidate).filter((entry) => entry !== null).sort((left, right) => right.updated_at - left.updated_at);
+  const newest = list[0] ?? null;
+  if (!newest) return null;
+  if (!projectRoot || projectRoot === "__all__") return newest;
+  const matches = list.filter((entry) => projectMatches2(entry.project_root, projectRoot));
+  const bestMatch = matches[0] ?? null;
+  const unprojectedNewest = !newest.project_root;
+  const newestIsLinked = linkedConversationIds.has(newest.conversation_id);
+  if (unprojectedNewest && (newestIsLinked || newest.turns_count > 0) && (!bestMatch || newest.updated_at >= bestMatch.updated_at)) {
+    return newest;
+  }
+  if (bestMatch) return bestMatch;
+  if (unprojectedNewest && (newestIsLinked || newest.turns_count > 0)) return newest;
+  return null;
+}
+var RECENT_SESSIONS_LIMIT = 10;
+function recentSessionsFor(conversations, resolvedId, projectRoot, jobCounts, options = {}) {
+  const allProjects = options.allProjects === true || !projectRoot || projectRoot === "__all__";
+  const scoped = (entry) => {
+    if (allProjects) return true;
+    if (entry.conversation_id === resolvedId) return true;
+    return projectMatches2(entry.project_root, projectRoot);
+  };
+  const merged = /* @__PURE__ */ new Map();
+  const add = (candidate) => {
+    if (!candidate.conversation_id || !scoped(candidate)) return;
+    const existing = merged.get(candidate.conversation_id);
+    if (!existing) {
+      merged.set(candidate.conversation_id, candidate);
+      return;
+    }
+    if (!existing.title && candidate.title) existing.title = candidate.title;
+    if (!existing.project_root && candidate.project_root) {
+      existing.project_root = candidate.project_root;
+    }
+    if (!existing.project_name && candidate.project_name) {
+      existing.project_name = candidate.project_name;
+    }
+    existing.updated_at = Math.max(existing.updated_at, candidate.updated_at);
+    existing.job_count = Math.max(existing.job_count, candidate.job_count);
+  };
+  for (const raw of conversations) {
+    const entry = monitorConversationCandidate(raw);
+    if (!entry) continue;
+    add({
+      conversation_id: entry.conversation_id,
+      title: entry.title,
+      updated_at: entry.updated_at,
+      project_root: entry.project_root,
+      project_name: entry.project_name ?? (entry.project_root ? path11.basename(entry.project_root) || null : null),
+      job_count: jobCounts.get(entry.conversation_id) ?? 0
+    });
+  }
+  const panelState = options.panelState;
+  if (panelState) {
+    const panelEntries = [
+      ...Object.values(panelState.by_project ?? {}),
+      ...panelState.latest ? [panelState.latest] : []
+    ];
+    for (const entry of panelEntries) {
+      add({
+        conversation_id: entry.conversation_id,
+        title: null,
+        updated_at: entry.updated_at,
+        project_root: entry.project_root,
+        project_name: entry.project_root ? path11.basename(entry.project_root) || null : null,
+        job_count: jobCounts.get(entry.conversation_id) ?? 0
+      });
+    }
+  }
+  const jobManager = options.jobManager;
+  if (jobManager) {
+    for (const job of jobManager._load_all_metas()) {
+      const conversationId = normalizeConversationId(job.origin_conversation_id);
+      if (!conversationId) continue;
+      const root = typeof job.project_root === "string" && job.project_root.trim() ? job.project_root.trim() : null;
+      add({
+        conversation_id: conversationId,
+        title: typeof job.task_title === "string" && job.task_title.trim() ? job.task_title.trim() : null,
+        updated_at: timestampSeconds(
+          job.finished_at ?? job.updated_at ?? job.created_at ?? 0
+        ),
+        project_root: root,
+        project_name: typeof job.project_name === "string" && job.project_name.trim() ? job.project_name.trim() : root ? path11.basename(root) || null : null,
+        job_count: jobCounts.get(conversationId) ?? 0
+      });
+    }
+  }
+  if (resolvedId && !merged.has(resolvedId)) {
+    merged.set(resolvedId, {
+      conversation_id: resolvedId,
+      title: null,
+      updated_at: 0,
+      project_root: allProjects ? null : projectRoot,
+      project_name: allProjects ? null : projectRoot ? path11.basename(projectRoot) || null : null,
+      job_count: jobCounts.get(resolvedId) ?? 0
+    });
+  }
+  return [...merged.values()].sort((left, right) => right.updated_at - left.updated_at).slice(0, RECENT_SESSIONS_LIMIT).map((entry) => ({
+    conversation_id: entry.conversation_id,
+    title: entry.title,
+    updated_at: entry.updated_at,
+    job_count: entry.job_count,
+    active: entry.conversation_id === resolvedId,
+    project_root: entry.project_root,
+    project_name: entry.project_name
+  }));
+}
+function conversationJobCounts(jobManager) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const job of jobManager._load_all_metas()) {
+    const conversationId = normalizeConversationId(job.origin_conversation_id);
+    if (!conversationId) continue;
+    counts.set(conversationId, (counts.get(conversationId) ?? 0) + 1);
+  }
+  return counts;
+}
+function freshestPanelCandidate(panelState) {
+  return userPromptPanelSessions(panelState)[0] ?? null;
+}
+function projectRootForConversation(jobManager, conversationId) {
+  let best = {
+    root: null,
+    name: null,
+    updatedAt: 0
+  };
+  for (const job of jobManager._load_all_metas()) {
+    if (normalizeConversationId(job.origin_conversation_id) !== conversationId) continue;
+    const updated = timestampSeconds(
+      job.finished_at ?? job.updated_at ?? job.created_at ?? 0
+    );
+    if (updated < best.updatedAt && best.root) continue;
+    const root = typeof job.project_root === "string" && job.project_root.trim() ? job.project_root.trim() : null;
+    if (!root) continue;
+    best = {
+      root,
+      name: typeof job.project_name === "string" && job.project_name.trim() ? job.project_name.trim() : path11.basename(root) || null,
+      updatedAt: updated
+    };
+  }
+  return best;
+}
+function resolveAutoFollowTarget(jobManager, contextMonitor, options = {}) {
+  const panelState = readPanelActiveSessions(jobManager.stateDir);
+  const panel = freshestPanelCandidate(panelState);
+  const snapshot = contextMonitor.snapshotWithWindows(
+    null,
+    options.window ?? null,
+    null
+  );
+  const monitorCandidates = snapshot.primary.conversations.map(monitorConversationCandidate).filter((entry) => entry !== null).sort((left, right) => right.updated_at - left.updated_at);
+  const monitorNewest = monitorCandidates[0] ?? null;
+  const binding = jobManager.boundConversationBinding();
+  let conversationId = null;
+  let updatedAt = 0;
+  let source = "none";
+  if (panel && (!monitorNewest || panel.updated_at >= monitorNewest.updated_at)) {
+    conversationId = panel.conversation_id;
+    updatedAt = panel.updated_at;
+    source = "hook_active";
+  } else if (monitorNewest) {
+    conversationId = monitorNewest.conversation_id;
+    updatedAt = monitorNewest.updated_at;
+    source = "monitor";
+  }
+  if (!panel && binding && (!conversationId || binding.updatedAt > updatedAt)) {
+    conversationId = binding.conversationId;
+    updatedAt = binding.updatedAt;
+    source = "bound";
+  }
+  const panelForConversation = conversationId ? [...Object.values(panelState.by_project ?? {}), ...panelState.latest ? [panelState.latest] : []].find((entry) => entry.conversation_id === conversationId) ?? null : null;
+  const monitorForConversation = conversationId ? monitorCandidates.find((entry) => entry.conversation_id === conversationId) ?? null : null;
+  const jobProject = conversationId ? projectRootForConversation(jobManager, conversationId) : { root: null, name: null, updatedAt: 0 };
+  const projectRoot = panelForConversation?.project_root ?? monitorForConversation?.project_root ?? jobProject.root ?? normalizedRoot(options.fallbackProjectRoot ?? null);
+  return {
+    conversationId,
+    projectRoot,
+    projectName: monitorForConversation?.project_name ?? jobProject.name ?? (projectRoot ? path11.basename(projectRoot) || null : null),
+    updatedAt,
+    source
+  };
+}
+function linkedProjectConversationIds(jobManager, projectRoot, panelSession) {
+  const linked = /* @__PURE__ */ new Set();
+  if (!projectRoot || projectRoot === "__all__") return linked;
+  if (panelSession) linked.add(panelSession.conversation_id);
+  for (const job of jobManager._load_all_metas()) {
+    if (!projectMatches2(job.project_root, projectRoot)) continue;
+    const conversationId = normalizeConversationId(job.origin_conversation_id);
+    if (conversationId) linked.add(conversationId);
+  }
+  return linked;
+}
 function buildCockpitState(jobManager, contextMonitor, options = {}) {
   const projectRoot = options.projectRoot ?? options.project_root ?? null;
   const batchId = options.batchId ?? options.batch_id ?? null;
   const window = options.window ?? null;
-  const conversationId = options.conversationId ?? options.conversation_id ?? null;
-  const selectedJobId = options.selectedJobId ?? options.selected_job_id ?? null;
+  const autoFollow = options.autoFollow === true || options.auto_follow === true;
+  const explicitConversationId = normalizeConversationId(
+    options.conversationId ?? options.conversation_id ?? null
+  );
+  const hostConversationId = autoFollow && !explicitConversationId ? null : normalizeConversationId(
+    options.hostConversationId ?? options.host_conversation_id ?? null
+  );
+  const binding = jobManager.boundConversationBinding();
+  const panelState = readPanelActiveSessions(jobManager.stateDir);
+  const hasUserPromptCandidate = userPromptPanelSessions(panelState).length > 0;
+  const unboundSinceRaw = options.unboundSince ?? options.unbound_since ?? null;
+  const unboundSince = typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw) ? unboundSinceRaw : null;
+  const openedAtRaw = options.unboundOpenedAt ?? options.unbound_opened_at ?? null;
+  const requestIsUnbound = unboundSince !== null && !explicitConversationId && !hostConversationId;
+  const autoTarget = !requestIsUnbound && autoFollow && !explicitConversationId ? resolveAutoFollowTarget(jobManager, contextMonitor, {
+    fallbackProjectRoot: projectRoot,
+    window
+  }) : null;
+  const boundByProgress = requestIsUnbound ? panelActivitySince(jobManager.stateDir, unboundSince) : null;
+  const unbound = requestIsUnbound && boundByProgress === null;
+  const openedAt = typeof openedAtRaw === "number" && Number.isFinite(openedAtRaw) ? openedAtRaw : unboundSince;
+  const boundConversationId = boundByProgress?.conversation_id ?? null;
+  const effectiveProjectRoot = boundByProgress?.project_root ?? autoTarget?.projectRoot ?? projectRoot;
+  const panelSession = unbound ? null : boundByProgress ? boundByProgress : autoTarget?.conversationId ? [...Object.values(panelState.by_project ?? {}), ...panelState.latest ? [panelState.latest] : []].find((entry) => entry.conversation_id === autoTarget.conversationId) ?? null : selectPanelActiveSession(panelState, effectiveProjectRoot);
+  const linkedConversationIds = linkedProjectConversationIds(
+    jobManager,
+    effectiveProjectRoot,
+    panelSession
+  );
+  const queryConversationId = unbound ? UNBOUND_CONVERSATION_SENTINEL : boundConversationId;
+  const discoverySnapshot = contextMonitor.snapshotWithWindows(
+    unbound ? null : explicitConversationId ?? hostConversationId ?? queryConversationId ?? autoTarget?.conversationId ?? panelSession?.conversation_id ?? null,
+    window,
+    // Auto-follow resolves an explicit conversation by id; filtering the
+    // discovery scan by the previous project could reject it and paint the old
+    // project's context. Project scoping happens later on the dashboard.
+    autoFollow ? null : effectiveProjectRoot
+  );
+  const monitorSession = unbound ? null : pickMonitorConversation(
+    discoverySnapshot.primary.conversations,
+    effectiveProjectRoot,
+    linkedConversationIds
+  );
+  let resolvedConversationId = null;
+  let sessionSource = "none";
+  if (explicitConversationId) {
+    resolvedConversationId = explicitConversationId;
+    sessionSource = "explicit";
+  } else if (hostConversationId) {
+    resolvedConversationId = hostConversationId;
+    sessionSource = "host";
+  } else if (boundConversationId) {
+    resolvedConversationId = boundConversationId;
+    sessionSource = "host";
+  } else if (unbound) {
+    resolvedConversationId = null;
+    sessionSource = "unbound";
+  } else if (autoTarget?.conversationId) {
+    resolvedConversationId = autoTarget.conversationId;
+    sessionSource = autoTarget.source;
+  } else {
+    const candidates = [];
+    if (panelSession) {
+      candidates.push({
+        conversation_id: panelSession.conversation_id,
+        updated_at: panelSession.updated_at,
+        source: "hook_active"
+      });
+    }
+    if (monitorSession) {
+      candidates.push({
+        conversation_id: monitorSession.conversation_id,
+        updated_at: monitorSession.updated_at,
+        source: "monitor"
+      });
+    }
+    const freshest = candidates.reduce(
+      (best, candidate) => !best || candidate.updated_at > best.updated_at ? candidate : best,
+      null
+    );
+    if (freshest && (!binding || freshest.updated_at >= binding.updatedAt)) {
+      resolvedConversationId = freshest.conversation_id;
+      sessionSource = freshest.source;
+    } else if (binding && !hasUserPromptCandidate) {
+      resolvedConversationId = binding.conversationId;
+      sessionSource = "bound";
+    } else if (freshest) {
+      resolvedConversationId = freshest.conversation_id;
+      sessionSource = freshest.source;
+    }
+  }
+  const discoveryInputId = unbound ? null : explicitConversationId ?? hostConversationId ?? boundConversationId ?? autoTarget?.conversationId ?? panelSession?.conversation_id ?? null;
+  const pinnedSession = sessionSource === "explicit" || sessionSource === "host";
+  const shouldRescan = !unbound && Boolean(resolvedConversationId) && (resolvedConversationId !== discoveryInputId || // The discovery scan was project-filtered; a pinned session may belong to
+  // another project, so re-read it by id alone.
+  pinnedSession && projectRoot !== null);
+  const contextSnapshot = shouldRescan ? contextMonitor.snapshotWithWindows(
+    resolvedConversationId,
+    window,
+    pinnedSession ? null : effectiveProjectRoot
+  ) : discoverySnapshot;
+  const primary = contextSnapshot.primary;
+  const activeConversation = unbound ? null : typeof primary.active_conversation_id === "string" ? primary.active_conversation_id : null;
+  const conversationId = unbound ? null : resolvedConversationId ?? activeConversation;
+  const primaryContext = isDict6(primary.context) ? primary.context : {};
+  const conversationTitle = typeof primaryContext.title === "string" && primaryContext.title.trim() ? primaryContext.title.trim() : null;
+  const requestedScope = options.scope ?? null;
+  const scope = autoFollow ? "session" : requestedScope === "project" ? "project" : requestedScope === "session" ? "session" : projectRoot || batchId ? "project" : "session";
   const dashboard = jobManager.getDashboardState({
     limit: options.limit ?? 40,
-    selectedJobId,
-    batchId,
-    projectRoot
+    selectedJobId: options.selectedJobId ?? options.selected_job_id ?? null,
+    // `scope: "session"` spans every batch in the conversation, so forwarding a
+    // batch hint here would only encourage a single-batch regression.
+    batchId: scope === "session" ? null : batchId,
+    projectRoot: effectiveProjectRoot,
+    scope,
+    // The sentinel keeps an unbound panel's job list empty: it can never equal
+    // a real `origin_conversation_id`, so no other session leaks in.
+    conversationId: unbound ? UNBOUND_CONVERSATION_SENTINEL : conversationId,
+    conversationTitle
   });
+  if (unbound && isDict6(dashboard.session)) {
+    dashboard.session.conversation_id = null;
+    dashboard.session.scoped = true;
+    dashboard.session.title = null;
+  }
   const jobs = Array.isArray(dashboard.jobs) ? dashboard.jobs : [];
-  const activeCount = jobs.filter((job) => statusText(job.status) === "running").length;
-  const priority = priorityFor(jobs, activeCount);
-  const pulse = pulseFor(jobs, priority);
-  const activeProject = isDict2(dashboard.active_project) ? dashboard.active_project : {};
+  const allJobs = Array.isArray(dashboard.all_jobs) ? dashboard.all_jobs : jobs;
+  const activeCount = allJobs.filter((job) => statusText(job.status) === "running").length;
+  const attention = attentionForJobs(allJobs, {
+    stateDir: jobManager.stateDir,
+    conversationId,
+    now: asNumber2(dashboard.generated_at, jobManager.now())
+  });
+  const attentionOpenCount = [...attention.values()].filter((entry) => entry.active).length;
+  const priority = priorityFor(allJobs, activeCount, attention);
+  const pulse = pulseFor(allJobs, priority, attention);
+  const activeProject = isDict6(dashboard.active_project) ? dashboard.active_project : {};
   const resolvedRoot = typeof activeProject.project_root === "string" ? activeProject.project_root : null;
   const resolvedName = typeof activeProject.project_name === "string" ? activeProject.project_name : null;
   const focusBatchId = typeof dashboard.focus_batch_id === "string" ? dashboard.focus_batch_id : null;
-  const dashboardCapabilities = isDict2(dashboard.capabilities) ? {
-    claude: dashboard.capabilities.claude === true,
-    codex: dashboard.capabilities.codex === true,
-    agentapi: dashboard.capabilities.agentapi === true
-  } : probeEnvironmentCapabilities();
+  const rawCapabilities = isDict6(dashboard.capabilities) ? dashboard.capabilities : probeEnvironmentCapabilities({
+    stateDir: jobManager.stateDir,
+    pluginRoot: jobManager.pluginRoot,
+    env: jobManager.environment()
+  });
+  const dashboardCapabilities = {
+    dsh: rawCapabilities.dsh === true,
+    claude: rawCapabilities.claude === true,
+    codex: rawCapabilities.codex === true,
+    agentapi: rawCapabilities.agentapi === true,
+    ...Array.isArray(rawCapabilities.executors) ? { executors: rawCapabilities.executors } : {}
+  };
+  const unifiedSettings = readUnifiedSettings(jobManager.stateDir, {
+    pluginRoot: jobManager.pluginRoot,
+    env: jobManager.environment()
+  });
+  const settings = { ...unifiedSettings };
+  const defaultExecutor = asString4(settings.default_executor, "dsh");
+  const delegationGranularity = asString4(
+    settings.delegation_granularity,
+    "balanced"
+  );
+  dashboard.default_executor = defaultExecutor;
+  dashboard.delegation_granularity = delegationGranularity;
+  if (isDict6(dashboard.settings)) {
+    dashboard.settings = {
+      ...dashboard.settings,
+      default_executor: defaultExecutor,
+      delegation_granularity: delegationGranularity
+    };
+  }
+  const executors = executorStatusesFromCapabilities(
+    rawCapabilities,
+    defaultExecutor
+  );
+  const sessionInfo = isDict6(dashboard.session) ? dashboard.session : {};
+  const scopedConversationId = conversationId ?? (asString4(sessionInfo.conversation_id) || null);
+  const context = cockpitContext(
+    contextMonitor,
+    resolvedRoot,
+    window,
+    scopedConversationId,
+    jobs,
+    contextSnapshot
+  );
+  pruneStalePendingCompletions(jobManager.stateDir, scopedConversationId);
+  const pending = listPendingCompletions(
+    jobManager.stateDir,
+    scopedConversationId
+  );
+  if (scopedConversationId && sessionSource === "none") {
+    sessionSource = "monitor";
+  }
+  const resolvedRecentSessions = recentSessionsFor(
+    primary.conversations,
+    unbound ? null : scopedConversationId,
+    effectiveProjectRoot,
+    conversationJobCounts(jobManager),
+    {
+      // Auto-follow is cross-project by definition; an unbound manual panel must
+      // also list every project so the user can pick any recent session. Strict
+      // project-scoped reads keep the B2 isolation guarantee.
+      allProjects: unbound || autoFollow || !effectiveProjectRoot,
+      panelState,
+      jobManager
+    }
+  );
+  const session = {
+    conversation_id: unbound ? null : scopedConversationId,
+    title: unbound ? null : conversationTitle ?? (asString4(sessionInfo.title) || null),
+    scoped: sessionInfo.scoped === true,
+    source: sessionSource,
+    pinned: sessionSource === "explicit" || sessionSource === "host",
+    unbound,
+    opened_at: unbound ? openedAt : null,
+    recent_sessions: resolvedRecentSessions
+  };
+  if (isDict6(context.settings)) {
+    context.settings = { ...context.settings, ...settings };
+  }
+  const brainActivity = detectBrainActivitySync({
+    stateDir: jobManager.stateDir,
+    conversationId: scopedConversationId,
+    antigravityDir: contextMonitor.antigravity_dir,
+    env: jobManager.environment(),
+    now: asNumber2(dashboard.generated_at, jobManager.now())
+  });
+  const brain = computeBrainState({
+    activity: brainActivity,
+    active_subagents: activeCount,
+    attention_open_count: attentionOpenCount,
+    context_used_pct: asNumber2(context.used_pct),
+    context_warn_pct: asNumber2(settings.context_warn_pct, 60),
+    context_critical_pct: asNumber2(
+      settings.context_critical_pct ?? context.critical_pct,
+      80
+    ),
+    ttl_risk: context.ttl_risk === true,
+    ttl_warning_enabled: settings.ttl_warning_enabled !== false,
+    pending_completions_count: pending.length
+  });
+  const topology = topologyFor(
+    jobs,
+    focusBatchId,
+    priority,
+    pulse,
+    attention,
+    brain
+  );
   return {
-    generated_at: asNumber(dashboard.generated_at, jobManager.now()),
+    generated_at: asNumber2(dashboard.generated_at, jobManager.now()),
     project_root: resolvedRoot,
     project_name: resolvedName,
     capabilities: dashboardCapabilities,
-    delegation_granularity: asString(dashboard.delegation_granularity, "balanced"),
+    executors,
+    settings,
+    default_executor: defaultExecutor,
+    delegation_granularity: delegationGranularity,
+    lifecycle: priority,
+    attention_open_count: attentionOpenCount,
     priority_state: priority,
+    brain,
     pulse,
-    topology: topologyFor(jobs, focusBatchId, priority, pulse),
-    context: cockpitContext(contextMonitor, resolvedRoot, window, conversationId, jobs),
-    dashboard
+    topology,
+    context,
+    dashboard,
+    session,
+    pending_completions: pendingCompletionSummary(pending),
+    pending_completions_count: pending.length,
+    session_scorecard: sessionScorecardFor(
+      allJobs,
+      context,
+      pending.length,
+      asNumber2(dashboard.generated_at, jobManager.now())
+    )
   };
 }
-function readConfig(stateDir) {
+function readConfig2(stateDir) {
   try {
-    const parsed = JSON.parse(fs5.readFileSync(path5.join(stateDir, "config.json"), "utf8"));
-    return isDict2(parsed) ? parsed : {};
+    const parsed = JSON.parse(fs12.readFileSync(path11.join(stateDir, "config.json"), "utf8"));
+    return isDict6(parsed) ? parsed : {};
   } catch {
     return {};
   }
@@ -4069,8 +9475,8 @@ function validPort(value) {
   return port >= 1024 && port <= 65535 ? port : null;
 }
 function resolveCockpitApiConfig(stateDir, env = process.env) {
-  const config = readConfig(stateDir);
-  const api = isDict2(config.cockpit_api) ? config.cockpit_api : {};
+  const config = readConfig2(stateDir);
+  const api = isDict6(config.cockpit_api) ? config.cockpit_api : {};
   const enabled = env.GEMINIRON_COCKPIT_API === "1" || api.enabled === true;
   const envPort = validPort(env.GEMINIRON_COCKPIT_PORT);
   const configPort = validPort(api.port);
@@ -4112,7 +9518,7 @@ var BodyTooLargeError = class extends Error {
 var InvalidJsonError = class extends Error {
 };
 function readJsonBody(req) {
-  return new Promise((resolve7, reject) => {
+  return new Promise((resolve8, reject) => {
     const chunks = [];
     let size = 0;
     let settled = false;
@@ -4143,16 +9549,16 @@ function readJsonBody(req) {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         settled = true;
-        resolve7({});
+        resolve8({});
         return;
       }
       try {
         const parsed = JSON.parse(raw);
-        if (!isDict2(parsed)) {
+        if (!isDict6(parsed)) {
           throw new Error("JSON body must be an object.");
         }
         settled = true;
-        resolve7(parsed);
+        resolve8(parsed);
       } catch {
         fail(new InvalidJsonError("Invalid JSON body."));
       }
@@ -4191,10 +9597,10 @@ var CockpitHttpBridge = class {
     this.jobManager = manager;
     this.stateDir = safeRealpath(opts.stateDir ?? manager.stateDir);
     this.contextMonitor = contextMonitor ?? new ContextMonitor({ stateDir: this.stateDir });
-    this.pluginRoot = path5.resolve(opts.pluginRoot ?? manager.pluginRoot ?? PLUGIN_ROOT);
+    this.pluginRoot = path11.resolve(opts.pluginRoot ?? manager.pluginRoot ?? PLUGIN_ROOT);
     this.env = opts.env ?? process.env;
     this.config = resolveCockpitApiConfig(this.stateDir, this.env);
-    this.apiFile = path5.join(this.stateDir, "cockpit-api.json");
+    this.apiFile = path11.join(this.stateDir, "cockpit-api.json");
   }
   get enabled() {
     return this.config.enabled;
@@ -4219,7 +9625,7 @@ var CockpitHttpBridge = class {
   async startEnabled() {
     this.token = crypto.randomBytes(32).toString("hex");
     try {
-      const previous = JSON.parse(fs5.readFileSync(this.apiFile, "utf8"));
+      const previous = JSON.parse(fs12.readFileSync(this.apiFile, "utf8"));
       const pid = Number(previous?.pid);
       let alive = false;
       if (Number.isInteger(pid) && pid > 0) {
@@ -4231,7 +9637,7 @@ var CockpitHttpBridge = class {
         }
       }
       if (!alive) {
-        fs5.unlinkSync(this.apiFile);
+        fs12.unlinkSync(this.apiFile);
       }
     } catch {
     }
@@ -4249,14 +9655,14 @@ var CockpitHttpBridge = class {
     });
     this.server = server;
     try {
-      await new Promise((resolve7, reject) => {
+      await new Promise((resolve8, reject) => {
         const onError = (error) => {
           server.off("listening", onListening);
           reject(error);
         };
         const onListening = () => {
           server.off("error", onError);
-          resolve7();
+          resolve8();
         };
         server.once("error", onError);
         server.once("listening", onListening);
@@ -4273,7 +9679,7 @@ var CockpitHttpBridge = class {
         pid: process.pid,
         started_at: (/* @__PURE__ */ new Date()).toISOString()
       };
-      fs5.mkdirSync(this.stateDir, { recursive: true });
+      fs12.mkdirSync(this.stateDir, { recursive: true });
       this.writeApiFile(runtime);
       this.runtimeInfo = runtime;
       return runtime;
@@ -4289,7 +9695,7 @@ var CockpitHttpBridge = class {
     }
   }
   writeApiFile(runtime) {
-    const tempPath = path5.join(
+    const tempPath = path11.join(
       this.stateDir,
       `.cockpit-api.json.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`
     );
@@ -4305,12 +9711,12 @@ var CockpitHttpBridge = class {
       2
     ) + "\n";
     try {
-      fs5.writeFileSync(tempPath, payload, { encoding: "utf8", mode: 384 });
-      fs5.renameSync(tempPath, this.apiFile);
-      fs5.chmodSync(this.apiFile, 384);
+      fs12.writeFileSync(tempPath, payload, { encoding: "utf8", mode: 384 });
+      fs12.renameSync(tempPath, this.apiFile);
+      fs12.chmodSync(this.apiFile, 384);
     } catch (error) {
       try {
-        fs5.unlinkSync(tempPath);
+        fs12.unlinkSync(tempPath);
       } catch {
       }
       throw error;
@@ -4322,15 +9728,15 @@ var CockpitHttpBridge = class {
     this.runtimeInfo = null;
     this.starting = null;
     if (server !== null) {
-      await new Promise((resolve7) => {
-        server.close(() => resolve7());
+      await new Promise((resolve8) => {
+        server.close(() => resolve8());
         server.closeAllConnections?.();
       });
     }
     try {
-      const current = JSON.parse(fs5.readFileSync(this.apiFile, "utf8"));
-      if (isDict2(current) && (current.token === this.token || Number(current.pid) === process.pid)) {
-        fs5.unlinkSync(this.apiFile);
+      const current = JSON.parse(fs12.readFileSync(this.apiFile, "utf8"));
+      if (isDict6(current) && (current.token === this.token || Number(current.pid) === process.pid)) {
+        fs12.unlinkSync(this.apiFile);
       }
     } catch {
     }
@@ -4400,6 +9806,7 @@ var CockpitHttpBridge = class {
         batchId: url.searchParams.get("batch_id"),
         window: url.searchParams.get("window"),
         conversationId: url.searchParams.get("conversation_id"),
+        scope: url.searchParams.get("scope") === "project" ? "project" : "session",
         limit: validLimit(url.searchParams.get("limit")) ?? void 0
       });
       this.sendJson(req, res, 200, state);
@@ -4412,14 +9819,14 @@ var CockpitHttpBridge = class {
     this.sendJson(req, res, 404, { ok: false, error: "Not found" });
   }
   async serveWidget(req, res) {
-    const widgetPath = path5.join(this.pluginRoot, ...WIDGET_RELATIVE_PATH);
+    const widgetPath = path11.join(this.pluginRoot, ...WIDGET_RELATIVE_PATH);
     try {
-      const stat = fs5.statSync(widgetPath);
+      const stat = fs12.statSync(widgetPath);
       if (!stat.isFile()) {
         this.sendJson(req, res, 404, { ok: false, error: "Not found" });
         return;
       }
-      const payload = await fs5.promises.readFile(widgetPath);
+      const payload = await fs12.promises.readFile(widgetPath);
       this.applyCors(req, res);
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/javascript; charset=utf-8");
@@ -4435,6 +9842,7 @@ var CockpitHttpBridge = class {
       batchId: body.batch_id ?? body.batchId ?? null,
       window: body.window ?? null,
       conversationId: body.conversation_id ?? body.conversationId ?? null,
+      scope: body.scope === "project" ? "project" : "session",
       limit: validLimit(body.limit) ?? void 0,
       selectedJobId: body.selected_job_id ?? body.selectedJobId ?? null
     };
@@ -4455,19 +9863,19 @@ var CockpitHttpBridge = class {
       this.sendJson(req, res, 400, { ok: false, error: "Unable to read request body" });
       return;
     }
-    const action = asString(body.action).trim();
+    const action = asString4(body.action).trim();
     try {
       let result = null;
       if (action === "set_granularity") {
-        result = this.jobManager.setDelegationGranularity(asString(body.granularity));
+        result = this.jobManager.setDelegationGranularity(asString4(body.granularity));
       } else if (action === "cancel") {
-        const jobId = asString(body.job_id);
+        const jobId = asString4(body.job_id);
         if (!jobId) {
           throw new Error("job_id is required for cancel.");
         }
         result = this.jobManager.manageJob("cancel", jobId);
       } else if (action === "get_details") {
-        const jobId = asString(body.job_id);
+        const jobId = asString4(body.job_id);
         if (!jobId) {
           throw new Error("job_id is required for get_details.");
         }
@@ -4476,11 +9884,48 @@ var CockpitHttpBridge = class {
           diffMaxLines: asInt2(body.diff_max_lines, 250),
           logTailLines: asInt2(body.log_tail_lines, 80)
         });
-      } else if (action === "update_monitor_settings") {
-        if (!isDict2(body.settings)) {
+      } else if (action === "update_settings" || action === "update_monitor_settings") {
+        if (!isDict6(body.settings)) {
           throw new Error("settings must be an object.");
         }
         result = this.contextMonitor.updateSettings(body.settings);
+      } else if (action === "probe_executors") {
+        const capabilities = await probeEnvironmentCapabilitiesAsync({
+          forceRefresh: true,
+          env: this.jobManager.environment(),
+          stateDir: this.jobManager.stateDir,
+          pluginRoot: this.jobManager.pluginRoot,
+          defaultExecutor: this.jobManager.getDefaultExecutor()
+        });
+        const executors = capabilities.executors ?? [];
+        result = executors;
+        const state2 = buildCockpitState(
+          this.jobManager,
+          this.contextMonitor,
+          this.stateOptions(body)
+        );
+        state2.executors = executors;
+        state2.capabilities = capabilities;
+        this.sendJson(req, res, 200, {
+          ok: true,
+          action,
+          result,
+          executors: result,
+          capabilities,
+          state: state2
+        });
+        return;
+      } else if (action === "dismiss_attention") {
+        const jobId = asString4(body.job_id ?? body.jobId);
+        if (!jobId) {
+          throw new Error("job_id is required for dismiss_attention.");
+        }
+        result = dismissAttention(this.jobManager.stateDir, {
+          jobId,
+          nodeId: asString4(body.node_id ?? body.nodeId) || null,
+          conversationId: asString4(body.conversation_id ?? body.conversationId) || this.jobManager.boundConversationId(),
+          dismissedAt: this.jobManager.now()
+        });
       } else if (action === "refresh") {
         result = null;
       } else {
@@ -4498,13 +9943,16 @@ var CockpitHttpBridge = class {
       this.sendJson(req, res, 200, {
         ok: true,
         action,
+        ...action === "update_settings" || action === "update_monitor_settings" ? { settings: state.settings } : {},
+        ...action === "dismiss_attention" ? { dismissed: result } : {},
         result,
         state
       });
     } catch (error) {
       this.sendJson(req, res, 400, {
         ok: false,
-        error: error instanceof Error ? error.message : String(error)
+        error: error instanceof Error ? error.message : String(error),
+        _isError: true
       });
     }
   }
@@ -4520,29 +9968,455 @@ function validLimit(value) {
   return Math.max(1, Math.min(Math.trunc(parsed), 200));
 }
 
-// src/notifier.ts
-import * as fs10 from "node:fs";
+// src/sidebar_title.ts
+import * as fs14 from "node:fs";
+import * as path13 from "node:path";
+
+// src/ls_hub.ts
+import * as fs13 from "node:fs";
 import * as os5 from "node:os";
-import * as path9 from "node:path";
-import { spawn as spawn2 } from "node:child_process";
+import * as path12 from "node:path";
+function isDict7(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asString5(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function defaultDaemonDir() {
+  return path12.join(os5.homedir(), ".gemini", "antigravity", "daemon");
+}
+function readHub(daemonDir = defaultDaemonDir()) {
+  let names;
+  try {
+    names = fs13.readdirSync(daemonDir).filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs13.readFileSync(path12.join(daemonDir, name), "utf8"));
+      if (!isDict7(raw)) continue;
+      const httpPort = Number(raw.httpPort);
+      const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
+      if (!Number.isInteger(httpPort) || httpPort <= 0 || !csrfToken) continue;
+      return { httpPort, csrfToken };
+    } catch {
+    }
+  }
+  return null;
+}
+function resolveLsConnection(env = process.env, daemonDir) {
+  const address = asString5(env.ANTIGRAVITY_LS_ADDRESS);
+  const token = asString5(env.ANTIGRAVITY_CSRF_TOKEN);
+  if (address && token) return { address, token };
+  const hub = readHub(daemonDir);
+  if (!hub) return null;
+  return {
+    address: `http://127.0.0.1:${hub.httpPort}`,
+    token: hub.csrfToken
+  };
+}
+function conversationServiceUrl(address, method) {
+  const trimmed = address.trim().replace(/\/+$/, "");
+  const base = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  return `${base}/product.v1.ConversationService/${method}`;
+}
+
+// src/sidebar_title.ts
+var SIDEBAR_TITLES_FILE = "sidebar_titles.json";
+var SIDEBAR_RUNNING_PREFIX = "\u26A1 ";
+var SIDEBAR_ATTENTION_PREFIX = "\u{1F534} ";
+var SIDEBAR_PENDING_PREFIX = "\u{1F514} ";
+var SIDEBAR_TITLE_RPC_TIMEOUT_MS = 2e3;
+var MANAGED_PREFIX_RE = /^(?:⚡|🔴|🔔)[\uFE0E\uFE0F]?\s+/;
+var ACTIVE_STATUSES = /* @__PURE__ */ new Set([
+  "running",
+  "queued",
+  "pending",
+  "starting",
+  "in_progress"
+]);
+function isDict8(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asString6(value) {
+  return typeof value === "string" ? value : "";
+}
+function sidebarTitlesPath(stateDir) {
+  return path13.join(stateDir, SIDEBAR_TITLES_FILE);
+}
+function stripManagedPrefix(title) {
+  let current = asString6(title);
+  while (MANAGED_PREFIX_RE.test(current)) {
+    current = current.replace(MANAGED_PREFIX_RE, "");
+  }
+  return current;
+}
+function readSidebarTitles(stateDir) {
+  try {
+    const parsed = JSON.parse(fs14.readFileSync(sidebarTitlesPath(stateDir), "utf8"));
+    if (!isDict8(parsed) || !isDict8(parsed.entries)) {
+      return { version: 1, entries: {} };
+    }
+    const entries = {};
+    for (const [id, raw] of Object.entries(parsed.entries)) {
+      if (!isDict8(raw)) continue;
+      const prefix = asString6(raw.prefix);
+      entries[id] = {
+        prefix,
+        had_custom_title: raw.had_custom_title === true,
+        base_title: asString6(raw.base_title),
+        updated_at: typeof raw.updated_at === "number" && Number.isFinite(raw.updated_at) ? raw.updated_at : 0
+      };
+    }
+    return { version: 1, entries };
+  } catch {
+    return { version: 1, entries: {} };
+  }
+}
+function writeSidebarTitles(stateDir, store) {
+  try {
+    fs14.mkdirSync(stateDir, { recursive: true });
+    atomicWriteJson(sidebarTitlesPath(stateDir), {
+      version: 1,
+      entries: store.entries
+    });
+  } catch {
+  }
+}
+function persistEntry(stateDir, conversationId, entry) {
+  try {
+    withFileLock(sidebarTitlesPath(stateDir), () => {
+      const store = readSidebarTitles(stateDir);
+      store.entries[conversationId] = entry;
+      writeSidebarTitles(stateDir, store);
+    });
+  } catch {
+  }
+}
+function conversationJobs(stateDir, conversationId) {
+  const id = asString6(conversationId).trim();
+  if (!id) return [];
+  const jobsDir = path13.join(stateDir, "jobs");
+  let names;
+  try {
+    names = fs14.readdirSync(jobsDir);
+  } catch {
+    return [];
+  }
+  const jobs = [];
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs14.readFileSync(path13.join(jobsDir, name, "meta.json"), "utf8"));
+      if (!isDict8(raw)) continue;
+      if (asString6(raw.origin_conversation_id).trim() !== id) continue;
+      jobs.push(raw);
+    } catch {
+    }
+  }
+  return jobs;
+}
+function isActiveJob(job) {
+  return ACTIVE_STATUSES.has(asString6(job.status).trim().toLowerCase());
+}
+function computeDesiredSidebarPrefix(jobs, options = {}) {
+  if (jobs.some(isActiveJob)) return SIDEBAR_RUNNING_PREFIX;
+  const attention = attentionForJobs([...jobs], {
+    stateDir: options.stateDir ?? null,
+    conversationId: options.conversationId ?? null,
+    now: options.now
+  });
+  for (const value of attention.values()) {
+    if (value?.active === true) return SIDEBAR_ATTENTION_PREFIX;
+  }
+  const stateDir = asString6(options.stateDir).trim();
+  const conversationId = asString6(options.conversationId).trim();
+  if (stateDir && conversationId) {
+    try {
+      pruneStalePendingCompletions(stateDir, conversationId, { jobs });
+      if (listPendingCompletions(stateDir, conversationId).length > 0) {
+        return SIDEBAR_PENDING_PREFIX;
+      }
+    } catch {
+    }
+  }
+  return "";
+}
+function decideSidebarTitle(currentTitle, summary, prior, desiredPrefix, nowSec2) {
+  const current = asString6(currentTitle);
+  const summaryText = asString6(summary).trim();
+  const strippedCurrent = stripManagedPrefix(current);
+  const prefix = desiredPrefix === SIDEBAR_ATTENTION_PREFIX || desiredPrefix === SIDEBAR_RUNNING_PREFIX || desiredPrefix === SIDEBAR_PENDING_PREFIX ? desiredPrefix : "";
+  if (!current.trim() && !summaryText) {
+    return {
+      skip: true,
+      target: current,
+      changed: false,
+      entry: {
+        prefix: "",
+        had_custom_title: prior?.had_custom_title ?? false,
+        base_title: prior?.base_title ?? "",
+        updated_at: nowSec2
+      }
+    };
+  }
+  let hadCustomTitle;
+  let baseTitle;
+  if (prior) {
+    hadCustomTitle = prior.had_custom_title;
+    baseTitle = prior.base_title;
+    if (current.trim()) {
+      const priorBase = asString6(prior.base_title).trim();
+      if (strippedCurrent !== priorBase) {
+        const summaryOnlyRename = !hadCustomTitle && Boolean(summaryText) && strippedCurrent === summaryText;
+        if (!summaryOnlyRename) {
+          hadCustomTitle = true;
+          baseTitle = strippedCurrent;
+        } else {
+          baseTitle = summaryText;
+        }
+      }
+    }
+  } else if (!current.trim()) {
+    hadCustomTitle = false;
+    baseTitle = summaryText;
+  } else if (summaryText && strippedCurrent === summaryText) {
+    hadCustomTitle = false;
+    baseTitle = summaryText;
+  } else {
+    hadCustomTitle = true;
+    baseTitle = strippedCurrent;
+  }
+  let target;
+  if (prefix) {
+    target = hadCustomTitle ? prefix + (strippedCurrent || baseTitle || summaryText) : prefix + (summaryText || strippedCurrent || baseTitle);
+  } else if (hadCustomTitle) {
+    target = strippedCurrent || baseTitle;
+  } else if (strippedCurrent === baseTitle) {
+    target = "";
+  } else {
+    target = strippedCurrent;
+  }
+  return {
+    skip: false,
+    target,
+    changed: target !== current,
+    entry: {
+      prefix,
+      had_custom_title: hadCustomTitle,
+      base_title: baseTitle,
+      updated_at: nowSec2
+    }
+  };
+}
+function conversationAnnotations(payload) {
+  if (!isDict8(payload)) return {};
+  const conversation = isDict8(payload.conversation) ? payload.conversation : payload;
+  return isDict8(conversation.annotations) ? { ...conversation.annotations } : {};
+}
+function conversationTitleParts(payload) {
+  if (!isDict8(payload)) return { title: "", summary: "" };
+  const conversation = isDict8(payload.conversation) ? payload.conversation : payload;
+  const annotations = conversationAnnotations(conversation);
+  const state = isDict8(conversation.state) ? conversation.state : {};
+  return {
+    title: asString6(annotations.title),
+    summary: asString6(state.summary)
+  };
+}
+function timeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return void 0;
+}
+function connectionFor(options) {
+  if (options.connection !== void 0) return options.connection;
+  return resolveLsConnection(options.env ?? process.env, options.daemonDir);
+}
+async function postConversation(method, body, options) {
+  const connection = connectionFor(options);
+  if (!connection) return null;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  if (typeof fetchImpl !== "function") return null;
+  try {
+    const response = await fetchImpl(
+      conversationServiceUrl(connection.address, method),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": connection.token
+        },
+        body: JSON.stringify(body),
+        signal: timeoutSignal(SIDEBAR_TITLE_RPC_TIMEOUT_MS)
+      }
+    );
+    if (!response.ok) return { ok: false, payload: null };
+    const payload = await response.json().catch(() => null);
+    return { ok: true, payload };
+  } catch {
+    return null;
+  }
+}
+async function fetchConversation(conversationId, options = {}) {
+  const id = asString6(conversationId).trim();
+  if (!id) return null;
+  const result = await postConversation("GetConversation", { conversationId: id }, options);
+  if (!result) return null;
+  return isDict8(result.payload) ? result.payload : null;
+}
+async function updateConversationTitle(conversationId, title, options = {}, annotations = {}) {
+  const id = asString6(conversationId).trim();
+  if (!id) return false;
+  const result = await postConversation(
+    "UpdateConversation",
+    {
+      conversationId: id,
+      annotations: { ...annotations, title }
+    },
+    options
+  );
+  return result?.ok === true;
+}
+async function runSync(stateDir, conversationId, options) {
+  const id = asString6(conversationId).trim();
+  if (!id) return;
+  const nowSec2 = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now() / 1e3;
+  let enabled;
+  if (options.enabled !== void 0) {
+    enabled = options.enabled;
+  } else {
+    try {
+      enabled = resolveSidebarTitleStatus(stateDir, { env: options.env ?? process.env });
+    } catch {
+      enabled = true;
+    }
+  }
+  const desiredPrefix = enabled ? computeDesiredSidebarPrefix(conversationJobs(stateDir, id), {
+    stateDir,
+    conversationId: id,
+    now: nowSec2
+  }) : "";
+  let payload;
+  if (options.conversation !== void 0) {
+    payload = isDict8(options.conversation) ? options.conversation : null;
+  } else if (options.getConversation) {
+    try {
+      payload = await options.getConversation(id);
+    } catch {
+      payload = null;
+    }
+  } else {
+    payload = await fetchConversation(id, options);
+  }
+  if (!isDict8(payload)) return;
+  const parts = conversationTitleParts(payload);
+  const store = readSidebarTitles(stateDir);
+  const decision = decideSidebarTitle(
+    parts.title,
+    parts.summary,
+    store.entries[id] ?? null,
+    desiredPrefix,
+    nowSec2
+  );
+  if (decision.skip) return;
+  if (decision.changed) {
+    let updated = false;
+    if (options.updateConversation) {
+      try {
+        updated = await options.updateConversation(id, decision.target);
+      } catch {
+        updated = false;
+      }
+    } else {
+      updated = await updateConversationTitle(
+        id,
+        decision.target,
+        options,
+        conversationAnnotations(payload)
+      );
+    }
+    if (!updated) return;
+  }
+  persistEntry(stateDir, id, decision.entry);
+}
+var syncQueues = /* @__PURE__ */ new Map();
+function syncSidebarTitle(stateDir, conversationId, options = {}) {
+  const id = asString6(conversationId).trim();
+  if (!id) return Promise.resolve();
+  const key = `${stateDir}\0${id}`;
+  const previous = syncQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(
+    () => runSync(stateDir, id, options),
+    () => runSync(stateDir, id, options)
+  );
+  const tracked = run.catch(() => void 0).finally(() => {
+    if (syncQueues.get(key) === tracked) syncQueues.delete(key);
+  });
+  syncQueues.set(key, tracked);
+  return tracked;
+}
+function scheduleSidebarTitleSync(stateDir, conversationId, options = {}) {
+  const id = asString6(conversationId).trim();
+  if (!id) return;
+  void syncSidebarTitle(stateDir, id, options).catch(() => void 0);
+}
+function syncSidebarTitleForConversation(stateDir, conversationId, options = {}) {
+  const id = asString6(conversationId).trim();
+  if (!id) return Promise.resolve();
+  return syncSidebarTitle(stateDir, id, options);
+}
+onPendingCompletionsChanged((stateDir, conversationIds) => {
+  for (const id of conversationIds) {
+    void syncSidebarTitleForConversation(stateDir, id);
+  }
+});
+async function syncAllSidebarTitles(stateDir, options = {}) {
+  const ids = new Set(Object.keys(readSidebarTitles(stateDir).entries));
+  const jobsDir = path13.join(stateDir, "jobs");
+  try {
+    for (const name of fs14.readdirSync(jobsDir)) {
+      try {
+        const raw = JSON.parse(fs14.readFileSync(path13.join(jobsDir, name, "meta.json"), "utf8"));
+        const id = isDict8(raw) ? asString6(raw.origin_conversation_id).trim() : "";
+        if (id) ids.add(id);
+      } catch {
+      }
+    }
+  } catch {
+  }
+  await Promise.all(
+    [...ids].map((id) => syncSidebarTitle(stateDir, id, options).catch(() => void 0))
+  );
+}
+
+// src/notifier.ts
+import * as fs20 from "node:fs";
+import * as os9 from "node:os";
+import * as path18 from "node:path";
+import { spawn as spawn3 } from "node:child_process";
 
 // src/jobs.ts
-import * as fs9 from "node:fs";
-import * as os4 from "node:os";
-import * as path8 from "node:path";
-import { spawn, spawnSync as spawnSync3 } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
+import * as fs19 from "node:fs";
+import * as os8 from "node:os";
+import * as path17 from "node:path";
+import { spawn as spawn2, spawnSync as spawnSync6 } from "node:child_process";
+import { randomBytes as randomBytes3 } from "node:crypto";
 
 // src/git_ops.ts
-import { spawnSync as spawnSync2 } from "node:child_process";
-import * as fs6 from "node:fs";
-import * as path6 from "node:path";
-function runGit(cwd, args, timeout = 3e4) {
-  const result = spawnSync2("git", args, {
+import { spawnSync as spawnSync5 } from "node:child_process";
+import * as fs15 from "node:fs";
+import * as os6 from "node:os";
+import * as path14 from "node:path";
+function runGit(cwd, args, timeout = 3e4, env) {
+  const result = spawnSync5("git", ["-c", "core.quotePath=false", ...args], {
     cwd,
     encoding: "utf8",
     timeout,
-    maxBuffer: 64 * 1024 * 1024
+    maxBuffer: 64 * 1024 * 1024,
+    env: env ?? process.env
   });
   return {
     returncode: result.status ?? 1,
@@ -4572,11 +10446,11 @@ function isGitRepo(cwd) {
   return getRepoRoot(cwd) !== null;
 }
 function relativeInside(base, target) {
-  const rel = path6.relative(base, target);
+  const rel = path14.relative(base, target);
   if (rel === "") {
     return ".";
   }
-  if (rel === ".." || rel.startsWith(`..${path6.sep}`) || path6.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path14.sep}`) || path14.isAbsolute(rel)) {
     return null;
   }
   return rel;
@@ -4588,13 +10462,13 @@ function createWorktree(cwd, worktreeRoot, branchName) {
   }
   const resolvedCwd = safeRealpath(cwd);
   const relSubpath = relativeInside(repoRoot, resolvedCwd) ?? ".";
-  fs6.mkdirSync(path6.dirname(worktreeRoot), { recursive: true });
+  fs15.mkdirSync(path14.dirname(worktreeRoot), { recursive: true });
   const res = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"]);
   if (res.returncode !== 0) {
     throw new Error(`git worktree add failed: ${res.stderr.trim() || res.stdout.trim()}`);
   }
-  let effectiveCwd = safeRealpath(path6.join(worktreeRoot, relSubpath));
-  if (!fs6.existsSync(effectiveCwd)) {
+  let effectiveCwd = safeRealpath(path14.join(worktreeRoot, relSubpath));
+  if (!fs15.existsSync(effectiveCwd)) {
     effectiveCwd = safeRealpath(worktreeRoot);
   }
   const dirtyCheck = runGit(repoRoot, ["status", "--porcelain"]);
@@ -4607,7 +10481,120 @@ function createWorktree(cwd, worktreeRoot, branchName) {
     source_had_uncommitted_changes: hasUncommittedInSource
   };
 }
-function getDiffSummary(cwd, includeDiff = false, maxLines = 250) {
+var DIFF_CACHE = /* @__PURE__ */ new Map();
+var DIFF_CACHE_LIMIT = 256;
+function invalidateDiffCache(cwd) {
+  if (cwd === void 0 || cwd === "") {
+    DIFF_CACHE.clear();
+    INCREMENTAL_CACHE.clear();
+    return;
+  }
+  DIFF_CACHE.delete(cwd);
+  let resolved = cwd;
+  try {
+    resolved = fs15.realpathSync(cwd);
+    if (resolved !== cwd) {
+      DIFF_CACHE.delete(resolved);
+    }
+  } catch {
+  }
+  const prefixes = /* @__PURE__ */ new Set([`${cwd}\0`, `${resolved}\0`]);
+  for (const key of INCREMENTAL_CACHE.keys()) {
+    if ([...prefixes].some((prefix) => key.startsWith(prefix))) {
+      INCREMENTAL_CACHE.delete(key);
+    }
+  }
+}
+function cheapLineCount(absPath, maxBytes = 256 * 1024) {
+  try {
+    const stat = fs15.statSync(absPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return null;
+    const buffer = fs15.readFileSync(absPath);
+    if (buffer.includes(0)) return null;
+    let lines = 0;
+    for (let index = 0; index < buffer.length; index += 1) {
+      if (buffer[index] === 10) lines += 1;
+    }
+    if (buffer.length > 0 && buffer[buffer.length - 1] !== 10) lines += 1;
+    return lines;
+  } catch {
+    return null;
+  }
+}
+function numstatPath(rawPath) {
+  let value = rawPath.trim().replace(/^"|"$/g, "");
+  if (value.includes(" => ")) {
+    value = value.replace(/\{([^{}]*) => ([^{}]*)\}/g, "$2");
+    if (value.includes(" => ")) value = value.split(" => ").pop() ?? value;
+  }
+  return value.trim();
+}
+var MAX_STAT_UNTRACKED_FILES = 60;
+var MAX_STAT_UNTRACKED_BYTES = 2 * 1024 * 1024;
+function collectChangedFileStats(repoRoot) {
+  const stats = /* @__PURE__ */ new Map();
+  let numstat = runGit(repoRoot, ["diff", "--numstat", "HEAD"]);
+  if (numstat.returncode !== 0) {
+    const unstaged = runGit(repoRoot, ["diff", "--numstat"]);
+    const staged = runGit(repoRoot, ["diff", "--cached", "--numstat"]);
+    numstat = {
+      returncode: 0,
+      stdout: [unstaged.stdout, staged.stdout].filter(Boolean).join("\n"),
+      stderr: ""
+    };
+  }
+  for (const line of splitLines(numstat.stdout)) {
+    const parts = line.split("	");
+    if (parts.length < 3) continue;
+    const path20 = numstatPath(parts.slice(2).join("	"));
+    if (!path20) continue;
+    const additions = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const deletions = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    const existing = stats.get(path20);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += deletions;
+    } else {
+      stats.set(path20, { path: path20, additions, deletions });
+    }
+  }
+  const untracked = runGit(repoRoot, ["ls-files", "--others", "--exclude-standard"]);
+  let scannedBytes = 0;
+  let scannedFiles = 0;
+  for (const rawPath of splitLines(untracked.stdout)) {
+    if (scannedFiles >= MAX_STAT_UNTRACKED_FILES || scannedBytes >= MAX_STAT_UNTRACKED_BYTES) break;
+    const entry = rawPath.trim();
+    if (!entry || stats.has(entry)) continue;
+    const absPath = path14.isAbsolute(entry) ? entry : path14.join(repoRoot, entry);
+    let size = 0;
+    try {
+      size = fs15.statSync(absPath).size;
+    } catch {
+      continue;
+    }
+    if (size > 256 * 1024) continue;
+    scannedFiles += 1;
+    scannedBytes += size;
+    const lines = cheapLineCount(absPath);
+    if (lines === null) continue;
+    stats.set(entry, { path: entry, additions: lines, deletions: 0 });
+  }
+  return [...stats.values()].sort((left, right) => left.path.localeCompare(right.path));
+}
+function cloneDiffSummary(value) {
+  return {
+    ...value,
+    changed_files: [...value.changed_files],
+    changed_file_stats: (value.changed_file_stats ?? []).map((stat) => ({ ...stat }))
+  };
+}
+function getDiffSummary(cwd, includeDiff = false, maxLines = 250, cacheTtlMs = 0) {
+  if (!includeDiff && cacheTtlMs > 0) {
+    const cached = DIFF_CACHE.get(cwd);
+    if (cached && Date.now() - cached.at < cacheTtlMs) {
+      return cloneDiffSummary(cached.value);
+    }
+  }
   const repoRoot = getRepoRoot(cwd);
   if (repoRoot === null) {
     return { is_git_repo: false, changed_files: [], diff_stat: "" };
@@ -4624,8 +10611,18 @@ function getDiffSummary(cwd, includeDiff = false, maxLines = 250) {
     is_git_repo: true,
     changed_files: changedFiles.slice(0, 80),
     changed_files_total: changedFiles.length,
+    changed_file_stats: collectChangedFileStats(repoRoot),
     diff_stat: diffStat
   };
+  if (!includeDiff && cacheTtlMs > 0) {
+    if (DIFF_CACHE.size >= DIFF_CACHE_LIMIT) {
+      const oldest = DIFF_CACHE.keys().next();
+      if (!oldest.done) {
+        DIFF_CACHE.delete(oldest.value);
+      }
+    }
+    DIFF_CACHE.set(cwd, { at: Date.now(), value: result });
+  }
   if (includeDiff) {
     let patchText = runGit(repoRoot, ["diff", "HEAD"]).stdout;
     if (!patchText) {
@@ -4643,8 +10640,181 @@ function getDiffSummary(cwd, includeDiff = false, maxLines = 250) {
   }
   return result;
 }
+var INCREMENTAL_CACHE = /* @__PURE__ */ new Map();
+function incrementalCacheKey(cwd, baselineTree) {
+  return `${cwd}\0${baselineTree}`;
+}
+function captureWorkspaceTree(cwd) {
+  const repoRoot = getRepoRoot(cwd);
+  if (repoRoot === null) {
+    return null;
+  }
+  let tempDir;
+  try {
+    tempDir = fs15.mkdtempSync(path14.join(os6.tmpdir(), "geminiron-index-"));
+  } catch {
+    return null;
+  }
+  const env = {
+    ...process.env,
+    GIT_INDEX_FILE: path14.join(tempDir, "index"),
+    // Read-only snapshot: never take optional locks the user could observe.
+    GIT_OPTIONAL_LOCKS: "0"
+  };
+  try {
+    const head = runGit(repoRoot, ["rev-parse", "--verify", "HEAD"], 3e4, env);
+    if (head.returncode === 0) {
+      const readTree = runGit(repoRoot, ["read-tree", "HEAD"], 3e4, env);
+      if (readTree.returncode !== 0) {
+        return null;
+      }
+    }
+    const add = runGit(repoRoot, ["add", "-A"], 12e4, env);
+    if (add.returncode !== 0) {
+      return null;
+    }
+    const writeTree = runGit(repoRoot, ["write-tree"], 3e4, env);
+    if (writeTree.returncode !== 0) {
+      return null;
+    }
+    const tree = writeTree.stdout.trim();
+    return /^[0-9a-f]{40,64}$/i.test(tree) ? tree : null;
+  } finally {
+    try {
+      fs15.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+    }
+  }
+}
+function treeExists(repoRoot, tree) {
+  if (!/^[0-9a-f]{40,64}$/i.test(tree)) {
+    return false;
+  }
+  return runGit(repoRoot, ["cat-file", "-e", `${tree}^{tree}`]).returncode === 0;
+}
+function diffTrees(repoRoot, baselineTree, endTree, includeDiff, maxLines) {
+  const numstat = runGit(repoRoot, [
+    "diff",
+    "--numstat",
+    "-M",
+    "--no-ext-diff",
+    baselineTree,
+    endTree
+  ]);
+  if (numstat.returncode !== 0) {
+    return null;
+  }
+  const stats = /* @__PURE__ */ new Map();
+  const changedFiles = [];
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of splitLines(numstat.stdout)) {
+    const parts = line.split("	");
+    if (parts.length < 3) continue;
+    const filePath = numstatPath(parts.slice(2).join("	"));
+    if (!filePath) continue;
+    const additions = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const removed = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    insertions += additions;
+    deletions += removed;
+    if (!changedFiles.includes(filePath)) {
+      changedFiles.push(filePath);
+    }
+    const existing = stats.get(filePath);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += removed;
+    } else {
+      stats.set(filePath, { path: filePath, additions, deletions: removed });
+    }
+  }
+  const diffStat = runGit(repoRoot, [
+    "diff",
+    "--stat",
+    "-M",
+    "--no-ext-diff",
+    baselineTree,
+    endTree
+  ]).stdout.trim();
+  const result = {
+    is_git_repo: true,
+    baseline_tree: baselineTree,
+    end_tree: endTree,
+    changed_files: changedFiles.slice(0, 200),
+    changed_files_total: changedFiles.length,
+    changed_file_stats: [...stats.values()].sort(
+      (left, right) => left.path.localeCompare(right.path)
+    ),
+    insertions,
+    deletions,
+    diff_stat: diffStat
+  };
+  if (includeDiff) {
+    const patchText = runGit(repoRoot, [
+      "diff",
+      "-M",
+      "--no-ext-diff",
+      baselineTree,
+      endTree
+    ]).stdout;
+    const lines = splitLines(patchText);
+    if (lines.length > maxLines) {
+      result.diff = `${lines.slice(0, maxLines).join("\n")}
+... [truncated ${lines.length - maxLines} lines]`;
+      result.diff_truncated = true;
+    } else {
+      result.diff = patchText;
+      result.diff_truncated = false;
+    }
+  }
+  return result;
+}
+function getIncrementalDiffSummary(cwd, baselineTree, includeDiff = false, maxLines = 250, cacheTtlMs = 0) {
+  if (!baselineTree) {
+    return null;
+  }
+  const repoRoot = getRepoRoot(cwd);
+  if (repoRoot === null || !treeExists(repoRoot, baselineTree)) {
+    return null;
+  }
+  const cacheKey2 = incrementalCacheKey(repoRoot, baselineTree);
+  if (!includeDiff && cacheTtlMs > 0) {
+    const cached = INCREMENTAL_CACHE.get(cacheKey2);
+    if (cached && Date.now() - cached.at < cacheTtlMs) {
+      return cloneDiffSummary(cached.value);
+    }
+  }
+  const endTree = captureWorkspaceTree(cwd);
+  if (endTree === null) {
+    return null;
+  }
+  const result = diffTrees(repoRoot, baselineTree, endTree, includeDiff, maxLines);
+  if (result === null) {
+    return null;
+  }
+  if (!includeDiff && cacheTtlMs > 0) {
+    if (INCREMENTAL_CACHE.size >= DIFF_CACHE_LIMIT) {
+      const oldest = INCREMENTAL_CACHE.keys().next();
+      if (!oldest.done) {
+        INCREMENTAL_CACHE.delete(oldest.value);
+      }
+    }
+    INCREMENTAL_CACHE.set(cacheKey2, { at: Date.now(), value: result });
+  }
+  return result;
+}
+function getTreeRangeDiffSummary(cwd, baselineTree, endTree, includeDiff = false, maxLines = 250) {
+  if (!baselineTree || !endTree) {
+    return null;
+  }
+  const repoRoot = getRepoRoot(cwd);
+  if (repoRoot === null || !treeExists(repoRoot, baselineTree) || !treeExists(repoRoot, endTree)) {
+    return null;
+  }
+  return diffTrees(repoRoot, baselineTree, endTree, includeDiff, maxLines);
+}
 function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
-  if (!fs6.existsSync(worktreeRoot)) {
+  if (!fs15.existsSync(worktreeRoot)) {
     return { applied: false, error: `Worktree directory not found: ${worktreeRoot}` };
   }
   const untracked = runGit(worktreeRoot, ["ls-files", "--others", "--exclude-standard"]);
@@ -4654,11 +10824,15 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
   }
   let patchBytes;
   try {
-    const patchRes = spawnSync2("git", ["diff", "--binary", "HEAD"], {
-      cwd: worktreeRoot,
-      timeout: 3e4,
-      maxBuffer: 64 * 1024 * 1024
-    });
+    const patchRes = spawnSync5(
+      "git",
+      ["-c", "core.quotePath=false", "diff", "--binary", "HEAD"],
+      {
+        cwd: worktreeRoot,
+        timeout: 3e4,
+        maxBuffer: 64 * 1024 * 1024
+      }
+    );
     patchBytes = patchRes.stdout ?? Buffer.alloc(0);
   } finally {
     if (untrackedFiles.length > 0) {
@@ -4668,7 +10842,7 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
   if (patchBytes.toString("utf8").trim() === "") {
     return { applied: false, message: "No changes found in worktree." };
   }
-  const checkRes = spawnSync2("git", ["apply", "--check", "-"], {
+  const checkRes = spawnSync5("git", ["apply", "--check", "-"], {
     cwd: targetRepoRoot,
     input: patchBytes,
     timeout: 3e4,
@@ -4682,7 +10856,7 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
       details: err
     };
   }
-  const applyRes = spawnSync2("git", ["apply", "-"], {
+  const applyRes = spawnSync5("git", ["apply", "-"], {
     cwd: targetRepoRoot,
     input: patchBytes,
     timeout: 3e4,
@@ -4702,7 +10876,7 @@ function applyWorktreeToRepo(worktreeRoot, targetRepoRoot) {
 }
 function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
   const messages = [];
-  if (fs6.existsSync(worktreeRoot)) {
+  if (fs15.existsSync(worktreeRoot)) {
     const res = runGit(repoRoot, ["worktree", "remove", "--force", worktreeRoot]);
     if (res.returncode === 0) {
       messages.push(`Removed worktree ${worktreeRoot}`);
@@ -4723,22 +10897,22 @@ function removeWorktree(repoRoot, worktreeRoot, branchName = null) {
 }
 
 // src/outcome.ts
-import * as fs7 from "node:fs";
-import * as path7 from "node:path";
-function isDict3(value) {
+import * as fs16 from "node:fs";
+import * as path15 from "node:path";
+function isDict9(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function readLogTail(filePath, maxBytes = 96 * 1024) {
   try {
-    const stat = fs7.statSync(filePath);
+    const stat = fs16.statSync(filePath);
     const start = Math.max(0, stat.size - maxBytes);
-    const fd = fs7.openSync(filePath, "r");
+    const fd = fs16.openSync(filePath, "r");
     try {
       const buffer = Buffer.alloc(stat.size - start);
-      fs7.readSync(fd, buffer, 0, buffer.length, start);
+      fs16.readSync(fd, buffer, 0, buffer.length, start);
       return buffer.toString("utf8");
     } finally {
-      fs7.closeSync(fd);
+      fs16.closeSync(fd);
     }
   } catch {
     return "";
@@ -4746,12 +10920,12 @@ function readLogTail(filePath, maxBytes = 96 * 1024) {
 }
 function lastAssistantText(event) {
   const message = event.message;
-  if (!isDict3(message)) return null;
+  if (!isDict9(message)) return null;
   const content = message.content;
   const blocks = Array.isArray(content) ? content : [];
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i];
-    if (isDict3(block) && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+    if (isDict9(block) && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
       return block.text.trim();
     }
   }
@@ -4759,7 +10933,7 @@ function lastAssistantText(event) {
 }
 function inferOutcomeFromLog(jobDir, executor, options = {}) {
   const persistSummary = options.persistSummary !== false;
-  const text2 = readLogTail(path7.join(jobDir, "stdout.log"));
+  const text2 = readLogTail(path15.join(jobDir, "stdout.log"));
   if (!text2.trim()) {
     return null;
   }
@@ -4774,7 +10948,7 @@ function inferOutcomeFromLog(jobDir, executor, options = {}) {
     } catch {
       continue;
     }
-    if (!isDict3(event)) break;
+    if (!isDict9(event)) break;
     const type = String(event.type ?? "");
     if (executor === "claude") {
       if (type === "result") {
@@ -4782,22 +10956,50 @@ function inferOutcomeFromLog(jobDir, executor, options = {}) {
           summary = event.result.trim();
         }
         const failed = event.is_error === true || String(event.subtype ?? "").toLowerCase().includes("error");
-        return finish(failed ? { status: "failed", exitCode: 1 } : { status: "completed", exitCode: 0 });
+        return finish2(failed ? { status: "failed", exitCode: 1 } : { status: "completed", exitCode: 0 });
       }
       if (type === "assistant" && !summary) {
         summary = lastAssistantText(event);
       }
       continue;
     }
+    if (executor === "dsh") {
+      const events = [];
+      let lastEvent = null;
+      for (const tailLine of lines) {
+        const trimmed = tailLine.trim();
+        if (!trimmed.startsWith("{")) continue;
+        let ev;
+        try {
+          ev = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (!isDict9(ev)) continue;
+        events.push(ev);
+        lastEvent = ev;
+      }
+      if (!lastEvent) break;
+      const lastType = String(lastEvent.type ?? "");
+      const terminal = lastType === "final" || lastType === "error" || lastType === "status" && lastEvent.phase === "turn_end";
+      if (!terminal) break;
+      const classified = classifyDshEvents(events);
+      if (classified.summary) {
+        summary = classified.summary;
+      }
+      return finish2(
+        classified.failed ? { status: "failed", exitCode: 1 } : { status: "completed", exitCode: 0 }
+      );
+    }
     if (type === "turn.completed") {
-      return finish({ status: "completed", exitCode: 0 });
+      return finish2({ status: "completed", exitCode: 0 });
     }
     if (type === "turn.failed" || type === "error") {
-      return finish({ status: "failed", exitCode: 1 });
+      return finish2({ status: "failed", exitCode: 1 });
     }
-    if (type === "item.completed" && isDict3(event.item)) {
+    if (type === "item.completed" && isDict9(event.item)) {
       if (event.item.type === "error") {
-        return finish({ status: "failed", exitCode: 1 });
+        return finish2({ status: "failed", exitCode: 1 });
       }
       if (event.item.type === "agent_message" && !summary && typeof event.item.text === "string") {
         summary = event.item.text.trim() || null;
@@ -4806,12 +11008,12 @@ function inferOutcomeFromLog(jobDir, executor, options = {}) {
     break;
   }
   return null;
-  function finish(outcome) {
+  function finish2(outcome) {
     if (summary && persistSummary) {
-      const target = path7.join(jobDir, "last_message.md");
+      const target = path15.join(jobDir, "last_message.md");
       try {
-        if (!fs7.existsSync(target) || fs7.statSync(target).size === 0) {
-          fs7.writeFileSync(target, summary, "utf8");
+        if (!fs16.existsSync(target) || fs16.statSync(target).size === 0) {
+          fs16.writeFileSync(target, summary, "utf8");
         }
       } catch {
       }
@@ -4819,16 +11021,16 @@ function inferOutcomeFromLog(jobDir, executor, options = {}) {
     return outcome;
   }
 }
-function logQuietSec(jobDir, nowSec) {
+function logQuietSec(jobDir, nowSec2) {
   try {
-    return nowSec - fs7.statSync(path7.join(jobDir, "stdout.log")).mtimeMs / 1e3;
+    return nowSec2 - fs16.statSync(path15.join(jobDir, "stdout.log")).mtimeMs / 1e3;
   } catch {
     return null;
   }
 }
 
 // src/stream_parser.ts
-import * as fs8 from "node:fs";
+import * as fs17 from "node:fs";
 var MAX_STEPS = 40;
 var DETAIL_LIMIT = 240;
 var MODEL_SCAN_BYTES = 64 * 1024;
@@ -4876,7 +11078,7 @@ function firstTruthy2(...values) {
   }
   return void 0;
 }
-function isDict4(value) {
+function isDict10(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function toStr(value) {
@@ -4908,12 +11110,15 @@ function normalizeModelName(value) {
 }
 function eventModel(event) {
   const eventType = event.type;
+  if (eventType === "model" || eventType === "session" || eventType === "status" && (event.phase === "turn_start" || event.phase === "session_start")) {
+    return event.model ?? event.modelId ?? event.model_id;
+  }
   if (eventType === "system" && event.subtype === "init") {
     return event.model;
   }
   if (eventType === "assistant") {
     const message = event.message;
-    if (isDict4(message) && message.model) {
+    if (isDict10(message) && message.model) {
       return message.model;
     }
   }
@@ -4926,16 +11131,16 @@ function eventModel(event) {
 function readPrefix(filePath, maxBytes) {
   let fd;
   try {
-    fd = fs8.openSync(filePath, "r");
+    fd = fs17.openSync(filePath, "r");
     const buffer = Buffer.alloc(maxBytes);
-    const read = fs8.readSync(fd, buffer, 0, maxBytes, 0);
+    const read = fs17.readSync(fd, buffer, 0, maxBytes, 0);
     return buffer.subarray(0, read).toString("utf8");
   } catch {
     return null;
   } finally {
     if (fd !== void 0) {
       try {
-        fs8.closeSync(fd);
+        fs17.closeSync(fd);
       } catch {
       }
     }
@@ -4958,7 +11163,7 @@ function extractModel(stdoutPath, executor) {
     } catch {
       continue;
     }
-    if (!isDict4(event)) {
+    if (!isDict10(event)) {
       continue;
     }
     const model = normalizeModelName(eventModel(event));
@@ -5031,7 +11236,7 @@ function summarizeActivity(status, steps, lastEvent) {
   if (normalized === "cancelled") normalized = "canceled";
   if (normalized === "timeout") normalized = "timed_out";
   if (normalized === "error") normalized = "failed";
-  const safeSteps = steps.filter(isDict4);
+  const safeSteps = steps.filter(isDict10);
   if (normalized === "completed") {
     return {
       stage: "done",
@@ -5102,7 +11307,7 @@ function eventTimestamp(event) {
   return Date.now() / 1e3;
 }
 function toolTarget(toolInput) {
-  if (!isDict4(toolInput)) {
+  if (!isDict10(toolInput)) {
     return "";
   }
   for (const key of ["command", "file_path", "path", "pattern", "query", "url"]) {
@@ -5158,7 +11363,7 @@ function codexItemFields(item, status) {
     if (Array.isArray(changes)) {
       const rendered = [];
       for (const change of changes) {
-        if (isDict4(change)) {
+        if (isDict10(change)) {
           const kind = firstTruthy2(change.kind, change.type, "change");
           const filePath = firstTruthy2(change.path, change.file, "");
           rendered.push(`${kind} ${filePath}`.trim());
@@ -5233,7 +11438,7 @@ var StreamTracker = class {
     } catch {
       return;
     }
-    if (isDict4(event)) {
+    if (isDict10(event)) {
       this.feedEvent(event);
     }
   }
@@ -5253,6 +11458,126 @@ var StreamTracker = class {
       }
       return;
     }
+    if (eventType === "session") {
+      this.lastEvent = "session";
+      if (typeof event.sessionId === "string" && event.sessionId.trim()) {
+        this.sessionId = event.sessionId.trim();
+      }
+      this.addStep(
+        "system",
+        "Session started",
+        "completed",
+        firstTruthy2(event.cwd, event.model, ""),
+        timestamp
+      );
+      return;
+    }
+    if (eventType === "status") {
+      const phase = toStr(event.phase).trim().toLowerCase();
+      this.lastEvent = `status:${phase || "unknown"}`;
+      if (phase === "turn_start") {
+        this.addStep(
+          "turn",
+          `Turn ${toStr(event.turn) || "?"} started`,
+          "in_progress",
+          "",
+          timestamp
+        );
+      } else if (phase === "step_start") {
+        const detail = [event.turn, event.step].filter((value) => value !== null && value !== void 0 && value !== "").join(".");
+        this.addStep(
+          "step",
+          `Step ${toStr(event.step) || "?"} started`,
+          "in_progress",
+          detail ? `turn ${detail}` : "",
+          timestamp
+        );
+      } else if (phase === "step_end") {
+        this.addStep("step", "Step completed", "completed", "", timestamp);
+      } else if (phase === "turn_end") {
+        const reason = toStr(firstTruthy2(isDict10(event.reason) ? event.reason.kind : null)).toLowerCase();
+        const failed = Boolean(reason) && !["completed", "success", "ok"].includes(reason);
+        this.addStep(
+          failed ? "error" : "turn",
+          failed ? "Turn failed" : "Turn completed",
+          failed ? "failed" : "completed",
+          failed ? reason : "",
+          timestamp
+        );
+      } else {
+        this.addStep("status", pyTitle(phase || "Status"), "completed", "", timestamp);
+      }
+      return;
+    }
+    if (eventType === "thinking") {
+      this.lastEvent = "thinking";
+      const thinking = firstTruthy2(event.text, event.thinking, "");
+      this.addStep("thinking", "Thinking", "completed", thinking, timestamp);
+      return;
+    }
+    if (eventType === "tool_call") {
+      const toolName = toStr(firstTruthy2(event.tool, event.name, "tool"));
+      const toolId = String(firstTruthy2(event.callId, event.call_id, event.id, ""));
+      const toolInput = event.input;
+      const target = toolTarget(toolInput);
+      const label = `Tool: ${toolName}${target ? ` (${target})` : ""}`;
+      this.lastEvent = "tool_call";
+      let step = toolId ? this.toolSteps.get(toolId) : void 0;
+      if (!step) {
+        step = this.addStep("tool_use", label, "in_progress", toolInput, timestamp);
+        if (toolId) {
+          this.toolSteps.set(toolId, step);
+          this.toolDetails.set(toolId, clip(pyString(toolInput)));
+        }
+      } else {
+        this.updateStep(step, { detail: toolInput, timestamp });
+        step.label = oneLine2(label, DETAIL_LIMIT);
+      }
+      return;
+    }
+    if (eventType === "tool_result") {
+      const toolId = String(firstTruthy2(event.callId, event.call_id, event.id, ""));
+      const resultText = firstTruthy2(event.result, event.text, event.output, "");
+      const resultStatus = toStr(event.status).trim().toLowerCase();
+      const failed = resultStatus !== "" && !["completed", "success", "ok"].includes(resultStatus) || Boolean(event.isError) || Boolean(event.is_error) || Boolean(event.error) || /\[exit code:\s*[1-9]\d*\]/i.test(pyString(resultText));
+      this.lastEvent = "tool_result";
+      const status = failed ? "failed" : "completed";
+      const step = toolId ? this.toolSteps.get(toolId) : void 0;
+      if (step) {
+        const prefix = toolId ? this.toolDetails.get(toolId) ?? "" : "";
+        const combined = prefix ? `${prefix} | result: ${pyString(resultText)}` : resultText;
+        this.updateStep(step, { status, detail: combined, timestamp });
+      } else {
+        this.addStep("tool_result", "Tool result", status, resultText, timestamp);
+      }
+      return;
+    }
+    if (eventType === "text") {
+      const text2 = toStr(event.text);
+      this.lastEvent = "text";
+      if (text2.trim()) {
+        this.lastText = text2;
+      }
+      this.addStep("text", "Assistant message", "completed", text2, timestamp);
+      return;
+    }
+    if (eventType === "final") {
+      this.lastEvent = "final";
+      const reason = toStr(firstTruthy2(isDict10(event.reason) ? event.reason.kind : null)).toLowerCase();
+      this.isError = Boolean(reason) && !["completed", "success", "ok"].includes(reason);
+      const text2 = toStr(firstTruthy2(event.text, event.result, ""));
+      if (text2.trim()) {
+        this.lastText = text2;
+      }
+      this.addStep(
+        "result",
+        "Final result",
+        this.isError ? "failed" : "completed",
+        text2 || reason,
+        timestamp
+      );
+      return;
+    }
     if (eventType === "turn.started") {
       this.lastEvent = "turn.started";
       this.addStep("turn", "Turn started", "in_progress", "", timestamp);
@@ -5260,7 +11585,7 @@ var StreamTracker = class {
     }
     if (eventType === "item.started" || eventType === "item.completed") {
       const item = event.item;
-      if (!isDict4(item)) {
+      if (!isDict10(item)) {
         return;
       }
       const itemType = toStr(firstTruthy2(item.type, "item"));
@@ -5299,7 +11624,7 @@ var StreamTracker = class {
       this.lastEvent = "turn.failed";
       this.isError = true;
       let error = event.error;
-      if (isDict4(error)) {
+      if (isDict10(error)) {
         error = firstTruthy2(error.message, error);
       }
       if (error) {
@@ -5312,7 +11637,7 @@ var StreamTracker = class {
       this.lastEvent = "error";
       this.isError = true;
       let error = event.error;
-      if (isDict4(error)) {
+      if (isDict10(error)) {
         error = firstTruthy2(error.message, error);
       }
       const message = firstTruthy2(error, event.message, "Error");
@@ -5332,10 +11657,10 @@ var StreamTracker = class {
     }
     if (eventType === "assistant") {
       const message = event.message;
-      const content = isDict4(message) ? message.content : event.content;
+      const content = isDict10(message) ? message.content : event.content;
       const blocks = Array.isArray(content) ? content : content !== null && content !== void 0 ? [content] : [];
       blocks.forEach((block, position) => {
-        if (!isDict4(block)) {
+        if (!isDict10(block)) {
           if (typeof block === "string" && block.trim()) {
             this.lastEvent = "assistant:text";
             this.lastText = block;
@@ -5384,10 +11709,10 @@ var StreamTracker = class {
     }
     if (eventType === "user") {
       const message = event.message;
-      const content = isDict4(message) ? message.content : event.content;
+      const content = isDict10(message) ? message.content : event.content;
       const blocks = Array.isArray(content) ? content : content !== null && content !== void 0 ? [content] : [];
       for (const block of blocks) {
-        if (!isDict4(block) || block.type !== "tool_result") {
+        if (!isDict10(block) || block.type !== "tool_result") {
           continue;
         }
         const toolUseId = toStr(block.tool_use_id);
@@ -5459,11 +11784,11 @@ function parseText(raw) {
   if (parsedWhole) {
     if (Array.isArray(whole)) {
       for (const event of whole) {
-        if (isDict4(event)) {
+        if (isDict10(event)) {
           tracker.feedEvent(event);
         }
       }
-    } else if (isDict4(whole)) {
+    } else if (isDict10(whole)) {
       tracker.feedEvent(whole);
     }
   }
@@ -5472,18 +11797,40 @@ function parseText(raw) {
   }
   return tracker.snapshot();
 }
+var SNAPSHOT_CACHE = /* @__PURE__ */ new Map();
+var SNAPSHOT_CACHE_LIMIT = 512;
+function cloneSnapshot(snapshot) {
+  return { ...snapshot, steps: snapshot.steps.map((step) => ({ ...step })) };
+}
 function parseStdout(stdoutPath, executor) {
   void executor;
-  if (!fs8.existsSync(stdoutPath)) {
+  const signature = fileStatSig(stdoutPath);
+  if (!signature) {
     return new StreamTracker().snapshot();
+  }
+  const cached = SNAPSHOT_CACHE.get(stdoutPath);
+  if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
+    return cloneSnapshot(cached.value);
   }
   let raw;
   try {
-    raw = fs8.readFileSync(stdoutPath, "utf8");
+    raw = fs17.readFileSync(stdoutPath, "utf8");
   } catch {
     return new StreamTracker().snapshot();
   }
-  return parseText(raw);
+  const snapshot = parseText(raw);
+  if (SNAPSHOT_CACHE.size >= SNAPSHOT_CACHE_LIMIT) {
+    const oldest = SNAPSHOT_CACHE.keys().next();
+    if (!oldest.done) {
+      SNAPSHOT_CACHE.delete(oldest.value);
+    }
+  }
+  SNAPSHOT_CACHE.set(stdoutPath, {
+    size: signature.size,
+    mtimeNs: signature.mtimeNs,
+    value: snapshot
+  });
+  return cloneSnapshot(snapshot);
 }
 var ORB_THINKING_STAGES = /* @__PURE__ */ new Set(["explore", "plan", "thinking", "searching", "reading"]);
 var ORB_VERIFYING_STAGES = /* @__PURE__ */ new Set(["verify", "review", "testing"]);
@@ -5501,6 +11848,7 @@ var ORB_FAILED_STATUSES = /* @__PURE__ */ new Set([
 var ORB_SEARCH_STAGES = /* @__PURE__ */ new Set(["searching", "reading", "explore"]);
 function vendor(executor) {
   const normalized = toStr(executor).trim().toLowerCase();
+  if (normalized === "dsh" || normalized === "deepseek") return "deepseek";
   if (normalized === "claude") return "anthropic";
   if (normalized === "codex") return "openai";
   if (normalized === "agy" || normalized === "gemini") return "google";
@@ -5672,17 +12020,150 @@ function normalizeAllowedPaths(value) {
   return paths;
 }
 
+// src/wake_anchor.ts
+import * as fs18 from "node:fs";
+import * as os7 from "node:os";
+import * as path16 from "node:path";
+var CACHE_LIMIT = 128;
+var CACHE2 = /* @__PURE__ */ new Map();
+function antigravityDataDir() {
+  return path16.join(os7.homedir(), ".gemini", "antigravity");
+}
+function wakeTranscriptPath(conversationId, appDataDir = antigravityDataDir()) {
+  return path16.join(
+    appDataDir,
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl"
+  );
+}
+function asRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
+function stepTimestamp(raw) {
+  for (const key of ["created_at", "createdAt", "timestamp", "time"]) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value > 1e10 ? value / 1e3 : value;
+    }
+    if (typeof value === "string" && value.trim()) {
+      const parsed = parseIsoTimestamp(value);
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+function stepType(raw) {
+  const value = raw.type ?? raw.step_type ?? raw.stepType;
+  return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+function countAnchor(lines) {
+  let userTurns = 0;
+  let lastUserTs = null;
+  let stepCount = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const raw = asRecord(parsed);
+    if (!raw) continue;
+    stepCount += 1;
+    if (stepType(raw) !== "USER_INPUT") continue;
+    userTurns += 1;
+    const stamp = stepTimestamp(raw);
+    if (stamp !== null && (lastUserTs === null || stamp > lastUserTs)) {
+      lastUserTs = stamp;
+    }
+  }
+  return { user_turns: userTurns, last_user_ts: lastUserTs, step_count: stepCount };
+}
+function readWakeAnchor(conversationId, options = {}) {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) {
+    return null;
+  }
+  const nowSec2 = options.nowSec ?? Date.now() / 1e3;
+  const target = options.transcriptPath ?? wakeTranscriptPath(id, options.appDataDir ?? antigravityDataDir());
+  let size = 0;
+  let mtimeMs = 0;
+  try {
+    const stat = fs18.statSync(target);
+    size = stat.size;
+    mtimeMs = stat.mtimeMs;
+  } catch {
+    return null;
+  }
+  const cacheEnabled = options.cache !== false;
+  if (cacheEnabled) {
+    const cached = CACHE2.get(target);
+    if (cached && cached.size === size && cached.mtimeMs === mtimeMs) {
+      return { ...cached.anchor, captured_at: nowSec2 };
+    }
+  }
+  let lines;
+  try {
+    lines = fs18.readFileSync(target, "utf8").split(/\r?\n/);
+  } catch {
+    return null;
+  }
+  const counts = countAnchor(lines);
+  const anchor = { ...counts, captured_at: nowSec2, reliable: true };
+  if (cacheEnabled) {
+    if (CACHE2.size >= CACHE_LIMIT) {
+      const oldest = CACHE2.keys().next();
+      if (!oldest.done) CACHE2.delete(oldest.value);
+    }
+    CACHE2.set(target, { size, mtimeMs, anchor });
+  }
+  return { ...anchor };
+}
+function wakeAnchorAdvanced(baseline, current) {
+  if (!baseline || !current) {
+    return false;
+  }
+  if (baseline.reliable === false || current.reliable === false) {
+    return false;
+  }
+  const baselineTurns = Number(baseline.user_turns) || 0;
+  const currentTurns = Number(current.user_turns) || 0;
+  if (currentTurns > baselineTurns) {
+    return true;
+  }
+  const baselineTs = typeof baseline.last_user_ts === "number" && Number.isFinite(baseline.last_user_ts) ? baseline.last_user_ts : null;
+  const currentTs = typeof current.last_user_ts === "number" && Number.isFinite(current.last_user_ts) ? current.last_user_ts : null;
+  if (baselineTs !== null && currentTs !== null && currentTs > baselineTs + 1e-3) {
+    return true;
+  }
+  return false;
+}
+
 // src/jobs.ts
-var VALID_EXECUTORS = ["claude", "codex"];
+var VALID_EXECUTORS = ["dsh", "claude", "codex"];
 var VALID_ROLES = ["explorer", "implementer", "reviewer", "tester"];
 var VALID_MODES = ["read_only", "workspace_write"];
 var VALID_PHASES = ["explore", "plan", "execute", "review", "verify", "other"];
 var VALID_DELEGATION_GRANULARITIES = ["coarse", "balanced", "fine"];
-var EXECUTOR_SET = new Set(VALID_EXECUTORS);
+var EXECUTOR_SET2 = new Set(VALID_EXECUTORS);
 var ROLE_SET = new Set(VALID_ROLES);
 var MODE_SET = new Set(VALID_MODES);
 var PHASE_SET = new Set(VALID_PHASES);
-var GRANULARITY_SET = new Set(VALID_DELEGATION_GRANULARITIES);
+var TERMINAL_RESOLVABLE_STATUSES = /* @__PURE__ */ new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "interrupted",
+  "canceled",
+  "cancelled"
+]);
 var ALL_PROJECTS_ROOT = "__all__";
 var ALL_PROJECTS_NAME = "\u5168\u90E8\u9879\u76EE";
 var ALL_BATCHES = "__all__";
@@ -5716,18 +12197,18 @@ var SIGNAL_NUMBERS = {
   SIGUSR2: 12,
   SIGTERM: 15
 };
-function isDict5(value) {
+function isDict11(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function delayMs(ms) {
-  return new Promise((resolve7) => setTimeout(resolve7, ms));
+  return new Promise((resolve8) => setTimeout(resolve8, ms));
 }
 function expandUser2(value) {
   if (value === "~") {
-    return os4.homedir();
+    return os8.homedir();
   }
   if (value.startsWith("~/")) {
-    return path8.join(os4.homedir(), value.slice(2));
+    return path17.join(os8.homedir(), value.slice(2));
   }
   return value;
 }
@@ -5774,23 +12255,23 @@ function toReturnCode(code, signal) {
 }
 function ensureStateDir(stateDir) {
   try {
-    fs9.mkdirSync(stateDir, { recursive: true });
-    const marker = path8.join(stateDir, ".package-id");
+    fs19.mkdirSync(stateDir, { recursive: true });
+    const marker = path17.join(stateDir, ".package-id");
     let current = null;
     try {
-      current = fs9.readFileSync(marker, "utf8").trim();
+      current = fs19.readFileSync(marker, "utf8").trim();
     } catch {
       current = null;
     }
     if (current !== PACKAGE_ID) {
-      fs9.writeFileSync(marker, `${PACKAGE_ID}
+      fs19.writeFileSync(marker, `${PACKAGE_ID}
 `, "utf8");
     }
   } catch {
   }
   return stateDir;
 }
-function resolveStateDir(env = process.env) {
+function resolveStateDir2(env = process.env) {
   for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
@@ -5800,49 +12281,16 @@ function resolveStateDir(env = process.env) {
   return canonicalDefaultStateDir();
 }
 function normalizeDelegationGranularity(value) {
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (GRANULARITY_SET.has(normalized)) {
-      return normalized;
-    }
-  }
-  return null;
+  return normalizeGranularity(value);
 }
 function getDelegationGranularity(stateDir, options = {}) {
-  const env = options.env ?? process.env;
-  const envValue2 = normalizeDelegationGranularity(env.GEMINIRON_GRANULARITY);
-  if (envValue2) {
-    return envValue2;
-  }
-  const pluginRoot = options.pluginRoot ?? PLUGIN_ROOT;
-  const candidates = [path8.join(pluginRoot, "config.json"), path8.join(stateDir, "config.json")];
-  const seen = /* @__PURE__ */ new Set();
-  for (const configPath of candidates) {
-    let resolved;
-    try {
-      resolved = safeRealpath(expandUser2(configPath));
-    } catch {
-      continue;
-    }
-    if (seen.has(resolved)) {
-      continue;
-    }
-    seen.add(resolved);
-    let config;
-    try {
-      config = JSON.parse(fs9.readFileSync(resolved, "utf8"));
-    } catch {
-      continue;
-    }
-    if (!isDict5(config)) {
-      continue;
-    }
-    const value = normalizeDelegationGranularity(config.delegation_granularity);
-    if (value) {
-      return value;
-    }
-  }
-  return "balanced";
+  return resolveGranularity(stateDir, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? process.env
+  });
+}
+function resolveDefaultExecutor2(pluginRoot = PLUGIN_ROOT, stateDir, env = process.env) {
+  return resolveDefaultExecutor(pluginRoot, stateDir, env);
 }
 function validateCwd(cwdStr) {
   if (!cwdStr || typeof cwdStr !== "string") {
@@ -5851,7 +12299,7 @@ function validateCwd(cwdStr) {
   const resolved = safeRealpath(expandUser2(cwdStr));
   let stat;
   try {
-    stat = fs9.statSync(resolved);
+    stat = fs19.statSync(resolved);
   } catch {
     throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
   }
@@ -5859,7 +12307,7 @@ function validateCwd(cwdStr) {
     throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
   }
   const blocked = new Set(BLOCKED_ROOTS.map((root) => safeRealpath(root)));
-  const home = safeRealpath(os4.homedir());
+  const home = safeRealpath(os8.homedir());
   if (blocked.has(resolved) || resolved === home) {
     throw new Error(`Refusing to run executor directly in protected root directory: ${resolved}`);
   }
@@ -5868,7 +12316,7 @@ function validateCwd(cwdStr) {
 function gitCommonRepoRoot(cwd) {
   let result;
   try {
-    result = spawnSync3("git", ["rev-parse", "--git-common-dir"], {
+    result = spawnSync6("git", ["rev-parse", "--git-common-dir"], {
       cwd,
       encoding: "utf8",
       timeout: 1e4
@@ -5884,18 +12332,18 @@ function gitCommonRepoRoot(cwd) {
     return null;
   }
   let common = expandUser2(raw);
-  if (!path8.isAbsolute(common)) {
-    common = path8.join(cwd, common);
+  if (!path17.isAbsolute(common)) {
+    common = path17.join(cwd, common);
   }
   try {
     common = safeRealpath(common);
   } catch {
     return null;
   }
-  if (path8.basename(common) === ".git") {
+  if (path17.basename(common) === ".git") {
     try {
-      if (fs9.statSync(common).isDirectory()) {
-        return path8.dirname(common);
+      if (fs19.statSync(common).isDirectory()) {
+        return path17.dirname(common);
       }
     } catch {
       return null;
@@ -5904,17 +12352,17 @@ function gitCommonRepoRoot(cwd) {
   return null;
 }
 function resolveProjectIdentity(cwdPath, worktreeInput) {
-  const worktree = isDict5(worktreeInput) ? worktreeInput : {};
+  const worktree = isDict11(worktreeInput) ? worktreeInput : {};
   for (const key of ["repo_root", "repository_root"]) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path8.basename(root2) || root2];
+      return [root2, path17.basename(root2) || root2];
     }
   }
   const cwdText = cwdPath === null || cwdPath === void 0 ? "" : String(cwdPath).trim();
   const raw = cwdText ? expandUser2(cwdText) : process.cwd();
-  if (cwdText && fs9.existsSync(raw)) {
+  if (cwdText && fs19.existsSync(raw)) {
     let top = null;
     try {
       top = getRepoRoot(raw);
@@ -5925,18 +12373,18 @@ function resolveProjectIdentity(cwdPath, worktreeInput) {
       const normalized = gitCommonRepoRoot(top);
       const rootPath = normalized ?? top;
       const root2 = safeRealpath(expandUser2(rootPath));
-      return [root2, path8.basename(root2) || root2];
+      return [root2, path17.basename(root2) || root2];
     }
   }
   for (const key of ["repo_root", "repository_root", "original_cwd"]) {
     const candidate = worktree[key];
     if (typeof candidate === "string" && candidate.trim()) {
       const root2 = safeRealpath(expandUser2(candidate));
-      return [root2, path8.basename(root2) || root2];
+      return [root2, path17.basename(root2) || root2];
     }
   }
   const root = safeRealpath(raw);
-  return [root, path8.basename(root) || root];
+  return [root, path17.basename(root) || root];
 }
 function inferMode(role, mode) {
   if (mode) {
@@ -5947,7 +12395,55 @@ function inferMode(role, mode) {
   }
   return role === "explorer" || role === "reviewer" ? "read_only" : "workspace_write";
 }
-function buildCliCommand(executor, prompt, effectiveCwd, mode, lastMsgPath, model, resumeSessionId, isGit = true) {
+function buildCliCommand(executor, prompt, effectiveCwd, mode, lastMsgPath, model, resumeSessionId, isGit = true, worktreePath, env = process.env) {
+  if (executor === "dsh") {
+    const dshBin = resolveDshBin({ env });
+    if (!dshBin) {
+      throw new Error(missingExecutorMessage("dsh"));
+    }
+    const profile = resolveDshProfile({ env });
+    const cmd = [dshBin, "--profile", profile];
+    if (model) {
+      const patchPath = path17.join(path17.dirname(lastMsgPath), "dsh-model-patch.yml");
+      if (writeDshModelPatch(patchPath, model)) {
+        cmd.push("--patch", patchPath);
+      }
+    }
+    const extraPatch = resolveDshPatch({ env });
+    if (extraPatch) {
+      cmd.push("--patch", extraPatch);
+    }
+    cmd.push(
+      "--json",
+      "--permission-mode",
+      mode === "read_only" ? "read-only" : "workspace-write",
+      "--approval-policy",
+      "never"
+    );
+    if (resumeSessionId) {
+      cmd.push("--session-id", resumeSessionId);
+    }
+    if (mode === "workspace_write") {
+      const addDirs = /* @__PURE__ */ new Set();
+      const common = resolveGitCommonDir(effectiveCwd);
+      if (common) {
+        addDirs.add(common);
+      }
+      if (worktreePath && worktreePath !== effectiveCwd) {
+        try {
+          if (fs19.existsSync(worktreePath)) {
+            addDirs.add(fs19.realpathSync(worktreePath));
+          }
+        } catch {
+        }
+      }
+      for (const dir of addDirs) {
+        cmd.push("--add-dir", dir);
+      }
+    }
+    cmd.push("-");
+    return [cmd, prompt];
+  }
   if (executor === "claude") {
     const effectivePrompt = prompt.startsWith("-") ? `Task:
 ${prompt}` : prompt;
@@ -6013,10 +12509,10 @@ ${prompt}` : prompt;
   throw new Error(`Unsupported executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
 }
 function missingExecutorMessage(executor) {
-  const label = executor === "claude" ? "Claude Code" : "Codex";
-  const command = executor === "claude" ? "claude" : "codex";
-  const install = executor === "claude" ? "npm install -g @anthropic-ai/claude-code" : "npm install -g @openai/codex";
-  return `Cannot start ${label} jobs because the \`${command}\` CLI was not found on PATH. Install it (for example: ${install}), then restart Antigravity. GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs.`;
+  const label = executor === "dsh" ? "DeepSeek Harness" : executor === "claude" ? "Claude Code" : "Codex";
+  const command = executor === "dsh" ? "dsh" : executor === "claude" ? "claude" : "codex";
+  const install = executor === "dsh" ? "install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN" : executor === "claude" ? "npm install -g @anthropic-ai/claude-code" : "npm install -g @openai/codex";
+  return `Cannot start ${label} jobs because the \`${command}\` CLI was not found on PATH. Install it (${install}), then restart Antigravity. GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs.`;
 }
 function truncateText(text2, limit) {
   if (cpLength(text2) <= limit) {
@@ -6028,10 +12524,22 @@ function truncateText(text2, limit) {
     true
   ];
 }
+var SUMMARY_READ_BYTES = 256 * 1024;
+function readSummaryText(filePath, limit = 6e3) {
+  const head = readTailBytes(filePath, SUMMARY_READ_BYTES);
+  if (head === null) {
+    return "";
+  }
+  if (head.truncatedFromStart > 0) {
+    return `[truncated ${head.truncatedFromStart} bytes from start]
+${head.text.trim()}`;
+  }
+  return head.text.trim().slice(0, Math.max(limit * 4, limit));
+}
 function extractClaudeResult(stdoutPath, lastMsgPath) {
   let raw = "";
   try {
-    raw = fs9.readFileSync(stdoutPath, "utf8").trim();
+    raw = fs19.readFileSync(stdoutPath, "utf8").trim();
   } catch {
     raw = "";
   }
@@ -6050,7 +12558,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
     parsedWhole = false;
   }
   if (parsedWhole) {
-    if (isDict5(whole)) {
+    if (isDict11(whole)) {
       sessionId = whole.session_id || whole.sessionId || sessionId;
       if (typeof whole.result === "string") {
         summary = whole.result;
@@ -6067,7 +12575,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
       } catch {
         continue;
       }
-      if (!isDict5(event)) {
+      if (!isDict11(event)) {
         continue;
       }
       if (typeof event.result === "string") {
@@ -6084,7 +12592,7 @@ function extractClaudeResult(stdoutPath, lastMsgPath) {
     summary = raw;
   }
   if (summary) {
-    fs9.writeFileSync(lastMsgPath, summary, "utf8");
+    fs19.writeFileSync(lastMsgPath, summary, "utf8");
   }
   return [sessionId, summary];
 }
@@ -6099,7 +12607,7 @@ function scanCodexJsonl(stdoutPath) {
 function readTail(filePath, lines) {
   let content;
   try {
-    content = fs9.readFileSync(filePath, "utf8");
+    content = fs19.readFileSync(filePath, "utf8");
   } catch {
     return "";
   }
@@ -6109,9 +12617,45 @@ function readTail(filePath, lines) {
   }
   return split.slice(-lines).join("\n");
 }
+var LOG_LINE_CHAR_CAP = 600;
+var STDOUT_TOTAL_BYTE_CAP = 8 * 1024;
+var STDERR_TOTAL_BYTE_CAP = 4 * 1024;
+function readBoundedTail(filePath, lines, totalByteCap) {
+  const raw = readTail(filePath, lines);
+  if (!raw) return { text: "", truncated: false };
+  let truncated = false;
+  const clipped = raw.split(/\r?\n/).map((line) => {
+    if (line.length <= LOG_LINE_CHAR_CAP) return line;
+    truncated = true;
+    return `${line.slice(0, LOG_LINE_CHAR_CAP)}\u2026 [line truncated]`;
+  });
+  let text2 = clipped.join("\n");
+  if (Buffer.byteLength(text2, "utf8") > totalByteCap) {
+    truncated = true;
+    let slice = text2.slice(-totalByteCap);
+    while (Buffer.byteLength(slice, "utf8") > totalByteCap && slice.length > 0) {
+      slice = slice.slice(Math.ceil(slice.length * 0.05));
+    }
+    text2 = `... [earlier output truncated]
+${slice}`;
+  }
+  return { text: text2, truncated };
+}
+var BENIGN_SUCCESS_STDERR = [
+  /codex_core::tools::router:\s*error=unsupported call:?\s*update_plan/i,
+  /codex_core::tools::router:\s*error=failed to parse function arguments/i,
+  /\[claude-code:unrecognized_model\]/i
+];
+function isBenignStderrLine(line) {
+  return BENIGN_SUCCESS_STDERR.some((pattern) => pattern.test(line));
+}
+function filterBenignStderr(text2, succeeded) {
+  if (!succeeded || !text2) return text2;
+  return text2.split(/\r?\n/).filter((line) => !isBenignStderrLine(line)).join("\n").trim();
+}
 function fileSize(filePath) {
   try {
-    return fs9.statSync(filePath).size;
+    return fs19.statSync(filePath).size;
   } catch {
     return 0;
   }
@@ -6191,6 +12735,40 @@ function clipText(text2, limit) {
   }
   return cpSlice(trimmed, 0, Math.max(0, limit - 3)) + "...";
 }
+var FAILURE_DETAIL_MAX2 = 240;
+function conciseFailureDetail2(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  for (const line of value.replace(/\r/g, "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^(at\s|traceback\b|file\s+"|caused by:)/i.test(trimmed)) continue;
+    return clipText(trimmed.replace(/\s+/g, " "), FAILURE_DETAIL_MAX2);
+  }
+  return null;
+}
+function failureCodeFor2(status, meta, loopHealth) {
+  const statusText2 = String(status ?? "").trim().toLowerCase().replace(/-/g, "_");
+  const timeoutReason = String(meta.timeout_reason ?? "").trim().toLowerCase();
+  const loop = String(loopHealth ?? meta.loop_health ?? "").trim().toLowerCase();
+  if (statusText2 === "loop_guard" || loop === "tripped" || timeoutReason === "loop_guard") {
+    return "loop_guard";
+  }
+  if (statusText2 === "idle_timeout" || timeoutReason === "idle_timeout") {
+    return "idle_timeout";
+  }
+  if (statusText2 === "timed_out" || statusText2 === "timeout") {
+    return timeoutReason === "idle" ? "idle_timeout" : "timed_out";
+  }
+  if (statusText2 === "cancelled" || statusText2 === "canceled") {
+    return "cancelled";
+  }
+  if (["failed", "interrupted", "error"].includes(statusText2)) {
+    return "failed";
+  }
+  return null;
+}
 function conciseTitleFromPrompt(prompt) {
   let text2 = prompt.replace(/^\s+/, "");
   if (text2.startsWith("[Role:")) {
@@ -6219,7 +12797,7 @@ function jobTitle(meta) {
     const stdoutPath = meta.stdout_path;
     if (typeof stdoutPath === "string" && stdoutPath) {
       try {
-        prompt = fs9.readFileSync(path8.join(path8.dirname(stdoutPath), "prompt.txt"), "utf8");
+        prompt = fs19.readFileSync(path17.join(path17.dirname(stdoutPath), "prompt.txt"), "utf8");
       } catch {
         prompt = "";
       }
@@ -6234,8 +12812,10 @@ function jobTitle(meta) {
   const role = String(meta.role ?? "").trim().toLowerCase();
   return ROLE_TITLES[role] ?? "\u534F\u4F5C\u4EFB\u52A1";
 }
-function safeDiffSummary(cwd, includeDiff = false, maxLines = 250) {
-  if (!fs9.existsSync(cwd)) {
+var FINISHED_DIFF_TTL_MS = 6e4;
+var RUNNING_DIFF_TTL_MS = 5e3;
+function safeDiffSummary(cwd, includeDiff = false, maxLines = 250, cacheTtlMs = 0) {
+  if (!fs19.existsSync(cwd)) {
     return {
       is_git_repo: false,
       changed_files: [],
@@ -6244,7 +12824,94 @@ function safeDiffSummary(cwd, includeDiff = false, maxLines = 250) {
       message: "Working directory no longer exists"
     };
   }
-  return getDiffSummary(cwd, includeDiff, maxLines);
+  return getDiffSummary(cwd, includeDiff, maxLines, cacheTtlMs);
+}
+function resolvedTelemetry(meta, stdoutPath) {
+  const analysis = analyzeStdout(stdoutPath, meta.executor ?? null);
+  if (analysis.telemetry.has_data === true || !isDict11(meta.telemetry)) {
+    return { ...analysis.telemetry };
+  }
+  return { ...meta.telemetry };
+}
+function workspaceBaselineTree(meta) {
+  const baseline = isDict11(meta.workspace_baseline) ? meta.workspace_baseline : null;
+  const tree = typeof baseline?.tree === "string" ? baseline.tree.trim() : "";
+  return tree || null;
+}
+function normalizeFinalDiffSummary(value) {
+  if (!isDict11(value)) {
+    return null;
+  }
+  const changedFiles = Array.isArray(value.changed_files) ? value.changed_files.map((item) => String(item)) : [];
+  const stats = Array.isArray(value.changed_file_stats) ? value.changed_file_stats.filter(isDict11).map((item) => ({
+    path: String(item.path ?? ""),
+    additions: Math.max(0, Math.trunc(Number(item.additions) || 0)),
+    deletions: Math.max(0, Math.trunc(Number(item.deletions) || 0))
+  })).filter((item) => item.path) : [];
+  return {
+    is_git_repo: true,
+    changed_files: changedFiles,
+    changed_files_total: Number.isFinite(Number(value.changed_files_total)) && Number(value.changed_files_total) >= 0 ? Math.trunc(Number(value.changed_files_total)) : changedFiles.length,
+    changed_file_stats: stats,
+    insertions: Math.max(0, Math.trunc(Number(value.insertions) || 0)),
+    deletions: Math.max(0, Math.trunc(Number(value.deletions) || 0)),
+    diff_stat: typeof value.diff_stat === "string" ? value.diff_stat : "",
+    baseline_tree: typeof value.baseline_tree === "string" ? value.baseline_tree : void 0,
+    end_tree: typeof value.end_tree === "string" ? value.end_tree : void 0,
+    captured_at: Number.isFinite(Number(value.captured_at)) ? Number(value.captured_at) : null
+  };
+}
+function diffSummaryForMeta(meta, status, includeDiff = false, maxLines = 250, cacheTtlMs = 0) {
+  const terminal = status !== "" && status !== "running";
+  if (terminal) {
+    const frozen = normalizeFinalDiffSummary(meta.final_diff_summary);
+    if (frozen !== null) {
+      if (includeDiff) {
+        const cwd2 = String(meta.effective_cwd ?? "");
+        const baseline2 = typeof frozen.baseline_tree === "string" && frozen.baseline_tree || workspaceBaselineTree(meta);
+        const frozenEndTree = typeof frozen.end_tree === "string" && frozen.end_tree ? frozen.end_tree : null;
+        let incremental = null;
+        if (baseline2 && frozenEndTree && fs19.existsSync(cwd2)) {
+          incremental = getTreeRangeDiffSummary(
+            cwd2,
+            baseline2,
+            frozenEndTree,
+            true,
+            maxLines
+          );
+        } else if (baseline2 && fs19.existsSync(cwd2)) {
+          incremental = getIncrementalDiffSummary(
+            cwd2,
+            baseline2,
+            true,
+            maxLines,
+            0
+          );
+        }
+        if (incremental !== null) {
+          frozen.diff = incremental.diff;
+          frozen.diff_truncated = incremental.diff_truncated;
+          frozen.end_tree = incremental.end_tree;
+        }
+      }
+      return frozen;
+    }
+  }
+  const cwd = String(meta.effective_cwd ?? "");
+  const baseline = workspaceBaselineTree(meta);
+  if (baseline !== null && fs19.existsSync(cwd)) {
+    const incremental = getIncrementalDiffSummary(
+      cwd,
+      baseline,
+      includeDiff,
+      maxLines,
+      cacheTtlMs
+    );
+    if (incremental !== null) {
+      return incremental;
+    }
+  }
+  return safeDiffSummary(cwd, includeDiff, maxLines, cacheTtlMs);
 }
 var JobManager = class _JobManager {
   stateDir;
@@ -6253,6 +12920,7 @@ var JobManager = class _JobManager {
   activeContextPath;
   conversationBindingPath;
   pluginRoot;
+  appDataDir;
   clock;
   cliBuilder;
   usesDefaultCliBuilder;
@@ -6262,14 +12930,17 @@ var JobManager = class _JobManager {
   procs = /* @__PURE__ */ new Map();
   doneEvents = /* @__PURE__ */ new Map();
   finalizing = /* @__PURE__ */ new Set();
+  /** meta.json parsed values keyed by path, invalidated by (size, mtime). */
+  metaCache = /* @__PURE__ */ new Map();
   cockpitStateBuilder = null;
   constructor(stateDir, options = {}) {
     this.stateDir = safeRealpath(expandUser2(stateDir));
-    this.jobsDir = path8.join(this.stateDir, "jobs");
-    this.worktreesDir = path8.join(this.stateDir, "worktrees");
-    this.activeContextPath = path8.join(this.stateDir, "active_context.json");
+    this.jobsDir = path17.join(this.stateDir, "jobs");
+    this.worktreesDir = path17.join(this.stateDir, "worktrees");
+    this.activeContextPath = path17.join(this.stateDir, "active_context.json");
     this.conversationBindingPath = conversationBindingPath(this.stateDir);
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
+    this.appDataDir = options.appDataDir ?? options.app_data_dir ?? antigravityDataDir();
     this.clock = options.now ?? (() => Date.now() / 1e3);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
     this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
@@ -6278,8 +12949,8 @@ var JobManager = class _JobManager {
     this.readOnly = Boolean(options.readOnly);
     if (!this.readOnly) {
       ensureStateDir(this.stateDir);
-      fs9.mkdirSync(this.jobsDir, { recursive: true });
-      fs9.mkdirSync(this.worktreesDir, { recursive: true });
+      fs19.mkdirSync(this.jobsDir, { recursive: true });
+      fs19.mkdirSync(this.worktreesDir, { recursive: true });
     }
   }
   /** Epoch-seconds clock (injectable). */
@@ -6288,7 +12959,18 @@ var JobManager = class _JobManager {
   }
   /** Best-effort external CLI availability for the dashboard and dispatch. */
   capabilities() {
-    return this.capabilityProbe({ env: this.env });
+    let defaultExecutor = null;
+    try {
+      defaultExecutor = resolveDefaultExecutor2(this.pluginRoot, this.stateDir, this.env);
+    } catch {
+      defaultExecutor = null;
+    }
+    return this.capabilityProbe({
+      env: this.env,
+      stateDir: this.stateDir,
+      pluginRoot: this.pluginRoot,
+      defaultExecutor
+    });
   }
   /**
    * Conversation that most recently invoked a GeminIron tool.
@@ -6300,8 +12982,8 @@ var JobManager = class _JobManager {
    */
   currentConversationId() {
     try {
-      const raw = JSON.parse(fs9.readFileSync(this.conversationBindingPath, "utf8"));
-      if (!isDict5(raw)) {
+      const raw = JSON.parse(fs19.readFileSync(this.conversationBindingPath, "utf8"));
+      if (!isDict11(raw)) {
         return null;
       }
       const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
@@ -6316,6 +12998,135 @@ var JobManager = class _JobManager {
     } catch {
       return null;
     }
+  }
+  /**
+   * Conversation id from `active_conversation.json` without the wake TTL.
+   *
+   * The side panel wants to keep showing the session the user opened even if
+   * they paused long enough for auto-wake delivery to expire. `updatedAt` is
+   * the hook write time (epoch seconds) so session resolution can compare it
+   * with the hook-active tracker and transcript freshness.
+   */
+  boundConversationBinding() {
+    try {
+      const raw = JSON.parse(fs19.readFileSync(this.conversationBindingPath, "utf8"));
+      if (!isDict11(raw)) {
+        return null;
+      }
+      const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
+      if (!id || !UUID_RE.test(id)) {
+        return null;
+      }
+      const at = typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0;
+      return { conversationId: id, updatedAt: at };
+    } catch {
+      return null;
+    }
+  }
+  boundConversationId() {
+    return this.boundConversationBinding()?.conversationId ?? null;
+  }
+  /**
+   * Resolve the side panel's auto-follow conversation without ever using the
+   * wake-routing binding as the first choice.
+   *
+   * Order: panel-active tracker for the target project, then the freshest job
+   * dispatched from that project, and only then the wake binding as the
+   * lowest-priority legacy fallback. `active_conversation.json` stays the
+   * exclusive wake-routing source; this helper only reads it.
+   */
+  resolveAutoFollowConversation(projectRoot = null) {
+    const panel = selectPanelActiveSession(
+      readPanelActiveSessions(this.stateDir),
+      projectRoot
+    );
+    const binding = this.boundConversationBinding();
+    if (panel && (!binding || panel.updated_at >= binding.updatedAt)) {
+      return panel.conversation_id;
+    }
+    const target = projectRoot && projectRoot !== ALL_PROJECTS_ROOT ? _JobManager.coerceProjectRoot(projectRoot) : null;
+    if (target) {
+      let bestId = null;
+      let bestAt = Number.NEGATIVE_INFINITY;
+      for (const meta of this.loadAllMetas()) {
+        if (_JobManager.coerceProjectRoot(meta.project_root) !== target) continue;
+        const id = typeof meta.origin_conversation_id === "string" ? meta.origin_conversation_id.trim() : "";
+        if (!id) continue;
+        const created = Number(meta.created_at ?? meta.updated_at ?? 0);
+        if (Number.isFinite(created) && created > bestAt) {
+          bestAt = created;
+          bestId = id;
+        }
+      }
+      if (bestId && (!binding || bestAt >= binding.updatedAt)) return bestId;
+    }
+    return binding?.conversationId ?? panel?.conversation_id ?? null;
+  }
+  /**
+   * Cross-project auto-follow without a context-monitor scan.
+   *
+   * The side panel's hook tracker and recent job origins compete globally on
+   * timestamp, so a newer Project B session cannot be trapped by the Project A
+   * root the panel displayed on its previous poll.
+   */
+  resolveGlobalAutoFollowTarget(fallbackProjectRoot) {
+    const panel = userPromptPanelSessions(readPanelActiveSessions(this.stateDir))[0] ?? null;
+    let jobCandidate = null;
+    for (const meta of this.loadAllMetas()) {
+      const conversationId2 = typeof meta.origin_conversation_id === "string" ? meta.origin_conversation_id.trim() : "";
+      if (!conversationId2) continue;
+      const updatedAt2 = Number(meta.finished_at ?? meta.updated_at ?? meta.created_at ?? 0);
+      if (jobCandidate && updatedAt2 <= jobCandidate.updatedAt) continue;
+      jobCandidate = {
+        conversationId: conversationId2,
+        projectRoot: typeof meta.project_root === "string" ? meta.project_root : null,
+        projectName: typeof meta.project_name === "string" ? meta.project_name : null,
+        updatedAt: Number.isFinite(updatedAt2) ? updatedAt2 : 0
+      };
+    }
+    const binding = this.boundConversationBinding();
+    let conversationId = null;
+    let projectRoot = null;
+    let projectName = null;
+    let source = "monitor";
+    let updatedAt = 0;
+    if (panel && (!jobCandidate || panel.updated_at >= jobCandidate.updatedAt)) {
+      conversationId = panel.conversation_id;
+      projectRoot = panel.project_root;
+      updatedAt = panel.updated_at;
+      source = "hook_active";
+    } else if (jobCandidate) {
+      conversationId = jobCandidate.conversationId;
+      projectRoot = jobCandidate.projectRoot;
+      projectName = jobCandidate.projectName;
+      updatedAt = jobCandidate.updatedAt;
+      source = "monitor";
+    }
+    if (!panel && binding && (!conversationId || binding.updatedAt > updatedAt)) {
+      conversationId = binding.conversationId;
+      projectRoot = null;
+      projectName = null;
+      updatedAt = binding.updatedAt;
+      source = "bound";
+    }
+    if (conversationId && !projectRoot) {
+      for (const meta of this.loadAllMetas()) {
+        if (meta.origin_conversation_id !== conversationId) continue;
+        if (typeof meta.project_root !== "string" || !meta.project_root) continue;
+        projectRoot = meta.project_root;
+        projectName = typeof meta.project_name === "string" ? meta.project_name : null;
+        break;
+      }
+    }
+    const fallback = this.normalizeProjectRoot(fallbackProjectRoot);
+    const root = projectRoot ?? (fallback === ALL_PROJECTS_ROOT ? null : fallback);
+    return {
+      conversationId,
+      projectRoot: root,
+      projectName: projectName ?? (root ? path17.basename(root) || null : null),
+      source,
+      updatedAt
+    };
   }
   childEnv() {
     if (this.env === process.env) {
@@ -6332,15 +13143,46 @@ var JobManager = class _JobManager {
     return merged;
   }
   metaPath(jobId) {
-    return path8.join(this.jobsDir, jobId, "meta.json");
+    return path17.join(this.jobsDir, jobId, "meta.json");
+  }
+  /**
+   * Parse a meta.json without re-parsing unchanged files.
+   *
+   * The dashboard re-reads every job on each poll; meta.json is only written
+   * by this process or the executor's own writer, both of which replace the
+   * file atomically, so (size, mtime) is a safe freshness key.
+   */
+  readMetaFile(source) {
+    const signature = fileStatSig(source);
+    if (!signature) {
+      this.metaCache.delete(source);
+      return null;
+    }
+    const cached = this.metaCache.get(source);
+    if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
+      return { ...cached.value };
+    }
+    let raw;
+    try {
+      raw = JSON.parse(fs19.readFileSync(source, "utf8"));
+    } catch {
+      this.metaCache.delete(source);
+      return null;
+    }
+    if (!isDict11(raw)) {
+      this.metaCache.delete(source);
+      return null;
+    }
+    this.metaCache.set(source, { size: signature.size, mtimeNs: signature.mtimeNs, value: raw });
+    return { ...raw };
   }
   /** Return meta paths from this manager's state dir, newest names last. */
   metaSources() {
     const sources = [];
     try {
-      for (const name of fs9.readdirSync(this.jobsDir).sort()) {
-        const candidate = path8.join(this.jobsDir, name, "meta.json");
-        if (fs9.existsSync(candidate)) {
+      for (const name of fs19.readdirSync(this.jobsDir).sort()) {
+        const candidate = path17.join(this.jobsDir, name, "meta.json");
+        if (fs19.existsSync(candidate)) {
           sources.push(candidate);
         }
       }
@@ -6353,11 +13195,12 @@ var JobManager = class _JobManager {
       throw new Error("JobManager is in read-only mode.");
     }
     const withIdentity = this.ensureProjectIdentity(meta);
-    const jobDir = path8.join(this.jobsDir, String(withIdentity.job_id));
-    fs9.mkdirSync(jobDir, { recursive: true });
-    const tmp = path8.join(jobDir, "meta.json.tmp");
-    fs9.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
-    fs9.renameSync(tmp, path8.join(jobDir, "meta.json"));
+    const jobDir = path17.join(this.jobsDir, String(withIdentity.job_id));
+    fs19.mkdirSync(jobDir, { recursive: true });
+    const tmp = path17.join(jobDir, "meta.json.tmp");
+    fs19.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
+    fs19.renameSync(tmp, path17.join(jobDir, "meta.json"));
+    this.metaCache.delete(path17.join(jobDir, "meta.json"));
   }
   /** camelCase alias for the atomic meta writer. */
   saveMeta(meta) {
@@ -6365,29 +13208,32 @@ var JobManager = class _JobManager {
   }
   loadMeta(jobId) {
     const target = this.metaPath(jobId);
-    if (!fs9.existsSync(target)) {
+    if (!fs19.existsSync(target)) {
       throw new Error(`Unknown job_id: ${jobId}`);
     }
-    const meta = JSON.parse(fs9.readFileSync(target, "utf8"));
+    const meta = this.readMetaFile(target);
+    if (meta === null) {
+      throw new Error(`Invalid meta for job_id: ${jobId}`);
+    }
     return this.ensureProjectIdentity(meta);
   }
   load_meta(jobId) {
     return this.loadMeta(jobId);
   }
   ensureProjectIdentity(meta) {
-    if (!isDict5(meta)) {
+    if (!isDict11(meta)) {
       return meta;
     }
     const root = meta.project_root;
     const name = meta.project_name;
     if (typeof root === "string" && root.trim()) {
       if (typeof name !== "string" || !name.trim()) {
-        meta.project_name = path8.basename(root) || root;
+        meta.project_name = path17.basename(root) || root;
       }
       return meta;
     }
     const cwdValue = meta.original_cwd || meta.effective_cwd || "";
-    const worktree = isDict5(meta.worktree) ? meta.worktree : {};
+    const worktree = isDict11(meta.worktree) ? meta.worktree : {};
     const fallbackWorktree = { ...worktree };
     for (const key of ["repo_root", "repository_root", "original_cwd"]) {
       if (meta[key]) {
@@ -6404,11 +13250,11 @@ var JobManager = class _JobManager {
   loadActiveContext() {
     let data;
     try {
-      data = JSON.parse(fs9.readFileSync(this.activeContextPath, "utf8"));
+      data = JSON.parse(fs19.readFileSync(this.activeContextPath, "utf8"));
     } catch {
       return null;
     }
-    if (!isDict5(data)) {
+    if (!isDict11(data)) {
       return null;
     }
     const root = data.project_root;
@@ -6417,7 +13263,7 @@ var JobManager = class _JobManager {
     }
     const name = data.project_name;
     if (typeof name !== "string" || !name.trim()) {
-      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path8.basename(root) || root;
+      data.project_name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path17.basename(root) || root;
     }
     return data;
   }
@@ -6431,7 +13277,7 @@ var JobManager = class _JobManager {
     const root = String(projectRoot);
     let name = projectName;
     if (!name) {
-      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path8.basename(root) || root;
+      name = root === ALL_PROJECTS_ROOT ? ALL_PROJECTS_NAME : path17.basename(root) || root;
     }
     const payload = {
       project_root: root,
@@ -6439,20 +13285,49 @@ var JobManager = class _JobManager {
       batch_id: batchId ?? null,
       updated_at: this.clock()
     };
-    fs9.mkdirSync(this.stateDir, { recursive: true });
-    const tmp = path8.join(this.stateDir, "active_context.json.tmp");
-    fs9.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
-    fs9.renameSync(tmp, this.activeContextPath);
+    fs19.mkdirSync(this.stateDir, { recursive: true });
+    const tmp = path17.join(this.stateDir, "active_context.json.tmp");
+    fs19.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs19.renameSync(tmp, this.activeContextPath);
     return payload;
   }
   save_active_context(projectRoot, projectName, batchId) {
     return this.saveActiveContext(projectRoot, projectName, batchId);
   }
+  /** Public environment used for read overrides and child processes. */
+  environment() {
+    return this.env;
+  }
+  /** Effective unified settings (env overrides applied, persisted choices clamped). */
+  getSettings() {
+    return readUnifiedSettings(this.stateDir, {
+      pluginRoot: this.pluginRoot,
+      env: this.env
+    });
+  }
+  get_settings() {
+    return this.getSettings();
+  }
   /**
-   * Atomically persist the task-splitting granularity into the state-dir
-   * `config.json` while preserving unrelated keys (`cockpit_api`, etc.).
-   * The value is re-read from disk after the rename so callers observe the
-   * committed value even when env overrides mask it in the dashboard.
+   * Persist a partial settings patch into `<stateDir>/config.json` while
+   * preserving unrelated keys (`cockpit_api`, user annotations, …).
+   */
+  updateSettings(patch) {
+    const updated = updateUnifiedSettings(this.stateDir, patch, {
+      pluginRoot: this.pluginRoot,
+      env: this.env
+    });
+    if ("sidebar_title_status" in patch) {
+      void syncAllSidebarTitles(this.stateDir, { env: this.env }).catch(() => void 0);
+    }
+    return updated;
+  }
+  update_settings(patch) {
+    return this.updateSettings(patch);
+  }
+  /**
+   * Atomically persist the task-splitting granularity. The committed value is
+   * returned even when an env override masks it in the dashboard.
    */
   setDelegationGranularity(granularity) {
     const normalized = normalizeDelegationGranularity(granularity);
@@ -6463,38 +13338,39 @@ var JobManager = class _JobManager {
         )}.`
       );
     }
-    const configPath = path8.join(this.stateDir, "config.json");
-    let existing = {};
-    try {
-      const raw = JSON.parse(fs9.readFileSync(configPath, "utf8"));
-      if (isDict5(raw)) {
-        existing = raw;
-      }
-    } catch {
-      existing = {};
-    }
-    const payload = { ...existing, delegation_granularity: normalized };
-    fs9.mkdirSync(this.stateDir, { recursive: true });
-    const tempPath = path8.join(
-      this.stateDir,
-      `.config.json.${process.pid}.${Date.now()}.${randomBytes2(4).toString("hex")}.tmp`
-    );
-    try {
-      fs9.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}
-`, "utf8");
-      fs9.renameSync(tempPath, configPath);
-    } catch (error) {
-      try {
-        fs9.unlinkSync(tempPath);
-      } catch {
-      }
-      throw error;
-    }
-    const committed = JSON.parse(fs9.readFileSync(configPath, "utf8"));
-    return normalizeDelegationGranularity(committed?.delegation_granularity) ?? normalized;
+    const settings = setDelegationGranularity(this.stateDir, normalized, {
+      pluginRoot: this.pluginRoot,
+      env: {}
+    });
+    return normalizeDelegationGranularity(readConfig(this.stateDir).delegation_granularity) ?? settings;
   }
   set_delegation_granularity(granularity) {
     return this.setDelegationGranularity(granularity);
+  }
+  /** Dedicated writer for the unified default executor. */
+  setDefaultExecutor(executor) {
+    const normalized = normalizeExecutor(executor);
+    if (normalized === null) {
+      throw new Error(
+        `Invalid default executor '${String(executor)}'. Expected one of ${JSON.stringify(
+          VALID_EXECUTORS
+        )}.`
+      );
+    }
+    setDefaultExecutor(this.stateDir, normalized, {
+      pluginRoot: this.pluginRoot,
+      env: {}
+    });
+    return normalizeExecutor(readConfig(this.stateDir).default_executor) ?? normalized;
+  }
+  set_default_executor(executor) {
+    return this.setDefaultExecutor(executor);
+  }
+  getDefaultExecutor() {
+    return resolveDefaultExecutor2(this.pluginRoot, this.stateDir, this.env);
+  }
+  get_default_executor() {
+    return this.getDefaultExecutor();
   }
   /** Register the cockpit payload builder to avoid a jobs -> bridge import cycle. */
   setCockpitStateBuilder(builder) {
@@ -6507,7 +13383,7 @@ var JobManager = class _JobManager {
     return this.cockpitStateBuilder(options);
   }
   reconcileLiveness(meta) {
-    if (!isDict5(meta) || meta.status !== "running") {
+    if (!isDict11(meta) || meta.status !== "running") {
       return meta;
     }
     const jobId = meta.job_id;
@@ -6533,12 +13409,12 @@ var JobManager = class _JobManager {
     if (this.procs.has(jobId) || this.finalizing.has(jobId)) {
       return latest;
     }
-    const quietSec = logQuietSec(path8.join(this.jobsDir, jobId), this.clock());
+    const quietSec = logQuietSec(path17.join(this.jobsDir, jobId), this.clock());
     if (quietSec !== null && quietSec < ORPHAN_LOG_SETTLE_SEC) {
       return latest;
     }
     const inferred = inferOutcomeFromLog(
-      path8.join(this.jobsDir, jobId),
+      path17.join(this.jobsDir, jobId),
       typeof latest.executor === "string" ? latest.executor : null,
       { persistSummary: !this.readOnly }
     );
@@ -6563,10 +13439,11 @@ var JobManager = class _JobManager {
   }
   dispatchTask(arg, promptArg, cwdArg, optionsArg) {
     const opts = typeof arg === "string" ? { ...optionsArg ?? {}, executor: arg, prompt: promptArg ?? "", cwd: cwdArg ?? "" } : arg;
-    const executor = opts.executor;
+    const requestedExecutor = typeof opts.executor === "string" && opts.executor.trim() ? opts.executor.trim().toLowerCase() : void 0;
+    const executor = requestedExecutor ?? resolveDefaultExecutor2(this.pluginRoot, this.stateDir, this.env);
     const prompt = opts.prompt;
     const role = opts.role ?? "implementer";
-    if (!EXECUTOR_SET.has(executor)) {
+    if (!EXECUTOR_SET2.has(executor)) {
       throw new Error(`Invalid executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
     }
     if (!ROLE_SET.has(role)) {
@@ -6601,14 +13478,14 @@ var JobManager = class _JobManager {
     }
     const stamp = new Date(this.clock() * 1e3);
     const hhmmss = String(stamp.getHours()).padStart(2, "0") + String(stamp.getMinutes()).padStart(2, "0") + String(stamp.getSeconds()).padStart(2, "0");
-    const jobId = `${executor}-${hhmmss}-${randomBytes2(3).toString("hex")}`;
-    const jobDir = path8.join(this.jobsDir, jobId);
-    fs9.mkdirSync(jobDir, { recursive: true });
+    const jobId = `${executor}-${hhmmss}-${randomBytes3(3).toString("hex")}`;
+    const jobDir = path17.join(this.jobsDir, jobId);
+    fs19.mkdirSync(jobDir, { recursive: true });
     let worktreeInfo = null;
     let effectiveCwd = baseCwd;
     if (useWorktree && !resumeSessionId) {
       const branchName = `geminiron/${jobId}`;
-      const wtRoot = path8.join(this.worktreesDir, jobId);
+      const wtRoot = path17.join(this.worktreesDir, jobId);
       worktreeInfo = createWorktree(baseCwd, wtRoot, branchName);
       effectiveCwd = String(worktreeInfo.effective_cwd);
     }
@@ -6616,7 +13493,7 @@ var JobManager = class _JobManager {
     let resolvedName;
     if (projectRoot) {
       resolvedRoot = safeRealpath(expandUser2(projectRoot));
-      resolvedName = projectName || path8.basename(resolvedRoot) || resolvedRoot;
+      resolvedName = projectName || path17.basename(resolvedRoot) || resolvedRoot;
     } else {
       [resolvedRoot, resolvedName] = resolveProjectIdentity(baseCwd, worktreeInfo);
     }
@@ -6624,10 +13501,10 @@ var JobManager = class _JobManager {
     const fullPrompt = resumeSessionId ? prompt : `${ROLE_PREAMBLES[role]}
 
 ${prompt}`;
-    const stdoutPath = path8.join(jobDir, "stdout.log");
-    const stderrPath = path8.join(jobDir, "stderr.log");
-    const lastMsgPath = path8.join(jobDir, "last_message.md");
-    fs9.writeFileSync(path8.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
+    const stdoutPath = path17.join(jobDir, "stdout.log");
+    const stderrPath = path17.join(jobDir, "stderr.log");
+    const lastMsgPath = path17.join(jobDir, "last_message.md");
+    fs19.writeFileSync(path17.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
     const [cmd, stdinText] = this.cliBuilder(
       executor,
       fullPrompt,
@@ -6636,8 +13513,21 @@ ${prompt}`;
       lastMsgPath,
       model,
       resumeSessionId,
-      isGit
+      isGit,
+      worktreeInfo ? String(worktreeInfo.worktree_root) : null,
+      this.env
     );
+    let workspaceBaseline = opts.workspaceBaseline ?? opts.workspace_baseline ?? null;
+    if (!workspaceBaseline && !worktreeInfo) {
+      const tree = captureWorkspaceTree(effectiveCwd);
+      if (tree) {
+        workspaceBaseline = { tree, captured_at: this.clock() };
+      }
+    }
+    const wakeAnchor = originConversationId ? readWakeAnchor(originConversationId, {
+      nowSec: this.clock(),
+      appDataDir: this.appDataDir
+    }) : null;
     const meta = {
       job_id: jobId,
       parent_job_id: parentJobId,
@@ -6662,6 +13552,8 @@ ${prompt}`;
       max_turns: maxTurns,
       allowed_paths: allowedPaths,
       origin_conversation_id: originConversationId,
+      workspace_baseline: workspaceBaseline,
+      wake_anchor: wakeAnchor,
       loop_health: "ok",
       loop_warning_reason: null,
       last_output_at: null,
@@ -6677,6 +13569,11 @@ ${prompt}`;
       command: cmd.slice(0, 4)
     };
     this._save_meta(meta);
+    try {
+      pruneStalePendingCompletions(this.stateDir, originConversationId);
+    } catch {
+    }
+    scheduleSidebarTitleSync(this.stateDir, originConversationId, { env: this.env });
     this.createDoneEvent(jobId);
     this.saveActiveContext(resolvedRoot, resolvedName, batchId);
     void this.spawnWorker(
@@ -6725,8 +13622,8 @@ ${prompt}`;
   }
   createDoneEvent(jobId) {
     let resolveFn;
-    const promise = new Promise((resolve7) => {
-      resolveFn = resolve7;
+    const promise = new Promise((resolve8) => {
+      resolveFn = resolve8;
     });
     const event = { promise, resolve: resolveFn, done: false };
     this.doneEvents.set(jobId, event);
@@ -6744,8 +13641,8 @@ ${prompt}`;
     let outFd;
     let errFd;
     try {
-      outFd = fs9.openSync(stdoutPath, "w");
-      errFd = fs9.openSync(stderrPath, "w");
+      outFd = fs19.openSync(stdoutPath, "w");
+      errFd = fs19.openSync(stderrPath, "w");
     } catch {
       try {
         const meta2 = this.loadMeta(jobId);
@@ -6753,6 +13650,11 @@ ${prompt}`;
         meta2.exit_code = 1;
         meta2.finished_at = this.clock();
         this._save_meta(meta2);
+        scheduleSidebarTitleSync(
+          this.stateDir,
+          typeof meta2.origin_conversation_id === "string" ? meta2.origin_conversation_id : null,
+          { env: this.env }
+        );
       } catch {
       }
       this.completeDone(jobId);
@@ -6764,37 +13666,37 @@ ${prompt}`;
     let loopWarningReason = null;
     let child = null;
     try {
-      const spawnResult = await new Promise((resolve7) => {
+      const spawnResult = await new Promise((resolve8) => {
         let settled = false;
         let childProcess;
         try {
-          childProcess = spawn(cmd[0], cmd.slice(1), {
+          childProcess = spawn2(cmd[0], cmd.slice(1), {
             cwd: effectiveCwd,
             env: this.childEnv(),
             stdio: [stdinText !== null ? "pipe" : "ignore", outFd, errFd],
             detached: true
           });
         } catch (error) {
-          resolve7({ ok: false, error });
+          resolve8({ ok: false, error });
           return;
         }
         childProcess.once("spawn", () => {
           if (!settled) {
             settled = true;
-            resolve7({ ok: true, child: childProcess });
+            resolve8({ ok: true, child: childProcess });
           }
         });
         childProcess.once("error", (error) => {
           if (!settled) {
             settled = true;
-            resolve7({ ok: false, error });
+            resolve8({ ok: false, error });
           }
         });
       });
       if (!spawnResult.ok) {
         const message = spawnResult.error.code === "ENOENT" ? missingExecutorMessage(executor) : `Runner error: ${spawnResult.error.message}`;
         try {
-          fs9.writeSync(errFd, Buffer.from(`${message}
+          fs19.writeSync(errFd, Buffer.from(`${message}
 `, "utf8"));
         } catch {
         }
@@ -6825,8 +13727,8 @@ ${prompt}`;
         }
         let exitInfo = null;
         let resolveExit;
-        const exitPromise = new Promise((resolve7) => {
-          resolveExit = resolve7;
+        const exitPromise = new Promise((resolve8) => {
+          resolveExit = resolve8;
         });
         child.once("exit", (code, signal) => {
           exitInfo = { code, signal };
@@ -6874,7 +13776,7 @@ ${prompt}`;
             lastLoopCheck = now;
             let currentSignature = signature;
             try {
-              const stat = fs9.statSync(stdoutPath, { bigint: true });
+              const stat = fs19.statSync(stdoutPath, { bigint: true });
               currentSignature = { size: Number(stat.size), mtimeNs: stat.mtimeNs };
             } catch {
               currentSignature = signature;
@@ -6907,32 +13809,39 @@ ${prompt}`;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       try {
-        fs9.writeSync(errFd, Buffer.from(`Runner error: ${message}
+        fs19.writeSync(errFd, Buffer.from(`Runner error: ${message}
 `, "utf8"));
       } catch {
       }
       exitCode = 1;
     } finally {
       try {
-        fs9.closeSync(outFd);
+        fs19.closeSync(outFd);
       } catch {
       }
       try {
-        fs9.closeSync(errFd);
+        fs19.closeSync(errFd);
       } catch {
       }
     }
     this.finalizing.add(jobId);
     let parsedSessionId = null;
+    let dshFailed = false;
+    let dshFailureReason = null;
     try {
-      if (fs9.existsSync(stdoutPath)) {
+      if (fs19.existsSync(stdoutPath)) {
         if (executor === "claude") {
           parsedSessionId = extractClaudeResult(stdoutPath, lastMsgPath)[0];
+        } else if (executor === "dsh") {
+          const dshResult = extractDshResultDetailed(stdoutPath, lastMsgPath);
+          parsedSessionId = dshResult.sessionId;
+          dshFailed = dshResult.failed;
+          dshFailureReason = dshResult.failureReason;
         } else {
           const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
           parsedSessionId = sessionId;
-          if (!fs9.existsSync(lastMsgPath) && fallback) {
-            fs9.writeFileSync(lastMsgPath, fallback, "utf8");
+          if (!fs19.existsSync(lastMsgPath) && fallback) {
+            fs19.writeFileSync(lastMsgPath, fallback, "utf8");
           }
         }
       }
@@ -6967,10 +13876,29 @@ ${prompt}`;
           meta.loop_warning_reason = loopWarningReason;
         }
       } else if (exitCode === 0) {
-        meta.status = "completed";
+        if (executor === "dsh" && dshFailed) {
+          meta.status = "failed";
+          meta.failure_reason = dshFailureReason ?? "dsh_semantic_failure";
+        } else {
+          meta.status = "completed";
+        }
       } else {
         meta.status = "failed";
+        if (executor === "dsh" && dshFailureReason) {
+          meta.failure_reason = dshFailureReason;
+        }
       }
+    }
+    try {
+      const effectiveCwdValue = typeof meta.effective_cwd === "string" ? meta.effective_cwd : "";
+      if (effectiveCwdValue) {
+        invalidateDiffCache(effectiveCwdValue);
+      }
+      const originalCwdValue = typeof meta.original_cwd === "string" ? meta.original_cwd : "";
+      if (originalCwdValue && originalCwdValue !== effectiveCwdValue) {
+        invalidateDiffCache(originalCwdValue);
+      }
+    } catch {
     }
     if (parsedSessionId) {
       meta.session_id = parsedSessionId;
@@ -6989,10 +13917,37 @@ ${prompt}`;
     } else if (!meta.loop_warning_reason) {
       meta.loop_warning_reason = loopWarningReason;
     }
+    const baselineTree = workspaceBaselineTree(meta);
+    if (baselineTree !== null) {
+      try {
+        const effectiveCwdValue = typeof meta.effective_cwd === "string" ? meta.effective_cwd : "";
+        const finalDiff = effectiveCwdValue ? getIncrementalDiffSummary(effectiveCwdValue, baselineTree) : null;
+        if (finalDiff !== null) {
+          meta.final_diff_summary = {
+            is_git_repo: true,
+            baseline_tree: finalDiff.baseline_tree,
+            end_tree: finalDiff.end_tree,
+            changed_files: finalDiff.changed_files,
+            changed_files_total: finalDiff.changed_files_total,
+            changed_file_stats: finalDiff.changed_file_stats,
+            insertions: finalDiff.insertions,
+            deletions: finalDiff.deletions,
+            diff_stat: finalDiff.diff_stat,
+            captured_at: finishedAt
+          };
+        }
+      } catch {
+      }
+    }
     try {
       this._save_meta(meta);
     } catch {
     }
+    scheduleSidebarTitleSync(
+      this.stateDir,
+      typeof meta.origin_conversation_id === "string" ? meta.origin_conversation_id : null,
+      { env: this.env }
+    );
     this.procs.delete(jobId);
     this.finalizing.delete(jobId);
     this.completeDone(jobId);
@@ -7078,10 +14033,12 @@ ${prompt}`;
         }
       } else {
         let summaryText = "";
-        if (fs9.existsSync(lastMsgPath)) {
-          summaryText = fs9.readFileSync(lastMsgPath, "utf8").trim();
+        if (fs19.existsSync(lastMsgPath)) {
+          summaryText = readSummaryText(lastMsgPath, 2400);
         } else if (meta.executor === "claude") {
           [, summaryText] = extractClaudeResult(stdoutPath, lastMsgPath);
+        } else if (meta.executor === "dsh") {
+          [, summaryText] = extractDshResult(stdoutPath, lastMsgPath);
         }
         if (!summaryText) {
           summaryText = readTail(stderrPath, 25) || readTail(stdoutPath, 25);
@@ -7091,9 +14048,11 @@ ${prompt}`;
         if (truncated) {
           item.summary_truncated = true;
         }
-        const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+        const diffInfo = diffSummaryForMeta(meta, String(meta.status ?? ""));
         if (diffInfo.is_git_repo) {
           item.changed_files = diffInfo.changed_files ?? [];
+          item.changed_files_count = diffInfo.changed_files_total ?? item.changed_files.length;
+          item.changed_file_stats = diffInfo.changed_file_stats ?? [];
           item.diff_stat = diffInfo.diff_stat ?? "";
         }
       }
@@ -7108,6 +14067,10 @@ ${prompt}`;
     const opts = typeof arg === "string" ? { ...optionsArg ?? {}, jobId: arg, prompt: promptArg ?? "" } : arg;
     const jobId = opts.jobId ?? opts.job_id ?? "";
     const prev = this.loadMeta(jobId);
+    try {
+      autoConfirmPendingForJob(this.stateDir, jobId);
+    } catch {
+    }
     if (prev.status === "running") {
       throw new Error(`Job ${jobId} is still running; wait for completion or cancel before resuming.`);
     }
@@ -7116,7 +14079,7 @@ ${prompt}`;
       throw new Error(`Job ${jobId} has no recorded session_id; cannot resume.`);
     }
     const effCwd = String(prev.effective_cwd);
-    if (!fs9.existsSync(effCwd)) {
+    if (!fs19.existsSync(effCwd)) {
       throw new Error(`Job working directory no longer exists: ${effCwd}`);
     }
     const batchId = (opts.batchId ?? opts.batch_id) != null ? opts.batchId ?? opts.batch_id : prev.batch_id ?? null;
@@ -7125,6 +14088,7 @@ ${prompt}`;
     const maxConsecutiveErrors = (opts.maxConsecutiveErrors ?? opts.max_consecutive_errors) != null ? opts.maxConsecutiveErrors ?? opts.max_consecutive_errors : prev.max_consecutive_errors ?? null;
     const maxTurns = (opts.maxTurns ?? opts.max_turns) != null ? opts.maxTurns ?? opts.max_turns : prev.max_turns ?? null;
     const allowedPaths = (opts.allowedPaths ?? opts.allowed_paths) != null ? opts.allowedPaths ?? opts.allowed_paths : prev.allowed_paths ?? null;
+    const inheritedBaseline = this.chainRootBaseline(prev);
     return this.dispatchTask({
       executor: prev.executor,
       prompt: opts.prompt,
@@ -7145,8 +14109,36 @@ ${prompt}`;
       maxConsecutiveErrors,
       maxTurns,
       allowedPaths,
-      originConversationId: opts.originConversationId ?? opts.origin_conversation_id ?? this.currentConversationId() ?? prev.origin_conversation_id ?? null
+      originConversationId: opts.originConversationId ?? opts.origin_conversation_id ?? this.currentConversationId() ?? prev.origin_conversation_id ?? null,
+      workspaceBaseline: inheritedBaseline
     });
+  }
+  /** Walk `parent_job_id` to the chain root and return its workspace baseline. */
+  chainRootBaseline(meta) {
+    const seen = /* @__PURE__ */ new Set();
+    let current = meta;
+    while (current) {
+      const jobId = typeof current.job_id === "string" ? current.job_id : "";
+      if (jobId) {
+        if (seen.has(jobId)) break;
+        seen.add(jobId);
+      }
+      const baseline = isDict11(current.workspace_baseline) ? current.workspace_baseline : null;
+      if (typeof baseline?.tree === "string" && baseline.tree) {
+        return {
+          tree: baseline.tree,
+          captured_at: Number(baseline.captured_at) || this.clock()
+        };
+      }
+      const parentId = typeof current.parent_job_id === "string" ? current.parent_job_id : "";
+      if (!parentId) break;
+      try {
+        current = this.loadMeta(parentId);
+      } catch {
+        current = null;
+      }
+    }
+    return null;
   }
   resume_task(jobId, prompt, options) {
     return this.resumeTask(jobId, prompt, options);
@@ -7156,13 +14148,11 @@ ${prompt}`;
     const metas = [];
     const seen = /* @__PURE__ */ new Set();
     for (const source of this.metaSources()) {
-      let raw;
-      try {
-        raw = JSON.parse(fs9.readFileSync(source, "utf8"));
-      } catch {
+      const raw = this.readMetaFile(source);
+      if (raw === null) {
         continue;
       }
-      if (!isDict5(raw) || !raw.job_id) {
+      if (!raw.job_id) {
         continue;
       }
       const jobId = String(raw.job_id);
@@ -7245,7 +14235,7 @@ ${prompt}`;
     const stderrPath = String(meta.stderr_path);
     const lastMsgPath = String(meta.last_msg_path);
     const analysis = analyzeStdout(stdoutPath, meta.executor ?? null);
-    const tele = { ...analysis.telemetry };
+    const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealthRaw, loopWarningRaw] = evaluateLoopHealth(tele, {
       status: meta.status ?? null,
       timeoutReason: meta.timeout_reason ?? null,
@@ -7264,7 +14254,7 @@ ${prompt}`;
     );
     const stepTimestamps = [];
     for (const step of snapshot.steps) {
-      if (isDict5(step) && typeof step.timestamp === "number") {
+      if (isDict11(step) && typeof step.timestamp === "number") {
         stepTimestamps.push(step.timestamp);
       }
     }
@@ -7272,7 +14262,7 @@ ${prompt}`;
     if (activityTimestamps.length === 0) {
       for (const activityPath of [stdoutPath, stderrPath, lastMsgPath]) {
         try {
-          activityTimestamps.push(fs9.statSync(activityPath).mtimeMs / 1e3);
+          activityTimestamps.push(fs19.statSync(activityPath).mtimeMs / 1e3);
         } catch {
           continue;
         }
@@ -7310,28 +14300,49 @@ ${prompt}`;
       meta.phase ?? null,
       loopHealth
     );
-    const worktree = isDict5(meta.worktree) ? meta.worktree : {};
+    const worktree = isDict11(meta.worktree) ? meta.worktree : {};
     let worktreeStatus = meta.worktree_status;
     if (!worktreeStatus) {
       worktreeStatus = Object.keys(worktree).length > 0 ? "isolated" : "none";
     }
     let changedFiles = [];
     let changedFilesCount = 0;
+    let changedFileStats2 = [];
     let diffStat = "";
-    if (meta.mode === "workspace_write" || isDict5(meta.worktree) && Object.keys(meta.worktree).length > 0) {
-      const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+    if (meta.mode === "workspace_write" || isDict11(meta.worktree) && Object.keys(meta.worktree).length > 0) {
+      const diffInfo = diffSummaryForMeta(
+        meta,
+        status,
+        false,
+        250,
+        status === "running" ? RUNNING_DIFF_TTL_MS : FINISHED_DIFF_TTL_MS
+      );
       if (diffInfo.is_git_repo) {
         changedFiles = diffInfo.changed_files ?? [];
         changedFilesCount = diffInfo.changed_files_total ?? changedFiles.length;
+        changedFileStats2 = Array.isArray(diffInfo.changed_file_stats) ? diffInfo.changed_file_stats : [];
         diffStat = diffInfo.diff_stat ?? "";
       }
     }
+    if (changedFiles.length === 0 && Array.isArray(meta.changed_files)) {
+      changedFiles = meta.changed_files.map(String);
+      changedFilesCount = Math.max(changedFilesCount, changedFiles.length);
+    }
+    if (changedFilesCount === 0) {
+      const persistedCount = Number(meta.changed_files_count);
+      if (Number.isFinite(persistedCount) && persistedCount > 0) {
+        changedFilesCount = Math.trunc(persistedCount);
+      }
+    }
     let summaryPreview = snapshot.last_text || "";
-    if (!summaryPreview && fs9.existsSync(lastMsgPath)) {
-      summaryPreview = fs9.readFileSync(lastMsgPath, "utf8").trim();
+    if (!summaryPreview && fs19.existsSync(lastMsgPath)) {
+      summaryPreview = readSummaryText(lastMsgPath);
     }
     const finishedAt = meta.finished_at ?? null;
     const elapsed = roundHalfEven((Number(finishedAt) || this.clock()) - Number(meta.created_at ?? this.clock()), 1);
+    const stderrTail = readTail(stderrPath, 5);
+    const failureCode = failureCodeFor2(status, meta, loopHealth);
+    const failureDetail2 = failureCode === null ? null : conciseFailureDetail2(meta.failure_reason) ?? conciseFailureDetail2(meta.loop_warning_reason) ?? conciseFailureDetail2(stderrTail) ?? null;
     const diffScope = buildDiffScope(changedFiles, changedFilesCount, diffStat, meta.allowed_paths ?? null);
     const checks = buildChecks(analysis.checks, summaryPreview);
     const review = computeReview(meta, options.peers ?? []);
@@ -7357,6 +14368,7 @@ ${prompt}`;
       attempt_index: attemptIndex === void 0 || attemptIndex === null ? 0 : attemptIndex,
       attempt_count: attemptCount === void 0 || attemptCount === null ? 1 : attemptCount,
       assignment_reason: meta.assignment_reason ?? null,
+      origin_conversation_id: meta.origin_conversation_id ?? null,
       executor: meta.executor ?? null,
       role: meta.role ?? null,
       mode: meta.mode ?? null,
@@ -7385,6 +14397,9 @@ ${prompt}`;
       verification,
       last_output_at: meta.last_output_at ?? null,
       created_at: meta.created_at ?? null,
+      updated_at: meta.updated_at ?? null,
+      started_at: meta.started_at ?? null,
+      ended_at: meta.ended_at ?? null,
       finished_at: finishedAt,
       elapsed_sec: elapsed,
       exit_code: meta.exit_code ?? null,
@@ -7396,12 +14411,27 @@ ${prompt}`;
       worktree_status: worktreeStatus,
       changed_files: changedFiles,
       changed_files_count: changedFilesCount,
+      changed_file_stats: changedFileStats2,
       diff_stat: diffStat,
+      workspace_baseline: meta.workspace_baseline ?? null,
+      final_diff_summary: meta.final_diff_summary ?? null,
+      wake_anchor: meta.wake_anchor ?? null,
+      wake_deferred_at: meta.wake_deferred_at ?? null,
+      wake_deferred_reason: meta.wake_deferred_reason ?? null,
       current_step: snapshot.steps.length ? snapshot.steps[snapshot.steps.length - 1] : null,
       steps_total: snapshot.steps_total ?? 0,
       steps: snapshot.steps ?? [],
       summary_preview: clipText(summaryPreview, 600),
-      stderr_tail: readTail(stderrPath, 5)
+      stderr_tail: stderrTail,
+      failure_code: failureCode,
+      failure_duration_sec: failureCode === null ? null : elapsed,
+      failure_touched_files: failureCode !== null && changedFilesCount > 0,
+      failure_detail: failureDetail2,
+      // Persisted Main-Brain resolution. `cockpit_bridge` reads these to clear
+      // attention (resolved_by = "brain") on every later poll.
+      resolved_by_brain: meta.resolved_by_brain === true,
+      resolved_reason: typeof meta.resolved_reason === "string" ? meta.resolved_reason : null,
+      resolved_at: typeof meta.resolved_at === "number" ? meta.resolved_at : null
     };
   }
   _dashboard_job(metaInput, rootJobId, attemptIndex, attemptCount, peers) {
@@ -7510,17 +14540,17 @@ ${prompt}`;
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
     if (normalized !== null) {
-      return [normalized, path8.basename(normalized) || normalized];
+      return [normalized, path17.basename(normalized) || normalized];
     }
     const context = this.loadActiveContext();
     if (context !== null) {
       const root2 = _JobManager.coerceProjectRoot(context.project_root);
-      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs9.existsSync(root2));
+      const contextUsable = root2 !== null && (root2 === ALL_PROJECTS_ROOT || fs19.existsSync(root2));
       if (contextUsable && root2 !== null) {
         if (root2 === ALL_PROJECTS_ROOT) {
           return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
         }
-        const name2 = context.project_name || path8.basename(root2) || root2;
+        const name2 = context.project_name || path17.basename(root2) || root2;
         const running = _JobManager.projectsWithRunningJobs(metas);
         if (!running.has(root2) && running.size > 0) {
           let liveRoot = null;
@@ -7539,7 +14569,7 @@ ${prompt}`;
           }
           if (liveRoot !== null) {
             const liveName = liveMetas.find((meta) => meta.project_name)?.project_name ?? null;
-            return [liveRoot, liveName || path8.basename(liveRoot) || liveRoot];
+            return [liveRoot, liveName || path17.basename(liveRoot) || liveRoot];
           }
         }
         return [root2, name2];
@@ -7568,7 +14598,7 @@ ${prompt}`;
     if (root === ALL_PROJECTS_ROOT) {
       return [ALL_PROJECTS_ROOT, ALL_PROJECTS_NAME];
     }
-    const name = latest.project_name || path8.basename(root) || root;
+    const name = latest.project_name || path17.basename(root) || root;
     return [root, name];
   }
   dashboardProjects(metas, activeProject) {
@@ -7599,7 +14629,7 @@ ${prompt}`;
       const name = root === activeRoot ? activeProject.project_name : projectMetas.find((meta) => meta.project_name)?.project_name ?? null;
       projects.push({
         project_root: root,
-        project_name: name || path8.basename(root) || root,
+        project_name: name || path17.basename(root) || root,
         running,
         total: projectMetas.length,
         updated_at: timestamps.length ? Math.max(...timestamps) : null
@@ -7650,20 +14680,41 @@ ${prompt}`;
     }
     const selectedJobIdOpt = optionsObj.selectedJobId ?? optionsObj.selected_job_id ?? null;
     const batchIdOpt = optionsObj.batchId ?? optionsObj.batch_id ?? null;
-    const projectRootOpt = optionsObj.projectRoot ?? optionsObj.project_root ?? null;
-    const limit = Math.max(1, Math.min(Math.trunc(Number(optionsObj.limit ?? 40)), 200));
+    const autoFollow = optionsObj.autoFollow === true || optionsObj.auto_follow === true;
+    let projectRootOpt = optionsObj.projectRoot ?? optionsObj.project_root ?? null;
+    const requestedScope = autoFollow || optionsObj.scope === "session" ? "session" : "project";
+    let conversationId = optionsObj.conversationId ?? optionsObj.conversation_id ?? null;
+    if (typeof conversationId === "string") {
+      conversationId = conversationId.trim() || null;
+    } else {
+      conversationId = null;
+    }
     const baseMetasAll = this.loadAllMetas();
+    if (!conversationId && autoFollow) {
+      const target = this.resolveGlobalAutoFollowTarget(projectRootOpt);
+      conversationId = target.conversationId;
+      if (target.projectRoot) projectRootOpt = target.projectRoot;
+    } else if (!conversationId && requestedScope === "session") {
+      conversationId = this.resolveAutoFollowConversation(projectRootOpt);
+    }
+    const sessionScoped = requestedScope === "session" && Boolean(conversationId);
+    const conversationTitle = optionsObj.conversationTitle ?? optionsObj.conversation_title ?? null;
+    const limit = Math.max(1, Math.min(Math.trunc(Number(optionsObj.limit ?? 40)), 200));
     const unfilteredMetas = baseMetasAll;
     let baseMetas = baseMetasAll;
     const [resolvedRoot, resolvedName] = this.resolveDashboardProject(projectRootOpt, baseMetasAll);
     const activeProject = { project_root: resolvedRoot, project_name: resolvedName };
-    if (resolvedRoot !== null && resolvedRoot !== ALL_PROJECTS_ROOT) {
+    if (sessionScoped) {
+      baseMetas = baseMetasAll.filter(
+        (meta) => typeof meta.origin_conversation_id === "string" && meta.origin_conversation_id === conversationId
+      );
+    } else if (resolvedRoot !== null && resolvedRoot !== ALL_PROJECTS_ROOT) {
       baseMetas = baseMetas.filter(
         (meta) => _JobManager.coerceProjectRoot(meta.project_root) === resolvedRoot
       );
     }
     let allMetas = baseMetas;
-    const batchScope = batchIdOpt === ALL_BATCHES ? "all" : "batch";
+    const batchScope = sessionScoped ? "all" : batchIdOpt === ALL_BATCHES ? "all" : "batch";
     let focusBatchId = batchScope === "batch" ? batchIdOpt : null;
     if (batchScope === "batch") {
       if (!focusBatchId && resolvedRoot !== ALL_PROJECTS_ROOT) {
@@ -7674,7 +14725,7 @@ ${prompt}`;
       }
     }
     const selectedMeta = selectedJobIdOpt ? baseMetas.find((meta) => meta.job_id === selectedJobIdOpt) ?? null : null;
-    const visibleMetas = allMetas.slice(0, limit);
+    const visibleMetas = sessionScoped ? allMetas : allMetas.slice(0, limit);
     if (selectedMeta && !visibleMetas.some((meta) => meta.job_id === selectedMeta.job_id)) {
       visibleMetas.push(selectedMeta);
     }
@@ -7709,6 +14760,7 @@ ${prompt}`;
       interrupted: statusCounts.get("interrupted") ?? 0,
       claude_count: allJobs.filter((job) => job.executor === "claude").length,
       codex_count: allJobs.filter((job) => job.executor === "codex").length,
+      dsh_count: allJobs.filter((job) => job.executor === "dsh").length,
       active_worktrees: allJobs.filter((job) => job.worktree_status === "isolated").length
     };
     let selectedDetails = null;
@@ -7726,12 +14778,19 @@ ${prompt}`;
     return {
       generated_at: this.clock(),
       capabilities: this.capabilities(),
+      default_executor: resolveDefaultExecutor2(this.pluginRoot, this.stateDir, this.env),
       active_project: activeProject,
       delegation_granularity: getDelegationGranularity(this.stateDir, {
         pluginRoot: this.pluginRoot,
         env: this.env
       }),
+      settings: this.getSettings(),
       projects: this.dashboardProjects(unfilteredMetas, activeProject),
+      session: {
+        conversation_id: conversationId,
+        title: conversationTitle ?? null,
+        scoped: sessionScoped
+      },
       focus_batch_id: finalFocusBatchId,
       batch_scope: batchScope,
       latest_batch_id: _JobManager.latestBatchId(baseMetas),
@@ -7741,6 +14800,9 @@ ${prompt}`;
       project_health_summary: projectHealthSummary,
       batches: _JobManager.dashboardBatches(batchJobs),
       jobs,
+      // Untruncated jobs for the active scope. The display list is capped by
+      // `limit`, but scorecard/attention totals must cover the whole scope.
+      ...allJobs !== jobs ? { all_jobs: allJobs } : {},
       selected_details: selectedDetails,
       selected_job_detail: selectedDetails
     };
@@ -7755,14 +14817,18 @@ ${prompt}`;
     const projectRootOpt = options.projectRoot ?? options.project_root ?? null;
     const batchIdOpt = options.batchId ?? options.batch_id ?? null;
     const selectedJobIdOpt = options.selectedJobId ?? options.selected_job_id ?? null;
+    const autoFollow = options.autoFollow === true || options.auto_follow === true;
     if (action === "get_cockpit_state") {
       const state = this.buildCockpitState({
         projectRoot: projectRootOpt,
         batchId: batchIdOpt,
         window: options.window ?? null,
         conversationId: options.conversationId ?? options.conversation_id ?? null,
+        scope: options.scope ?? null,
         limit: options.limit ?? 40,
-        selectedJobId: selectedJobIdOpt || jobIdOpt
+        selectedJobId: selectedJobIdOpt || jobIdOpt,
+        autoFollow,
+        unboundSince: options.unboundSince ?? options.unbound_since ?? null
       });
       const summary2 = {
         action,
@@ -7779,7 +14845,9 @@ ${prompt}`;
         limit: options.limit ?? 40,
         selectedJobId: selectedJobIdOpt || jobIdOpt,
         batchId: batchIdOpt,
-        projectRoot: projectRootOpt
+        projectRoot: projectRootOpt,
+        scope: options.scope ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null
       });
       state.surface = surface;
       const summary2 = {
@@ -7793,12 +14861,145 @@ ${prompt}`;
       };
       return { _content: summary2, _structured: state };
     }
+    if (action === "update_settings") {
+      try {
+        if (!isDict11(options.settings)) {
+          throw new Error("settings must be an object.");
+        }
+        const settings = this.updateSettings(options.settings);
+        let state;
+        try {
+          state = this.buildCockpitState({
+            projectRoot: projectRootOpt,
+            batchId: batchIdOpt,
+            window: options.window ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null,
+            scope: options.scope ?? null,
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt
+          });
+        } catch {
+          state = this.getDashboardState({
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+            batchId: batchIdOpt,
+            projectRoot: projectRootOpt,
+            scope: options.scope ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null
+          });
+        }
+        state.surface = surface;
+        return {
+          ok: true,
+          action,
+          settings,
+          _content: {
+            action,
+            surface,
+            ok: true,
+            settings,
+            default_executor: settings.default_executor,
+            delegation_granularity: settings.delegation_granularity
+          },
+          _structured: state
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          action,
+          error: error instanceof Error ? error.message : String(error),
+          _isError: true
+        };
+      }
+    }
+    if (action === "probe_executors") {
+      const capabilities = probeEnvironmentCapabilities({
+        env: this.env,
+        stateDir: this.stateDir,
+        pluginRoot: this.pluginRoot,
+        defaultExecutor: this.getDefaultExecutor(),
+        forceRefresh: true
+      });
+      const executors = capabilities.executors ?? [];
+      return {
+        ok: true,
+        action,
+        executors,
+        capabilities,
+        _content: {
+          action,
+          surface,
+          ok: true,
+          executors,
+          capabilities
+        },
+        _structured: { ...capabilities, executors }
+      };
+    }
+    if (action === "dismiss_attention") {
+      try {
+        const conversationId = options.conversationId ?? options.conversation_id ?? this.resolveAutoFollowConversation(projectRootOpt);
+        const dismissed = dismissAttention(this.stateDir, {
+          jobId: jobIdOpt,
+          nodeId: options.nodeId ?? options.node_id ?? null,
+          conversationId,
+          dismissedAt: this.clock()
+        });
+        scheduleSidebarTitleSync(this.stateDir, conversationId, { env: this.env });
+        let state;
+        try {
+          state = this.buildCockpitState({
+            projectRoot: projectRootOpt,
+            batchId: batchIdOpt,
+            window: options.window ?? null,
+            conversationId,
+            scope: options.scope ?? null,
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt
+          });
+        } catch {
+          state = this.getDashboardState({
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+            batchId: batchIdOpt,
+            projectRoot: projectRootOpt,
+            scope: options.scope ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null
+          });
+        }
+        state.surface = surface;
+        return {
+          ok: true,
+          action,
+          dismissed,
+          attention_open_count: state.attention_open_count,
+          _content: {
+            action,
+            surface,
+            ok: true,
+            dismissed,
+            attention_open_count: state.attention_open_count
+          },
+          _structured: state
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          action,
+          error: error instanceof Error ? error.message : String(error),
+          _isError: true
+        };
+      }
+    }
     if (action === "refresh") {
       const state = this.getDashboardState({
         limit: options.limit ?? 40,
         selectedJobId: selectedJobIdOpt || jobIdOpt,
         batchId: batchIdOpt,
-        projectRoot: projectRootOpt
+        projectRoot: projectRootOpt,
+        scope: options.scope ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null,
+        autoFollow
       });
       const activeProject = state.active_project ?? {};
       const activeRoot = activeProject.project_root;
@@ -7846,10 +15047,10 @@ ${prompt}`;
       summary = { action, job_id: jobIdOpt, status: result.status };
     } else {
       throw new Error(
-        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, get_details, set_granularity, or get_cockpit_state.`
+        `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, get_details, set_granularity, update_settings, probe_executors, dismiss_attention, or get_cockpit_state.`
       );
     }
-    if (isDict5(result)) {
+    if (isDict11(result)) {
       result.surface = surface;
     }
     summary.surface = surface;
@@ -7862,16 +15063,19 @@ ${prompt}`;
   getTaskDetails(jobId, options = {}) {
     const includeDiff = options.includeDiff ?? options.include_diff ?? false;
     const diffMaxLines = options.diffMaxLines ?? options.diff_max_lines ?? 250;
-    const logTailLines = options.logTailLines ?? options.log_tail_lines ?? 60;
+    const includeLogs = options.includeLogs ?? options.include_logs ?? false;
+    const explicitTail = options.logTailLines ?? options.log_tail_lines;
+    const withLogs = includeLogs || explicitTail !== void 0 && Number(explicitTail) > 0;
+    const logTailLines = Math.max(1, Math.trunc(Number(explicitTail ?? (includeLogs ? 60 : 0))) || 60);
     const meta = this.loadMeta(jobId);
     const lastMsgPath = String(meta.last_msg_path);
     const stdoutPath = String(meta.stdout_path);
     const stderrPath = String(meta.stderr_path);
-    let fullMsg = fs9.existsSync(lastMsgPath) ? fs9.readFileSync(lastMsgPath, "utf8").trim() : "";
+    let fullMsg = fs19.existsSync(lastMsgPath) ? readSummaryText(lastMsgPath, 6e3) : "";
     const [truncatedMsg, msgTruncated] = truncateText(fullMsg, 6e3);
     fullMsg = truncatedMsg;
     const analysis = analyzeStdout(stdoutPath, meta.executor ?? null);
-    const tele = { ...analysis.telemetry };
+    const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealth, loopWarningBase] = evaluateLoopHealth(tele, {
       status: meta.status ?? null,
       timeoutReason: meta.timeout_reason ?? null,
@@ -7882,8 +15086,8 @@ ${prompt}`;
       loopWarningReason = meta.loop_warning_reason || loopWarningReason;
     }
     let diffScope = buildDiffScope([], 0, "", meta.allowed_paths ?? null);
-    if (meta.mode === "workspace_write" || isDict5(meta.worktree) && Object.keys(meta.worktree).length > 0) {
-      const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+    if (meta.mode === "workspace_write" || isDict11(meta.worktree) && Object.keys(meta.worktree).length > 0) {
+      const diffInfo = diffSummaryForMeta(meta, String(meta.status ?? ""));
       if (diffInfo.is_git_repo) {
         diffScope = buildDiffScope(
           diffInfo.changed_files ?? [],
@@ -7917,16 +15121,38 @@ ${prompt}`;
       loop_warning_reason: loopWarningReason,
       verification,
       last_message: fullMsg,
-      last_message_truncated: msgTruncated,
-      stdout_tail: readTail(stdoutPath, logTailLines),
-      stderr_tail: readTail(stderrPath, logTailLines)
+      last_message_truncated: msgTruncated
     };
+    const normalizedStatus = String(meta.status ?? "").toLowerCase();
+    const succeeded = normalizedStatus === "completed" && (meta.exit_code === 0 || meta.exit_code === null || meta.exit_code === void 0);
+    const failed = /fail|timed_out|timeout|interrupt|cancel|error|tripped/.test(normalizedStatus);
+    if (withLogs) {
+      const stdoutTail = readBoundedTail(stdoutPath, logTailLines, STDOUT_TOTAL_BYTE_CAP);
+      const stderrTail = readBoundedTail(stderrPath, Math.min(logTailLines, 40), STDERR_TOTAL_BYTE_CAP);
+      details.stdout_tail = stdoutTail.text;
+      details.stderr_tail = filterBenignStderr(stderrTail.text, succeeded);
+      if (stdoutTail.truncated) details.stdout_tail_truncated = true;
+      if (stderrTail.truncated) details.stderr_tail_truncated = true;
+    } else {
+      details.stdout_tail = "";
+      const stderrHint = failed ? readBoundedTail(stderrPath, 5, 1024).text : "";
+      details.stderr_tail = filterBenignStderr(stderrHint, succeeded);
+    }
     if (includeDiff) {
-      details.git = safeDiffSummary(String(meta.effective_cwd), true, diffMaxLines);
+      details.git = diffSummaryForMeta(
+        meta,
+        String(meta.status ?? ""),
+        true,
+        diffMaxLines
+      );
     }
     return details;
   }
   get_task_details(jobId, options = {}) {
+    try {
+      autoConfirmPendingForJob(this.stateDir, jobId);
+    } catch {
+    }
     return this.getTaskDetails(jobId, options);
   }
   mergeWorktree(jobId, cleanup = false) {
@@ -7935,7 +15161,7 @@ ${prompt}`;
       throw new Error(`Job ${jobId} is still running.`);
     }
     const wt = meta.worktree;
-    if (!isDict5(wt) || Object.keys(wt).length === 0) {
+    if (!isDict11(wt) || Object.keys(wt).length === 0) {
       throw new Error(`Job ${jobId} did not use an isolated worktree; edits are already in ${meta.effective_cwd}.`);
     }
     const wtRoot = String(wt.worktree_root);
@@ -7954,14 +15180,14 @@ ${prompt}`;
   merge_worktree(jobId, cleanup = false) {
     return this.mergeWorktree(jobId, cleanup);
   }
-  manageJob(action, jobId, limit = 20) {
+  manageJob(action, jobId, limit = 20, options = {}) {
     if (action === "list") {
       const byId = /* @__PURE__ */ new Map();
       const order = /* @__PURE__ */ new Map();
       for (const source of this.metaSources()) {
         let meta2;
         try {
-          meta2 = this.reconcileLiveness(JSON.parse(fs9.readFileSync(source, "utf8")));
+          meta2 = this.reconcileLiveness(JSON.parse(fs19.readFileSync(source, "utf8")));
         } catch {
           continue;
         }
@@ -7978,7 +15204,7 @@ ${prompt}`;
           session_id: meta2.session_id ?? null
         });
         try {
-          order.set(id, fs9.statSync(source).mtimeMs / 1e3);
+          order.set(id, fs19.statSync(source).mtimeMs / 1e3);
         } catch {
           order.set(id, 0);
         }
@@ -8001,6 +15227,11 @@ ${prompt}`;
       } else {
         canceled = latest.status === "canceled";
       }
+      scheduleSidebarTitleSync(
+        this.stateDir,
+        typeof latest.origin_conversation_id === "string" ? latest.origin_conversation_id : null,
+        { env: this.env }
+      );
       if (proc && proc.exitCode === null && proc.signalCode === null) {
         void this.terminateProcessGroup(proc);
       } else if (canceled) {
@@ -8013,7 +15244,7 @@ ${prompt}`;
     }
     if (action === "cleanup_worktree") {
       const wt = meta.worktree;
-      if (!isDict5(wt) || Object.keys(wt).length === 0) {
+      if (!isDict11(wt) || Object.keys(wt).length === 0) {
         return { job_id: jobId, cleaned: false, message: "Job has no worktree." };
       }
       if (meta.status === "running") {
@@ -8031,10 +15262,40 @@ ${prompt}`;
       }
       return result;
     }
-    throw new Error(`Invalid action '${action}'. Expected 'list', 'cancel', or 'cleanup_worktree'.`);
+    if (action === "resolve") {
+      if (!TERMINAL_RESOLVABLE_STATUSES.has(String(meta.status ?? "").trim().toLowerCase())) {
+        throw new Error(
+          `Cannot resolve job ${jobId} while its status is '${meta.status ?? "unknown"}'; only failed, timed_out, interrupted, or canceled jobs can be resolved.`
+        );
+      }
+      const reasonRaw = options.reason;
+      const reason = typeof reasonRaw === "string" && reasonRaw.trim() ? reasonRaw.trim() : null;
+      const latest = this.loadMeta(jobId);
+      latest.resolved_by_brain = true;
+      latest.resolved_reason = reason;
+      latest.resolved_at = this.clock();
+      if (!latest.resolved_by) latest.resolved_by = "brain";
+      this._save_meta(latest);
+      scheduleSidebarTitleSync(
+        this.stateDir,
+        typeof latest.origin_conversation_id === "string" ? latest.origin_conversation_id : null,
+        { env: this.env }
+      );
+      return {
+        job_id: jobId,
+        status: latest.status,
+        resolved: true,
+        resolved_by_brain: true,
+        resolved_reason: reason,
+        resolved_at: latest.resolved_at
+      };
+    }
+    throw new Error(
+      `Invalid action '${action}'. Expected 'list', 'cancel', 'cleanup_worktree', or 'resolve'.`
+    );
   }
-  manage_job(action, jobId, limit = 20) {
-    return this.manageJob(action, jobId, limit);
+  manage_job(action, jobId, limit = 20, options = {}) {
+    return this.manageJob(action, jobId, limit, options);
   }
   /** Lightweight job rows for the context monitor, deduplicated by job_id. */
   listJobsForMonitor() {
@@ -8043,15 +15304,15 @@ ${prompt}`;
     for (const source of this.metaSources()) {
       let meta;
       try {
-        meta = JSON.parse(fs9.readFileSync(source, "utf8"));
+        meta = JSON.parse(fs19.readFileSync(source, "utf8"));
       } catch {
         continue;
       }
-      if (!isDict5(meta)) {
+      if (!isDict11(meta)) {
         continue;
       }
-      const jobDir = path8.dirname(source);
-      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path8.basename(jobDir);
+      const jobDir = path17.dirname(source);
+      const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path17.basename(jobDir);
       if (seen.has(jobId)) {
         continue;
       }
@@ -8059,7 +15320,7 @@ ${prompt}`;
       let executor = typeof meta.executor === "string" && meta.executor ? meta.executor : jobId.split("-")[0];
       let telemetryData = {};
       try {
-        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path8.join(jobDir, "stdout.log");
+        const stdoutPath = typeof meta.stdout_path === "string" && meta.stdout_path ? meta.stdout_path : path17.join(jobDir, "stdout.log");
         telemetryData = analyzeStdout(stdoutPath, executor || null).telemetry;
       } catch {
         telemetryData = {};
@@ -8089,35 +15350,44 @@ var TERMINAL_STATUSES2 = /* @__PURE__ */ new Set([
   "failed",
   "timed_out",
   "canceled",
+  "cancelled",
   "interrupted"
 ]);
 var RUNNING_STATUSES2 = /* @__PURE__ */ new Set(["running", "queued", "pending", "starting", "in_progress"]);
+var ABNORMAL_TERMINAL_STATUSES = /* @__PURE__ */ new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "idle_timeout",
+  "loop_guard",
+  "error"
+]);
 var SUMMARY_MAX_CHARS = 900;
 var DEFAULT_IDLE_GRACE_SEC = 8;
 var DEFAULT_STOP_MAX_AGE_SEC = 600;
 var DEFAULT_STOP_BUSY_MAX_AGE_SEC = 120;
 var DEFAULT_MAX_MESSAGE_CHARS = 1600;
 var DEFAULT_WAKE_COALESCE_SEC = 45;
-function isDict6(value) {
+function isDict12(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function expandUser3(value) {
   if (value === "~") {
-    return os5.homedir();
+    return os9.homedir();
   }
   if (value.startsWith("~/")) {
-    return path9.join(os5.homedir(), value.slice(2));
+    return path18.join(os9.homedir(), value.slice(2));
   }
   return value;
 }
-function resolveStateDir2(env = process.env) {
+function resolveStateDir3(env = process.env) {
   for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
-      return path9.resolve(expandUser3(value));
+      return path18.resolve(expandUser3(value));
     }
   }
-  return path9.join(os5.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
+  return path18.join(os9.homedir(), ".gemini", "antigravity", "plugin_data", "geminiron");
 }
 function clip2(text2, max) {
   const flat = text2.replace(/\r/g, "").trim();
@@ -8129,16 +15399,16 @@ function clip2(text2, max) {
 function readJobSnapshot(jobDir) {
   let meta;
   try {
-    const raw = JSON.parse(fs10.readFileSync(path9.join(jobDir, "meta.json"), "utf8"));
-    if (!isDict6(raw)) {
+    const raw = JSON.parse(fs20.readFileSync(path18.join(jobDir, "meta.json"), "utf8"));
+    if (!isDict12(raw)) {
       return null;
     }
     meta = raw;
   } catch {
     return null;
   }
-  const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path9.basename(jobDir);
-  const worktree = isDict6(meta.worktree) ? meta.worktree : {};
+  const jobId = typeof meta.job_id === "string" && meta.job_id ? meta.job_id : path18.basename(jobDir);
+  const worktree = isDict12(meta.worktree) ? meta.worktree : {};
   const notified = typeof meta.notified_at === "number" ? meta.notified_at : null;
   return {
     job_id: jobId,
@@ -8151,8 +15421,29 @@ function readJobSnapshot(jobDir) {
     origin_conversation_id: typeof meta.origin_conversation_id === "string" && meta.origin_conversation_id ? meta.origin_conversation_id : null,
     notified_at: notified,
     pid: Number.isInteger(meta.pid) ? Number(meta.pid) : null,
-    finished_at: typeof meta.finished_at === "number" ? meta.finished_at : null
+    finished_at: typeof meta.finished_at === "number" ? meta.finished_at : null,
+    wake_anchor: isDict12(meta.wake_anchor) ? {
+      user_turns: Number(meta.wake_anchor.user_turns) || 0,
+      last_user_ts: typeof meta.wake_anchor.last_user_ts === "number" ? meta.wake_anchor.last_user_ts : null,
+      step_count: Number(meta.wake_anchor.step_count) || 0,
+      captured_at: Number(meta.wake_anchor.captured_at) || 0,
+      ...meta.wake_anchor.reliable === false ? { reliable: false } : {}
+    } : null,
+    wake_deferred_at: typeof meta.wake_deferred_at === "number" ? meta.wake_deferred_at : null,
+    wake_deferred_reason: typeof meta.wake_deferred_reason === "string" ? meta.wake_deferred_reason : null,
+    loop_health: typeof meta.loop_health === "string" ? meta.loop_health.toLowerCase() : null,
+    timeout_reason: typeof meta.timeout_reason === "string" ? meta.timeout_reason.toLowerCase() : null
   };
+}
+function isAbnormalTerminalJob(job) {
+  const status = String(job.status ?? "").trim().toLowerCase();
+  if (ABNORMAL_TERMINAL_STATUSES.has(status)) {
+    return true;
+  }
+  if (String(job.loop_health ?? "").trim().toLowerCase() === "tripped") {
+    return true;
+  }
+  return String(job.timeout_reason ?? "").trim().toLowerCase() === "loop_guard";
 }
 function statusWord(status) {
   switch (status) {
@@ -8163,6 +15454,8 @@ function statusWord(status) {
     case "timed_out":
       return "\u8D85\u65F6";
     case "canceled":
+      return "\u5DF2\u53D6\u6D88";
+    case "cancelled":
       return "\u5DF2\u53D6\u6D88";
     case "interrupted":
       return "\u5DF2\u4E2D\u65AD";
@@ -8201,43 +15494,43 @@ function buildNotification(jobs, options = {}) {
   return clip2(lines.join("\n"), maxChars);
 }
 function wakeStampPath(stateDir) {
-  return path9.join(stateDir, "wake_sent.json");
+  return path18.join(stateDir, "wake_sent.json");
 }
 function lastWakeAt(stateDir, conversationId) {
   try {
-    const raw = JSON.parse(fs10.readFileSync(wakeStampPath(stateDir), "utf8"));
-    if (!isDict6(raw)) return null;
+    const raw = JSON.parse(fs20.readFileSync(wakeStampPath(stateDir), "utf8"));
+    if (!isDict12(raw)) return null;
     const value = raw[conversationId];
     return typeof value === "number" ? value : null;
   } catch {
     return null;
   }
 }
-function stampWake(stateDir, conversationId, nowSec) {
+function stampWake(stateDir, conversationId, nowSec2) {
   let current = {};
   try {
-    const raw = JSON.parse(fs10.readFileSync(wakeStampPath(stateDir), "utf8"));
-    if (isDict6(raw)) current = raw;
+    const raw = JSON.parse(fs20.readFileSync(wakeStampPath(stateDir), "utf8"));
+    if (isDict12(raw)) current = raw;
   } catch {
   }
   const pruned = {};
   for (const [key, value] of Object.entries(current)) {
-    if (typeof value === "number" && nowSec - value < 24 * 3600) {
+    if (typeof value === "number" && nowSec2 - value < 24 * 3600) {
       pruned[key] = value;
     }
   }
-  pruned[conversationId] = nowSec;
+  pruned[conversationId] = nowSec2;
   try {
     const target = wakeStampPath(stateDir);
-    fs10.mkdirSync(path9.dirname(target), { recursive: true });
+    fs20.mkdirSync(path18.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs10.writeFileSync(tmp, `${JSON.stringify(pruned)}
+    fs20.writeFileSync(tmp, `${JSON.stringify(pruned)}
 `, { mode: 384 });
-    fs10.renameSync(tmp, target);
+    fs20.renameSync(tmp, target);
   } catch {
   }
 }
-function transcriptIdle(transcriptPath, nowSec, graceSec = DEFAULT_IDLE_GRACE_SEC) {
+function transcriptIdle(transcriptPath, nowSec2, graceSec = DEFAULT_IDLE_GRACE_SEC) {
   if (graceSec <= 0) {
     return true;
   }
@@ -8245,23 +15538,23 @@ function transcriptIdle(transcriptPath, nowSec, graceSec = DEFAULT_IDLE_GRACE_SE
     return true;
   }
   try {
-    const stat = fs10.statSync(transcriptPath);
-    return nowSec - stat.mtimeMs / 1e3 >= graceSec;
+    const stat = fs20.statSync(transcriptPath);
+    return nowSec2 - stat.mtimeMs / 1e3 >= graceSec;
   } catch {
     return true;
   }
 }
-function conversationIdle(conversationId, transcriptPath, nowSec, options) {
+function conversationIdle(conversationId, transcriptPath, nowSec2, options) {
   const graceSec = options.graceSec ?? DEFAULT_IDLE_GRACE_SEC;
   if (graceSec <= 0) {
     return true;
   }
   try {
     const raw = JSON.parse(
-      fs10.readFileSync(conversationIdlePath(conversationId, options.stateDir), "utf8")
+      fs20.readFileSync(conversationIdlePath(conversationId, options.stateDir), "utf8")
     );
-    if (isDict6(raw) && typeof raw.at === "number") {
-      const age = nowSec - raw.at;
+    if (isDict12(raw) && typeof raw.at === "number") {
+      const age = nowSec2 - raw.at;
       const idle = raw.fully_idle === true;
       const maxAge = idle ? options.stopMaxAgeSec ?? DEFAULT_STOP_MAX_AGE_SEC : options.stopBusyMaxAgeSec ?? DEFAULT_STOP_BUSY_MAX_AGE_SEC;
       if (age <= maxAge) {
@@ -8270,10 +15563,10 @@ function conversationIdle(conversationId, transcriptPath, nowSec, options) {
     }
   } catch {
   }
-  return transcriptIdle(transcriptPath, nowSec, graceSec);
+  return transcriptIdle(transcriptPath, nowSec2, graceSec);
 }
-function conversationTranscriptPath(conversationId, appDataDir = path9.join(os5.homedir(), ".gemini", "antigravity")) {
-  return path9.join(
+function conversationTranscriptPath(conversationId, appDataDir = path18.join(os9.homedir(), ".gemini", "antigravity")) {
+  return path18.join(
     appDataDir,
     "brain",
     conversationId,
@@ -8282,32 +15575,12 @@ function conversationTranscriptPath(conversationId, appDataDir = path9.join(os5.
     "transcript.jsonl"
   );
 }
-function readHub(daemonDir = path9.join(os5.homedir(), ".gemini", "antigravity", "daemon")) {
-  let names;
-  try {
-    names = fs10.readdirSync(daemonDir).filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
-  } catch {
-    return null;
-  }
-  for (const name of names) {
-    try {
-      const raw = JSON.parse(fs10.readFileSync(path9.join(daemonDir, name), "utf8"));
-      if (!isDict6(raw)) continue;
-      const httpPort = Number(raw.httpPort);
-      const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
-      if (!Number.isInteger(httpPort) || httpPort <= 0 || !csrfToken) continue;
-      return { httpPort, csrfToken };
-    } catch {
-    }
-  }
-  return null;
-}
-function markNotified(jobDir, nowSec) {
-  const metaPath = path9.join(jobDir, "meta.json");
+function markNotified(jobDir, nowSec2) {
+  const metaPath = path18.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
-    if (!isDict6(raw)) return false;
+    const raw = JSON.parse(fs20.readFileSync(metaPath, "utf8"));
+    if (!isDict12(raw)) return false;
     meta = raw;
   } catch {
     return false;
@@ -8317,20 +15590,76 @@ function markNotified(jobDir, nowSec) {
   }
   const tmp = `${metaPath}.${process.pid}.tmp`;
   try {
-    fs10.writeFileSync(tmp, `${JSON.stringify({ ...meta, notified_at: nowSec }, null, 2)}
+    fs20.writeFileSync(tmp, `${JSON.stringify({ ...meta, notified_at: nowSec2 }, null, 2)}
 `, "utf8");
-    fs10.renameSync(tmp, metaPath);
+    fs20.renameSync(tmp, metaPath);
     return true;
   } catch {
     try {
-      fs10.unlinkSync(tmp);
+      fs20.unlinkSync(tmp);
     } catch {
     }
     return false;
   }
 }
+function markWakeDeferred(jobDir, nowSec2, reason = "user_moved_on") {
+  const metaPath = path18.join(jobDir, "meta.json");
+  let meta;
+  try {
+    const raw = JSON.parse(fs20.readFileSync(metaPath, "utf8"));
+    if (!isDict12(raw)) return false;
+    meta = raw;
+  } catch {
+    return false;
+  }
+  const next = {
+    ...meta,
+    notified_at: typeof meta.notified_at === "number" ? meta.notified_at : nowSec2,
+    wake_deferred_at: nowSec2,
+    wake_deferred_reason: reason
+  };
+  const tmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs20.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}
+`, "utf8");
+    fs20.renameSync(tmp, metaPath);
+    return true;
+  } catch {
+    try {
+      fs20.rmSync(tmp, { force: true });
+    } catch {
+    }
+    return false;
+  }
+}
+function deferCompletion(stateDir, jobDir, job, message, nowSec2) {
+  try {
+    const summary = readSummary(jobDir);
+    const item = {
+      id: job.job_id,
+      job_id: job.job_id,
+      conversation_id: job.origin_conversation_id ?? "",
+      batch_id: job.batch_id,
+      task_title: job.task_title,
+      status: job.status,
+      summary,
+      message,
+      created_at: job.finished_at ?? nowSec2,
+      wake_deferred_at: nowSec2,
+      wake_deferred_reason: "user_moved_on",
+      confirmed_at: null,
+      confirmed_by: null
+    };
+    if (!item.conversation_id) return null;
+    const stored = addPendingCompletion(stateDir, item);
+    syncSidebarTitleForConversation(stateDir, stored.conversation_id);
+    return stored;
+  } catch {
+    return null;
+  }
+}
 var AGENTAPI_CANDIDATES = [
-  path9.join(os5.homedir(), ".gemini", "antigravity", "bin", "agentapi"),
+  path18.join(os9.homedir(), ".gemini", "antigravity", "bin", "agentapi"),
   "agentapi"
 ];
 function agentapiCommand() {
@@ -8339,7 +15668,7 @@ function agentapiCommand() {
       return candidate;
     }
     try {
-      fs10.accessSync(candidate, fs10.constants.X_OK);
+      fs20.accessSync(candidate, fs20.constants.X_OK);
       return candidate;
     } catch {
     }
@@ -8360,8 +15689,8 @@ async function sendWake(conversationId, message, options = {}) {
   if (env.PATH) {
     childEnv.PATH = env.PATH;
   }
-  return await new Promise((resolve7) => {
-    const child = spawn2(agentapiCommand(), ["send-message", conversationId, message], {
+  return await new Promise((resolve8) => {
+    const child = spawn3(agentapiCommand(), ["send-message", conversationId, message], {
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -8378,26 +15707,26 @@ async function sendWake(conversationId, message, options = {}) {
     }, options.timeoutMs ?? 15e3);
     child.on("error", (error) => {
       clearTimeout(timer);
-      resolve7({ ok: false, detail: error.message });
+      resolve8({ ok: false, detail: error.message });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       const detail = (stderr || stdout).trim().slice(0, 400);
-      resolve7({ ok: code === 0, detail: detail || `exit ${code}` });
+      resolve8({ ok: code === 0, detail: detail || `exit ${code}` });
     });
   });
 }
 function acquireLock(jobDir) {
-  const lockPath = path9.join(jobDir, ".notify.lock");
+  const lockPath = path18.join(jobDir, ".notify.lock");
   try {
-    fs10.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+    fs20.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
     return lockPath;
   } catch {
     try {
-      const age = Date.now() - fs10.statSync(lockPath).mtimeMs;
+      const age = Date.now() - fs20.statSync(lockPath).mtimeMs;
       if (age > 10 * 60 * 1e3) {
-        fs10.rmSync(lockPath, { force: true });
-        fs10.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
+        fs20.rmSync(lockPath, { force: true });
+        fs20.writeFileSync(lockPath, String(process.pid), { flag: "wx" });
         return lockPath;
       }
     } catch {
@@ -8408,14 +15737,14 @@ function acquireLock(jobDir) {
 function releaseLock(lockPath) {
   if (!lockPath) return;
   try {
-    fs10.rmSync(lockPath, { force: true });
+    fs20.rmSync(lockPath, { force: true });
   } catch {
   }
 }
 function readSummary(jobDir, max = SUMMARY_MAX_CHARS) {
   for (const name of ["last_message.md", "last_message.txt"]) {
     try {
-      const text2 = fs10.readFileSync(path9.join(jobDir, name), "utf8").trim();
+      const text2 = fs20.readFileSync(path18.join(jobDir, name), "utf8").trim();
       if (text2) {
         return clip2(text2, max);
       }
@@ -8427,24 +15756,24 @@ function readSummary(jobDir, max = SUMMARY_MAX_CHARS) {
 function alreadyAcknowledged(transcriptPath, jobId) {
   if (!transcriptPath) return false;
   try {
-    const size = fs10.statSync(transcriptPath).size;
+    const size = fs20.statSync(transcriptPath).size;
     const start = Math.max(0, size - 96 * 1024);
-    const fd = fs10.openSync(transcriptPath, "r");
+    const fd = fs20.openSync(transcriptPath, "r");
     try {
       const buffer = Buffer.alloc(size - start);
-      fs10.readSync(fd, buffer, 0, buffer.length, start);
+      fs20.readSync(fd, buffer, 0, buffer.length, start);
       return buffer.toString("utf8").split("\n").some((line) => line.includes("[GeminIron]") && line.includes(jobId));
     } finally {
-      fs10.closeSync(fd);
+      fs20.closeSync(fd);
     }
   } catch {
     return false;
   }
 }
 function listJobDirs(stateDir) {
-  const jobsDir = path9.join(stateDir, "jobs");
+  const jobsDir = path18.join(stateDir, "jobs");
   try {
-    return fs10.readdirSync(jobsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path9.join(jobsDir, entry.name));
+    return fs20.readdirSync(jobsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => path18.join(jobsDir, entry.name));
   } catch {
     return [];
   }
@@ -8460,12 +15789,12 @@ function pidAlive(pid) {
     return error.code === "EPERM";
   }
 }
-function reconcileOrphanedJob(jobDir, nowSec) {
-  const metaPath = path9.join(jobDir, "meta.json");
+function reconcileOrphanedJob(jobDir, nowSec2) {
+  const metaPath = path18.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
-    if (!isDict6(raw)) return false;
+    const raw = JSON.parse(fs20.readFileSync(metaPath, "utf8"));
+    if (!isDict12(raw)) return false;
     meta = raw;
   } catch {
     return false;
@@ -8474,13 +15803,13 @@ function reconcileOrphanedJob(jobDir, nowSec) {
     return false;
   }
   const startedAt = Number(meta.created_at ?? 0);
-  if (!(startedAt > 0) || nowSec - startedAt < 30) {
+  if (!(startedAt > 0) || nowSec2 - startedAt < 30) {
     return false;
   }
   if (pidAlive(Number.isInteger(meta.pid) ? Number(meta.pid) : null)) {
     return false;
   }
-  const quietSec = logQuietSec(jobDir, nowSec);
+  const quietSec = logQuietSec(jobDir, nowSec2);
   if (quietSec !== null && quietSec < ORPHAN_LOG_SETTLE_SEC) {
     return false;
   }
@@ -8490,35 +15819,35 @@ function reconcileOrphanedJob(jobDir, nowSec) {
     status: inferred ? inferred.status : "interrupted",
     exit_code: inferred ? inferred.exitCode : meta.exit_code,
     timeout_reason: inferred ? null : meta.timeout_reason ?? "worker_exited",
-    finished_at: meta.finished_at ?? nowSec
+    finished_at: meta.finished_at ?? nowSec2
   };
   const tmp = `${metaPath}.${process.pid}.tmp`;
   try {
-    fs10.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}
+    fs20.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}
 `, "utf8");
-    fs10.renameSync(tmp, metaPath);
+    fs20.renameSync(tmp, metaPath);
     return true;
   } catch {
     try {
-      fs10.unlinkSync(tmp);
+      fs20.unlinkSync(tmp);
     } catch {
     }
     return false;
   }
 }
-function metaMtimeSec(path11) {
+function metaMtimeSec(path20) {
   try {
-    return fs10.statSync(path11).mtimeMs / 1e3;
+    return fs20.statSync(path20).mtimeMs / 1e3;
   } catch {
     return null;
   }
 }
-function superviseRunningJob(jobDir, nowSec) {
-  const metaPath = path9.join(jobDir, "meta.json");
+function superviseRunningJob(jobDir, nowSec2) {
+  const metaPath = path18.join(jobDir, "meta.json");
   let meta;
   try {
-    const raw = JSON.parse(fs10.readFileSync(metaPath, "utf8"));
-    if (!isDict6(raw)) return "skipped";
+    const raw = JSON.parse(fs20.readFileSync(metaPath, "utf8"));
+    if (!isDict12(raw)) return "skipped";
     meta = raw;
   } catch {
     return "skipped";
@@ -8534,15 +15863,15 @@ function superviseRunningJob(jobDir, nowSec) {
   if (!(createdAt > 0)) {
     return "skipped";
   }
-  const stdoutPath = path9.join(jobDir, "stdout.log");
+  const stdoutPath = path18.join(jobDir, "stdout.log");
   const activityAt = metaMtimeSec(stdoutPath) ?? createdAt;
   let reason = null;
   const wallSec = Number(meta.timeout_sec);
-  if (Number.isFinite(wallSec) && wallSec > 0 && nowSec - createdAt >= wallSec) {
+  if (Number.isFinite(wallSec) && wallSec > 0 && nowSec2 - createdAt >= wallSec) {
     reason = "wall_clock";
   } else {
     const idleSec = Number(meta.idle_timeout_sec);
-    if (Number.isFinite(idleSec) && idleSec > 0 && nowSec - activityAt >= idleSec) {
+    if (Number.isFinite(idleSec) && idleSec > 0 && nowSec2 - activityAt >= idleSec) {
       reason = "idle";
     }
   }
@@ -8552,13 +15881,13 @@ function superviseRunningJob(jobDir, nowSec) {
     const ownerIsFresh = Number.isFinite(existing) && Math.abs(existing / 1e3 - activityAt) <= 30;
     if (!ownerIsFresh && meta.last_output_at !== stamp) {
       try {
-        fs10.writeFileSync(
+        fs20.writeFileSync(
           `${metaPath}.${process.pid}.tmp`,
           `${JSON.stringify({ ...meta, last_output_at: stamp, heartbeat_at: stamp }, null, 2)}
 `,
           "utf8"
         );
-        fs10.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
+        fs20.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
       } catch {
       }
     }
@@ -8576,30 +15905,30 @@ function superviseRunningJob(jobDir, nowSec) {
     ...meta,
     status: "timed_out",
     timeout_reason: reason,
-    finished_at: nowSec,
+    finished_at: nowSec2,
     heartbeat_at: new Date(activityAt * 1e3).toISOString()
   };
   try {
-    fs10.writeFileSync(`${metaPath}.${process.pid}.tmp`, `${JSON.stringify(next, null, 2)}
+    fs20.writeFileSync(`${metaPath}.${process.pid}.tmp`, `${JSON.stringify(next, null, 2)}
 `, "utf8");
-    fs10.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
+    fs20.renameSync(`${metaPath}.${process.pid}.tmp`, metaPath);
   } catch {
     return "skipped";
   }
   return "timed_out";
 }
 async function runNotifierTick(options = {}) {
-  const stateDir = options.stateDir ?? resolveStateDir2();
-  const appDataDir = options.appDataDir ?? path9.join(os5.homedir(), ".gemini", "antigravity");
+  const stateDir = options.stateDir ?? resolveStateDir3();
+  const appDataDir = options.appDataDir ?? path18.join(os9.homedir(), ".gemini", "antigravity");
   const idleGraceSec = options.idleGraceSec ?? DEFAULT_IDLE_GRACE_SEC;
   const coalesceSec = options.wakeCoalesceSec ?? DEFAULT_WAKE_COALESCE_SEC;
   const deliver = options.deliver ?? ((conversationId, message) => sendWake(conversationId, message));
-  const nowSec = Date.now() / 1e3;
+  const nowSec2 = Date.now() / 1e3;
   const result = { sent: [], skipped: [] };
   const byConversation = /* @__PURE__ */ new Map();
   for (const jobDir of listJobDirs(stateDir)) {
-    reconcileOrphanedJob(jobDir, nowSec);
-    superviseRunningJob(jobDir, nowSec);
+    reconcileOrphanedJob(jobDir, nowSec2);
+    superviseRunningJob(jobDir, nowSec2);
     const job = readJobSnapshot(jobDir);
     if (!job) continue;
     if (!TERMINAL_STATUSES2.has(job.status)) continue;
@@ -8610,11 +15939,41 @@ async function runNotifierTick(options = {}) {
     }
     const transcript = conversationTranscriptPath(job.origin_conversation_id, appDataDir);
     if (alreadyAcknowledged(transcript, job.job_id)) {
-      markNotified(jobDir, nowSec);
+      markNotified(jobDir, nowSec2);
       result.skipped.push({ job_id: job.job_id, reason: "already seen in transcript" });
       continue;
     }
-    if (!conversationIdle(job.origin_conversation_id, transcript, nowSec, {
+    const currentAnchor = readWakeAnchor(job.origin_conversation_id, {
+      appDataDir,
+      nowSec: nowSec2
+    });
+    const abnormal = isAbnormalTerminalJob(job);
+    if (!abnormal && wakeAnchorAdvanced(job.wake_anchor ?? null, currentAnchor)) {
+      const lock = acquireLock(jobDir);
+      if (!lock) {
+        result.skipped.push({ job_id: job.job_id, reason: "notification lock held" });
+        continue;
+      }
+      let deferred = false;
+      try {
+        const summary = readSummary(jobDir);
+        const message = buildNotification([{ ...job, summary }], {
+          maxChars: options.maxMessageChars
+        });
+        deferred = deferCompletion(stateDir, jobDir, job, message, nowSec2) !== null;
+        if (deferred) {
+          markWakeDeferred(jobDir, nowSec2, "user_moved_on");
+        }
+      } finally {
+        releaseLock(lock);
+      }
+      result.skipped.push({
+        job_id: job.job_id,
+        reason: deferred ? "user_moved_on; deferred to inbox" : "deferral failed"
+      });
+      continue;
+    }
+    if (!conversationIdle(job.origin_conversation_id, transcript, nowSec2, {
       stateDir,
       graceSec: idleGraceSec
     })) {
@@ -8627,7 +15986,7 @@ async function runNotifierTick(options = {}) {
   }
   for (const [conversationId, entries] of byConversation) {
     const previousWake = lastWakeAt(stateDir, conversationId);
-    if (previousWake !== null && nowSec - previousWake < coalesceSec) {
+    if (previousWake !== null && nowSec2 - previousWake < coalesceSec) {
       result.skipped.push({
         job_id: entries.map((item) => item.job.job_id).join(","),
         reason: "recent wake-up; coalescing"
@@ -8648,8 +16007,21 @@ async function runNotifierTick(options = {}) {
       claimed.map((item) => item.job),
       { maxChars: options.maxMessageChars }
     );
-    const delivered = await deliver(conversationId, message);
+    const wakeToken = beginWakeInflight(stateDir, conversationId);
+    let delivered;
+    try {
+      delivered = await deliver(conversationId, message);
+    } catch (error) {
+      cancelWakeInflight(stateDir, conversationId, wakeToken);
+      for (const item of claimed) releaseLock(item.lock);
+      result.skipped.push({
+        job_id: claimed.map((item) => item.job.job_id).join(","),
+        reason: `delivery failed: ${error instanceof Error ? error.message : String(error)}`
+      });
+      continue;
+    }
     if (!delivered.ok) {
+      cancelWakeInflight(stateDir, conversationId, wakeToken);
       for (const item of claimed) releaseLock(item.lock);
       result.skipped.push({
         job_id: claimed.map((item) => item.job.job_id).join(","),
@@ -8659,10 +16031,10 @@ async function runNotifierTick(options = {}) {
       continue;
     }
     for (const item of claimed) {
-      markNotified(item.dir, nowSec);
+      markNotified(item.dir, nowSec2);
       releaseLock(item.lock);
     }
-    stampWake(stateDir, conversationId, nowSec);
+    stampWake(stateDir, conversationId, nowSec2);
     result.sent.push({
       conversation_id: conversationId,
       job_ids: claimed.map((item) => item.job.job_id),
@@ -8670,6 +16042,55 @@ async function runNotifierTick(options = {}) {
     });
   }
   return result;
+}
+async function reportPendingCompletions(options) {
+  const conversationId = options.conversationId;
+  if (!conversationId) {
+    return { ok: false, reported: [], detail: "no active conversation" };
+  }
+  const id = options.id ?? options.jobId ?? null;
+  const targetIds = new Set(
+    (Array.isArray(options.ids) ? options.ids : []).map((value) => String(value ?? "").trim()).filter(Boolean)
+  );
+  let items = listPendingCompletions(options.stateDir, conversationId);
+  if (id || targetIds.size > 0) {
+    items = items.filter(
+      (item) => id !== null && (item.id === id || item.job_id === id) || targetIds.has(item.id) || targetIds.has(item.job_id)
+    );
+  }
+  if (items.length === 0) {
+    return { ok: true, reported: [], detail: "no pending completions" };
+  }
+  const deliveredIds = items.map((item) => item.id);
+  const message = items.map((item) => item.message).filter(Boolean).join("\n\n");
+  const deliver = options.deliver ?? ((conversation, text2) => sendWake(conversation, text2));
+  const wakeToken = beginWakeInflight(options.stateDir, conversationId);
+  let delivered;
+  try {
+    delivered = await deliver(conversationId, message);
+  } catch (error) {
+    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
+    return {
+      ok: false,
+      reported: [],
+      detail: error instanceof Error ? error.message : String(error)
+    };
+  }
+  if (!delivered.ok) {
+    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
+    return { ok: false, reported: [], detail: delivered.detail };
+  }
+  const nowSec2 = options.nowSec ?? Date.now() / 1e3;
+  const confirmed = confirmPendingCompletions(options.stateDir, {
+    conversationId,
+    ids: deliveredIds,
+    confirmedBy: "reported",
+    nowSec: nowSec2
+  });
+  if (confirmed.length > 0) {
+    syncSidebarTitleForConversation(options.stateDir, conversationId);
+  }
+  return { ok: true, reported: confirmed, detail: "reported" };
 }
 function startNotifier(options = {}) {
   let stopped = false;
@@ -8731,6 +16152,20 @@ var LOOP_PROPERTIES = {
     description: "Optional repo-relative path prefixes; changes outside them warn the diff-scope check."
   }
 };
+var UNIFIED_SETTINGS_SCHEMA_PROPERTIES = {
+  delegation_granularity: { type: "string", enum: ["coarse", "balanced", "fine"] },
+  default_executor: { type: "string", enum: ["dsh", "claude", "codex"] },
+  context_warn_pct: { type: "integer", minimum: 30, maximum: 90 },
+  context_critical_pct: { type: "integer", minimum: 40, maximum: 98 },
+  ttl_warning_enabled: { type: "boolean" },
+  ttl_warning_minutes: { type: "integer", minimum: 1, maximum: 30 },
+  language: { type: "string", enum: ["auto", "zh", "en"] },
+  developer_tools_enabled: {
+    type: "boolean",
+    default: false,
+    description: "Expose developer-only cockpit controls (default false; persisted in config.json)."
+  }
+};
 var DASHBOARD_FALLBACK_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -8755,8 +16190,9 @@ var DASHBOARD_FALLBACK_HTML = `<!doctype html>
 var DISPATCH_PROPERTIES = {
   executor: {
     type: "string",
-    enum: ["claude", "codex"],
-    description: "Which local agent CLI to invoke."
+    enum: ["dsh", "claude", "codex"],
+    default: "dsh",
+    description: "Which local agent CLI to invoke. Defaults to DeepSeek Harness (`dsh`) when omitted; `claude` and `codex` remain available."
   },
   prompt: {
     type: "string",
@@ -8826,11 +16262,11 @@ var DISPATCH_PROPERTIES = {
 var TOOL_DEFINITIONS = [
   {
     name: "dispatch_task",
-    description: "Asynchronously dispatch a codebase exploration, implementation, testing, or code-review task to a local Claude Code (`claude -p`) or Codex CLI (`codex exec`) executor. Returns immediately with a job_id so long tasks never block or timeout.",
+    description: "Asynchronously dispatch a codebase exploration, implementation, testing, or code-review task to a local DeepSeek Harness (`dsh`, default), Claude Code, or Codex CLI executor. Returns immediately with a job_id so long tasks never block or timeout.",
     inputSchema: {
       type: "object",
       properties: { ...DISPATCH_PROPERTIES, ...LOOP_PROPERTIES },
-      required: ["executor", "prompt", "cwd"]
+      required: ["prompt", "cwd"]
     }
   },
   {
@@ -8882,14 +16318,23 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "get_task_details",
-    description: "Inspect longer summary output, bounded log tails, and optionally a bounded git diff for a specific job on demand.",
+    description: "Inspect bounded structured details for a job: status, telemetry, verification gates, diff scope, and the last message. `include_logs` (default false) or an explicit `log_tail_lines > 0` opts into capped log tails (600 chars/line, ~8KB stdout / ~4KB stderr).",
     inputSchema: {
       type: "object",
       properties: {
         job_id: { type: "string" },
         include_diff: { type: "boolean", default: false },
         diff_max_lines: { type: "integer", default: 250 },
-        log_tail_lines: { type: "integer", default: 60 }
+        include_logs: {
+          type: "boolean",
+          default: false,
+          description: "Include bounded stdout/stderr tails (default false to keep the payload small)."
+        },
+        log_tail_lines: {
+          type: "integer",
+          default: 0,
+          description: "Explicit >0 also enables bounded log tails (capped per line and in total)."
+        }
       },
       required: ["job_id"]
     }
@@ -8912,15 +16357,19 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "manage_job",
-    description: "List recent jobs, cancel a running job, or clean up a job's temporary worktree.",
+    description: "List recent jobs, cancel a running job, clean up a job's temporary worktree, or resolve a terminal failure. `resolve` is Main-Brain-only: it marks a failed/timed-out job as resolved in job metadata so the cockpit stops raising its attention (no manual user dismiss button).",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "cancel", "cleanup_worktree"]
+          enum: ["list", "cancel", "cleanup_worktree", "resolve"]
         },
         job_id: { type: "string" },
+        reason: {
+          type: "string",
+          description: "Only for action='resolve': why the failure is considered handled. Persisted on the job."
+        },
         limit: { type: "integer", default: 20 }
       },
       required: ["action"]
@@ -8971,6 +16420,14 @@ var TOOL_DEFINITIONS = [
           description: "Optional scheduler batch to focus; '__all__' shows every batch."
         },
         job_id: { type: "string", description: "Optional job to select." },
+        conversation_id: {
+          type: "string",
+          description: "Optional conversation to pin the panel to. Omit to auto-follow the active conversation."
+        },
+        auto_follow: {
+          type: "boolean",
+          description: "Follow the globally freshest conversation across every project. Ignore the sticky project_root filter."
+        },
         limit: { type: "integer", default: 40 }
       }
     },
@@ -8988,6 +16445,19 @@ var TOOL_DEFINITIONS = [
         project_root: {
           type: "string",
           description: "Absolute path of the project to focus, or '__all__' for all projects."
+        },
+        scope: {
+          type: "string",
+          enum: ["session", "project"],
+          description: "Session scope shows every task from one conversation across batches; project keeps legacy batch behaviour."
+        },
+        conversation_id: {
+          type: "string",
+          description: "Conversation to scope to when scope='session'."
+        },
+        auto_follow: {
+          type: "boolean",
+          description: "Follow the globally freshest live conversation across projects and scope to its project."
         }
       }
     },
@@ -9009,10 +16479,24 @@ var TOOL_DEFINITIONS = [
             "get_details",
             "set_granularity",
             "get_cockpit_state",
-            "update_monitor_settings"
+            "update_monitor_settings",
+            "update_settings",
+            "probe_executors",
+            "dismiss_attention",
+            "report_pending",
+            "dismiss_pending"
           ]
         },
         job_id: { type: "string" },
+        pending_id: {
+          type: "string",
+          description: "Pending completion id (usually the job id) for report_pending/dismiss_pending; omit to act on the whole current session."
+        },
+        pending_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Exact pending completion ids to report/dismiss in one merged wake-up. Omit to act on the whole current session."
+        },
         granularity: {
           type: "string",
           enum: ["coarse", "balanced", "fine"],
@@ -9027,6 +16511,11 @@ var TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional conversation to focus for get_cockpit_state."
         },
+        scope: {
+          type: "string",
+          enum: ["session", "project"],
+          description: "Scope for cockpit/dashboard state. Side panel defaults to the current session."
+        },
         theme: {
           type: "string",
           enum: ["auto", "light", "dark"],
@@ -9040,11 +16529,26 @@ var TOOL_DEFINITIONS = [
           type: "string",
           description: "Project scope for refresh; '__all__' for all projects."
         },
+        auto_follow: {
+          type: "boolean",
+          description: "Follow the globally freshest live conversation across projects and scope to its project."
+        },
         batch_id: { type: "string" },
         selected_job_id: { type: "string" },
         settings: {
           type: "object",
-          description: "Partial monitor settings patch for update_monitor_settings."
+          description: "Partial unified settings patch for update_settings/update_monitor_settings, including developer_tools_enabled.",
+          properties: UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
+          additionalProperties: true
+        },
+        node_id: {
+          type: "string",
+          description: "Optional folded topology node id for dismiss_attention."
+        },
+        force_refresh: {
+          type: "boolean",
+          default: true,
+          description: "Bypass the capability cache for probe_executors."
         },
         limit: { type: "integer", default: 40 },
         surface: {
@@ -9082,7 +16586,9 @@ var TOOL_DEFINITIONS = [
         },
         settings: {
           type: "object",
-          description: "Partial settings patch for update_settings."
+          description: "Partial settings patch for update_settings, including developer_tools_enabled.",
+          properties: UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
+          additionalProperties: true
         }
       },
       required: ["action"]
@@ -9092,10 +16598,46 @@ var TOOL_DEFINITIONS = [
     // UI calls it via app.callServerTool. Keep "model" alongside "app" so the
     // schema is materialized and the endpoint stays reachable from the app.
     _meta: { ui: { visibility: ["model", "app"] } }
+  },
+  {
+    name: "app_trajectory_action",
+    description: "App-only Trajectory and Statistics endpoint for the GeminIron side panel. refresh returns the turn/step ledger plus whole-conversation stats read from the AGY transcript; step_detail returns one row's text, thinking, tool args and result on demand so the list payload stays small.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["refresh", "step_detail", "executor_detail"],
+          description: "refresh returns the paged ledger, stats and executor jobs; step_detail returns one row; executor_detail returns one job's stdout/stderr."
+        },
+        conversation_id: { type: "string" },
+        project_root: { type: "string" },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 800,
+          default: 160
+        },
+        before_step: {
+          type: "integer",
+          description: "Return rows older than this step_index; used by load-earlier paging."
+        },
+        step_index: {
+          type: "integer",
+          description: "Required for action=step_detail."
+        },
+        job_id: {
+          type: "string",
+          description: "Required for action=executor_detail."
+        }
+      },
+      required: ["action"]
+    },
+    _meta: { ui: { visibility: ["model", "app"] } }
   }
 ];
-function resolveStateDir3() {
-  return resolveStateDir(process.env);
+function resolveStateDir4() {
+  return resolveStateDir2(process.env);
 }
 function ensureServerStateDir(stateDir) {
   return ensureStateDir(stateDir);
@@ -9114,11 +16656,11 @@ function injectSurfaceMeta(html, surface) {
 }
 function loadDashboardHtml(surface = "inline") {
   const override = process.env.GEMINIRON_DASHBOARD_HTML;
-  const htmlPath = override ? path10.resolve(expandHome(override)) : path10.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
+  const htmlPath = override ? path19.resolve(expandHome(override)) : path19.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
   let html = DASHBOARD_FALLBACK_HTML;
   try {
-    if (fs11.statSync(htmlPath).isFile()) {
-      html = fs11.readFileSync(htmlPath, "utf8");
+    if (fs21.statSync(htmlPath).isFile()) {
+      html = fs21.readFileSync(htmlPath, "utf8");
     }
   } catch {
   }
@@ -9129,18 +16671,26 @@ function expandHome(value) {
     return process.env.HOME ?? value;
   }
   if (value.startsWith("~/")) {
-    return path10.join(process.env.HOME ?? "~", value.slice(2));
+    return path19.join(process.env.HOME ?? "~", value.slice(2));
   }
   return value;
 }
 function dashboardPayload(manager, options = {}) {
   const surface = options.surface ?? "inline";
   const projectArg = options.projectRoot || options.cwd || null;
+  const conversationSource = options.conversationSource;
+  const unbound = options.unbound === true;
+  const pinnedScope = options.scope === null || options.scope === void 0 ? conversationSource === "explicit" || conversationSource === "host" ? "session" : null : options.scope;
   const state = manager.getDashboardState({
     limit: options.limit ?? 40,
     selectedJobId: options.jobId ?? null,
     batchId: options.batchId ?? null,
-    projectRoot: projectArg
+    projectRoot: projectArg,
+    scope: pinnedScope,
+    // The sentinel matches no real `origin_conversation_id`, so an unbound
+    // panel's job list is genuinely empty rather than another session's work.
+    conversationId: unbound ? UNBOUND_CONVERSATION_SENTINEL : options.conversationId ?? null,
+    autoFollow: options.autoFollow === true
   });
   const activeProject = state.active_project ?? {};
   const activeRoot = activeProject.project_root;
@@ -9148,14 +16698,37 @@ function dashboardPayload(manager, options = {}) {
     manager.saveActiveContext(activeRoot, activeProject.project_name, state.focus_batch_id);
   }
   state.surface = surface;
+  const conversationId = unbound ? "" : state.session?.conversation_id ?? manager.currentConversationId();
+  const resolvedSource = unbound ? "unbound" : conversationSource ?? (options.conversationId ? "explicit" : conversationId ? "bound" : "none");
+  if (state.session && typeof state.session === "object") {
+    state.session.source = resolvedSource;
+    state.session.pinned = !unbound && (resolvedSource === "explicit" || resolvedSource === "host");
+    state.session.unbound = unbound;
+    state.session.opened_at = unbound ? options.openedAt ?? manager.now() : null;
+    if (unbound) {
+      state.session.conversation_id = null;
+      state.session.title = null;
+    }
+    if (!Array.isArray(state.session.recent_sessions)) {
+      state.session.recent_sessions = [];
+    }
+  }
+  pruneStalePendingCompletions(manager.stateDir, conversationId);
+  const pending = pendingCompletionSummary(
+    listPendingCompletions(manager.stateDir, conversationId)
+  );
+  state.pending_completions = pending;
+  state.pending_completions_count = pending.length;
   const summary = {
     dashboard: surface === "side_panel" ? SIDE_PANEL_URI : DASHBOARD_URI,
     surface,
     active_project: activeProject,
     focus_batch_id: state.focus_batch_id,
     focus_job_id: state.focus_job_id,
+    session: state.session ?? null,
     jobs: state.summary.total,
-    running: state.summary.running
+    running: state.summary.running,
+    pending_completions: pending
   };
   return { _content: summary, _structured: state };
 }
@@ -9179,8 +16752,116 @@ function contextMonitorPayload(monitor, options = {}) {
   };
   return { _content: summary, _structured: payload };
 }
+function trajectoryPayload(monitor, options = {}) {
+  const payload = monitor.trajectorySnapshot({
+    conversationId: options.conversationId ?? null,
+    projectRoot: options.projectRoot ?? null,
+    limit: options.limit,
+    beforeStep: options.beforeStep ?? null
+  });
+  return {
+    _content: {
+      surface: payload.surface,
+      conversation_id: payload.conversation_id,
+      title: payload.title,
+      total_steps: payload.total_steps,
+      returned_steps: payload.returned_steps,
+      truncated: payload.truncated,
+      turns: payload.stats.turns,
+      steps: payload.stats.steps,
+      llm_ms: payload.stats.llm_ms,
+      tool_ms: payload.stats.tool_ms,
+      estimated: payload.stats.estimated,
+      executors: payload.executors.length
+    },
+    _structured: payload
+  };
+}
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
+}
+var HOST_CONVERSATION_KEYS = [
+  "conversation_id",
+  "conversationId",
+  "cascade_id",
+  "cascadeId",
+  "session_id",
+  "sessionId"
+];
+function isRecord3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function metaConversationId(meta, depth = 0) {
+  if (!isRecord3(meta) || depth > 4) return null;
+  for (const key of HOST_CONVERSATION_KEYS) {
+    const value = meta[key];
+    const id = normalizeConversationId(value);
+    if (id) return id;
+  }
+  for (const value of Object.values(meta)) {
+    if (isRecord3(value)) {
+      const nested = metaConversationId(value, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+function toolCallMeta(req, params) {
+  const merged = {};
+  for (const source of [req._meta, req.extra, params._meta, params.meta, params.extra]) {
+    if (isRecord3(source)) Object.assign(merged, source);
+  }
+  return merged;
+}
+function conversationFromArgs(args) {
+  for (const key of HOST_CONVERSATION_KEYS) {
+    const id = normalizeConversationId(args[key]);
+    if (id) return id;
+  }
+  return null;
+}
+function resolvePanelConversation(args, meta) {
+  const explicit = conversationFromArgs(args);
+  const host = explicit ? null : metaConversationId(meta);
+  return { explicit, host };
+}
+function hasPanelOpenArguments(args) {
+  for (const key of [
+    "project_root",
+    "projectRoot",
+    "cwd",
+    "batch_id",
+    "batchId",
+    "job_id",
+    "jobId",
+    "conversation_id",
+    "conversationId",
+    "cascade_id",
+    "cascadeId",
+    "session_id",
+    "sessionId"
+  ]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return true;
+  }
+  return args.auto_follow === true || args.autoFollow === true;
+}
+function resolveOpenPanelOwner(manager, args, explicit, host) {
+  if (explicit) return { conversationId: explicit, source: "explicit" };
+  if (host) return { conversationId: host, source: "host" };
+  if (!hasPanelOpenArguments(args)) {
+    return { conversationId: null, source: "none" };
+  }
+  const intent = freshPanelOpenIntent(manager.stateDir, {
+    now: manager.now(),
+    projectRoot: args.project_root ?? args.projectRoot ?? args.cwd ?? null,
+    batchId: args.batch_id ?? args.batchId ?? null
+  });
+  if (intent) return { conversationId: intent.conversation_id, source: "host" };
+  return { conversationId: null, source: "none" };
+}
+function resolvePanelSession(args, meta) {
+  return resolvePanelConversation(args, meta);
 }
 var MCPServer = class _MCPServer {
   manager;
@@ -9191,6 +16872,16 @@ var MCPServer = class _MCPServer {
     this.manager.setCockpitStateBuilder(
       (options) => buildCockpitState(this.manager, this.monitor, options)
     );
+  }
+  /**
+   * A sidebar-title toggle must take effect immediately: fire a background
+   * re-sync of every tracked conversation after the setting is persisted.
+   */
+  syncSidebarTitlesIfPatched(patch) {
+    if (!isRecord3(patch) || !("sidebar_title_status" in patch)) return;
+    void syncAllSidebarTitles(this.manager.stateDir, {
+      env: process.env
+    }).catch(() => void 0);
   }
   async handleRequest(req) {
     const reqId = req.id ?? null;
@@ -9261,17 +16952,17 @@ var MCPServer = class _MCPServer {
       if (method === "tools/call") {
         const name = params.name ?? "";
         const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
-        const result = await this.callTool(name, args);
+        const result = await this.callTool(name, args, toolCallMeta(req, params));
         if (result && typeof result === "object" && result._content !== null && result._content !== void 0 && result._structured !== null && result._structured !== void 0) {
           return _MCPServer.ok(reqId, {
             content: [{ type: "text", text: JSON.stringify(result._content, null, 2) }],
             structuredContent: result._structured,
-            isError: false
+            isError: result._isError === true
           });
         }
         return _MCPServer.ok(reqId, {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          isError: false
+          isError: result && typeof result === "object" && result._isError === true
         });
       }
       return _MCPServer.err(reqId, -32601, `Method not found: ${method}`);
@@ -9285,9 +16976,13 @@ var MCPServer = class _MCPServer {
       return _MCPServer.err(reqId, -32e3, errorMessage(error));
     }
   }
-  async callTool(name, args) {
+  async callTool(name, args, meta = {}) {
+    const { explicit: explicitConversationId, host: hostMetaConversationId } = resolvePanelSession(args, meta);
+    const autoFollow = args.auto_follow === true || args.autoFollow === true;
+    const hostConversationId = autoFollow && !explicitConversationId ? null : hostMetaConversationId;
+    const requestedConversationId = explicitConversationId ?? hostConversationId;
     if (name === "dispatch_task") {
-      return this.manager.dispatchTask({
+      const result = this.manager.dispatchTask({
         executor: args.executor,
         prompt: args.prompt,
         cwd: args.cwd,
@@ -9305,8 +17000,20 @@ var MCPServer = class _MCPServer {
         maxConsecutiveErrors: args.max_consecutive_errors ?? null,
         maxTurns: args.max_turns ?? null,
         allowedPaths: args.allowed_paths ?? null,
-        originConversationId: this.manager.currentConversationId()
+        // Only an explicit tool argument may claim the wake origin. Host
+        // transport metadata is used for panel focus, never for wake routing.
+        originConversationId: explicitConversationId ?? this.manager.currentConversationId()
       });
+      const pending = pendingCompletionSummary(
+        listPendingCompletions(
+          this.manager.stateDir,
+          explicitConversationId ?? this.manager.currentConversationId()
+        )
+      );
+      if (pending.length > 0) {
+        result.pending_completions = pending;
+      }
+      return result;
     }
     if (name === "wait_or_poll") {
       const jobs = await this.manager.waitOrPoll(args.job_ids, args.wait_seconds ?? 20);
@@ -9328,10 +17035,11 @@ var MCPServer = class _MCPServer {
       });
     }
     if (name === "get_task_details") {
-      return this.manager.getTaskDetails(args.job_id, {
+      return this.manager.get_task_details(args.job_id, {
         includeDiff: Boolean(args.include_diff ?? false),
         diffMaxLines: Number(args.diff_max_lines ?? 250),
-        logTailLines: Number(args.log_tail_lines ?? 60)
+        includeLogs: Boolean(args.include_logs ?? false),
+        logTailLines: args.log_tail_lines !== void 0 && args.log_tail_lines !== null ? Number(args.log_tail_lines) : void 0
       });
     }
     if (name === "merge_worktree") {
@@ -9341,26 +17049,93 @@ var MCPServer = class _MCPServer {
       return this.manager.manageJob(
         args.action,
         args.job_id ?? null,
-        Number(args.limit ?? 20)
+        Number(args.limit ?? 20),
+        { reason: args.reason ?? null }
       );
     }
     if (name === "open_dashboard" || name === "open_side_panel") {
+      const sidePanel = name === "open_side_panel";
+      const owner = sidePanel ? resolveOpenPanelOwner(
+        this.manager,
+        args,
+        explicitConversationId,
+        hostConversationId
+      ) : {
+        conversationId: requestedConversationId,
+        source: explicitConversationId ? "explicit" : hostConversationId ? "host" : "none"
+      };
+      const unbound = sidePanel && owner.conversationId === null;
+      const openedAt = unbound ? this.manager.now() : null;
       return dashboardPayload(this.manager, {
-        surface: name === "open_side_panel" ? "side_panel" : "inline",
+        surface: sidePanel ? "side_panel" : "inline",
         projectRoot: args.project_root ?? null,
         cwd: args.cwd ?? null,
         batchId: args.batch_id ?? null,
         jobId: args.job_id ?? null,
+        scope: sidePanel || owner.conversationId ? "session" : args.scope ?? null,
+        conversationId: owner.conversationId,
+        conversationSource: owner.source,
+        unbound,
+        openedAt,
+        // A bare manual open must not leak the sticky project's jobs either: the
+        // scope is the unbound sentinel, and auto-follow only starts after the
+        // user picks a session or turns on "Follow active session".
+        autoFollow: unbound ? false : autoFollow,
         limit: Number(args.limit ?? 40)
       });
     }
     if (name === "app_get_dashboard_state") {
+      const unboundSinceRaw = args.unbound_since;
+      const unboundSince = typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw) ? unboundSinceRaw : null;
+      const requestIsUnbound = unboundSince !== null && !requestedConversationId;
+      const boundPanel = requestIsUnbound ? panelActivitySince(this.manager.stateDir, unboundSince) : null;
+      const unbound = requestIsUnbound && boundPanel === null;
+      const dashboardSource = explicitConversationId ? "explicit" : hostConversationId || boundPanel ? "host" : null;
+      const autoTarget = !unbound && autoFollow && !requestedConversationId ? resolveAutoFollowTarget(this.manager, this.monitor, {
+        fallbackProjectRoot: args.project_root ?? null
+      }) : null;
+      const effectiveConversationId = unbound ? null : requestedConversationId ?? boundPanel?.conversation_id ?? autoTarget?.conversationId ?? null;
+      const effectiveProjectRoot = unbound ? args.project_root ?? null : boundPanel?.project_root ?? autoTarget?.projectRoot ?? args.project_root ?? null;
       const state = this.manager.getDashboardState({
         limit: Number(args.limit ?? 40),
         selectedJobId: args.selected_job_id ?? null,
         batchId: args.batch_id ?? null,
-        projectRoot: args.project_root ?? null
+        // Auto-follow ignores the sticky project filter; the resolved session's
+        // own project scopes the jobs/project header instead.
+        projectRoot: effectiveProjectRoot,
+        scope: args.scope ?? (dashboardSource || effectiveConversationId || autoFollow || unbound ? "session" : null),
+        conversationId: unbound ? UNBOUND_CONVERSATION_SENTINEL : effectiveConversationId,
+        autoFollow: !unbound && autoFollow && !effectiveConversationId
       });
+      if (unbound && state.session && typeof state.session === "object") {
+        state.session.conversation_id = null;
+        state.session.title = null;
+      }
+      if (state.session && typeof state.session === "object") {
+        state.session.source = unbound ? "unbound" : dashboardSource ?? autoTarget?.source ?? (state.session.conversation_id ? "bound" : "none");
+        state.session.pinned = !unbound && dashboardSource !== null;
+        state.session.unbound = unbound;
+        state.session.opened_at = unbound ? unboundSince : null;
+        state.session.auto_follow = !unbound && autoFollow && dashboardSource === null;
+        state.session.project_root = effectiveProjectRoot;
+        if (!Array.isArray(state.session.recent_sessions)) {
+          state.session.recent_sessions = [];
+        }
+      }
+      if ((autoFollow || unbound) && dashboardSource === null) {
+        const cockpit = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          conversationId: requestedConversationId,
+          hostConversationId,
+          scope: "session",
+          limit: Number(args.limit ?? 40),
+          autoFollow: unbound ? false : true,
+          unboundSince: unbound ? unboundSince : null
+        });
+        if (state.session && typeof state.session === "object") {
+          state.session.recent_sessions = cockpit.session.recent_sessions;
+        }
+      }
       const summary = {
         generated_at: state.generated_at,
         active_project: state.active_project ?? null,
@@ -9370,14 +17145,93 @@ var MCPServer = class _MCPServer {
       return { _content: summary, _structured: state };
     }
     if (name === "app_job_action") {
+      if (args.action === "report_pending" || args.action === "dismiss_pending") {
+        const rawConversationId = requestedConversationId ?? this.manager.currentConversationId();
+        const conversationId = typeof rawConversationId === "string" && rawConversationId.trim() ? rawConversationId.trim() : null;
+        const rawPendingId = args.pending_id ?? args.pendingId ?? args.job_id ?? null;
+        const pendingId = typeof rawPendingId === "string" && rawPendingId.trim() ? rawPendingId.trim() : null;
+        const rawPendingIds = args.pending_ids ?? args.pendingIds;
+        const pendingIds = Array.isArray(rawPendingIds) ? rawPendingIds.map((value) => String(value ?? "").trim()).filter(Boolean) : [];
+        let outcome;
+        try {
+          if (args.action === "report_pending") {
+            const reported = await reportPendingCompletions({
+              stateDir: this.manager.stateDir,
+              conversationId,
+              id: pendingId,
+              ids: pendingIds
+            });
+            outcome = {
+              ok: reported.ok,
+              reported: pendingCompletionSummary(reported.reported),
+              detail: reported.detail
+            };
+          } else {
+            if (!conversationId && !pendingId && pendingIds.length === 0) {
+              outcome = {
+                ok: false,
+                confirmed: [],
+                detail: "conversation_id or pending_id/pending_ids is required to dismiss pending completions"
+              };
+            } else {
+              const confirmed = confirmPendingCompletions(this.manager.stateDir, {
+                conversationId,
+                id: pendingId,
+                ids: pendingIds,
+                confirmedBy: "dismissed"
+              });
+              if (confirmed.length > 0) {
+                void syncSidebarTitleForConversation(
+                  this.manager.stateDir,
+                  conversationId,
+                  { env: this.manager.environment() }
+                );
+              }
+              outcome = {
+                ok: true,
+                confirmed: pendingCompletionSummary(confirmed),
+                detail: confirmed.length ? "dismissed" : "no pending completions"
+              };
+            }
+          }
+        } catch (error) {
+          outcome = { ok: false, detail: errorMessage(error) };
+        }
+        const cockpitState = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          batchId: args.batch_id ?? null,
+          window: args.window ?? null,
+          conversationId: explicitConversationId,
+          hostConversationId,
+          limit: Number(args.limit ?? 40),
+          selectedJobId: args.selected_job_id ?? null
+        });
+        return {
+          _content: {
+            ...outcome,
+            ok: outcome.ok,
+            action: args.action,
+            conversation_id: conversationId,
+            pending_ids: pendingIds
+          },
+          _structured: cockpitState,
+          _isError: outcome.ok !== true
+        };
+      }
       if (args.action === "get_cockpit_state") {
+        const unboundSinceRaw2 = args.unbound_since;
+        const unboundSince2 = typeof unboundSinceRaw2 === "number" && Number.isFinite(unboundSinceRaw2) ? unboundSinceRaw2 : null;
         const cockpitState = buildCockpitState(this.manager, this.monitor, {
           projectRoot: args.project_root ?? null,
           batchId: args.batch_id ?? null,
           window: args.window ?? null,
-          conversationId: args.conversation_id ?? null,
+          conversationId: explicitConversationId,
+          hostConversationId,
+          scope: args.scope ?? null,
           limit: Number(args.limit ?? 40),
-          selectedJobId: args.selected_job_id ?? null
+          selectedJobId: args.selected_job_id ?? null,
+          autoFollow,
+          unboundSince: unboundSince2 !== null && !explicitConversationId && !hostConversationId ? unboundSince2 : null
         });
         return {
           _content: {
@@ -9388,27 +17242,188 @@ var MCPServer = class _MCPServer {
           _structured: cockpitState
         };
       }
-      if (args.action === "update_monitor_settings") {
-        this.monitor.updateSettings(args.settings ?? {});
-        const cockpitState = buildCockpitState(this.manager, this.monitor, {
-          projectRoot: args.project_root ?? null,
-          batchId: args.batch_id ?? null,
-          window: args.window ?? null,
-          conversationId: args.conversation_id ?? null,
-          limit: Number(args.limit ?? 40),
-          selectedJobId: args.selected_job_id ?? null
-        });
-        return {
-          _content: {
+      if (args.action === "update_settings" || args.action === "update_monitor_settings") {
+        const settingsPatch = args.settings;
+        if (args.action === "update_settings" && (typeof settingsPatch !== "object" || settingsPatch === null || Array.isArray(settingsPatch))) {
+          return {
+            ok: false,
+            action: args.action,
+            error: "settings must be an object.",
+            _isError: true
+          };
+        }
+        try {
+          const savedSettings = this.monitor.updateSettings(settingsPatch ?? {});
+          this.syncSidebarTitlesIfPatched(settingsPatch);
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId: explicitConversationId,
+            hostConversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null
+          });
+          const settings = { ...cockpitState.settings };
+          for (const key of Object.keys(settingsPatch ?? {})) {
+            if (!(key in settings) && key in savedSettings) {
+              settings[key] = savedSettings[key];
+            }
+          }
+          cockpitState.settings = settings;
+          if (cockpitState.context && typeof cockpitState.context === "object") {
+            cockpitState.context.settings = {
+              ...cockpitState.context.settings ?? {},
+              ...settings
+            };
+          }
+          cockpitState.default_executor = String(settings.default_executor ?? "dsh");
+          cockpitState.delegation_granularity = String(
+            settings.delegation_granularity ?? "balanced"
+          );
+          const settingsSummary = {
+            delegation_granularity: settings.delegation_granularity,
+            default_executor: settings.default_executor,
+            context_warn_pct: settings.context_warn_pct,
+            context_critical_pct: settings.context_critical_pct,
+            ttl_warning_enabled: settings.ttl_warning_enabled,
+            ttl_warning_minutes: settings.ttl_warning_minutes,
+            language: settings.language,
+            developer_tools_enabled: settings.developer_tools_enabled,
+            sidebar_title_status: settings.sidebar_title_status,
+            env_overrides: settings.env_overrides ?? {}
+          };
+          return {
             ok: true,
-            action: "update_monitor_settings",
-            priority_state: cockpitState.priority_state,
-            jobs: cockpitState.dashboard.summary.total
-          },
-          _structured: cockpitState
-        };
+            action: args.action,
+            settings,
+            settings_summary: settingsSummary,
+            _content: {
+              ok: true,
+              action: args.action,
+              settings,
+              settings_summary: settingsSummary,
+              default_executor: cockpitState.default_executor,
+              delegation_granularity: cockpitState.delegation_granularity,
+              priority_state: cockpitState.priority_state,
+              jobs: cockpitState.dashboard.summary.total
+            },
+            _structured: cockpitState
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: args.action,
+            error: errorMessage(error),
+            _isError: true
+          };
+        }
       }
-      return this.manager.appJobAction({
+      if (args.action === "probe_executors") {
+        try {
+          const capabilities = await probeEnvironmentCapabilitiesAsync({
+            forceRefresh: args.force_refresh !== false,
+            env: this.manager.environment(),
+            stateDir: this.manager.stateDir,
+            pluginRoot: this.manager.pluginRoot,
+            defaultExecutor: this.manager.getDefaultExecutor()
+          });
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId: explicitConversationId,
+            hostConversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null
+          });
+          cockpitState.executors = capabilities.executors ?? [];
+          cockpitState.capabilities = capabilities;
+          return {
+            ok: true,
+            action: "probe_executors",
+            executors: capabilities.executors ?? [],
+            capabilities,
+            _content: {
+              ok: true,
+              action: "probe_executors",
+              executors: capabilities.executors ?? [],
+              capabilities
+            },
+            _structured: cockpitState
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: "probe_executors",
+            error: errorMessage(error),
+            _isError: true
+          };
+        }
+      }
+      if (args.action === "dismiss_attention") {
+        const jobId = String(args.job_id ?? "").trim();
+        if (!jobId) {
+          return {
+            ok: false,
+            action: "dismiss_attention",
+            error: "job_id is required for dismiss_attention.",
+            _isError: true
+          };
+        }
+        try {
+          const conversationId = requestedConversationId ?? this.manager.resolveAutoFollowConversation(args.project_root ?? null);
+          const dismissed = dismissAttention(this.manager.stateDir, {
+            jobId,
+            nodeId: args.node_id ?? null,
+            conversationId,
+            dismissedAt: this.manager.now()
+          });
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null
+          });
+          return {
+            ok: true,
+            action: "dismiss_attention",
+            dismissed,
+            attention_open_count: cockpitState.attention_open_count,
+            _content: {
+              ok: true,
+              action: "dismiss_attention",
+              dismissed,
+              attention_open_count: cockpitState.attention_open_count
+            },
+            _structured: cockpitState
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: "dismiss_attention",
+            error: errorMessage(error),
+            _isError: true
+          };
+        }
+      }
+      const unboundSinceRaw = args.unbound_since;
+      const unboundSince = typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw) ? unboundSinceRaw : null;
+      const requestIsUnbound = unboundSince !== null && !requestedConversationId;
+      const boundPanel = requestIsUnbound ? panelActivitySince(this.manager.stateDir, unboundSince) : null;
+      const unbound = requestIsUnbound && boundPanel === null;
+      const autoTarget = !unbound && autoFollow && !requestedConversationId && args.action === "refresh" ? resolveAutoFollowTarget(this.manager, this.monitor, {
+        fallbackProjectRoot: args.project_root ?? null,
+        window: args.window ?? null
+      }) : null;
+      const effectiveProjectRoot = boundPanel?.project_root ?? autoTarget?.projectRoot ?? args.project_root ?? null;
+      const effectiveConversationId = unbound ? UNBOUND_CONVERSATION_SENTINEL : requestedConversationId ?? boundPanel?.conversation_id ?? autoTarget?.conversationId ?? null;
+      const result = this.manager.appJobAction({
         action: args.action,
         jobId: args.job_id ?? null,
         granularity: args.granularity ?? null,
@@ -9417,26 +17432,114 @@ var MCPServer = class _MCPServer {
         diffMaxLines: Number(args.diff_max_lines ?? 250),
         logTailLines: Number(args.log_tail_lines ?? 80),
         surface: args.surface ?? "inline",
-        projectRoot: args.project_root ?? null,
+        projectRoot: effectiveProjectRoot,
         batchId: args.batch_id ?? null,
         selectedJobId: args.selected_job_id ?? null,
         limit: Number(args.limit ?? 40),
         window: args.window ?? null,
-        conversationId: args.conversation_id ?? null
+        conversationId: effectiveConversationId,
+        scope: args.scope ?? null,
+        settings: args.settings ?? null,
+        nodeId: args.node_id ?? null,
+        forceRefresh: args.force_refresh !== false,
+        autoFollow: !unbound && autoFollow && !effectiveConversationId,
+        unboundSince: unbound ? unboundSince : null
       });
+      if (isRecord3(result?._structured)) {
+        const dashboardState = result._structured;
+        if (isRecord3(dashboardState.session)) {
+          if (unbound) {
+            dashboardState.session.conversation_id = null;
+            dashboardState.session.title = null;
+            dashboardState.session.source = "unbound";
+            dashboardState.session.pinned = false;
+            dashboardState.session.unbound = true;
+            dashboardState.session.opened_at = unboundSince;
+          } else {
+            dashboardState.session.unbound = false;
+            dashboardState.session.opened_at = null;
+            if (boundPanel) {
+              dashboardState.session.conversation_id = boundPanel.conversation_id;
+              dashboardState.session.source = "host";
+              dashboardState.session.pinned = true;
+            }
+          }
+        }
+      }
+      return result;
     }
     if (name === "app_context_monitor_action") {
       const action = args.action;
       if (action === "update_settings") {
         this.monitor.updateSettings(args.settings ?? {});
+        this.syncSidebarTitlesIfPatched(args.settings);
       } else if (action !== "refresh") {
         throw new Error(`Unknown context monitor action: ${action}`);
       }
       return contextMonitorPayload(this.monitor, {
-        conversationId: args.conversation_id ?? null,
+        conversationId: requestedConversationId,
         window: args.window ?? null,
         projectRoot: args.project_root ?? null
       });
+    }
+    if (name === "app_trajectory_action") {
+      const action = args.action;
+      if (action === "refresh") {
+        return trajectoryPayload(this.monitor, {
+          conversationId: requestedConversationId,
+          projectRoot: args.project_root ?? null,
+          limit: Number(args.limit ?? 160),
+          beforeStep: args.before_step === null || args.before_step === void 0 ? null : Number(args.before_step)
+        });
+      }
+      if (action === "step_detail") {
+        const conversationId = String(requestedConversationId ?? "");
+        const stepIndex = Number(args.step_index);
+        if (!conversationId) {
+          throw new Error("step_detail requires conversation_id");
+        }
+        if (!Number.isFinite(stepIndex)) {
+          throw new Error("step_detail requires step_index");
+        }
+        const detail = this.monitor.trajectoryStepDetail(conversationId, Math.trunc(stepIndex));
+        if (detail === null) {
+          throw new Error(`Unknown trajectory step: ${conversationId}#${stepIndex}`);
+        }
+        return {
+          _content: {
+            surface: detail.surface,
+            conversation_id: detail.conversation_id,
+            step_index: detail.step_index,
+            kind: detail.kind,
+            label: detail.label,
+            text_len: detail.text.length,
+            thinking_len: detail.thinking.length,
+            tool_calls: detail.tool_calls.length
+          },
+          _structured: detail
+        };
+      }
+      if (action === "executor_detail") {
+        const jobId = String(args.job_id ?? "");
+        if (!jobId) {
+          throw new Error("executor_detail requires job_id");
+        }
+        const detail = this.monitor.trajectoryExecutorDetail(jobId);
+        if (detail === null) {
+          throw new Error(`Unknown executor job: ${jobId}`);
+        }
+        return {
+          _content: {
+            surface: detail.surface,
+            job_id: detail.job_id,
+            stdout_len: detail.stdout.length,
+            stderr_len: detail.stderr.length,
+            truncated: detail.truncated
+          },
+          _structured: detail
+        };
+      }
+      throw new Error(`Unknown trajectory action: ${action}`);
     }
     throw new Error(`Unknown tool: ${name}`);
   }
@@ -9451,7 +17554,7 @@ async function writeResponse(response) {
   const payload = `${JSON.stringify(response)}
 `;
   if (!process.stdout.write(payload)) {
-    await new Promise((resolve7) => process.stdout.once("drain", resolve7));
+    await new Promise((resolve8) => process.stdout.once("drain", resolve8));
   }
 }
 async function main() {
@@ -9460,7 +17563,7 @@ async function main() {
       process.exit(0);
     }
   });
-  const manager = new JobManager(ensureStateDir(resolveStateDir3()));
+  const manager = new JobManager(ensureStateDir(resolveStateDir4()));
   const server = new MCPServer(manager);
   const bridge = new CockpitHttpBridge(manager, server.monitor);
   let notifier = null;
@@ -9522,7 +17625,7 @@ async function main() {
   await shutdown(0);
 }
 function isEntrypoint() {
-  const base = path10.basename(process.argv[1] ?? "");
+  const base = path19.basename(process.argv[1] ?? "");
   return base === "server.mjs" && fileURLToPath3(import.meta.url).endsWith("server.mjs");
 }
 if (isEntrypoint()) {
@@ -9543,5 +17646,6 @@ export {
   ensureServerStateDir,
   loadDashboardHtml,
   main,
-  resolveStateDir3 as resolveStateDir
+  metaConversationId,
+  resolveStateDir4 as resolveStateDir
 };

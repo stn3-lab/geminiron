@@ -268,7 +268,7 @@ export class ContextLedger {
         <div class="gi-ledger-sub">仅承担决策、拆分与验收</div>
       </div>
       <div class="gi-ledger-card">
-        <div class="gi-ledger-label"><span>本地执行器 Codex / Claude</span><span class="mono">${ledger.localTurns} 轮</span></div>
+        <div class="gi-ledger-label"><span>本地执行器 DSH / Claude / Codex</span><span class="mono">${ledger.localTurns} 轮</span></div>
         <div class="gi-ledger-value">${formatK(ledger.localTokens)}</div>
         <div class="gi-ledger-sub">${ledger.localCost === null ? "零主会话膨胀" : `估算 ${formatMoney(ledger.localCost)} · 零主会话膨胀`}</div>
       </div>`;

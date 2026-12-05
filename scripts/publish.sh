@@ -68,6 +68,7 @@ rsync -a --delete \
   --exclude '/src/' \
   --exclude '/tests/' \
   --exclude '/.test-dist/' \
+  --exclude '/.scratch-sketch/' \
   --exclude '/scripts/' \
   --exclude '/package.json' \
   --exclude '/package-lock.json' \

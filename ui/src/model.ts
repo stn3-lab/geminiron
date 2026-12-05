@@ -72,6 +72,10 @@ export interface Job extends FlowJobLike {
   currentStep: StepInfo | null;
   steps: StepInfo[];
   changedFiles: ChangedFile[];
+  /** Raw `git diff --stat` body retained for exact +add/-del rendering. */
+  diffStat: string;
+  originConversationId: string | null;
+  wakeDeferredAt: number | null;
   worktree: WorktreeInfo | null;
   worktreeStatus: string;
   timeoutSec: number | null;
@@ -113,6 +117,7 @@ export interface ActiveProject {
 }
 
 export interface ExecutorCapabilities {
+  dsh: boolean;
   claude: boolean;
   codex: boolean;
   agentapi: boolean;

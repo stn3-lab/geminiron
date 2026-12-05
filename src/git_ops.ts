@@ -5,6 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { safeRealpath } from "./utils";
 
@@ -14,12 +15,21 @@ export interface GitResult {
   stderr: string;
 }
 
-function runGit(cwd: string, args: string[], timeout = 30_000): GitResult {
-  const result = spawnSync("git", args, {
+function runGit(
+  cwd: string,
+  args: string[],
+  timeout = 30_000,
+  env?: NodeJS.ProcessEnv,
+): GitResult {
+  // Keep non-ASCII paths verbatim in status/diff/ls-files/numstat output.
+  // Without this Git C-quotes them as octal escapes, which breaks line counts
+  // and makes the cockpit unable to open the changed file.
+  const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
     cwd,
     encoding: "utf8",
     timeout,
     maxBuffer: 64 * 1024 * 1024,
+    env: env ?? process.env,
   });
   return {
     returncode: result.status ?? 1,
@@ -110,17 +120,182 @@ export function createWorktree(
   };
 }
 
+export interface ChangedFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
 export interface DiffSummary {
   is_git_repo: boolean;
   changed_files: string[];
   changed_files_total?: number;
+  /** Per-file numstat additions/deletions for the cockpit diff chips. */
+  changed_file_stats?: ChangedFileStat[];
   diff_stat: string;
   diff?: string;
   diff_truncated?: boolean;
 }
 
+interface DiffCacheEntry {
+  at: number;
+  value: DiffSummary;
+}
+
+// `git status`/`git diff --stat` walk the working tree, which is expensive on
+// large repos. The dashboard asks for the same directories on every poll, so
+// callers that can tolerate a little staleness opt in with `cacheTtlMs`.
+const DIFF_CACHE = new Map<string, DiffCacheEntry>();
+const DIFF_CACHE_LIMIT = 256;
+
+/** Forget memoized diff summaries (tests, or after a worktree is rewritten). */
+export function clearDiffSummaryCache(): void {
+  DIFF_CACHE.clear();
+  INCREMENTAL_CACHE.clear();
+}
+
+/**
+ * Invalidate cached diff summaries for one cwd (or every cwd when omitted).
+ *
+ * A summary cached while a job was running must not survive the transition to
+ * a terminal state; callers pass the job's effective and original cwds so a
+ * completed job always reports fresh `changed_file_stats` / `diff_stat`.
+ */
+export function invalidateDiffCache(cwd?: string): void {
+  if (cwd === undefined || cwd === "") {
+    DIFF_CACHE.clear();
+    INCREMENTAL_CACHE.clear();
+    return;
+  }
+  DIFF_CACHE.delete(cwd);
+  let resolved = cwd;
+  try {
+    resolved = fs.realpathSync(cwd);
+    if (resolved !== cwd) {
+      DIFF_CACHE.delete(resolved);
+    }
+  } catch {
+    // Missing cwd: the exact key removal above is all we can do.
+  }
+  const prefixes = new Set([`${cwd}\u0000`, `${resolved}\u0000`]);
+  for (const key of INCREMENTAL_CACHE.keys()) {
+    if ([...prefixes].some((prefix) => key.startsWith(prefix))) {
+      INCREMENTAL_CACHE.delete(key);
+    }
+  }
+}
+
+/** Number of lines in a small text file, or null for binary/oversized files. */
+function cheapLineCount(absPath: string, maxBytes = 256 * 1024): number | null {
+  try {
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return null;
+    const buffer = fs.readFileSync(absPath);
+    if (buffer.includes(0)) return null;
+    let lines = 0;
+    for (let index = 0; index < buffer.length; index += 1) {
+      if (buffer[index] === 0x0a) lines += 1;
+    }
+    if (buffer.length > 0 && buffer[buffer.length - 1] !== 0x0a) lines += 1;
+    return lines;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalize a `--numstat` path, collapsing rename notation to the new path. */
+function numstatPath(rawPath: string): string {
+  let value = rawPath.trim().replace(/^"|"$/g, "");
+  if (value.includes(" => ")) {
+    value = value.replace(/\{([^{}]*) => ([^{}]*)\}/g, "$2");
+    if (value.includes(" => ")) value = value.split(" => ").pop() ?? value;
+  }
+  return value.trim();
+}
+
+const MAX_STAT_UNTRACKED_FILES = 60;
+const MAX_STAT_UNTRACKED_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Collect per-file additions/deletions from `git diff --numstat`.
+ * `git diff HEAD` already folds staged + unstaged changes together. Untracked
+ * text files are line-counted cheaply (bounded file size / total scan budget)
+ * so brand-new files also show real `+N` counts instead of `+0`.
+ */
+function collectChangedFileStats(repoRoot: string): ChangedFileStat[] {
+  const stats = new Map<string, ChangedFileStat>();
+  let numstat = runGit(repoRoot, ["diff", "--numstat", "HEAD"]);
+  if (numstat.returncode !== 0) {
+    const unstaged = runGit(repoRoot, ["diff", "--numstat"]);
+    const staged = runGit(repoRoot, ["diff", "--cached", "--numstat"]);
+    numstat = {
+      returncode: 0,
+      stdout: [unstaged.stdout, staged.stdout].filter(Boolean).join("\n"),
+      stderr: "",
+    };
+  }
+  for (const line of splitLines(numstat.stdout)) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const path = numstatPath(parts.slice(2).join("\t"));
+    if (!path) continue;
+    const additions = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const deletions = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    const existing = stats.get(path);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += deletions;
+    } else {
+      stats.set(path, { path, additions, deletions });
+    }
+  }
+
+  const untracked = runGit(repoRoot, ["ls-files", "--others", "--exclude-standard"]);
+  let scannedBytes = 0;
+  let scannedFiles = 0;
+  for (const rawPath of splitLines(untracked.stdout)) {
+    if (scannedFiles >= MAX_STAT_UNTRACKED_FILES || scannedBytes >= MAX_STAT_UNTRACKED_BYTES) break;
+    const entry = rawPath.trim();
+    if (!entry || stats.has(entry)) continue;
+    const absPath = path.isAbsolute(entry) ? entry : path.join(repoRoot, entry);
+    let size = 0;
+    try {
+      size = fs.statSync(absPath).size;
+    } catch {
+      continue;
+    }
+    if (size > 256 * 1024) continue;
+    scannedFiles += 1;
+    scannedBytes += size;
+    const lines = cheapLineCount(absPath);
+    if (lines === null) continue;
+    stats.set(entry, { path: entry, additions: lines, deletions: 0 });
+  }
+
+  return [...stats.values()].sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function cloneDiffSummary(value: DiffSummary): DiffSummary {
+  return {
+    ...value,
+    changed_files: [...value.changed_files],
+    changed_file_stats: (value.changed_file_stats ?? []).map((stat) => ({ ...stat })),
+  };
+}
+
 /** Collect a concise changed-files list, diffstat, and optional bounded patch. */
-export function getDiffSummary(cwd: string, includeDiff = false, maxLines = 250): DiffSummary {
+export function getDiffSummary(
+  cwd: string,
+  includeDiff = false,
+  maxLines = 250,
+  cacheTtlMs = 0,
+): DiffSummary {
+  if (!includeDiff && cacheTtlMs > 0) {
+    const cached = DIFF_CACHE.get(cwd);
+    if (cached && Date.now() - cached.at < cacheTtlMs) {
+      return cloneDiffSummary(cached.value);
+    }
+  }
   const repoRoot = getRepoRoot(cwd);
   if (repoRoot === null) {
     return { is_git_repo: false, changed_files: [], diff_stat: "" };
@@ -139,8 +314,19 @@ export function getDiffSummary(cwd: string, includeDiff = false, maxLines = 250)
     is_git_repo: true,
     changed_files: changedFiles.slice(0, 80),
     changed_files_total: changedFiles.length,
+    changed_file_stats: collectChangedFileStats(repoRoot),
     diff_stat: diffStat,
   };
+
+  if (!includeDiff && cacheTtlMs > 0) {
+    if (DIFF_CACHE.size >= DIFF_CACHE_LIMIT) {
+      const oldest = DIFF_CACHE.keys().next();
+      if (!oldest.done) {
+        DIFF_CACHE.delete(oldest.value);
+      }
+    }
+    DIFF_CACHE.set(cwd, { at: Date.now(), value: result });
+  }
 
   if (includeDiff) {
     let patchText = runGit(repoRoot, ["diff", "HEAD"]).stdout;
@@ -159,6 +345,264 @@ export function getDiffSummary(cwd: string, includeDiff = false, maxLines = 250)
   }
 
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Incremental workspace snapshots (baseline -> current end tree)
+// ---------------------------------------------------------------------------
+
+export interface IncrementalDiffSummary extends DiffSummary {
+  is_git_repo: true;
+  baseline_tree: string;
+  end_tree: string;
+  changed_files_total: number;
+  insertions: number;
+  deletions: number;
+}
+
+interface IncrementalCacheEntry {
+  at: number;
+  value: IncrementalDiffSummary;
+}
+
+// Keyed by `<real cwd>\0<baseline tree>` so two jobs in the same workspace can
+// never share a baseline. Bounded and invalidated exactly like DIFF_CACHE.
+const INCREMENTAL_CACHE = new Map<string, IncrementalCacheEntry>();
+
+function incrementalCacheKey(cwd: string, baselineTree: string): string {
+  return `${cwd}\u0000${baselineTree}`;
+}
+
+/**
+ * Snapshot the whole workspace (tracked + staged + unstaged + untracked) into a
+ * Git tree object **without touching the real index or any working-tree file**.
+ *
+ * A throwaway `GIT_INDEX_FILE` is seeded from HEAD, then `git add -A` writes the
+ * current workspace state into it. The real `.git/index` is never opened by
+ * these commands, so concurrent jobs and the user's staged changes are safe.
+ */
+export function captureWorkspaceTree(cwd: string): string | null {
+  const repoRoot = getRepoRoot(cwd);
+  if (repoRoot === null) {
+    return null;
+  }
+  let tempDir: string;
+  try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-index-"));
+  } catch {
+    return null;
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_INDEX_FILE: path.join(tempDir, "index"),
+    // Read-only snapshot: never take optional locks the user could observe.
+    GIT_OPTIONAL_LOCKS: "0",
+  };
+  try {
+    // Seed the temp index from HEAD when the repo has a commit. An unborn HEAD
+    // is fine: `git add -A` then writes an all-new tree.
+    const head = runGit(repoRoot, ["rev-parse", "--verify", "HEAD"], 30_000, env);
+    if (head.returncode === 0) {
+      const readTree = runGit(repoRoot, ["read-tree", "HEAD"], 30_000, env);
+      if (readTree.returncode !== 0) {
+        return null;
+      }
+    }
+    // `-A` stages modifications, deletions and untracked files into the temp
+    // index only. `.gitignore` is respected, matching what the user can commit.
+    const add = runGit(repoRoot, ["add", "-A"], 120_000, env);
+    if (add.returncode !== 0) {
+      return null;
+    }
+    const writeTree = runGit(repoRoot, ["write-tree"], 30_000, env);
+    if (writeTree.returncode !== 0) {
+      return null;
+    }
+    const tree = writeTree.stdout.trim();
+    return /^[0-9a-f]{40,64}$/i.test(tree) ? tree : null;
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // Temp dirs are also reclaimed by the OS; never fail a job over this.
+    }
+  }
+}
+
+function treeExists(repoRoot: string, tree: string): boolean {
+  if (!/^[0-9a-f]{40,64}$/i.test(tree)) {
+    return false;
+  }
+  return runGit(repoRoot, ["cat-file", "-e", `${tree}^{tree}`]).returncode === 0;
+}
+
+/**
+ * Diff the current workspace against a previously captured baseline tree.
+ *
+ * Because both sides are real tree objects, existing uncommitted WIP is part of
+ * the baseline and therefore disappears from the result; only files touched
+ * after the snapshot show up. Untracked files are included, renames are folded
+ * to their new path (`-M`), and binary files are reported with real paths and
+ * zero-line counts (numstat prints `-` for them).
+ */
+/** Build a diff summary for an explicit immutable `baseline..end` tree pair. */
+function diffTrees(
+  repoRoot: string,
+  baselineTree: string,
+  endTree: string,
+  includeDiff: boolean,
+  maxLines: number,
+): IncrementalDiffSummary | null {
+  const numstat = runGit(repoRoot, [
+    "diff",
+    "--numstat",
+    "-M",
+    "--no-ext-diff",
+    baselineTree,
+    endTree,
+  ]);
+  if (numstat.returncode !== 0) {
+    return null;
+  }
+  const stats = new Map<string, ChangedFileStat>();
+  const changedFiles: string[] = [];
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of splitLines(numstat.stdout)) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const filePath = numstatPath(parts.slice(2).join("\t"));
+    if (!filePath) continue;
+    const additions = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const removed = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    insertions += additions;
+    deletions += removed;
+    if (!changedFiles.includes(filePath)) {
+      changedFiles.push(filePath);
+    }
+    const existing = stats.get(filePath);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += removed;
+    } else {
+      stats.set(filePath, { path: filePath, additions, deletions: removed });
+    }
+  }
+
+  const diffStat = runGit(repoRoot, [
+    "diff",
+    "--stat",
+    "-M",
+    "--no-ext-diff",
+    baselineTree,
+    endTree,
+  ]).stdout.trim();
+
+  const result: IncrementalDiffSummary = {
+    is_git_repo: true,
+    baseline_tree: baselineTree,
+    end_tree: endTree,
+    changed_files: changedFiles.slice(0, 200),
+    changed_files_total: changedFiles.length,
+    changed_file_stats: [...stats.values()].sort((left, right) =>
+      left.path.localeCompare(right.path),
+    ),
+    insertions,
+    deletions,
+    diff_stat: diffStat,
+  };
+
+  if (includeDiff) {
+    const patchText = runGit(repoRoot, [
+      "diff",
+      "-M",
+      "--no-ext-diff",
+      baselineTree,
+      endTree,
+    ]).stdout;
+    const lines = splitLines(patchText);
+    if (lines.length > maxLines) {
+      result.diff = `${lines.slice(0, maxLines).join("\n")}\n... [truncated ${
+        lines.length - maxLines
+      } lines]`;
+      result.diff_truncated = true;
+    } else {
+      result.diff = patchText;
+      result.diff_truncated = false;
+    }
+  }
+  return result;
+}
+
+export function getIncrementalDiffSummary(
+  cwd: string,
+  baselineTree: string,
+  includeDiff = false,
+  maxLines = 250,
+  cacheTtlMs = 0,
+): IncrementalDiffSummary | null {
+  if (!baselineTree) {
+    return null;
+  }
+  const repoRoot = getRepoRoot(cwd);
+  if (repoRoot === null || !treeExists(repoRoot, baselineTree)) {
+    return null;
+  }
+  const cacheKey = incrementalCacheKey(repoRoot, baselineTree);
+  if (!includeDiff && cacheTtlMs > 0) {
+    const cached = INCREMENTAL_CACHE.get(cacheKey);
+    if (cached && Date.now() - cached.at < cacheTtlMs) {
+      return cloneDiffSummary(cached.value) as IncrementalDiffSummary;
+    }
+  }
+
+  const endTree = captureWorkspaceTree(cwd);
+  if (endTree === null) {
+    return null;
+  }
+  const result = diffTrees(repoRoot, baselineTree, endTree, includeDiff, maxLines);
+  if (result === null) {
+    return null;
+  }
+
+  if (!includeDiff && cacheTtlMs > 0) {
+    if (INCREMENTAL_CACHE.size >= DIFF_CACHE_LIMIT) {
+      const oldest = INCREMENTAL_CACHE.keys().next();
+      if (!oldest.done) {
+        INCREMENTAL_CACHE.delete(oldest.value);
+      }
+    }
+    INCREMENTAL_CACHE.set(cacheKey, { at: Date.now(), value: result });
+  }
+  return result;
+}
+
+/**
+ * Diff two frozen tree objects directly.
+ *
+ * Used for terminal jobs whose `final_diff_summary` already recorded both the
+ * baseline and end tree: the patch must stay frozen even if the user keeps
+ * editing the live workspace after the task finished.
+ */
+export function getTreeRangeDiffSummary(
+  cwd: string,
+  baselineTree: string,
+  endTree: string,
+  includeDiff = false,
+  maxLines = 250,
+): IncrementalDiffSummary | null {
+  if (!baselineTree || !endTree) {
+    return null;
+  }
+  const repoRoot = getRepoRoot(cwd);
+  if (
+    repoRoot === null ||
+    !treeExists(repoRoot, baselineTree) ||
+    !treeExists(repoRoot, endTree)
+  ) {
+    return null;
+  }
+  return diffTrees(repoRoot, baselineTree, endTree, includeDiff, maxLines);
 }
 
 export interface ApplyWorktreeResult {
@@ -186,11 +630,15 @@ export function applyWorktreeToRepo(worktreeRoot: string, targetRepoRoot: string
 
   let patchBytes: Buffer;
   try {
-    const patchRes = spawnSync("git", ["diff", "--binary", "HEAD"], {
-      cwd: worktreeRoot,
-      timeout: 30_000,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    const patchRes = spawnSync(
+      "git",
+      ["-c", "core.quotePath=false", "diff", "--binary", "HEAD"],
+      {
+        cwd: worktreeRoot,
+        timeout: 30_000,
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
     patchBytes = (patchRes.stdout as Buffer | null) ?? Buffer.alloc(0);
   } finally {
     if (untrackedFiles.length > 0) {

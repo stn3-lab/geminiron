@@ -2,20 +2,20 @@
 name: self-improve
 description: >-
   Use this skill when the user asks to upgrade, fix, refactor, or add features to
-  the GeminIron plugin itself using Claude Code and Codex.
+  the GeminIron plugin itself using DeepSeek Harness (default), Claude Code, and Codex.
 ---
 
 # Self-Improving the GeminIron Plugin
 
-The GeminIron source repository is the Git checkout that contains this plugin (`plugin.json`, `src/`, `ui/`, `tests/`, `scripts/publish.sh`), and it is published to `~/.gemini/config/plugins/geminiron` via `./scripts/publish.sh` (override with `GEMINIRON_PLUGIN_DIR`). The runtime is TypeScript/Node.js **>= 18** (use Antigravity's built-in Node if `node` is not on `PATH`); `dist/*.mjs` has zero runtime npm dependencies.
+The GeminIron source repository is the Git checkout that contains this plugin (`plugin.json`, `src/`, `ui/`, `tests/`, `scripts/publish.sh`), and it is published to `~/.gemini/config/plugins/geminiron` via `./scripts/publish.sh` (override with `GEMINIRON_PLUGIN_DIR`). The runtime is TypeScript/Node.js **>= 18** (use Antigravity's built-in Node if `node` is not on `PATH`); `dist/*.mjs` has zero runtime npm dependencies. Strict delegation is enforced by default, so all plugin edits — including small fixes — go to a `dsh` job rather than direct AGY edits.
 
 ## Steps
 
 1. Set `cwd` to the GeminIron source repository root (the directory containing `plugin.json`).
 2. **Always use `use_worktree: true`** when editing plugin files so the working tree stays clean during parallel work.
-3. Dispatch implementation to `claude` or `codex` with explicit instructions to update/add unit tests in `tests/` and verify via:
+3. Dispatch implementation to `dsh` (default; omit `executor`) or explicitly to `claude`/`codex` with explicit instructions to update/add unit tests in `tests/` and verify via:
    `npm run typecheck && npm run build:all && npm test`. Use `timeout_sec=14400` (up to `86400`) and leave `idle_timeout_sec` at its `1080` default.
-4. Optionally dispatch a `role: "reviewer"` job on the worktree's `effective_cwd` using the other executor. After every dispatch, end the turn: GeminIron notifies this conversation once the job reaches a terminal state, so there is no waiter or polling to run. Use `get_task_details(..., log_tail_lines=...)` for bounded output and never read raw `stdout.log` / `stderr.log`.
+4. Optionally dispatch a `role: "reviewer"` job on the worktree's `effective_cwd` using a different engine than the implementer (for example a `dsh` implementation reviewed by `codex`). After every dispatch, end the turn: GeminIron notifies this conversation once the job reaches a terminal state, so there is no waiter or polling to run. Use `get_task_details(..., log_tail_lines=...)` for bounded output and never read raw `stdout.log` / `stderr.log`.
 5. Review `diff_stat` and `get_task_details(..., include_diff=true)`, then apply cleanly with `merge_worktree(job_id=..., cleanup=true)`.
 6. Run `./scripts/publish.sh` (pass `--build-ui` if `ui/` changed) from the GeminIron source repository root to run tests and sync changes to `~/.gemini/config/plugins/geminiron`.
 7. Remind the user if `dist/*`, `hooks.json`, or `mcp_config.json` changed: in Antigravity 2.0, toggle **GeminIron** (`geminiron`) off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.

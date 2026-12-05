@@ -83,6 +83,12 @@
     </div>
     <label class="wb-ctrl">数据集
       <select id="scenario">
+        <option value="v5_showcase">Session Cockpit v5 · 23 沉淀微宝石 / 真分叉合流</option>
+        <option value="v5_brain_idle">v5 Brain · idle 银灰静息</option>
+        <option value="v5_brain_working">v5 Brain · working 靛蓝活跃</option>
+        <option value="v5_brain_warning">v5 Brain · warning 琥珀预警</option>
+        <option value="v5_brain_error">v5 Brain · error 绯红告警</option>
+        <option value="complex_swarm">复杂多子任务编排 (5 子任务 · 并行分支/汇聚/停滞)</option>
         <option value="parallel_swarm">多子 Agent 并行执行中</option>
         <option value="post_compact">刚完成 /compact (31K 轻装态)</option>
         <option value="heavy_alerts">重上下文告警 (425K + 冷启动)</option>
@@ -100,15 +106,30 @@
     <label class="wb-ctrl">宽度
       <select id="width">
         <option value="390px">390px 窄栏</option>
+        <option value="420px">420px 极窄侧栏</option>
         <option value="440px" selected>440px 标准侧栏</option>
         <option value="640px">640px 宽侧栏</option>
-        <option value="960px">960px 宽屏</option>
+        <option value="760px">760px 宽屏</option>
+        <option value="960px">960px 超宽屏</option>
       </select>
     </label>
     <label class="wb-ctrl">主题
       <select id="theme">
         <option value="dark">Dark</option>
         <option value="light">Light</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">语言
+      <select id="language">
+        <option value="auto">跟随系统</option>
+        <option value="zh">简体中文</option>
+        <option value="en">English</option>
+      </select>
+    </label>
+    <label class="wb-ctrl">开发者工具
+      <select id="devtools">
+        <option value="off">关（隐藏轨迹/统计）</option>
+        <option value="on">开（显示轨迹/统计）</option>
       </select>
     </label>
     <label class="wb-ctrl">模拟延迟
@@ -153,7 +174,9 @@
     const surfaceEl = document.getElementById("surface");
     const widthEl = document.getElementById("width");
     const themeEl = document.getElementById("theme");
+    const languageEl = document.getElementById("language");
     const delayEl = document.getElementById("delay");
+    const devtoolsEl = document.getElementById("devtools");
     const frameWrap = document.getElementById("frame-wrap");
     const frame = document.getElementById("panel-frame");
     const rpcDrawer = document.getElementById("rpc-drawer");
@@ -221,6 +244,7 @@
             hostCapabilities: { openLinks: {}, serverTools: {}, logging: {}, message: { text: {} } },
             hostContext: {
               theme: themeEl.value,
+              locale: languageEl.value === "zh" ? "zh-CN" : languageEl.value === "en" ? "en-US" : "zh-CN",
               containerDimensions: { width: parseInt(widthEl.value, 10) || 440, height: 800 },
             },
           },
@@ -270,6 +294,13 @@
     }
 
     scenarioEl.addEventListener("change", () => reloadPanel(false));
+    devtoolsEl.addEventListener("change", () => {
+      responder(scenarioEl.value, surfaceEl.value, "app_job_action", {
+        action: "update_settings",
+        settings: { developer_tools_enabled: devtoolsEl.value === "on" },
+      });
+      reloadPanel(false);
+    });
     surfaceEl.addEventListener("change", () => {
       if (surfaceEl.value === "inline" && parseInt(widthEl.value, 10) < 640) {
         widthEl.value = "960px";
@@ -286,7 +317,17 @@
       sendToFrame({
         jsonrpc: "2.0",
         method: "ui/notifications/host-context-changed",
-        params: { theme: themeEl.value },
+        params: {
+          theme: themeEl.value,
+          locale: languageEl.value === "zh" ? "zh-CN" : languageEl.value === "en" ? "en-US" : "zh-CN",
+        },
+      });
+    });
+    languageEl.addEventListener("change", () => {
+      sendToFrame({
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { locale: languageEl.value === "zh" ? "zh-CN" : languageEl.value === "en" ? "en-US" : "zh-CN" },
       });
     });
     document.getElementById("btn-rebuild").addEventListener("click", () => reloadPanel(true));

@@ -3,12 +3,15 @@ name: delegate-and-review
 description: >-
   Use this skill for coding, debugging, refactoring, UI, or codebase exploration
   work when AGY should stay product-facing while delegating all execution to local
-  Claude Code and Codex CLI workers through GeminIron's geminiron_bridge MCP server and Agent Flow.
+  DeepSeek Harness (default), Claude Code, and Codex CLI workers through GeminIron's
+  geminiron_bridge MCP server and Agent Flow.
 ---
 
 # Product-First Delegation Workflow
 
-GeminIron is the execution backbone: AGY is the product lead, planner, dispatcher, and reviewer. Quick coherent single-repo fixes can stay in AGY to preserve the hot prefix cache; heavy, parallel, quota-offload, and cross-model review work belongs in an executor.
+GeminIron is the execution backbone: AGY is the product lead, planner, dispatcher, and reviewer. **All** code/UI/test/config edits — including small fixes — are delegated to an executor; AGY never reads source files into its high-base context window. Heavy, parallel, quota-offload, and cross-engine review work all go through `dispatch_task`.
+
+**Default executor is `dsh` (DeepSeek Harness).** `dispatch_task` defaults `executor` to `"dsh"` when it is omitted, so normal delegation needs no executor argument. Override the default with `GEMINIRON_DEFAULT_EXECUTOR` or `config.json` `{"default_executor": "..."}`. Use `executor: "claude"` or `"codex"` only for an explicit user request or a cross-engine review.
 
 ## Phase 0: Product Direction
 
@@ -20,7 +23,7 @@ GeminIron is the execution backbone: AGY is the product lead, planner, dispatche
 
 1. Identify the project root `cwd`.
 2. Dispatch a read-only explorer:
-   - `dispatch_task(executor="claude", role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")`
+   - `dispatch_task(role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")` — `executor` is omitted and defaults to `dsh`.
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
 3. Call `open_side_panel(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow** switches to and isolates the current project while the user watches progress in the always-visible side panel. This is the **default** surface; every argument is optional, so `{}` works from the side pane `+` menu and refreshes stay in Side Panel mode via `app_job_action(surface="side_panel")`. Use the workspace/project root, not a subdirectory; pass `project_root="__all__"` only for an explicit cross-project view. Do **not** call `open_dashboard` (inline card) by default — it gets folded into `Worked for xxm`, unmounts on conversation switch, and duplicates across turns. Only use `open_dashboard` when the user explicitly asks for an inline snapshot in chat.
 4. End the turn immediately. GeminIron wakes this conversation itself when the job finishes; there is nothing to wait on, schedule, or poll. Keep talking to the user in the meantime if they ask something — a completion never pre-empts an active answer.
@@ -36,7 +39,7 @@ Choose task boundaries by **natural problem boundaries**—architecture, file do
 
 ## Phase 2: Dispatch Execution
 
-Use **Delegation-Fit**: execute quick, coherent single-repository edits directly in AGY to keep Gemini's ~5-minute hot prefix cache warm. Delegate heavy or multi-file implementation, parallel worktree tasks, long test/build loops, quota offloading, and cross-model review through `dispatch_task`.
+Use **Default Delegate-All**: dispatch every workspace code, UI, test, and config edit — including small one-line fixes — to an executor through `dispatch_task` (default `dsh`). Reading source files into AGY permanently bloats every later turn ("compound token tax"); a cheap `dsh` job does the work without putting the file in AGY's window.
 
 Every dispatch must include:
 
@@ -54,7 +57,7 @@ Also:
 - Pass `allowed_paths=["server", "tests"]` when the task must stay inside a file domain; out-of-scope changes turn the `diff_scope` check and the verification gate to `warning`.
 - Every job payload includes `telemetry` (tokens, cache hit rate, turns, errors, cost) and `verification` (`gate_status`, `tests`/`typecheck`/`build`/`lint`/`diff_scope`, `diff_scope`, `review`). The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
 - Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and whenever state changes, so the always-visible side panel never shows another project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit user request for an in-chat snapshot.
-- The `hooks.json` PreToolUse guard always denies raw executor log reads. Direct edits to code/config files are allowed by default; when `GEMINIRON_STRICT_DELEGATE=1` is set they are denied outside `~/.gemini/antigravity/brain/`, and `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is the strict-mode bypass.
+- The `hooks.json` PreToolUse guard always denies raw executor log reads. Direct edits to code/config files are **denied by default** (strict delegation) outside `~/.gemini/antigravity/brain/`; opt out with `GEMINIRON_STRICT_DELEGATE=0` (`false`/`off`/`no`), and `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is the emergency bypass.
 
 ## Phase 3: Go Idle and Translate
 
@@ -67,18 +70,18 @@ Also:
 
 1. Inspect the structured `verification` block on the completed job: `gate_status` must be `passed`; look at the `tests`/`typecheck`/`build` checks, `diff_scope` (especially `outside_allowed_paths`), and `health_summary` at the batch level.
 2. If a fix or more verification is needed, use `resume_task(job_id=..., prompt="...")`; it inherits `batch_id`, `task_title`, `phase`, and the loop/budget limits. Override `phase="verify"` or `"review"` when the follow-up changes stage.
-3. Optionally dispatch an independent read-only review to the other engine:
-   - `dispatch_task(executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent review")`
-   - The implementation job's `verification.review` then tracks the reviewer (`pending` → `approved` / `changes_requested`) and `cross_reviewed` flags a different-engine review.
+3. Optionally dispatch an independent read-only review to a **different engine** than the implementer (`dsh` ↔ `codex`/`claude`):
+   - `dispatch_task(executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent cross-engine review")`
+   - A `dsh` implementer is best reviewed by `claude` or `codex`; a `claude`/`codex` implementer can be reviewed by `dsh`. The implementation job's `verification.review` then tracks the reviewer (`pending` → `approved` / `changes_requested`) and `cross_reviewed` flags a different-engine review.
 4. Keep review findings and decisions product-level; only include technical detail if the user asks.
 
 ## Phase 5: Merge, Verify, and Publish
 
 1. For worktree jobs, call `merge_worktree(job_id=..., cleanup=true)` after review.
 2. Use `get_task_details(..., include_diff=true)` only when a specific hunk must be inspected.
-3. For delegated work, let the executor complete the final verification run; quick coherent fixes executed directly can be verified in the same AGY turn.
+3. For delegated work, let the executor complete the final verification run and report its result.
 4. Report the product outcome, directly observed verification result, changed files in user terms, and any remaining risk. Do not expose raw `job_id`s or execution logs unless asked.
 
 ## Emergency Exception
 
-Direct work is allowed for quick coherent fixes, MCP bridge emergency recovery, or an explicit user request. Keep direct work narrow so the hot cache stays useful, and return to delegation for heavy or parallel work. Strict edit denial is opt-in with `GEMINIRON_STRICT_DELEGATE=1`.
+Direct edits are denied by default (strict delegation). They are allowed only for MCP bridge emergency recovery (`GEMINIRON_DIRECT_EDIT_EMERGENCY=1` or alias `AGY_DIRECT_EDIT_EMERGENCY=1`) or when the user explicitly opts out with `GEMINIRON_STRICT_DELEGATE=0`. Even then, keep direct work narrow and return to delegation immediately.

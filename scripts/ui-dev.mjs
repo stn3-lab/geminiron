@@ -161,6 +161,12 @@ export function isSameLoopbackOrigin(req, expectedPort) {
 export function isAllowedReadOnlyTool(toolName, args = {}) {
   const action = String(args?.action || "");
   if (toolName === "app_get_dashboard_state") return true;
+  if (
+    toolName === "app_trajectory_action" &&
+    ["refresh", "step_detail", "executor_detail"].includes(action)
+  ) {
+    return true;
+  }
   if (toolName === "app_context_monitor_action" && action === "refresh") return true;
   if (toolName === "app_job_action" && ["get_cockpit_state", "get_details", "refresh"].includes(action)) {
     return true;

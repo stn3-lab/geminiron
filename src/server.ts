@@ -1,4 +1,4 @@
-// Zero-dependency stdio MCP server exposing local Claude Code & Codex CLI executors.
+// Zero-dependency stdio MCP server exposing DeepSeek Harness, Claude Code, and Codex.
 //
 // 1:1 port of `server/server.py`: newline-delimited JSON-RPC 2.0 over stdio,
 // compact single-line responses, and snake_case wire payloads.
@@ -9,8 +9,26 @@ import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 
 import { ContextMonitor } from "./context_monitor";
-import { buildCockpitState, CockpitHttpBridge } from "./cockpit_bridge";
-import { startNotifier, type NotifierHandle } from "./notifier";
+import {
+  buildCockpitState,
+  CockpitHttpBridge,
+  resolveAutoFollowTarget,
+} from "./cockpit_bridge";
+import { normalizeConversationId } from "./conversation_id";
+import { probeEnvironmentCapabilitiesAsync } from "./capabilities";
+import { dismissAttention } from "./attention";
+import { syncAllSidebarTitles, syncSidebarTitleForConversation } from "./sidebar_title";
+import {
+  reportPendingCompletions,
+  startNotifier,
+  type NotifierHandle,
+} from "./notifier";
+import {
+  confirmPendingCompletions,
+  listPendingCompletions,
+  pendingCompletionSummary,
+  pruneStalePendingCompletions,
+} from "./pending_completions";
 import {
   ALL_PROJECTS_ROOT,
   JobManager,
@@ -18,6 +36,11 @@ import {
   resolveStateDir as resolveJobStateDir,
 } from "./jobs";
 import { PLUGIN_ROOT, SERVER_NAME, SERVER_VERSION } from "./constants";
+import {
+  freshPanelOpenIntent,
+  panelActivitySince,
+  UNBOUND_CONVERSATION_SENTINEL,
+} from "./panel_session";
 
 type Dict = Record<string, any>;
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -60,6 +83,22 @@ const LOOP_PROPERTIES = {
   },
 };
 
+const UNIFIED_SETTINGS_SCHEMA_PROPERTIES = {
+  delegation_granularity: { type: "string", enum: ["coarse", "balanced", "fine"] },
+  default_executor: { type: "string", enum: ["dsh", "claude", "codex"] },
+  context_warn_pct: { type: "integer", minimum: 30, maximum: 90 },
+  context_critical_pct: { type: "integer", minimum: 40, maximum: 98 },
+  ttl_warning_enabled: { type: "boolean" },
+  ttl_warning_minutes: { type: "integer", minimum: 1, maximum: 30 },
+  language: { type: "string", enum: ["auto", "zh", "en"] },
+  developer_tools_enabled: {
+    type: "boolean",
+    default: false,
+    description:
+      "Expose developer-only cockpit controls (default false; persisted in config.json).",
+  },
+};
+
 export const DASHBOARD_FALLBACK_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -85,8 +124,11 @@ export const DASHBOARD_FALLBACK_HTML = `<!doctype html>
 const DISPATCH_PROPERTIES = {
   executor: {
     type: "string",
-    enum: ["claude", "codex"],
-    description: "Which local agent CLI to invoke.",
+    enum: ["dsh", "claude", "codex"],
+    default: "dsh",
+    description:
+      "Which local agent CLI to invoke. Defaults to DeepSeek Harness (`dsh`) " +
+      "when omitted; `claude` and `codex` remain available.",
   },
   prompt: {
     type: "string",
@@ -161,12 +203,12 @@ export const TOOL_DEFINITIONS: Dict[] = [
     name: "dispatch_task",
     description:
       "Asynchronously dispatch a codebase exploration, implementation, testing, or code-review task " +
-      "to a local Claude Code (`claude -p`) or Codex CLI (`codex exec`) executor. Returns immediately " +
-      "with a job_id so long tasks never block or timeout.",
+      "to a local DeepSeek Harness (`dsh`, default), Claude Code, or Codex CLI executor. " +
+      "Returns immediately with a job_id so long tasks never block or timeout.",
     inputSchema: {
       type: "object",
       properties: { ...DISPATCH_PROPERTIES, ...LOOP_PROPERTIES },
-      required: ["executor", "prompt", "cwd"],
+      required: ["prompt", "cwd"],
     },
   },
   {
@@ -225,15 +267,25 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "get_task_details",
     description:
-      "Inspect longer summary output, bounded log tails, and optionally a bounded git diff " +
-      "for a specific job on demand.",
+      "Inspect bounded structured details for a job: status, telemetry, verification gates, " +
+      "diff scope, and the last message. `include_logs` (default false) or an explicit " +
+      "`log_tail_lines > 0` opts into capped log tails (600 chars/line, ~8KB stdout / ~4KB stderr).",
     inputSchema: {
       type: "object",
       properties: {
         job_id: { type: "string" },
         include_diff: { type: "boolean", default: false },
         diff_max_lines: { type: "integer", default: 250 },
-        log_tail_lines: { type: "integer", default: 60 },
+        include_logs: {
+          type: "boolean",
+          default: false,
+          description: "Include bounded stdout/stderr tails (default false to keep the payload small).",
+        },
+        log_tail_lines: {
+          type: "integer",
+          default: 0,
+          description: "Explicit >0 also enables bounded log tails (capped per line and in total).",
+        },
       },
       required: ["job_id"],
     },
@@ -258,15 +310,23 @@ export const TOOL_DEFINITIONS: Dict[] = [
   },
   {
     name: "manage_job",
-    description: "List recent jobs, cancel a running job, or clean up a job's temporary worktree.",
+    description:
+      "List recent jobs, cancel a running job, clean up a job's temporary worktree, or resolve a " +
+      "terminal failure. `resolve` is Main-Brain-only: it marks a failed/timed-out job as resolved " +
+      "in job metadata so the cockpit stops raising its attention (no manual user dismiss button).",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "cancel", "cleanup_worktree"],
+          enum: ["list", "cancel", "cleanup_worktree", "resolve"],
         },
         job_id: { type: "string" },
+        reason: {
+          type: "string",
+          description:
+            "Only for action='resolve': why the failure is considered handled. Persisted on the job.",
+        },
         limit: { type: "integer", default: 20 },
       },
       required: ["action"],
@@ -327,6 +387,16 @@ export const TOOL_DEFINITIONS: Dict[] = [
           description: "Optional scheduler batch to focus; '__all__' shows every batch.",
         },
         job_id: { type: "string", description: "Optional job to select." },
+        conversation_id: {
+          type: "string",
+          description:
+            "Optional conversation to pin the panel to. Omit to auto-follow the active conversation.",
+        },
+        auto_follow: {
+          type: "boolean",
+          description:
+            "Follow the globally freshest conversation across every project. Ignore the sticky project_root filter.",
+        },
         limit: { type: "integer", default: 40 },
       },
     },
@@ -344,6 +414,21 @@ export const TOOL_DEFINITIONS: Dict[] = [
         project_root: {
           type: "string",
           description: "Absolute path of the project to focus, or '__all__' for all projects.",
+        },
+        scope: {
+          type: "string",
+          enum: ["session", "project"],
+          description:
+            "Session scope shows every task from one conversation across batches; project keeps legacy batch behaviour.",
+        },
+        conversation_id: {
+          type: "string",
+          description: "Conversation to scope to when scope='session'.",
+        },
+        auto_follow: {
+          type: "boolean",
+          description:
+            "Follow the globally freshest live conversation across projects and scope to its project.",
         },
       },
     },
@@ -368,9 +453,25 @@ export const TOOL_DEFINITIONS: Dict[] = [
             "set_granularity",
             "get_cockpit_state",
             "update_monitor_settings",
+            "update_settings",
+            "probe_executors",
+            "dismiss_attention",
+            "report_pending",
+            "dismiss_pending",
           ],
         },
         job_id: { type: "string" },
+        pending_id: {
+          type: "string",
+          description:
+            "Pending completion id (usually the job id) for report_pending/dismiss_pending; omit to act on the whole current session.",
+        },
+        pending_ids: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Exact pending completion ids to report/dismiss in one merged wake-up. Omit to act on the whole current session.",
+        },
         granularity: {
           type: "string",
           enum: ["coarse", "balanced", "fine"],
@@ -385,6 +486,12 @@ export const TOOL_DEFINITIONS: Dict[] = [
           type: "string",
           description: "Optional conversation to focus for get_cockpit_state.",
         },
+        scope: {
+          type: "string",
+          enum: ["session", "project"],
+          description:
+            "Scope for cockpit/dashboard state. Side panel defaults to the current session.",
+        },
         theme: {
           type: "string",
           enum: ["auto", "light", "dark"],
@@ -398,11 +505,29 @@ export const TOOL_DEFINITIONS: Dict[] = [
           type: "string",
           description: "Project scope for refresh; '__all__' for all projects.",
         },
+        auto_follow: {
+          type: "boolean",
+          description:
+            "Follow the globally freshest live conversation across projects and scope to its project.",
+        },
         batch_id: { type: "string" },
         selected_job_id: { type: "string" },
         settings: {
           type: "object",
-          description: "Partial monitor settings patch for update_monitor_settings.",
+          description:
+            "Partial unified settings patch for update_settings/update_monitor_settings, " +
+            "including developer_tools_enabled.",
+          properties: UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
+          additionalProperties: true,
+        },
+        node_id: {
+          type: "string",
+          description: "Optional folded topology node id for dismiss_attention.",
+        },
+        force_refresh: {
+          type: "boolean",
+          default: true,
+          description: "Bypass the capability cache for probe_executors.",
         },
         limit: { type: "integer", default: 40 },
         surface: {
@@ -443,7 +568,9 @@ export const TOOL_DEFINITIONS: Dict[] = [
         },
         settings: {
           type: "object",
-          description: "Partial settings patch for update_settings.",
+          description: "Partial settings patch for update_settings, including developer_tools_enabled.",
+          properties: UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
+          additionalProperties: true,
         },
       },
       required: ["action"],
@@ -452,6 +579,48 @@ export const TOOL_DEFINITIONS: Dict[] = [
     // per-server registry, so an app-only tool is reported as disabled when the
     // UI calls it via app.callServerTool. Keep "model" alongside "app" so the
     // schema is materialized and the endpoint stays reachable from the app.
+    _meta: { ui: { visibility: ["model", "app"] } },
+  },
+  {
+    name: "app_trajectory_action",
+    description:
+      "App-only Trajectory and Statistics endpoint for the GeminIron side panel. " +
+      "refresh returns the turn/step ledger plus whole-conversation stats read from the " +
+      "AGY transcript; step_detail returns one row's text, thinking, tool args and result " +
+      "on demand so the list payload stays small.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["refresh", "step_detail", "executor_detail"],
+          description:
+            "refresh returns the paged ledger, stats and executor jobs; step_detail returns one row; " +
+            "executor_detail returns one job's stdout/stderr.",
+        },
+        conversation_id: { type: "string" },
+        project_root: { type: "string" },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 800,
+          default: 160,
+        },
+        before_step: {
+          type: "integer",
+          description: "Return rows older than this step_index; used by load-earlier paging.",
+        },
+        step_index: {
+          type: "integer",
+          description: "Required for action=step_detail.",
+        },
+        job_id: {
+          type: "string",
+          description: "Required for action=executor_detail.",
+        },
+      },
+      required: ["action"],
+    },
     _meta: { ui: { visibility: ["model", "app"] } },
   },
 ];
@@ -521,16 +690,42 @@ function dashboardPayload(
     cwd?: string | null;
     batchId?: string | null;
     jobId?: string | null;
+    scope?: "session" | "project" | null;
+    conversationId?: string | null;
+    /** How `conversationId` was chosen; echoed so the UI knows not to re-pin. */
+    conversationSource?: "explicit" | "host" | "bound" | "none";
+    autoFollow?: boolean;
+    /** A manual `+` open with no owner yet: paint "waiting to bind". */
+    unbound?: boolean;
+    /** Epoch seconds when that manual open happened. */
+    openedAt?: number | null;
     limit?: number;
   } = {},
 ): Dict {
   const surface = options.surface ?? "inline";
   const projectArg = options.projectRoot || options.cwd || null;
+  const conversationSource = options.conversationSource;
+  const unbound = options.unbound === true;
+  // A host/explicit conversation is authoritative: scope the dashboard to that
+  // session so another conversation's jobs can never leak into the panel.
+  const pinnedScope =
+    options.scope === null || options.scope === undefined
+      ? conversationSource === "explicit" || conversationSource === "host"
+        ? "session"
+        : null
+      : options.scope;
   const state = manager.getDashboardState({
     limit: options.limit ?? 40,
     selectedJobId: options.jobId ?? null,
     batchId: options.batchId ?? null,
     projectRoot: projectArg,
+    scope: pinnedScope,
+    // The sentinel matches no real `origin_conversation_id`, so an unbound
+    // panel's job list is genuinely empty rather than another session's work.
+    conversationId: unbound
+      ? UNBOUND_CONVERSATION_SENTINEL
+      : options.conversationId ?? null,
+    autoFollow: options.autoFollow === true,
   });
   const activeProject = state.active_project ?? {};
   const activeRoot = activeProject.project_root;
@@ -538,14 +733,46 @@ function dashboardPayload(
     manager.saveActiveContext(activeRoot, activeProject.project_name, state.focus_batch_id);
   }
   state.surface = surface;
+  const conversationId = unbound
+    ? ""
+    : state.session?.conversation_id ?? manager.currentConversationId();
+  const resolvedSource = unbound
+    ? "unbound"
+    : conversationSource ??
+      (options.conversationId ? "explicit" : conversationId ? "bound" : "none");
+  if (state.session && typeof state.session === "object") {
+    state.session.source = resolvedSource;
+    state.session.pinned =
+      !unbound &&
+      (resolvedSource === "explicit" || resolvedSource === "host");
+    state.session.unbound = unbound;
+    state.session.opened_at = unbound ? options.openedAt ?? manager.now() : null;
+    if (unbound) {
+      state.session.conversation_id = null;
+      state.session.title = null;
+    }
+    if (!Array.isArray(state.session.recent_sessions)) {
+      state.session.recent_sessions = [];
+    }
+  }
+  // Lazy stale-batch pruning makes existing zombie inbox entries (written by an
+  // older release) disappear on the next cockpit refresh.
+  pruneStalePendingCompletions(manager.stateDir, conversationId);
+  const pending = pendingCompletionSummary(
+    listPendingCompletions(manager.stateDir, conversationId),
+  );
+  state.pending_completions = pending;
+  state.pending_completions_count = pending.length;
   const summary = {
     dashboard: surface === "side_panel" ? SIDE_PANEL_URI : DASHBOARD_URI,
     surface,
     active_project: activeProject,
     focus_batch_id: state.focus_batch_id,
     focus_job_id: state.focus_job_id,
+    session: state.session ?? null,
     jobs: state.summary.total,
     running: state.summary.running,
+    pending_completions: pending,
   };
   return { _content: summary, _structured: state };
 }
@@ -578,8 +805,177 @@ function contextMonitorPayload(
   return { _content: summary, _structured: payload };
 }
 
+function trajectoryPayload(
+  monitor: ContextMonitor,
+  options: {
+    conversationId?: string | null;
+    projectRoot?: string | null;
+    limit?: number;
+    beforeStep?: number | null;
+  } = {},
+): Dict {
+  const payload = monitor.trajectorySnapshot({
+    conversationId: options.conversationId ?? null,
+    projectRoot: options.projectRoot ?? null,
+    limit: options.limit,
+    beforeStep: options.beforeStep ?? null,
+  });
+  return {
+    _content: {
+      surface: payload.surface,
+      conversation_id: payload.conversation_id,
+      title: payload.title,
+      total_steps: payload.total_steps,
+      returned_steps: payload.returned_steps,
+      truncated: payload.truncated,
+      turns: payload.stats.turns,
+      steps: payload.stats.steps,
+      llm_ms: payload.stats.llm_ms,
+      tool_ms: payload.stats.tool_ms,
+      estimated: payload.stats.estimated,
+      executors: payload.executors.length,
+    },
+    _structured: payload as unknown as Dict,
+  };
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const HOST_CONVERSATION_KEYS = [
+  "conversation_id",
+  "conversationId",
+  "cascade_id",
+  "cascadeId",
+  "session_id",
+  "sessionId",
+] as const;
+
+function isRecord(value: unknown): value is Dict {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extract a host-supplied conversation id from MCP tool-call metadata.
+ *
+ * Hosts differ: Antigravity may send `cascadeId`, other clients `session_id`,
+ * and MCP Apps may nest the value under `_meta.ui`. Search a few levels while
+ * still only trusting the known conversation keys.
+ */
+export function metaConversationId(meta: unknown, depth = 0): string | null {
+  if (!isRecord(meta) || depth > 4) return null;
+  for (const key of HOST_CONVERSATION_KEYS) {
+    const value = meta[key];
+    const id = normalizeConversationId(value);
+    if (id) return id;
+  }
+  for (const value of Object.values(meta)) {
+    if (isRecord(value)) {
+      const nested = metaConversationId(value, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function toolCallMeta(req: Dict, params: Dict): Dict {
+  const merged: Dict = {};
+  for (const source of [req._meta, req.extra, params._meta, params.meta, params.extra]) {
+    if (isRecord(source)) Object.assign(merged, source);
+  }
+  return merged;
+}
+
+function conversationFromArgs(args: Dict): string | null {
+  for (const key of HOST_CONVERSATION_KEYS) {
+    const id = normalizeConversationId(args[key]);
+    if (id) return id;
+  }
+  return null;
+}
+
+function resolvePanelConversation(
+  args: Dict,
+  meta: Dict,
+): { explicit: string | null; host: string | null } {
+  const explicit = conversationFromArgs(args);
+  const host = explicit ? null : metaConversationId(meta);
+  return { explicit, host };
+}
+
+/** True when `open_side_panel` was called with real (non-empty) arguments. */
+function hasPanelOpenArguments(args: Dict): boolean {
+  for (const key of [
+    "project_root",
+    "projectRoot",
+    "cwd",
+    "batch_id",
+    "batchId",
+    "job_id",
+    "jobId",
+    "conversation_id",
+    "conversationId",
+    "cascade_id",
+    "cascadeId",
+    "session_id",
+    "sessionId",
+  ]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return true;
+  }
+  // An explicit `auto_follow` request is a real instruction, not a bare `+`
+  // open: the user deliberately asked to follow the live session.
+  return args.auto_follow === true || args.autoFollow === true;
+}
+
+/**
+ * Resolve the conversation that owns a model-initiated `open_side_panel`.
+ *
+ * Precedence: explicit argument → host `_meta` → fresh PreToolUse
+ * `panel_open_intent`. The intent exists because Antigravity does not attach
+ * `_meta.cascadeId` to aux-pane MCP calls: without it, Conversation A's own
+ * panel stayed in global auto-follow and showed Conversation B.
+ *
+ * A bare `+`-menu open (`{}`) deliberately resolves nothing: it becomes an
+ * honest `unbound` panel instead of inheriting another session.
+ */
+function resolveOpenPanelOwner(
+  manager: JobManager,
+  args: Dict,
+  explicit: string | null,
+  host: string | null,
+): { conversationId: string | null; source: "explicit" | "host" | "none" } {
+  if (explicit) return { conversationId: explicit, source: "explicit" };
+  if (host) return { conversationId: host, source: "host" };
+  if (!hasPanelOpenArguments(args)) {
+    return { conversationId: null, source: "none" };
+  }
+  const intent = freshPanelOpenIntent(manager.stateDir, {
+    now: manager.now(),
+    projectRoot: args.project_root ?? args.projectRoot ?? args.cwd ?? null,
+    batchId: args.batch_id ?? args.batchId ?? null,
+  });
+  if (intent) return { conversationId: intent.conversation_id, source: "host" };
+  return { conversationId: null, source: "none" };
+}
+
+/**
+ * Resolve the calling panel's conversation.
+ *
+ * This deliberately does NOT write `panel_active_session.json`: that file is
+ * the *human prompt* signal used to auto-bind a manually opened (`+`) panel.
+ * A tool call (even one carrying an explicit `conversation_id`) is not a human
+ * prompt, and recording it here let Session B's `open_side_panel` hijack
+ * Session A's `unbound` / `auto_follow` panel. An explicit id simply pins the
+ * panel that called the tool; `panel_open_intent.json` covers model-initiated
+ * opens that carry no `_meta.cascadeId`.
+ */
+function resolvePanelSession(
+  args: Dict,
+  meta: Dict,
+): { explicit: string | null; host: string | null } {
+  return resolvePanelConversation(args, meta);
 }
 
 export class MCPServer {
@@ -592,6 +988,17 @@ export class MCPServer {
     this.manager.setCockpitStateBuilder((options) =>
       buildCockpitState(this.manager, this.monitor, options),
     );
+  }
+
+  /**
+   * A sidebar-title toggle must take effect immediately: fire a background
+   * re-sync of every tracked conversation after the setting is persisted.
+   */
+  private syncSidebarTitlesIfPatched(patch: unknown): void {
+    if (!isRecord(patch) || !("sidebar_title_status" in patch)) return;
+    void syncAllSidebarTitles(this.manager.stateDir, {
+      env: process.env,
+    }).catch(() => undefined);
   }
 
   async handleRequest(req: Dict): Promise<Dict | null> {
@@ -667,7 +1074,7 @@ export class MCPServer {
       if (method === "tools/call") {
         const name = params.name ?? "";
         const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
-        const result = await this.callTool(name, args);
+        const result = await this.callTool(name, args, toolCallMeta(req, params));
         if (
           result &&
           typeof result === "object" &&
@@ -679,12 +1086,12 @@ export class MCPServer {
           return MCPServer.ok(reqId, {
             content: [{ type: "text", text: JSON.stringify(result._content, null, 2) }],
             structuredContent: result._structured,
-            isError: false,
+            isError: result._isError === true,
           });
         }
         return MCPServer.ok(reqId, {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          isError: false,
+          isError: result && typeof result === "object" && result._isError === true,
         });
       }
       return MCPServer.err(reqId, -32601, `Method not found: ${method}`);
@@ -699,9 +1106,20 @@ export class MCPServer {
     }
   }
 
-  async callTool(name: string, args: Dict): Promise<any> {
+  async callTool(name: string, args: Dict, meta: Dict = {}): Promise<any> {
+    const { explicit: explicitConversationId, host: hostMetaConversationId } =
+      resolvePanelSession(args, meta);
+    const autoFollow = args.auto_follow === true || args.autoFollow === true;
+    // Auto-follow is global by definition. When no conversation_id argument was
+    // passed, a host-derived _meta id (cascadeId/conversationId/...) must not
+    // pin the panel to its originating conversation; otherwise the freshest
+    // session in another project can never win. Host _meta still applies to
+    // ordinary non-auto reads.
+    const hostConversationId =
+      autoFollow && !explicitConversationId ? null : hostMetaConversationId;
+    const requestedConversationId = explicitConversationId ?? hostConversationId;
     if (name === "dispatch_task") {
-      return this.manager.dispatchTask({
+      const result = this.manager.dispatchTask({
         executor: args.executor,
         prompt: args.prompt,
         cwd: args.cwd,
@@ -721,8 +1139,20 @@ export class MCPServer {
         maxConsecutiveErrors: args.max_consecutive_errors ?? null,
         maxTurns: args.max_turns ?? null,
         allowedPaths: args.allowed_paths ?? null,
-        originConversationId: this.manager.currentConversationId(),
+        // Only an explicit tool argument may claim the wake origin. Host
+        // transport metadata is used for panel focus, never for wake routing.
+        originConversationId: explicitConversationId ?? this.manager.currentConversationId(),
       });
+      const pending = pendingCompletionSummary(
+        listPendingCompletions(
+          this.manager.stateDir,
+          explicitConversationId ?? this.manager.currentConversationId(),
+        ),
+      );
+      if (pending.length > 0) {
+        result.pending_completions = pending;
+      }
+      return result;
     }
     if (name === "wait_or_poll") {
       const jobs = await this.manager.waitOrPoll(args.job_ids, args.wait_seconds ?? 20);
@@ -746,10 +1176,14 @@ export class MCPServer {
       });
     }
     if (name === "get_task_details") {
-      return this.manager.getTaskDetails(args.job_id, {
+      return this.manager.get_task_details(args.job_id, {
         includeDiff: Boolean(args.include_diff ?? false),
         diffMaxLines: Number(args.diff_max_lines ?? 250),
-        logTailLines: Number(args.log_tail_lines ?? 60),
+        includeLogs: Boolean(args.include_logs ?? false),
+        logTailLines:
+          args.log_tail_lines !== undefined && args.log_tail_lines !== null
+            ? Number(args.log_tail_lines)
+            : undefined,
       });
     }
     if (name === "merge_worktree") {
@@ -760,25 +1194,136 @@ export class MCPServer {
         args.action,
         args.job_id ?? null,
         Number(args.limit ?? 20),
+        { reason: args.reason ?? null },
       );
     }
     if (name === "open_dashboard" || name === "open_side_panel") {
+      // The side panel must bind to the conversation that actually owns it. A
+      // bare `+`-menu open gets no owner and stays honestly `unbound` instead of
+      // showing whichever conversation auto-follow happens to pick.
+      const sidePanel = name === "open_side_panel";
+      const owner = sidePanel
+        ? resolveOpenPanelOwner(
+            this.manager,
+            args,
+            explicitConversationId,
+            hostConversationId,
+          )
+        : {
+            conversationId: requestedConversationId,
+            source: explicitConversationId
+              ? ("explicit" as const)
+              : hostConversationId
+                ? ("host" as const)
+                : ("none" as const),
+          };
+      // Any ownerless side panel is unbound. A non-bare model-initiated open
+      // without an explicit argument, host `_meta`, or fresh PreToolUse intent
+      // must never fall back to auto-follow: that silently leaked whichever
+      // session happened to be active into another conversation's panel.
+      const unbound = sidePanel && owner.conversationId === null;
+      const openedAt = unbound ? this.manager.now() : null;
       return dashboardPayload(this.manager, {
-        surface: name === "open_side_panel" ? "side_panel" : "inline",
+        surface: sidePanel ? "side_panel" : "inline",
         projectRoot: args.project_root ?? null,
         cwd: args.cwd ?? null,
         batchId: args.batch_id ?? null,
         jobId: args.job_id ?? null,
+        scope: sidePanel || owner.conversationId ? "session" : args.scope ?? null,
+        conversationId: owner.conversationId,
+        conversationSource: owner.source,
+        unbound,
+        openedAt,
+        // A bare manual open must not leak the sticky project's jobs either: the
+        // scope is the unbound sentinel, and auto-follow only starts after the
+        // user picks a session or turns on "Follow active session".
+        autoFollow: unbound ? false : autoFollow,
         limit: Number(args.limit ?? 40),
       });
     }
     if (name === "app_get_dashboard_state") {
+      const unboundSinceRaw = args.unbound_since;
+      const unboundSince =
+        typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw)
+          ? unboundSinceRaw
+          : null;
+      const requestIsUnbound = unboundSince !== null && !requestedConversationId;
+      const boundPanel = requestIsUnbound
+        ? panelActivitySince(this.manager.stateDir, unboundSince)
+        : null;
+      const unbound = requestIsUnbound && boundPanel === null;
+      const dashboardSource = explicitConversationId
+        ? "explicit"
+        : hostConversationId || boundPanel
+          ? "host"
+          : null;
+      const autoTarget =
+        !unbound && autoFollow && !requestedConversationId
+          ? resolveAutoFollowTarget(this.manager, this.monitor, {
+              fallbackProjectRoot: args.project_root ?? null,
+            })
+          : null;
+      const effectiveConversationId = unbound
+        ? null
+        : requestedConversationId ??
+          boundPanel?.conversation_id ??
+          autoTarget?.conversationId ??
+          null;
+      const effectiveProjectRoot = unbound
+        ? args.project_root ?? null
+        : boundPanel?.project_root ?? autoTarget?.projectRoot ?? args.project_root ?? null;
       const state = this.manager.getDashboardState({
         limit: Number(args.limit ?? 40),
         selectedJobId: args.selected_job_id ?? null,
         batchId: args.batch_id ?? null,
-        projectRoot: args.project_root ?? null,
+        // Auto-follow ignores the sticky project filter; the resolved session's
+        // own project scopes the jobs/project header instead.
+        projectRoot: effectiveProjectRoot,
+        scope:
+          args.scope ??
+          (dashboardSource || effectiveConversationId || autoFollow || unbound
+            ? "session"
+            : null),
+        conversationId: unbound
+          ? UNBOUND_CONVERSATION_SENTINEL
+          : effectiveConversationId,
+        autoFollow: !unbound && autoFollow && !effectiveConversationId,
       });
+      if (unbound && state.session && typeof state.session === "object") {
+        state.session.conversation_id = null;
+        state.session.title = null;
+      }
+      if (state.session && typeof state.session === "object") {
+        state.session.source = unbound
+          ? "unbound"
+          : dashboardSource ??
+            autoTarget?.source ??
+            (state.session.conversation_id ? "bound" : "none");
+        state.session.pinned = !unbound && dashboardSource !== null;
+        state.session.unbound = unbound;
+        state.session.opened_at = unbound ? unboundSince : null;
+        state.session.auto_follow = !unbound && autoFollow && dashboardSource === null;
+        state.session.project_root = effectiveProjectRoot;
+        if (!Array.isArray(state.session.recent_sessions)) {
+          state.session.recent_sessions = [];
+        }
+      }
+      if ((autoFollow || unbound) && dashboardSource === null) {
+        // The header switcher is fed from cockpit reads, but the dashboard
+        // endpoint should expose the same cross-project list for parity.
+        const cockpit = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          conversationId: requestedConversationId,
+          hostConversationId,
+          scope: "session",
+          limit: Number(args.limit ?? 40),
+          autoFollow: unbound ? false : true,
+          unboundSince: unbound ? unboundSince : null,
+        });
+        if (state.session && typeof state.session === "object") {
+          state.session.recent_sessions = cockpit.session.recent_sessions;
+        }
+      }
       const summary = {
         generated_at: state.generated_at,
         active_project: state.active_project ?? null,
@@ -788,14 +1333,118 @@ export class MCPServer {
       return { _content: summary, _structured: state };
     }
     if (name === "app_job_action") {
+      if (args.action === "report_pending" || args.action === "dismiss_pending") {
+        const rawConversationId =
+          requestedConversationId ?? this.manager.currentConversationId();
+        const conversationId =
+          typeof rawConversationId === "string" && rawConversationId.trim()
+            ? rawConversationId.trim()
+            : null;
+        const rawPendingId = args.pending_id ?? args.pendingId ?? args.job_id ?? null;
+        const pendingId =
+          typeof rawPendingId === "string" && rawPendingId.trim()
+            ? rawPendingId.trim()
+            : null;
+        const rawPendingIds = args.pending_ids ?? args.pendingIds;
+        const pendingIds = Array.isArray(rawPendingIds)
+          ? rawPendingIds
+              .map((value) => String(value ?? "").trim())
+              .filter(Boolean)
+          : [];
+        let outcome: {
+          ok: boolean;
+          reported?: Array<Record<string, any>>;
+          confirmed?: Array<Record<string, any>>;
+          detail?: string;
+        };
+        try {
+          if (args.action === "report_pending") {
+            const reported = await reportPendingCompletions({
+              stateDir: this.manager.stateDir,
+              conversationId,
+              id: pendingId,
+              ids: pendingIds,
+            });
+            outcome = {
+              ok: reported.ok,
+              reported: pendingCompletionSummary(reported.reported),
+              detail: reported.detail,
+            };
+          } else {
+            // Never clear every conversation's inbox: without a conversation
+            // the caller must name explicit ids.
+            if (!conversationId && !pendingId && pendingIds.length === 0) {
+              outcome = {
+                ok: false,
+                confirmed: [],
+                detail:
+                  "conversation_id or pending_id/pending_ids is required to dismiss pending completions",
+              };
+            } else {
+              const confirmed = confirmPendingCompletions(this.manager.stateDir, {
+                conversationId,
+                id: pendingId,
+                ids: pendingIds,
+                confirmedBy: "dismissed",
+              });
+              if (confirmed.length > 0) {
+                void syncSidebarTitleForConversation(
+                  this.manager.stateDir,
+                  conversationId,
+                  { env: this.manager.environment() },
+                );
+              }
+              outcome = {
+                ok: true,
+                confirmed: pendingCompletionSummary(confirmed),
+                detail: confirmed.length ? "dismissed" : "no pending completions",
+              };
+            }
+          }
+        } catch (error) {
+          outcome = { ok: false, detail: errorMessage(error) };
+        }
+        const cockpitState = buildCockpitState(this.manager, this.monitor, {
+          projectRoot: args.project_root ?? null,
+          batchId: args.batch_id ?? null,
+          window: args.window ?? null,
+          conversationId: explicitConversationId,
+          hostConversationId,
+          limit: Number(args.limit ?? 40),
+          selectedJobId: args.selected_job_id ?? null,
+        });
+        return {
+          _content: {
+            ...outcome,
+            ok: outcome.ok,
+            action: args.action,
+            conversation_id: conversationId,
+            pending_ids: pendingIds,
+          },
+          _structured: cockpitState,
+          _isError: outcome.ok !== true,
+        };
+      }
       if (args.action === "get_cockpit_state") {
+        const unboundSinceRaw = args.unbound_since;
+        const unboundSince =
+          typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw)
+            ? unboundSinceRaw
+            : null;
         const cockpitState = buildCockpitState(this.manager, this.monitor, {
           projectRoot: args.project_root ?? null,
           batchId: args.batch_id ?? null,
           window: args.window ?? null,
-          conversationId: args.conversation_id ?? null,
+          conversationId: explicitConversationId,
+          hostConversationId,
+          scope: args.scope ?? null,
           limit: Number(args.limit ?? 40),
           selectedJobId: args.selected_job_id ?? null,
+          autoFollow,
+          unboundSince:
+            unboundSince !== null && !explicitConversationId && !hostConversationId
+              ? unboundSince
+              : null,
         });
         return {
           _content: {
@@ -806,27 +1455,220 @@ export class MCPServer {
           _structured: cockpitState,
         };
       }
-      if (args.action === "update_monitor_settings") {
-        this.monitor.updateSettings(args.settings ?? {});
-        const cockpitState = buildCockpitState(this.manager, this.monitor, {
-          projectRoot: args.project_root ?? null,
-          batchId: args.batch_id ?? null,
-          window: args.window ?? null,
-          conversationId: args.conversation_id ?? null,
-          limit: Number(args.limit ?? 40),
-          selectedJobId: args.selected_job_id ?? null,
-        });
-        return {
-          _content: {
+      if (args.action === "update_settings" || args.action === "update_monitor_settings") {
+        const settingsPatch = args.settings;
+        if (
+          args.action === "update_settings" &&
+          (typeof settingsPatch !== "object" ||
+            settingsPatch === null ||
+            Array.isArray(settingsPatch))
+        ) {
+          return {
+            ok: false,
+            action: args.action,
+            error: "settings must be an object.",
+            _isError: true,
+          };
+        }
+        try {
+          const savedSettings = this.monitor.updateSettings(settingsPatch ?? {});
+          this.syncSidebarTitlesIfPatched(settingsPatch);
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId: explicitConversationId,
+            hostConversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null,
+          });
+          // Re-read through the same precedence the cockpit uses. The snapshot
+          // is authoritative (it already applies env overrides); only fill in a
+          // patched key that the monitor persisted but the snapshot omitted.
+          const settings: Dict = { ...cockpitState.settings };
+          for (const key of Object.keys(settingsPatch ?? {})) {
+            if (!(key in settings) && key in savedSettings) {
+              settings[key] = (savedSettings as Dict)[key];
+            }
+          }
+          cockpitState.settings = settings;
+          if (cockpitState.context && typeof cockpitState.context === "object") {
+            cockpitState.context.settings = {
+              ...(cockpitState.context.settings ?? {}),
+              ...settings,
+            };
+          }
+          cockpitState.default_executor = String(settings.default_executor ?? "dsh");
+          cockpitState.delegation_granularity = String(
+            settings.delegation_granularity ?? "balanced",
+          );
+          const settingsSummary = {
+            delegation_granularity: settings.delegation_granularity,
+            default_executor: settings.default_executor,
+            context_warn_pct: settings.context_warn_pct,
+            context_critical_pct: settings.context_critical_pct,
+            ttl_warning_enabled: settings.ttl_warning_enabled,
+            ttl_warning_minutes: settings.ttl_warning_minutes,
+            language: settings.language,
+            developer_tools_enabled: settings.developer_tools_enabled,
+            sidebar_title_status: settings.sidebar_title_status,
+            env_overrides: settings.env_overrides ?? {},
+          };
+          return {
             ok: true,
-            action: "update_monitor_settings",
-            priority_state: cockpitState.priority_state,
-            jobs: cockpitState.dashboard.summary.total,
-          },
-          _structured: cockpitState,
-        };
+            action: args.action,
+            settings,
+            settings_summary: settingsSummary,
+            _content: {
+              ok: true,
+              action: args.action,
+              settings,
+              settings_summary: settingsSummary,
+              default_executor: cockpitState.default_executor,
+              delegation_granularity: cockpitState.delegation_granularity,
+              priority_state: cockpitState.priority_state,
+              jobs: cockpitState.dashboard.summary.total,
+            },
+            _structured: cockpitState,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: args.action,
+            error: errorMessage(error),
+            _isError: true,
+          };
+        }
       }
-      return this.manager.appJobAction({
+      if (args.action === "probe_executors") {
+        try {
+          const capabilities = await probeEnvironmentCapabilitiesAsync({
+            forceRefresh: args.force_refresh !== false,
+            env: this.manager.environment(),
+            stateDir: this.manager.stateDir,
+            pluginRoot: this.manager.pluginRoot,
+            defaultExecutor: this.manager.getDefaultExecutor(),
+          });
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId: explicitConversationId,
+            hostConversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null,
+          });
+          cockpitState.executors = capabilities.executors ?? [];
+          cockpitState.capabilities = capabilities;
+          return {
+            ok: true,
+            action: "probe_executors",
+            executors: capabilities.executors ?? [],
+            capabilities,
+            _content: {
+              ok: true,
+              action: "probe_executors",
+              executors: capabilities.executors ?? [],
+              capabilities,
+            },
+            _structured: cockpitState,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: "probe_executors",
+            error: errorMessage(error),
+            _isError: true,
+          };
+        }
+      }
+      if (args.action === "dismiss_attention") {
+        const jobId = String(args.job_id ?? "").trim();
+        if (!jobId) {
+          return {
+            ok: false,
+            action: "dismiss_attention",
+            error: "job_id is required for dismiss_attention.",
+            _isError: true,
+          };
+        }
+        try {
+          // Auto-follow dismissal must target the live panel session, not the
+          // wake-routing binding (which may be stale for a new conversation).
+          const conversationId =
+            requestedConversationId ??
+            this.manager.resolveAutoFollowConversation(args.project_root ?? null);
+          const dismissed = dismissAttention(this.manager.stateDir, {
+            jobId,
+            nodeId: args.node_id ?? null,
+            conversationId,
+            dismissedAt: this.manager.now(),
+          });
+          const cockpitState = buildCockpitState(this.manager, this.monitor, {
+            projectRoot: args.project_root ?? null,
+            batchId: args.batch_id ?? null,
+            window: args.window ?? null,
+            conversationId,
+            scope: args.scope ?? null,
+            limit: Number(args.limit ?? 40),
+            selectedJobId: args.selected_job_id ?? null,
+          });
+          return {
+            ok: true,
+            action: "dismiss_attention",
+            dismissed,
+            attention_open_count: cockpitState.attention_open_count,
+            _content: {
+              ok: true,
+              action: "dismiss_attention",
+              dismissed,
+              attention_open_count: cockpitState.attention_open_count,
+            },
+            _structured: cockpitState,
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            action: "dismiss_attention",
+            error: errorMessage(error),
+            _isError: true,
+          };
+        }
+      }
+      // `refresh` is the side panel's dashboard poll. Auto-follow must resolve
+      // against the monitor too (jobs.ts alone has no transcript scan), so a
+      // Project B hook/transcript immediately replaces the sticky Project A.
+      const unboundSinceRaw = args.unbound_since;
+      const unboundSince =
+        typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw)
+          ? unboundSinceRaw
+          : null;
+      const requestIsUnbound = unboundSince !== null && !requestedConversationId;
+      // A manual `+` panel has no owner until the live tracker shows activity
+      // after the open. Until then it must return zero jobs, never another
+      // session's dashboard (that was the whole cross-session leak).
+      const boundPanel = requestIsUnbound
+        ? panelActivitySince(this.manager.stateDir, unboundSince)
+        : null;
+      const unbound = requestIsUnbound && boundPanel === null;
+      const autoTarget =
+        !unbound && autoFollow && !requestedConversationId && args.action === "refresh"
+          ? resolveAutoFollowTarget(this.manager, this.monitor, {
+              fallbackProjectRoot: args.project_root ?? null,
+              window: args.window ?? null,
+            })
+          : null;
+      const effectiveProjectRoot =
+        boundPanel?.project_root ?? autoTarget?.projectRoot ?? args.project_root ?? null;
+      const effectiveConversationId = unbound
+        ? UNBOUND_CONVERSATION_SENTINEL
+        : requestedConversationId ??
+          boundPanel?.conversation_id ??
+          autoTarget?.conversationId ??
+          null;
+      const result = this.manager.appJobAction({
         action: args.action,
         jobId: args.job_id ?? null,
         granularity: args.granularity ?? null,
@@ -835,26 +1677,120 @@ export class MCPServer {
         diffMaxLines: Number(args.diff_max_lines ?? 250),
         logTailLines: Number(args.log_tail_lines ?? 80),
         surface: args.surface ?? "inline",
-        projectRoot: args.project_root ?? null,
+        projectRoot: effectiveProjectRoot,
         batchId: args.batch_id ?? null,
         selectedJobId: args.selected_job_id ?? null,
         limit: Number(args.limit ?? 40),
         window: args.window ?? null,
-        conversationId: args.conversation_id ?? null,
+        conversationId: effectiveConversationId,
+        scope: args.scope ?? null,
+        settings: args.settings ?? null,
+        nodeId: args.node_id ?? null,
+        forceRefresh: args.force_refresh !== false,
+        autoFollow: !unbound && autoFollow && !effectiveConversationId,
+        unboundSince: unbound ? unboundSince : null,
       });
+      if (isRecord(result?._structured)) {
+        const dashboardState = result._structured as Dict;
+        if (isRecord(dashboardState.session)) {
+          if (unbound) {
+            dashboardState.session.conversation_id = null;
+            dashboardState.session.title = null;
+            dashboardState.session.source = "unbound";
+            dashboardState.session.pinned = false;
+            dashboardState.session.unbound = true;
+            dashboardState.session.opened_at = unboundSince;
+          } else {
+            // Bound by fresh tracker activity: pin it so the panel stops
+            // showing the "waiting to bind" card on the very next paint.
+            dashboardState.session.unbound = false;
+            dashboardState.session.opened_at = null;
+            if (boundPanel) {
+              dashboardState.session.conversation_id =
+                boundPanel.conversation_id;
+              dashboardState.session.source = "host";
+              dashboardState.session.pinned = true;
+            }
+          }
+        }
+      }
+      return result;
     }
     if (name === "app_context_monitor_action") {
       const action = args.action;
       if (action === "update_settings") {
         this.monitor.updateSettings(args.settings ?? {});
+        this.syncSidebarTitlesIfPatched(args.settings);
       } else if (action !== "refresh") {
         throw new Error(`Unknown context monitor action: ${action}`);
       }
       return contextMonitorPayload(this.monitor, {
-        conversationId: args.conversation_id ?? null,
+        conversationId: requestedConversationId,
         window: args.window ?? null,
         projectRoot: args.project_root ?? null,
       });
+    }
+    if (name === "app_trajectory_action") {
+      const action = args.action;
+      if (action === "refresh") {
+        return trajectoryPayload(this.monitor, {
+          conversationId: requestedConversationId,
+          projectRoot: args.project_root ?? null,
+          limit: Number(args.limit ?? 160),
+          beforeStep:
+            args.before_step === null || args.before_step === undefined
+              ? null
+              : Number(args.before_step),
+        });
+      }
+      if (action === "step_detail") {
+        const conversationId = String(requestedConversationId ?? "");
+        const stepIndex = Number(args.step_index);
+        if (!conversationId) {
+          throw new Error("step_detail requires conversation_id");
+        }
+        if (!Number.isFinite(stepIndex)) {
+          throw new Error("step_detail requires step_index");
+        }
+        const detail = this.monitor.trajectoryStepDetail(conversationId, Math.trunc(stepIndex));
+        if (detail === null) {
+          throw new Error(`Unknown trajectory step: ${conversationId}#${stepIndex}`);
+        }
+        return {
+          _content: {
+            surface: detail.surface,
+            conversation_id: detail.conversation_id,
+            step_index: detail.step_index,
+            kind: detail.kind,
+            label: detail.label,
+            text_len: detail.text.length,
+            thinking_len: detail.thinking.length,
+            tool_calls: detail.tool_calls.length,
+          },
+          _structured: detail as unknown as Dict,
+        };
+      }
+      if (action === "executor_detail") {
+        const jobId = String(args.job_id ?? "");
+        if (!jobId) {
+          throw new Error("executor_detail requires job_id");
+        }
+        const detail = this.monitor.trajectoryExecutorDetail(jobId);
+        if (detail === null) {
+          throw new Error(`Unknown executor job: ${jobId}`);
+        }
+        return {
+          _content: {
+            surface: detail.surface,
+            job_id: detail.job_id,
+            stdout_len: detail.stdout.length,
+            stderr_len: detail.stderr.length,
+            truncated: detail.truncated,
+          },
+          _structured: detail as unknown as Dict,
+        };
+      }
+      throw new Error(`Unknown trajectory action: ${action}`);
     }
     throw new Error(`Unknown tool: ${name}`);
   }

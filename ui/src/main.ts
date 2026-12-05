@@ -1,5 +1,7 @@
 import {
   App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
   type McpUiHostCapabilities,
   type McpUiToolResultNotification,
 } from "@modelcontextprotocol/ext-apps";
@@ -54,10 +56,26 @@ import type {
   WorktreeInfo,
 } from "./model";
 import { SidePanel } from "./sidePanel";
+import { i18n } from "./i18n";
 import type { InspectorTab, SidePanelView } from "./sidePanel";
 import { normalizeCockpitState } from "./cockpit/cockpitContract";
+import { createFetchCoordinator } from "./cockpit/fetchCoordinator";
 import type { CockpitState } from "./cockpit/cockpitContract";
-import { SidePanelCockpitAdapter, dashboardToCockpitPayload } from "./cockpit/sidePanelAdapter";
+import { SidePanelCockpitAdapter } from "./cockpit/sidePanelAdapter";
+import {
+  applySessionResponseWithTransient,
+  captureSessionRequest,
+  conversationRequestId,
+  hostConversationIdFromContext,
+  isSessionRequestCurrent,
+  resetTransientUiSelection,
+  selectedConversationPin,
+  shouldHydrateCachedSession,
+  type SessionRequestToken,
+  canPollUnboundAutoBind,
+  handleUnboundVisibilityReturn,
+  shouldDiscardUnboundResponse,
+} from "./cockpit/sessionState";
 import {
   mountOrbs,
   normalizeOrbState,
@@ -116,6 +134,14 @@ const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) throw new Error("Missing #app root");
 const root: HTMLDivElement = rootElement;
 
+/** Bootstrap read of the injected surface meta (before `state` exists). */
+function state_surface_is_side_panel(): boolean {
+  const meta = document
+    .querySelector('meta[name="agent-flow-surface"]')
+    ?.getAttribute("content");
+  return (meta ?? "").trim().toLowerCase() === "side_panel";
+}
+
 const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
@@ -132,15 +158,30 @@ const state = {
   batchPinned: false,
   projectPinned: false,
   selectedJobId: "",
-  conversationId: "",
+  /** Explicit/host/user selection. Empty means "auto-follow the live session". */
+  pinnedConversationId: "",
+  /** Monotonic user/host selection generation used to discard stale fetches. */
+  sessionGeneration: 0,
+  /** Project root that belongs to the current selection (not the live display). */
+  sessionProjectRoot: "",
+  /** Last conversation the backend actually resolved; never sent back as a pin. */
+  displayedConversationId: "",
+  /**
+   * Epoch seconds when this aux pane was first told it is unbound (a manual `+`
+   * open with no owner). Polls then carry `unbound_since` until a live session
+   * binds or the user picks one.
+   */
+  unboundSince: null as number | null,
+  /**
+   * A manual `+` open is unbound until its first `open_side_panel` result says
+   * otherwise. The very first paint must not auto-follow another session, or
+   * the aux pane flashes Conversation B before its owner binds.
+   */
+  unboundPending: state_surface_is_side_panel(),
   autoRefresh: true,
   polling: false,
   pendingDashboardOptions: null as { manual: boolean; force: boolean } | null,
   dashboardSeq: 0,
-  cockpitPolling: false,
-  pendingCockpitFetch: false,
-  pendingCockpitResolvers: [] as Array<(next: CockpitState | null) => void>,
-  cockpitSeq: 0,
   cockpitState: null as CockpitState | null,
   pollTool: "app_job_action_refresh" as DashboardToolName,
   pollTimer: undefined as number | undefined,
@@ -154,7 +195,7 @@ const state = {
   noticeKind: "info" as "info" | "success" | "danger",
   toolError: "",
   drawerOpen: false,
-  cockpitView: "cockpit" as "cockpit" | "nodes",
+  sidePanelTab: "flow" as "flow" | "trajectory" | "stats",
 };
 
 let flowRouter: FlowRouter | null = null;
@@ -606,10 +647,11 @@ function parseChangedFiles(value: unknown): ChangedFile[] {
         let path = prefixed ? prefixed[2].trim() : raw;
         const rename = path.match(/^(.*?)\s+->\s+(.+)$/);
         if (rename?.[2]) path = rename[2].trim();
+        path = cleanStatPath(path);
         return { path, additions: null, deletions: null, status };
       }
       const file = asRecord(entry);
-      const path = asString(first(file.path, file.file, file.filename, file.name));
+      const path = cleanStatPath(asString(first(file.path, file.file, file.filename, file.name)));
       if (!path) return null;
       return {
         path,
@@ -621,11 +663,63 @@ function parseChangedFiles(value: unknown): ChangedFile[] {
     .filter((file): file is ChangedFile => file !== null);
 }
 
-function parseChangedFilesFromDiff(info: Json): ChangedFile[] {
-  const direct = parseChangedFiles(first(info.changed_files, info.files, info.diff_files));
-  if (direct.length) return direct;
+function cleanStatPath(rawPath: string): string {
+  let value = rawPath.trim().replace(/^"|"$/g, "");
+  if (value.includes(" => ")) {
+    value = value.replace(/\{([^{}]*) => ([^{}]*)\}/g, "$2");
+    if (value.includes(" => ")) value = value.split(" => ").pop() ?? value;
+  }
+  return value.trim();
+}
+
+/** Per-file additions/deletions from `changed_file_stats` or a `--stat` body. */
+function parseChangedFileStats(info: Json, diffStat: string): Map<string, { additions: number; deletions: number }> {
+  const stats = new Map<string, { additions: number; deletions: number }>();
+  for (const entry of asArray(first(info.changed_file_stats, info.changedFileStats, info.file_stats, info.fileStats))) {
+    const file = asRecord(entry);
+    const path = cleanStatPath(asString(first(file.path, file.file, file.name)));
+    if (!path) continue;
+    stats.set(path, {
+      additions: Math.max(0, asNumber(first(file.additions, file.added, file.add, file.insertions)) ?? 0),
+      deletions: Math.max(0, asNumber(first(file.deletions, file.deleted, file.del, file.removals)) ?? 0),
+    });
+  }
+  if (stats.size === 0 && diffStat) {
+    for (const line of diffStat.split(/\r?\n/)) {
+      const match = /^\s*(.+?)\s*\|\s*(\d+)\s*([+-]*)\s*$/.exec(line);
+      if (!match) continue;
+      const path = cleanStatPath(match[1]);
+      if (!path || /^\d+\s+files?\s+changed/.test(path)) continue;
+      const marks = match[3] ?? "";
+      stats.set(path, {
+        additions: (marks.match(/\+/g) ?? []).length,
+        deletions: (marks.match(/-/g) ?? []).length,
+      });
+    }
+  }
+  return stats;
+}
+
+function parseChangedFilesFromDiff(info: Json): { files: ChangedFile[]; diffStat: string } {
+  const diffStat = asString(first(info.diff_stat, info.diffStat));
+  const direct = parseChangedFiles(first(info.changed_files, info.changedFiles, info.files, info.diff_files));
   const git = asRecord(info.git);
-  return parseChangedFiles(first(git.changed_files, git.files));
+  const files = direct.length ? direct : parseChangedFiles(first(git.changed_files, git.files));
+  const stats = parseChangedFileStats(info, diffStat);
+  const merged = files.map((file) => {
+    const stat = stats.get(file.path);
+    if (!stat) return file;
+    return {
+      ...file,
+      additions: file.additions === null || file.additions === 0 ? stat.additions : file.additions,
+      deletions: file.deletions === null || file.deletions === 0 ? stat.deletions : file.deletions,
+    };
+  });
+  for (const [path, stat] of stats) {
+    if (merged.some((file) => file.path === path)) continue;
+    merged.push({ path, additions: stat.additions, deletions: stat.deletions, status: "" });
+  }
+  return { files: merged, diffStat };
 }
 
 function normalizeWorktree(value: unknown): WorktreeInfo | null {
@@ -711,7 +805,7 @@ function normalizeJob(value: unknown): Job | null {
     .filter(Boolean);
   const createdAt = timestamp(first(job.created_at, job.created));
   const idleSec = asNumber(first(job.idle_sec, job.idleSec)) ?? 0;
-  const executor = asString(first(job.executor, job.agent), "codex").toLowerCase();
+  const executor = asString(first(job.executor, job.agent), "dsh").toLowerCase();
   const vendor = vendorFrom(asString(first(job.vendor, executor)));
   const modelProvider = normalizeProvider(
     asString(first(job.model_provider, job.provider, job.model_vendor, job.model)),
@@ -733,6 +827,7 @@ function normalizeJob(value: unknown): Job | null {
     (hasTopLevelTelemetry ? normalizeTelemetry(job) : null);
   const verification = normalizeVerification(first(job.verification, job.verification_gate));
   const summary = asString(first(job.summary, job.last_message, job.message, job.summary_preview));
+  const changed = parseChangedFilesFromDiff(job);
   return {
     id,
     parentJobId: asString(first(job.parent_job_id, job.parent_id)),
@@ -770,7 +865,10 @@ function normalizeJob(value: unknown): Job | null {
     elapsedSec: asNumber(first(job.elapsed_sec, job.elapsed, job.duration_sec)),
     currentStep,
     steps,
-    changedFiles: parseChangedFilesFromDiff(job),
+    changedFiles: changed.files,
+    diffStat: changed.diffStat,
+    originConversationId: asString(first(job.origin_conversation_id, job.originConversationId)) || null,
+    wakeDeferredAt: asNumber(first(job.wake_deferred_at, job.wakeDeferredAt)),
     worktree,
     worktreeStatus: asString(first(job.worktree_status, worktree?.status), "none"),
     timeoutSec: asNumber(first(job.timeout_sec, job.timeout)),
@@ -897,6 +995,7 @@ function normalizeCapabilities(value: unknown): ExecutorCapabilities | null {
   const data = asRecord(value);
   if (Object.keys(data).length === 0) return null;
   return {
+    dsh: data.dsh === true,
     claude: data.claude === true,
     codex: data.codex === true,
     agentapi: data.agentapi === true,
@@ -1662,22 +1761,19 @@ function cockpitAdapter(): SidePanelCockpitAdapter {
       dashboard: () => state.dashboard,
       scope: () => ({
         projectRoot: state.activeProject.projectRoot,
-        batchId: activeBatchScopeId(),
-        selectedJobId: state.selectedJobId,
-        conversationId: state.conversationId,
+        conversationId: conversationRequestId(state.pinnedConversationId),
         window: "5h",
         limit: 40,
+        scope: "session",
       }),
       cockpitState: () => state.cockpitState,
-      applyCockpitState: (next) => {
-        state.cockpitState = next;
-        if (next.context.conversationId) state.conversationId = next.context.conversationId;
-      },
+      applyCockpitState: (next, token) => applyCockpitSession(next, token),
+      sessionRequestToken: () => captureSessionRequest(currentSessionSelection()),
       hostCapabilities: () => state.hostCapabilities,
       refresh: () => refreshTelemetryAndDashboard(),
       notify: (message, kind) => setNotice(message, kind ?? "info"),
       openFullPanel: () => {
-        state.cockpitView = "nodes";
+        // The filterable node list is retired; keep the unified cockpit in place.
         state.sideDetailOpen = false;
         refreshView();
       },
@@ -1688,47 +1784,200 @@ function cockpitAdapter(): SidePanelCockpitAdapter {
   return sidePanelCockpit;
 }
 
-/** Normalize local dashboard state while preserving the latest backend telemetry. */
-function cockpitStateFromDashboard(): CockpitState {
-  if (state.cockpitState) return state.cockpitState;
-  return normalizeCockpitState(dashboardToCockpitPayload(state.dashboard));
+/** Snapshot of the user's current selection for request generation checks. */
+function currentSessionSelection(): {
+  generation: number;
+  pinnedConversationId: string;
+  projectRoot: string;
+} {
+  return {
+    generation: state.sessionGeneration,
+    pinnedConversationId: state.pinnedConversationId,
+    projectRoot: state.sessionProjectRoot,
+  };
+}
+
+/**
+ * Clear every selection that belongs to the previously displayed conversation:
+ * job drill-down, drawer, inline Git Graph expanded rows, hover popover and
+ * transient Star Map selection. The committed cockpit snapshot is untouched.
+ */
+function resetTransientPanelUi(): void {
+  const next = resetTransientUiSelection({
+    sideDetailOpen: state.sideDetailOpen,
+    selectedJobId: state.selectedJobId,
+    drawerOpen: state.drawerOpen,
+    sideTab: state.sideTab,
+  });
+  state.sideDetailOpen = next.sideDetailOpen;
+  state.selectedJobId = next.selectedJobId;
+  state.drawerOpen = next.drawerOpen;
+  state.sideTab = next.sideTab as InspectorTab;
+  // The graph/star surfaces live inside the mounted cockpit controller.
+  sidePanel?.resetTransient();
+  disarmAction(false);
+}
+
+/**
+ * Apply a cockpit snapshot without self-locking.
+ *
+ * Only a backend response explicitly marked `session.pinned` (explicit/host)
+ * may advance `pinnedConversationId`; an auto-followed id only updates what is
+ * displayed and is never echoed back on the next poll. A token captured when
+ * the request started rejects any response whose selection has since advanced:
+ * the stale response must not mutate the pin, the displayed state, or the
+ * localStorage cache.
+ */
+function applyCockpitSession(
+  next: CockpitState,
+  token?: SessionRequestToken,
+): boolean {
+  // A response that lands while the tab is hidden must never auto-bind a manual
+  // panel. The user may be typing in another session elsewhere; binding here
+  // would hijack this panel before they return.
+  if (
+    state.unboundSince !== null &&
+    shouldDiscardUnboundResponse(document.hidden, state.unboundSince)
+  ) {
+    return false;
+  }
+  if (token && !isSessionRequestCurrent(token, currentSessionSelection())) {
+    return false;
+  }
+  const transition = applySessionResponseWithTransient(
+    {
+      pinnedConversationId: state.pinnedConversationId,
+      displayedConversationId: state.displayedConversationId,
+      sideDetailOpen: state.sideDetailOpen,
+      selectedJobId: state.selectedJobId,
+      drawerOpen: state.drawerOpen,
+      sideTab: state.sideTab,
+    },
+    {
+      conversationId: next.session.conversationId || next.context.conversationId,
+      pinned: next.session.pinned === true,
+    },
+  );
+  const response = transition.result;
+  state.sideDetailOpen = transition.state.sideDetailOpen;
+  state.selectedJobId = transition.state.selectedJobId;
+  state.drawerOpen = transition.state.drawerOpen;
+  state.sideTab = transition.state.sideTab as InspectorTab;
+  if (transition.result.resetTransient) {
+    // Auto-follow moved to another conversation: clear graph/star hover state
+    // and any armed one-click action belonging to the previous session.
+    sidePanel?.resetTransient();
+    disarmAction(false);
+  }
+  if (response.pinnedConversationId !== state.pinnedConversationId) {
+    // A host/pinned response is authoritative; advancing the generation makes
+    // any other in-flight request unable to revert it. The pinned session also
+    // contributes its project root to the selection identity.
+    state.sessionGeneration += 1;
+    state.sessionProjectRoot = response.pinnedConversationId
+      ? next.projectRoot?.trim() ?? ""
+      : "";
+  }
+  // A manual `+` open has no owner yet: start/keep the unbound wait clock (the
+  // backend echoes `opened_at` so every poll uses the same `unbound_since`).
+  // Once a pinned conversation arrives, the panel is owned and the clock clears.
+  const unbound = next.session.unbound === true;
+  state.unboundPending = false;
+  if (unbound && state.unboundSince === null) {
+    state.unboundSince = next.session.openedAt ?? Date.now() / 1000;
+  } else if (!unbound && response.pinnedConversationId) {
+    state.unboundSince = null;
+  }
+  state.pinnedConversationId = response.pinnedConversationId;
+  state.displayedConversationId = response.displayedConversationId;
+  state.cockpitState = next;
+  writeCachedCockpit(next);
+  return true;
+}
+
+/**
+ * Pin (or unpin, with `null`) the panel session and force a fresh read.
+ *
+ * A cross-project recent-session click also adopts that session's project root,
+ * so the pinned poll resolves context/jobs in the right project. Auto-follow
+ * (`null`) clears that pin and lets the backend pick the freshest project.
+ */
+function selectPanelSession(
+  conversationId: string | null,
+  projectRoot?: string | null,
+): void {
+  const pin = selectedConversationPin(conversationId);
+  const requestedRoot = projectRoot?.trim() ?? "";
+  if (pin) {
+    if (requestedRoot) {
+      state.activeProject = {
+        projectRoot: requestedRoot,
+        projectName: basename(requestedRoot) || state.activeProject.projectName,
+      };
+      state.projectPinned = true;
+    }
+  } else {
+    state.projectPinned = false;
+  }
+  // A project change is a real session transition even when the pin is the
+  // same: the old conversation's jobs/context no longer belong to this scope.
+  const nextRoot = pin ? state.activeProject.projectRoot?.trim() ?? "" : "";
+  // Leaving the unbound card is always a real transition, even when the target
+  // pin happened to equal the last one (the card may have replaced that paint).
+  const wasUnbound = state.unboundSince !== null;
+  const selectionChanged =
+    wasUnbound ||
+    pin !== state.pinnedConversationId ||
+    nextRoot !== state.sessionProjectRoot;
+  if (!selectionChanged) {
+    if (pin) void refreshTelemetryAndDashboard();
+    return;
+  }
+  state.unboundSince = null;
+  state.unboundPending = false;
+  state.pinnedConversationId = pin;
+  state.sessionProjectRoot = nextRoot;
+  // A user switch is an explicit new generation: an in-flight response for the
+  // previous session must be ignored completely, not committed then corrected.
+  state.sessionGeneration += 1;
+  state.displayedConversationId = "";
+  // Drop the old session's paint and every transient graph/star selection before
+  // the forced refresh returns.
+  state.cockpitState = null;
+  resetTransientPanelUi();
+  render();
+  void refreshTelemetryAndDashboard();
 }
 
 function sidePanelView(): SidePanelView {
   return {
     jobs: state.dashboard?.jobs ?? [],
     visibleJobs: visibleJobs(),
-    projects: state.projects,
-    batches: scopedBatches(),
     activeProject: state.activeProject,
     projectRoot: state.activeProject.projectRoot,
     projectPinned: state.projectPinned,
-    batchScope: state.batchScope,
-    activeBatchId: state.activeBatchId,
     granularity: state.dashboard?.granularity ?? "balanced",
-    health: state.dashboard?.healthSummary ?? null,
-    projectHealth: state.dashboard?.projectHealthSummary ?? null,
-    graph: graph(),
     selectedJob: state.sideDetailOpen ? selectedJob() : null,
     selectedTab: state.sideTab,
-    topologyCollapsed: state.topologyCollapsed,
     hostCanMessage: Boolean(state.hostCapabilities?.message),
     busyActions: state.busyActions,
     armedAction: state.armedAction,
     notice: state.notice,
     noticeKind: state.noticeKind,
     toolError: state.toolError,
-    cockpitState: state.dashboard || state.cockpitState ? cockpitStateFromDashboard() : null,
+    // A live cockpit snapshot is the only safe side-panel paint. Without one
+    // the panel shows its minimal loading state instead of another session's
+    // cached Star Map.
+    cockpitState: state.cockpitState,
     cockpitAdapter: cockpitAdapter(),
-    cockpitView: state.cockpitView,
-    onCockpitViewChange: (view) => {
-      state.cockpitView = view;
-      refreshView();
+    pinnedConversationId: state.pinnedConversationId,
+    onSelectConversation: (conversationId, projectRoot) =>
+      selectPanelSession(conversationId, projectRoot),
+    activeTab: state.sidePanelTab,
+    onTabChange: (tab) => {
+      state.sidePanelTab = tab;
     },
     app,
-    onRefresh: () => {
-      void refreshTelemetryAndDashboard();
-    },
   };
 }
 
@@ -1808,14 +2057,38 @@ function setNotice(text: string, kind: "info" | "success" | "danger" = "info"): 
   }, 4500);
 }
 
-function applyHostTheme(value?: unknown): void {
-  const theme = asString(value ?? app.getHostContext()?.theme).trim().toLowerCase();
+/**
+ * Apply the host theme AND its CSS variable palette. `applyDocumentTheme`
+ * writes `data-theme`; we mirror it onto `documentElement.dataset.theme` for the
+ * panel's fallback selectors, and never add a manual light/dark switch.
+ */
+function applyHostAppearance(context?: ReturnType<App["getHostContext"]>): void {
+  const current = context ?? app.getHostContext();
+  const hostConversationId = hostConversationIdFromContext(current);
+  if (hostConversationId && hostConversationId !== state.pinnedConversationId) {
+    // The host knows which conversation this pane belongs to: that is a pin,
+    // and it advances the selection generation so stale fetches are dropped.
+    state.pinnedConversationId = hostConversationId;
+    state.sessionProjectRoot = "";
+    state.sessionGeneration += 1;
+    state.displayedConversationId = "";
+    state.cockpitState = null;
+    resetTransientPanelUi();
+  }
+  const theme = asString(current?.theme).trim().toLowerCase();
   if (theme === "light" || theme === "dark") {
+    applyDocumentTheme(theme);
     document.documentElement.dataset.theme = theme;
   } else {
     delete document.documentElement.dataset.theme;
   }
+  const variables = current?.styles?.variables;
+  if (variables && typeof variables === "object") {
+    applyHostStyleVariables(variables as Parameters<typeof applyHostStyleVariables>[0]);
+  }
+  if (typeof current?.locale === "string") i18n.setHostLocale(current.locale);
 }
+
 
 function dashboardSignature(value: unknown): string {
   const data = asRecord(value);
@@ -1908,15 +2181,30 @@ function mergeProjects(projects: readonly ProjectInfo[]): void {
 
 /** Switch project scope and drop telemetry that belongs to the previous conversation. */
 function applyActiveProject(next: ActiveProject): void {
-  const changed = next.projectRoot !== state.activeProject.projectRoot;
+  const previousRoot = state.activeProject.projectRoot;
+  const changed = next.projectRoot !== previousRoot;
   state.activeProject = next;
-  if (changed) {
-    state.conversationId = "";
+  // The first dashboard read only fills in the previously unknown project; it
+  // must not discard a host/tool pin that arrived before it.
+  if (changed && previousRoot) {
+    state.pinnedConversationId = "";
+    state.sessionProjectRoot = "";
+    state.sessionGeneration += 1;
+    state.displayedConversationId = "";
     state.cockpitState = null;
+    resetTransientPanelUi();
   }
 }
 
 function commitDashboard(value: unknown, fromHost = false): void {
+  // Keep the manual (`+`) panel unbound while the tab is hidden: a dashboard
+  // poll from another session's activity must not bind it.
+  if (
+    state.unboundSince !== null &&
+    shouldDiscardUnboundResponse(document.hidden, state.unboundSince)
+  ) {
+    return;
+  }
   const signature = dashboardSignature(value);
   const dashboard = normalizeDashboard(value);
   const changed = state.dashboard === null || signature !== state.lastDashboardSignature;
@@ -1995,9 +2283,33 @@ function describeError(error: unknown): string {
 async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean; payload: unknown; message: string }> {
   try {
     const args: Json = { limit: 80 };
-    if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
-    else if (state.activeBatchId) args.batch_id = state.activeBatchId;
-    if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+    // The side panel is a conversation view: never send batch/project hints,
+    // otherwise the first session-scoped paint would later flip to a single
+    // batch (and a different scorecard) once the 2.5s poll fires.
+      if (state.surface === "side_panel") {
+        args.scope = "session";
+        const pin = conversationRequestId(state.pinnedConversationId);
+        if (pin) {
+          if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+          args.conversation_id = pin;
+        } else if (state.unboundSince !== null || state.unboundPending) {
+          // A manual `+` panel waits for its owner. Mirror the cockpit poll so
+          // the dashboard refresh can never resolve (and leak) whichever
+          // session the tracker/cron happens to prefer before this pane binds.
+          if (state.unboundSince === null) {
+            state.unboundSince = Date.now() / 1000;
+          }
+          args.unbound_since = state.unboundSince;
+          args.auto_follow = true;
+        } else {
+          // Auto-follow: never resend the previous session's project_root.
+          args.auto_follow = true;
+        }
+      } else {
+        if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
+        else if (state.activeBatchId) args.batch_id = state.activeBatchId;
+        if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+      }
     if (tool === "app_job_action_refresh") {
       args.action = "refresh";
       args.surface = state.surface;
@@ -2038,10 +2350,15 @@ async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {
     return;
   }
   const reqSeq = state.dashboardSeq;
+  // Capture the session generation too: a hidden→visible return bumps it so a
+  // stale dashboard response from before the return is discarded.
+  const reqGeneration = state.sessionGeneration;
+  const stale = (): boolean =>
+    reqSeq !== state.dashboardSeq || reqGeneration !== state.sessionGeneration;
   state.polling = true;
   try {
     const primary = await requestDashboard(state.pollTool);
-    if (reqSeq !== state.dashboardSeq) return;
+    if (stale()) return;
     if (primary.ok && looksLikeDashboard(primary.payload)) {
       state.toolError = "";
       commitDashboard(primary.payload);
@@ -2050,7 +2367,7 @@ async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {
     const fallbackTool: DashboardToolName =
       state.pollTool === "open_dashboard" ? "app_get_dashboard_state" : "open_dashboard";
     const fallback = await requestDashboard(fallbackTool);
-    if (reqSeq !== state.dashboardSeq) return;
+    if (stale()) return;
     if (fallback.ok && looksLikeDashboard(fallback.payload)) {
       state.pollTool = fallbackTool;
       state.toolError = "";
@@ -2086,43 +2403,65 @@ function writeCachedCockpit(cockpitState: CockpitState): void {
   }
 }
 
-function cockpitRequestArgs(): Json {
+function cockpitRequestArgs(selection?: { pinnedConversationId: string }): Json {
   const args: Json = {
     action: "get_cockpit_state",
     window: "5h",
     limit: 40,
   };
-  if (state.projectPinned && state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
-  const batchId = activeBatchScopeId();
-  if (batchId) args.batch_id = batchId;
+  if (state.surface === "side_panel") {
+    // Poll the same conversation-wide domain as the first paint: no batch
+    // hints, so a completed batch can never redefine the scorecard.
+    args.scope = "session";
+    const pin = conversationRequestId(
+      selection?.pinnedConversationId ?? state.pinnedConversationId,
+    );
+    if (pin) {
+      // A pinned session carries its own project so context/jobs resolve
+      // cleanly even when the display root changed after the click.
+      if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
+      args.conversation_id = pin;
+    } else if (state.unboundSince !== null || state.unboundPending) {
+      // A manual `+` panel waits for its owner. The backend keeps it unbound
+      // (zero jobs) until the hook tracker reports activity after this instant.
+      if (state.unboundSince === null) {
+        state.unboundSince = Date.now() / 1000;
+      }
+      args.unbound_since = state.unboundSince;
+      args.auto_follow = true;
+    } else {
+      // Auto-follow is cross-project. The previous session's project_root is a
+      // sticky display value; sending it would trap every later poll in the old
+      // project, so explicitly ask the backend to follow the freshest session.
+      args.auto_follow = true;
+    }
+  } else {
+    if (state.projectPinned && state.activeProject.projectRoot) {
+      args.project_root = state.activeProject.projectRoot;
+    }
+    const batchId = activeBatchScopeId();
+    if (batchId) args.batch_id = batchId;
+  }
   if (state.selectedJobId) args.selected_job_id = state.selectedJobId;
   return args;
 }
 
-/** Fetch and cache the real cockpit snapshot, keeping the live dashboard attached. */
-async function fetchCockpitState(options: { force?: boolean } = {}): Promise<CockpitState | null> {
-  if (!state.connected || !state.hostCapabilities?.serverTools) return state.cockpitState;
-  if (options.force) {
-    state.cockpitSeq += 1;
-    if (state.cockpitPolling) {
-      state.pendingCockpitFetch = true;
-      return new Promise<CockpitState | null>((resolve) => {
-        state.pendingCockpitResolvers.push(resolve);
-      });
-    }
-  } else if (state.cockpitPolling) {
-    return state.cockpitState;
-  }
-  const reqSeq = state.cockpitSeq;
-  const activeResolvers = state.pendingCockpitResolvers.splice(0);
-  state.cockpitPolling = true;
-  let resultState: CockpitState | null = state.cockpitState;
-  try {
+const cockpitFetcher = createFetchCoordinator<CockpitState>({
+  current: () => state.cockpitState,
+  run: async (context) => {
+    // Capture the selection together with the request arguments. The follow-up
+    // read after a queued force calls `run` again, so it re-captures whatever
+    // the user selected in the meantime (B or auto-follow), never a reverted A.
+    const token = captureSessionRequest(currentSessionSelection());
     const result = await app.callServerTool({
       name: "app_job_action",
-      arguments: cockpitRequestArgs(),
+      arguments: cockpitRequestArgs(token),
     });
-    if (reqSeq !== state.cockpitSeq) return state.cockpitState;
+    if (context.superseded() || !isSessionRequestCurrent(token, currentSessionSelection())) {
+      // Ignore the superseded response completely: no pin/displayed/cache
+      // mutation is allowed to leak out of an older selection generation.
+      return state.cockpitState;
+    }
     if (result.isError) return state.cockpitState;
     const payload = asRecord(parseToolResult(result));
     const raw = asRecord(first(payload.cockpit_state, payload.cockpit, payload.state, payload));
@@ -2130,30 +2469,23 @@ async function fetchCockpitState(options: { force?: boolean } = {}): Promise<Coc
     const normalized = normalizeCockpitState(
       state.dashboard ? { ...raw, dashboard: state.dashboard } : raw,
     );
-    state.cockpitState = normalized;
-    writeCachedCockpit(normalized);
-    resultState = normalized;
-    return normalized;
-  } catch {
+    // Route through the same no-self-lock + generation rule as adapter pushes.
+    applyCockpitSession(normalized, token);
     return state.cockpitState;
-  } finally {
-    state.cockpitPolling = false;
-    if (state.pendingCockpitFetch) {
-      state.pendingCockpitFetch = false;
-      void fetchCockpitState({ force: true }).then((next) => {
-        for (const resolve of activeResolvers) resolve(next);
-        if (next) refreshView();
-      });
-    } else {
-      for (const resolve of activeResolvers) resolve(resultState);
-    }
-  }
+  },
+});
+
+/** Fetch and cache the real cockpit snapshot, keeping the live dashboard attached. */
+async function fetchCockpitState(options: { force?: boolean } = {}): Promise<CockpitState | null> {
+  if (!state.connected || !state.hostCapabilities?.serverTools) return state.cockpitState;
+  return cockpitFetcher.fetch(options);
 }
 
 async function refreshTelemetryAndDashboard(): Promise<void> {
   await Promise.all([fetchDashboard({ manual: true, force: true }), fetchCockpitState({ force: true })]);
   refreshView();
   schedulePolling();
+  scheduleCockpitPolling();
 }
 
 function schedulePolling(): void {
@@ -2175,10 +2507,25 @@ function scheduleCockpitPolling(): void {
     : undefined;
 }
 
+/**
+ * An `unbound` manual `+` panel must not auto-bind while the tab is hidden:
+ * the user may be chatting in another session elsewhere, and that activity is
+ * not a reason to steal this panel. `recent_sessions` stays clickable because
+ * it is user-driven, not polled.
+ */
+function unboundAutoBindAllowed(): boolean {
+  if (!canPollUnboundAutoBind(document.hidden)) return false;
+  return true;
+}
+
 /** Poll only while the focused batch still has work; terminal batches stop the timer. */
 async function pollTick(): Promise<void> {
   if (!state.autoRefresh || visibleJobs().every((job) => statusKind(job.status) !== "running")) {
     schedulePolling();
+    return;
+  }
+  // A manual panel waiting to bind must not poll auto-bind while hidden.
+  if (state.surface === "side_panel" && state.unboundSince !== null && !unboundAutoBindAllowed()) {
     return;
   }
   await fetchDashboard();
@@ -2187,8 +2534,54 @@ async function pollTick(): Promise<void> {
 
 async function cockpitPollTick(): Promise<void> {
   if (!state.autoRefresh || document.hidden) return;
+  // Defense-in-depth: even if a timer fires while hidden, an unbound panel
+  // never advances its auto-bind window from background activity.
+  if (state.unboundSince !== null && !unboundAutoBindAllowed()) return;
   const next = await fetchCockpitState();
   if (next) refreshView();
+}
+
+/**
+ * While unbound, a hidden→visible return advances the bind clock so any human
+ * message typed in another session while this tab was hidden can never hijack
+ * this panel on return. Cliked recent sessions keep working immediately.
+ */
+function installUnboundVisibilityGuard(): void {
+  if (typeof document === "undefined") return;
+  let wasHidden = document.visibilityState === "hidden";
+  const onChange = (): void => {
+    const hidden = document.visibilityState === "hidden";
+    if (hidden) {
+      wasHidden = true;
+      return;
+    }
+    const returnedFromHidden = wasHidden;
+    wasHidden = false;
+    if (!returnedFromHidden) return;
+    const unbound = state.unboundSince !== null;
+    if (!unbound) return;
+    const transition = handleUnboundVisibilityReturn(
+      {
+        unboundSince: state.unboundSince,
+        sessionGeneration: state.sessionGeneration,
+      },
+      {
+        returnedFromHidden,
+        unbound,
+        nowSec: Date.now() / 1000,
+      },
+    );
+    state.unboundSince = transition.unboundSince;
+    // Invalidate every in-flight cockpit/dashboard token started while hidden.
+    state.sessionGeneration = transition.sessionGeneration;
+    // Resume polling from the new window in the foreground only.
+    schedulePolling();
+    scheduleCockpitPolling();
+    if (state.autoRefresh && !document.hidden) {
+      void refreshTelemetryAndDashboard();
+    }
+  };
+  document.addEventListener("visibilitychange", onChange);
 }
 
 function disarmAction(refresh = true): void {
@@ -2388,38 +2781,6 @@ root.addEventListener("click", (event) => {
   }
 });
 
-root.addEventListener("change", (event) => {
-  const target = event.target;
-  if (!(target instanceof HTMLSelectElement)) return;
-  if (target.matches("[data-project-select]")) {
-    const rootPath = target.value;
-    const label = target.selectedOptions[0]?.text.split(" · ")[0] ?? rootPath;
-    applyActiveProject({
-      projectRoot: rootPath,
-      projectName: rootPath === ALL_PROJECTS ? "全部项目" : label,
-    });
-    state.projectPinned = true;
-    state.batchPinned = false;
-    state.batchScope = "current";
-    state.activeBatchId = "";
-    state.sideDetailOpen = false;
-    void refreshTelemetryAndDashboard();
-    return;
-  }
-  if (target.matches("[data-batch-select]")) {
-    if (target.value === ALL_BATCHES) {
-      state.batchScope = "all";
-      state.activeBatchId = "";
-    } else {
-      state.batchScope = "current";
-      state.activeBatchId = target.value;
-    }
-    state.batchPinned = true;
-    state.sideDetailOpen = false;
-    void refreshTelemetryAndDashboard();
-  }
-});
-
 root.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && state.surface === "side_panel" && state.sideDetailOpen) {
     event.preventDefault();
@@ -2461,10 +2822,82 @@ function looksLikeDashboard(value: unknown): boolean {
   return Array.isArray(source.jobs) || Array.isArray(source.batches) || Array.isArray(source.projects);
 }
 
+/**
+ * Adopt the owning conversation an `open_side_panel` result carries.
+ *
+ * Antigravity does not send `_meta.cascadeId` for aux-pane MCP calls, so the
+ * backend resolves the owner from the PreToolUse intent. When that result is
+ * pinned and names a valid conversation, this iframe binds to it immediately
+ * instead of staying in global auto-follow and later showing another session.
+ * A manual (`+`) open returns `session.unbound` and is adopted as the honest
+ * "waiting to bind" state instead.
+ */
+function adoptOpenResultSession(
+  value: unknown,
+  options: { refresh?: boolean } = {},
+): void {
+  const payload = asRecord(value);
+  const nested = asRecord(first(payload.state, payload.data));
+  const session = asRecord(
+    first(payload.session, nested.session),
+  );
+  if (Object.keys(session).length === 0) return;
+  const unbound =
+    session.unbound === true || asString(session.source) === "unbound";
+  if (unbound) {
+    if (state.unboundSince === null) {
+      state.unboundSince = asNumber(first(session.opened_at, session.openedAt)) ?? Date.now() / 1000;
+      if (options.refresh !== false) void refreshTelemetryAndDashboard();
+    }
+    return;
+  }
+  if (session.pinned !== true) return;
+  const conversationId = asString(
+    first(session.conversation_id, session.conversationId),
+  ).trim();
+  if (!conversationId) return;
+  const projectRoot = asString(
+    first(payload.project_root, nested.project_root, session.project_root),
+  ).trim();
+  state.unboundSince = null;
+  state.unboundPending = false;
+  if (conversationId === state.pinnedConversationId) return;
+  // A pinned open result is authoritative; advance the generation so any
+  // in-flight auto-follow response cannot revert it.
+  state.pinnedConversationId = conversationId;
+  state.sessionProjectRoot = projectRoot;
+  state.sessionGeneration += 1;
+  state.displayedConversationId = conversationId;
+  if (projectRoot) {
+    state.activeProject = {
+      projectRoot,
+      projectName: basename(projectRoot) || state.activeProject.projectName,
+    };
+  }
+  if (options.refresh !== false) void refreshTelemetryAndDashboard();
+}
+
 async function boot(): Promise<void> {
+  // A cached snapshot is only safe to paint when the host/tool input has
+  // already pinned that exact conversation. Auto-follow must never flash
+  // another session's Star Map, so it starts from the clean loading state.
   const cachedCockpit = readCachedCockpit();
-  if (cachedCockpit && !state.cockpitState) {
+  const pinnedAtBoot = hostConversationIdFromContext(app.getHostContext());
+  if (pinnedAtBoot) {
+    state.pinnedConversationId = pinnedAtBoot;
+    state.sessionProjectRoot = "";
+    state.sessionGeneration += 1;
+  }
+  if (
+    cachedCockpit &&
+    !state.cockpitState &&
+    shouldHydrateCachedSession(
+      state.pinnedConversationId,
+      cachedCockpit.session?.conversationId,
+    )
+  ) {
     state.cockpitState = cachedCockpit;
+    state.displayedConversationId = cachedCockpit.session.conversationId;
   }
   render();
   app.ontoolinput = () => {
@@ -2473,12 +2906,16 @@ async function boot(): Promise<void> {
   app.ontoolresult = (params: McpUiToolResultNotification["params"]) => {
     if (params.isError) return;
     const payload = parseToolResult(params);
-    if (looksLikeDashboard(payload)) commitDashboard(payload, true);
+    const isDashboard = looksLikeDashboard(payload);
+    // An `open_side_panel` result may still carry a `jobs` array, so adopt the
+    // owning session before (not instead of) committing the dashboard payload.
+    adoptOpenResultSession(payload, { refresh: !isDashboard });
+    if (isDashboard) commitDashboard(payload, true);
   };
   app.ontoolcancelled = () => {
     state.toolError = "";
   };
-  app.onhostcontextchanged = (context) => applyHostTheme(context.theme);
+  app.onhostcontextchanged = (context) => applyHostAppearance(context);
   try {
     await app.connect();
   } catch (error) {
@@ -2488,7 +2925,7 @@ async function boot(): Promise<void> {
   }
   state.connected = true;
   state.hostCapabilities = app.getHostCapabilities();
-  applyHostTheme();
+  applyHostAppearance();
   render();
   if (state.hostCapabilities?.serverTools) {
     await Promise.all([fetchDashboard(), fetchCockpitState()]);
@@ -2496,6 +2933,7 @@ async function boot(): Promise<void> {
     schedulePolling();
     scheduleCockpitPolling();
   }
+  installUnboundVisibilityGuard();
   window.setInterval(tick, 1000);
 }
 

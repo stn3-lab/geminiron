@@ -97,9 +97,68 @@ export function safeRealpath(targetPath: string): string {
   }
 }
 
-/** Write text atomically via a sibling temp file + rename. */
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+/** Synchronous short sleep used by the cross-process file lock. */
+function sleepSync(milliseconds: number): void {
+  Atomics.wait(sleepCell, 0, 0, milliseconds);
+}
+
+/**
+ * Serialize a read-modify-write across processes with an exclusive sibling
+ * lock file. The lock is released even when `action` throws; a lock older than
+ * five seconds (crashed writer) is reclaimed instead of blocking forever.
+ */
+export function withFileLock<T>(filePath: string, action: () => T): T {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  const staleMs = 5_000;
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw error;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock vanished between open and stat: retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for file lock: ${lockPath}`);
+      }
+      sleepSync(10);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Another reader may have reclaimed a stale lock; never mask the result.
+    }
+  }
+}
+
+/** Write text atomically via a unique sibling temp file + rename. */
 export function atomicWriteText(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
   const tempPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
@@ -269,6 +328,64 @@ export function fileStatSig(filePath: string): { size: number; mtimeNs: bigint }
     return { size: Number(stat.size), mtimeNs: stat.mtimeNs };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Read at most `maxBytes` from the end of a file.
+ *
+ * Executor `last_message` files are sometimes raw stream-json (tens of
+ * megabytes) even though callers only ever keep a few thousand characters.
+ * Reading the tail avoids materializing the whole log just to truncate it.
+ * When the file is larger than the window the result is prefixed with
+ * `truncatedFromStart` characters omitted so callers can label the cut.
+ */
+export function readTailBytes(
+  filePath: string,
+  maxBytes: number,
+): { text: string; truncatedFromStart: number } | null {
+  const signature = fileStatSig(filePath);
+  if (!signature) {
+    return null;
+  }
+  const start = Math.max(0, signature.size - Math.max(0, maxBytes));
+  const length = signature.size - start;
+  if (length <= 0) {
+    return { text: "", truncatedFromStart: 0 };
+  }
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = fs.readSync(fd, buffer, offset, length - offset, start + offset);
+      if (read <= 0) {
+        break;
+      }
+      offset += read;
+    }
+    let text = buffer.subarray(0, offset).toString("utf8");
+    let truncatedFromStart = start;
+    if (start > 0) {
+      // Drop the partial first line/character boundary.
+      const newline = text.indexOf("\n");
+      if (newline >= 0) {
+        truncatedFromStart += Buffer.byteLength(text.slice(0, newline + 1));
+        text = text.slice(newline + 1);
+      }
+    }
+    return { text, truncatedFromStart };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
   }
 }
 

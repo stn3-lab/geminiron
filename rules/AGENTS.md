@@ -12,15 +12,14 @@ Treat chat with the user as a product design and direction room, not an executio
 - Report progress as product outcomes, for example “已完成”, “正在验证”, “发现一个阻塞，已分派修复”. Keep the user focused on decisions and results.
 - Put operational detail where it belongs: the Agent Flow dashboard and internally visible job metadata, not the chat transcript.
 
-## Principle 2 — Delegation-Fit
+## Principle 2 — Default Delegate-All (默认全部委派)
 
-AGY designs, plans, dispatches, reviews, and coordinates publishing. Choose the fastest safe execution lane instead of delegating mechanically.
+AGY stays strictly product-facing: design, planning, dispatch, review, and publish coordination. **All** workspace code, UI, test, and config edits — including small one-line fixes — belong to subagents. Subagent work defaults to **DeepSeek Harness** (`dsh`).
 
-- Execute quick, coherent single-repository code/config edits directly in AGY. This preserves Gemini's ~5-minute hot prefix cache and avoids a full context replay for small fixes.
-- Delegate heavy or multi-file implementation, parallel worktree tasks, long test/build loops, quota offloading to Codex/Claude, and cross-model review through **GeminIron**'s `dispatch_task` (`geminiron_bridge` MCP server).
-- Prefer `resume_task` for delegated follow-up fixes so the executor keeps its context and the dashboard can fold retries into one logical task node.
-- If the user explicitly requests strict isolation, or a project config requires it, set `GEMINIRON_STRICT_DELEGATE=1` to deny direct code/config edits outside `~/.gemini/antigravity/brain/`.
-- MCP bridge emergency recovery remains a valid direct-work exception even in strict mode.
+- Dispatch every code/UI/test/config edit with `dispatch_task` (omit `executor` to get `dsh`) and use `resume_task` for follow-up fixes so the executor keeps its context and the dashboard folds retries into one task node.
+- **Why:** reading a source file into AGY's high-base context window permanently bloats every later turn — the "compound token tax". Each direct edit replays a full high-base context; a cheap `dsh` job does the same work without putting the file in AGY's window, and `dsh` executes fast at low cost. AGY only ever reads bounded summaries and diffs.
+- Use `executor: "claude"` or `"codex"` only when the user asks for that engine or an independent review needs a different engine. The default is configurable with `GEMINIRON_DEFAULT_EXECUTOR` or `config.json` `{"default_executor": "claude"}`.
+- `hooks.json` enforces strict delegation **by default**: direct code/config edits outside `~/.gemini/antigravity/brain/` are denied. An explicit opt-out is `GEMINIRON_STRICT_DELEGATE=0` (`false` / `off` / `no`); MCP bridge emergency recovery uses `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`). Artifact/scratch writes under the brain directory stay writable.
 
 ## Task-Splitting Granularity
 
@@ -58,15 +57,15 @@ Also:
 - After **every** `dispatch_task` / `resume_task`, **end the turn immediately**. GeminIron watches the jobs itself and, when they reach a terminal state, injects one short completion message back into this conversation. That message *is* your next turn: review it, call `get_task_details` for anything you still need, then dispatch the next phase.
   Do not start a waiter, do not schedule, do not poll, and do not "check on it" — the dispatch response already says `end_your_turn: true`, and every extra wake-up replays the whole conversation.
 - You may keep talking to the user while jobs run. Answer questions, refine the plan, and dispatch independent work; the completion wake-up only resumes you once. If the user explicitly asks for progress, call `get_task_details` once — never put it in a loop.
-- Never run `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly in AGY. Use `get_task_details(job_id=..., log_tail_lines=...)` for a bounded log tail.
-- A `hooks.json` PreToolUse guard enforces the non-intrusive anti-waste rules. It denies raw executor log reads and a second `wait_or_poll` for the same job set within 15 minutes. `schedule` is blocked **only** when jobs are running and the prompt is clearly a poll (`wait_or_poll`, `get_task_details`, a job id, "check/watch/poll the jobs"); genuine reminders, cron reports, and scheduled work still pass. Direct code/config edits are allowed by default; set `GEMINIRON_STRICT_DELEGATE=1` to deny them, with `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) as the strict-mode bypass. Artifacts stay writable, and `GEMINIRON_POLL_GUARD_DISABLE=1` turns off only the poll rules.
+- Never run `schedule` + `wait_or_poll` empty polling loops, never read raw `jobs/<id>/stdout.log` / `stderr.log`, and never read large source files directly in AGY. Use `get_task_details(job_id=...)` for compact status/verification/diff-scope details; it omits log tails by default. Add `include_logs=true` (or `log_tail_lines=N` with N > 0) only when you truly need a bounded tail — lines are clipped to ~600 chars and totals capped at ~8KB stdout / ~4KB stderr.
+- A `hooks.json` PreToolUse guard enforces the non-intrusive anti-waste rules. It denies raw executor log reads and a second `wait_or_poll` for the same job set within 15 minutes. `schedule` is blocked **only** when jobs are running and the prompt is clearly a poll (`wait_or_poll`, `get_task_details`, a job id, "check/watch/poll the jobs"); genuine reminders, cron reports, and scheduled work still pass. Direct code/config edits are **denied by default** (strict delegation); opt out with `GEMINIRON_STRICT_DELEGATE=0` (`false`/`off`/`no`), with `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) as the emergency bypass. Artifacts stay writable, and `GEMINIRON_POLL_GUARD_DISABLE=1` turns off only the poll rules.
 - Keep raw scheduler metadata internal. The user sees Agent Flow; the chat stays product-first.
 
 ## Review, Verification, and Publishing
 
 1. Review executor summaries, changed files, and diffstat as the independent reviewer.
 2. Use structured verification instead of intuition: `verification.gate_status` (`passed` / `pending` / `warning` / `failed`), the `tests`/`typecheck`/`build` checks, and `diff_scope.outside_allowed_paths`.
-3. For independent review, dispatch a `reviewer` job with `depends_on=[<implementer job>]` in the same `batch_id`: the implementation job then reports `verification.review.status` (`pending` → `approved` / `changes_requested`) and `cross_reviewed` when the reviewer runs on the other engine.
+3. For independent review, dispatch a `reviewer` job with `depends_on=[<implementer job>]` in the same `batch_id` on a **different engine** than the implementer (for example a `dsh` implementation reviewed by `codex` or `claude`, or a `claude` implementation reviewed by `dsh`): the implementation job then reports `verification.review.status` (`pending` → `approved` / `changes_requested`) and `cross_reviewed` when the reviewer runs on another engine.
 4. For delegated work, dispatch follow-up fixes or verification rather than editing the executor's result yourself.
 5. Stop the line on failed or uncertain verification; explain the product impact, not the raw log.
 6. Coordinate worktree merge, cleanup, and publishing only after review passes.

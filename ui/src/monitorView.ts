@@ -1,5 +1,6 @@
 import { App, type McpUiToolResultNotification } from "@modelcontextprotocol/ext-apps";
 import { escapeHtml, formatCost, formatCount, formatPercent, formatTokens } from "./format";
+import { executorBadge } from "./executorRegistry";
 import {
   BUCKET_COLOR,
   BUCKET_LABEL,
@@ -34,6 +35,9 @@ import {
 const POLL_MS = 2500;
 const TOOL_NAME = "app_context_monitor_action";
 const CACHE_STORAGE_KEY = "geminiron:cm:v1";
+
+/** The embedded Cockpit hides the "额度去向" allocation card. */
+export const USAGE_ALLOCATION_IN_EMBEDDED_COCKPIT = false;
 
 function readCachedMonitor(): ContextMonitorPayload | null {
   try {
@@ -1527,9 +1531,9 @@ export class ContextMonitorView {
           .map(
             (row) => `
           <span class="cm-exec-chip" title="${escapeHtml(
-            `${row.executor}: 输入 ${formatTokens(row.input_tokens)} · 缓存 ${formatTokens(row.cached_input_tokens)} · 输出 ${formatTokens(row.output_tokens)}`,
+            `${executorBadge(row.executor)}: 输入 ${formatTokens(row.input_tokens)} · 缓存 ${formatTokens(row.cached_input_tokens)} · 输出 ${formatTokens(row.output_tokens)}`,
           )}">
-            <strong>${escapeHtml(row.executor)}</strong>
+            <strong>${escapeHtml(executorBadge(row.executor))}</strong>
             <span>${formatCount(row.jobs)} 任务 · ${preciseTokens(row.total_tokens)} · 命中 ${formatPercent(row.cache_hit_rate, 0)}${
               row.cost_usd > 0 ? ` · ${formatCost(row.cost_usd)}` : ""
             }</span>
@@ -1544,7 +1548,7 @@ export class ContextMonitorView {
       badgeTone: execHitTone,
       totalTokens: execTotal,
       subtitle: executors.total_jobs > 0 ? (executors.cost_usd > 0 ? formatCost(executors.cost_usd) : "CLI 额度") : "",
-      emptyText: "本窗口未使用 Claude / Codex 子 Agent",
+      emptyText: "本窗口未使用 DSH / Claude / Codex 子 Agent",
       segments: [
         { key: "cached", label: "缓存命中", tokens: executors.cached_input_tokens, color: "#71717a" },
         { key: "uncached", label: "新输入", tokens: executors.uncached_input_tokens, color: "#8b5cf6" },
@@ -1558,6 +1562,9 @@ export class ContextMonitorView {
   }
 
   private renderUsageSection(): string {
+    // The Cockpit stays focused on task execution: the "额度去向" allocation
+    // card is a standalone-dashboard surface, not part of the embedded cockpit.
+    if (this.embedded && !USAGE_ALLOCATION_IN_EMBEDDED_COCKPIT) return "";
     const usage = this.payload.usage;
     const gemini = usage.gemini;
     const executors = usage.executors;

@@ -1,4 +1,4 @@
-// Asynchronous job orchestration for local Claude Code and Codex CLI executors.
+// Asynchronous job orchestration for DeepSeek Harness, Claude Code, and Codex.
 //
 // 1:1 port of `server/jobs.py`. Wire-visible field names stay snake_case so the
 // existing dashboard, waiters, and MCP tool schemas keep working unchanged.
@@ -11,6 +11,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
 import * as git_ops from "./git_ops";
+import * as dsh from "./dsh";
 import {
   probeEnvironmentCapabilities,
   type CapabilityProbeOptions,
@@ -26,6 +27,28 @@ import {
   conversationBindingPath,
 } from "./constants";
 import {
+  normalizeExecutor as normalizeExecutorSetting,
+  normalizeGranularity as normalizeGranularitySetting,
+  readConfig,
+  readUnifiedSettings,
+  resolveDefaultExecutor as resolveDefaultExecutorSetting,
+  resolveGranularity,
+  setDefaultExecutor as setDefaultExecutorSetting,
+  setDelegationGranularity as setDelegationGranularitySetting,
+  updateUnifiedSettings,
+  type UnifiedSettings,
+} from "./settings";
+import { dismissAttention } from "./attention";
+import {
+  scheduleSidebarTitleSync,
+  syncAllSidebarTitles,
+} from "./sidebar_title";
+import {
+  readPanelActiveSessions,
+  selectPanelActiveSession,
+  userPromptPanelSessions,
+} from "./panel_session";
+import {
   WALL_TIMEOUT_DEFAULT_SEC,
   WALL_TIMEOUT_MIN_SEC,
   WALL_TIMEOUT_MAX_SEC,
@@ -39,16 +62,27 @@ import {
   normalizeMaxTurns,
 } from "./limits";
 import {
+  fileStatSig,
   isPidAlive,
   parseIsoTimestamp,
+  readTailBytes,
   roundHalfEven,
   safeRealpath,
   terminateProcessGroup as terminatePidGroup,
 } from "./utils";
+import {
+  autoConfirmPendingForJob,
+  pruneStalePendingCompletions,
+} from "./pending_completions";
+import {
+  antigravityDataDir,
+  readWakeAnchor,
+  type WakeAnchor,
+} from "./wake_anchor";
 
 type Dict = Record<string, any>;
 
-export const VALID_EXECUTORS = ["claude", "codex"] as const;
+export const VALID_EXECUTORS = ["dsh", "claude", "codex"] as const;
 export const VALID_ROLES = ["explorer", "implementer", "reviewer", "tester"] as const;
 export const VALID_MODES = ["read_only", "workspace_write"] as const;
 export const VALID_PHASES = ["explore", "plan", "execute", "review", "verify", "other"] as const;
@@ -58,7 +92,21 @@ const EXECUTOR_SET = new Set<string>(VALID_EXECUTORS);
 const ROLE_SET = new Set<string>(VALID_ROLES);
 const MODE_SET = new Set<string>(VALID_MODES);
 const PHASE_SET = new Set<string>(VALID_PHASES);
-const GRANULARITY_SET = new Set<string>(VALID_DELEGATION_GRANULARITIES);
+
+/**
+ * Terminal failure states the Main Brain may explicitly resolve.
+ *
+ * A running/completed job has nothing to resolve; refusing keeps a stray
+ * `manage_job(resolve)` from silently masking a live task.
+ */
+const TERMINAL_RESOLVABLE_STATUSES = new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "interrupted",
+  "canceled",
+  "cancelled",
+]);
 
 export const ALL_PROJECTS_ROOT = "__all__";
 export const ALL_PROJECTS_NAME = "全部项目";
@@ -234,13 +282,7 @@ export function resolveStateDir(env: Record<string, string | undefined> = proces
 }
 
 export function normalizeDelegationGranularity(value: unknown): string | null {
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    if (GRANULARITY_SET.has(normalized)) {
-      return normalized;
-    }
-  }
-  return null;
+  return normalizeGranularitySetting(value);
 }
 
 /** Resolve task-splitting granularity from env, plugin config, or state config. */
@@ -248,43 +290,43 @@ export function getDelegationGranularity(
   stateDir: string,
   options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
 ): string {
-  const env = options.env ?? process.env;
-  // A malformed explicit value falls through to config, matching the reference
-  // implementation's normalization behavior.
-  const envValue = normalizeDelegationGranularity(env.GEMINIRON_GRANULARITY);
-  if (envValue) {
-    return envValue;
-  }
+  return resolveGranularity(stateDir, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? process.env,
+  });
+}
 
-  const pluginRoot = options.pluginRoot ?? PLUGIN_ROOT;
-  const candidates = [path.join(pluginRoot, "config.json"), path.join(stateDir, "config.json")];
-  const seen = new Set<string>();
-  for (const configPath of candidates) {
-    let resolved: string;
-    try {
-      resolved = safeRealpath(expandUser(configPath));
-    } catch {
-      continue;
-    }
-    if (seen.has(resolved)) {
-      continue;
-    }
-    seen.add(resolved);
-    let config: unknown;
-    try {
-      config = JSON.parse(fs.readFileSync(resolved, "utf8"));
-    } catch {
-      continue;
-    }
-    if (!isDict(config)) {
-      continue;
-    }
-    const value = normalizeDelegationGranularity(config.delegation_granularity);
-    if (value) {
-      return value;
-    }
-  }
-  return "balanced";
+/** Resolve the default executor from env, then config, then `dsh`. */
+export function resolveDefaultExecutor(
+  pluginRoot: string = PLUGIN_ROOT,
+  stateDir?: string,
+  env: Record<string, string | undefined> = process.env,
+): (typeof VALID_EXECUTORS)[number] {
+  return resolveDefaultExecutorSetting(pluginRoot, stateDir, env);
+}
+
+/** Persist the user's default executor choice into `<stateDir>/config.json`. */
+export function setDefaultExecutor(
+  stateDir: string,
+  executor: string,
+  options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
+): (typeof VALID_EXECUTORS)[number] {
+  return setDefaultExecutorSetting(stateDir, executor, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? {},
+  });
+}
+
+/** Persist the user's delegation granularity choice into `<stateDir>/config.json`. */
+export function setDelegationGranularity(
+  stateDir: string,
+  granularity: string,
+  options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
+): string {
+  return setDelegationGranularitySetting(stateDir, granularity, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? {},
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +454,7 @@ export function inferMode(role: string, mode?: string | null): string {
 // CLI command construction
 // ---------------------------------------------------------------------------
 
-/** Construct the CLI command array and optional stdin payload for Claude Code or Codex. */
+/** Construct the CLI command array and optional stdin payload for a supported CLI. */
 export function buildCliCommand(
   executor: string,
   prompt: string,
@@ -422,7 +464,64 @@ export function buildCliCommand(
   model?: string | null,
   resumeSessionId?: string | null,
   isGit = true,
+  worktreePath?: string | null,
+  env: Record<string, string | undefined> = process.env,
 ): [string[], string | null] {
+  if (executor === "dsh") {
+    const dshBin = dsh.resolveDshBin({ env });
+    if (!dshBin) {
+      throw new Error(missingExecutorMessage("dsh"));
+    }
+    const profile = dsh.resolveDshProfile({ env });
+    const cmd = [dshBin, "--profile", profile];
+
+    if (model) {
+      const patchPath = path.join(path.dirname(lastMsgPath), "dsh-model-patch.yml");
+      if (dsh.writeDshModelPatch(patchPath, model)) {
+        cmd.push("--patch", patchPath);
+      }
+    }
+    const extraPatch = dsh.resolveDshPatch({ env });
+    if (extraPatch) {
+      cmd.push("--patch", extraPatch);
+    }
+
+    cmd.push(
+      "--json",
+      "--permission-mode",
+      mode === "read_only" ? "read-only" : "workspace-write",
+      "--approval-policy",
+      "never",
+    );
+
+    if (resumeSessionId) {
+      cmd.push("--session-id", resumeSessionId);
+    }
+
+    if (mode === "workspace_write") {
+      const addDirs = new Set<string>();
+      const common = dsh.resolveGitCommonDir(effectiveCwd);
+      if (common) {
+        addDirs.add(common);
+      }
+      if (worktreePath && worktreePath !== effectiveCwd) {
+        try {
+          if (fs.existsSync(worktreePath)) {
+            addDirs.add(fs.realpathSync(worktreePath));
+          }
+        } catch {
+          // A missing/inaccessible worktree is left to the job's own error path.
+        }
+      }
+      for (const dir of addDirs) {
+        cmd.push("--add-dir", dir);
+      }
+    }
+
+    cmd.push("-");
+    return [cmd, prompt];
+  }
+
   if (executor === "claude") {
     const effectivePrompt = prompt.startsWith("-") ? `Task:\n${prompt}` : prompt;
     const cmd = ["claude", "-p", effectivePrompt, "--output-format", "stream-json", "--verbose"];
@@ -491,15 +590,22 @@ export function buildCliCommand(
 
 /** Actionable, product-facing error for a missing external executor CLI. */
 export function missingExecutorMessage(executor: string): string {
-  const label = executor === "claude" ? "Claude Code" : "Codex";
-  const command = executor === "claude" ? "claude" : "codex";
+  const label =
+    executor === "dsh"
+      ? "DeepSeek Harness"
+      : executor === "claude"
+        ? "Claude Code"
+        : "Codex";
+  const command = executor === "dsh" ? "dsh" : executor === "claude" ? "claude" : "codex";
   const install =
-    executor === "claude"
-      ? "npm install -g @anthropic-ai/claude-code"
-      : "npm install -g @openai/codex";
+    executor === "dsh"
+      ? "install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN"
+      : executor === "claude"
+        ? "npm install -g @anthropic-ai/claude-code"
+        : "npm install -g @openai/codex";
   return (
     `Cannot start ${label} jobs because the \`${command}\` CLI was not found on PATH. ` +
-    `Install it (for example: ${install}), then restart Antigravity. ` +
+    `Install it (${install}), then restart Antigravity. ` +
     "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
   );
 }
@@ -516,6 +622,26 @@ function truncateText(text: string, limit: number): [string, boolean] {
     cpSlice(text, 0, limit) + `\n... [truncated ${cpLength(text) - limit} chars; full output saved to log]`,
     true,
   ];
+}
+
+/**
+ * Read a summary file without loading multi-megabyte stream logs into memory.
+ *
+ * `truncateText` keeps the head of the answer, so the window is generous;
+ * anything beyond it is reported as truncated from the start, matching the
+ * "full output saved to log" contract.
+ */
+const SUMMARY_READ_BYTES = 256 * 1024;
+
+function readSummaryText(filePath: string, limit = 6000): string {
+  const head = readTailBytes(filePath, SUMMARY_READ_BYTES);
+  if (head === null) {
+    return "";
+  }
+  if (head.truncatedFromStart > 0) {
+    return `[truncated ${head.truncatedFromStart} bytes from start]\n${head.text.trim()}`;
+  }
+  return head.text.trim().slice(0, Math.max(limit * 4, limit));
 }
 
 /** Extract session id + summary from a Claude Code stream log, writing last_message.md. */
@@ -606,6 +732,64 @@ function readTail(filePath: string, lines: number): string {
     split.pop();
   }
   return split.slice(-lines).join("\n");
+}
+
+/** Per-line / total byte caps so one giant JSONL event cannot bloat a reply. */
+const LOG_LINE_CHAR_CAP = 600;
+const STDOUT_TOTAL_BYTE_CAP = 8 * 1024;
+const STDERR_TOTAL_BYTE_CAP = 4 * 1024;
+
+interface BoundedTail {
+  text: string;
+  truncated: boolean;
+}
+
+/**
+ * Read the last `lines` of a log, clipping each line to `LOG_LINE_CHAR_CAP`
+ * characters and the joined result to `totalByteCap` UTF-8 bytes. The *tail*
+ * is preserved (most recent output) when the total budget is exceeded.
+ */
+function readBoundedTail(filePath: string, lines: number, totalByteCap: number): BoundedTail {
+  const raw = readTail(filePath, lines);
+  if (!raw) return { text: "", truncated: false };
+  let truncated = false;
+  const clipped = raw.split(/\r?\n/).map((line) => {
+    if (line.length <= LOG_LINE_CHAR_CAP) return line;
+    truncated = true;
+    return `${line.slice(0, LOG_LINE_CHAR_CAP)}… [line truncated]`;
+  });
+  let text = clipped.join("\n");
+  if (Buffer.byteLength(text, "utf8") > totalByteCap) {
+    truncated = true;
+    // Keep the tail within the byte budget without splitting a code point.
+    let slice = text.slice(-totalByteCap);
+    while (Buffer.byteLength(slice, "utf8") > totalByteCap && slice.length > 0) {
+      slice = slice.slice(Math.ceil(slice.length * 0.05));
+    }
+    text = `... [earlier output truncated]\n${slice}`;
+  }
+  return { text, truncated };
+}
+
+const BENIGN_SUCCESS_STDERR: readonly RegExp[] = [
+  /codex_core::tools::router:\s*error=unsupported call:?\s*update_plan/i,
+  /codex_core::tools::router:\s*error=failed to parse function arguments/i,
+  /\[claude-code:unrecognized_model\]/i,
+];
+
+/** True when a line is known self-healed CLI noise (safe to fold on success). */
+export function isBenignStderrLine(line: string): boolean {
+  return BENIGN_SUCCESS_STDERR.some((pattern) => pattern.test(line));
+}
+
+/** Filter self-healed internal stderr noise only for successful jobs. */
+export function filterBenignStderr(text: string, succeeded: boolean): string {
+  if (!succeeded || !text) return text;
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !isBenignStderrLine(line))
+    .join("\n")
+    .trim();
 }
 
 function fileSize(filePath: string): number {
@@ -716,6 +900,60 @@ function clipText(text: string, limit: number): string {
   return cpSlice(trimmed, 0, Math.max(0, limit - 3)) + "...";
 }
 
+type FailureCode =
+  | "timed_out"
+  | "idle_timeout"
+  | "loop_guard"
+  | "failed"
+  | "cancelled"
+  | null;
+
+const FAILURE_DETAIL_MAX = 240;
+
+/** First meaningful, non-stack line of an error string (clipped safely). */
+function conciseFailureDetail(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  for (const line of value.replace(/\r/g, "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^(at\s|traceback\b|file\s+"|caused by:)/i.test(trimmed)) continue;
+    return clipText(trimmed.replace(/\s+/g, " "), FAILURE_DETAIL_MAX);
+  }
+  return null;
+}
+
+function failureCodeFor(
+  status: string,
+  meta: Dict,
+  loopHealth: string | null | undefined,
+): FailureCode {
+  const statusText = String(status ?? "").trim().toLowerCase().replace(/-/g, "_");
+  const timeoutReason = String(meta.timeout_reason ?? "").trim().toLowerCase();
+  const loop = String(loopHealth ?? meta.loop_health ?? "").trim().toLowerCase();
+  if (
+    statusText === "loop_guard" ||
+    loop === "tripped" ||
+    timeoutReason === "loop_guard"
+  ) {
+    return "loop_guard";
+  }
+  if (statusText === "idle_timeout" || timeoutReason === "idle_timeout") {
+    return "idle_timeout";
+  }
+  if (statusText === "timed_out" || statusText === "timeout") {
+    return timeoutReason === "idle" ? "idle_timeout" : "timed_out";
+  }
+  if (statusText === "cancelled" || statusText === "canceled") {
+    return "cancelled";
+  }
+  if (["failed", "interrupted", "error"].includes(statusText)) {
+    return "failed";
+  }
+  return null;
+}
+
 function conciseTitleFromPrompt(prompt: string): string {
   let text = prompt.replace(/^\s+/, "");
   if (text.startsWith("[Role:")) {
@@ -766,7 +1004,11 @@ function jobTitle(meta: Dict): string {
   return ROLE_TITLES[role] ?? "协作任务";
 }
 
-function safeDiffSummary(cwd: string, includeDiff = false, maxLines = 250): Dict {
+/** Finished jobs have a frozen worktree; running ones still move under us. */
+const FINISHED_DIFF_TTL_MS = 60_000;
+const RUNNING_DIFF_TTL_MS = 5_000;
+
+function safeDiffSummary(cwd: string, includeDiff = false, maxLines = 250, cacheTtlMs = 0): Dict {
   if (!fs.existsSync(cwd)) {
     return {
       is_git_repo: false,
@@ -776,7 +1018,131 @@ function safeDiffSummary(cwd: string, includeDiff = false, maxLines = 250): Dict
       message: "Working directory no longer exists",
     };
   }
-  return git_ops.getDiffSummary(cwd, includeDiff, maxLines) as Dict;
+  return git_ops.getDiffSummary(cwd, includeDiff, maxLines, cacheTtlMs) as Dict;
+}
+
+function resolvedTelemetry(meta: Dict, stdoutPath: string): Dict {
+  const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
+  if (analysis.telemetry.has_data === true || !isDict(meta.telemetry)) {
+    return { ...analysis.telemetry };
+  }
+  // The executor log may be gone (cleanup / restarted host). The snapshot
+  // persisted at finalize is still real telemetry, so use it instead of zeros.
+  return { ...(meta.telemetry as Dict) };
+}
+
+function workspaceBaselineTree(meta: Dict): string | null {
+  const baseline = isDict(meta.workspace_baseline) ? meta.workspace_baseline : null;
+  const tree = typeof baseline?.tree === "string" ? baseline.tree.trim() : "";
+  return tree || null;
+}
+
+function normalizeFinalDiffSummary(value: unknown): Dict | null {
+  if (!isDict(value)) {
+    return null;
+  }
+  const changedFiles = Array.isArray(value.changed_files)
+    ? value.changed_files.map((item: unknown) => String(item))
+    : [];
+  const stats = Array.isArray(value.changed_file_stats)
+    ? value.changed_file_stats
+        .filter(isDict)
+        .map((item: Dict) => ({
+          path: String(item.path ?? ""),
+          additions: Math.max(0, Math.trunc(Number(item.additions) || 0)),
+          deletions: Math.max(0, Math.trunc(Number(item.deletions) || 0)),
+        }))
+        .filter((item) => item.path)
+    : [];
+  return {
+    is_git_repo: true,
+    changed_files: changedFiles,
+    changed_files_total:
+      Number.isFinite(Number(value.changed_files_total)) && Number(value.changed_files_total) >= 0
+        ? Math.trunc(Number(value.changed_files_total))
+        : changedFiles.length,
+    changed_file_stats: stats,
+    insertions: Math.max(0, Math.trunc(Number(value.insertions) || 0)),
+    deletions: Math.max(0, Math.trunc(Number(value.deletions) || 0)),
+    diff_stat: typeof value.diff_stat === "string" ? value.diff_stat : "",
+    baseline_tree: typeof value.baseline_tree === "string" ? value.baseline_tree : undefined,
+    end_tree: typeof value.end_tree === "string" ? value.end_tree : undefined,
+    captured_at: Number.isFinite(Number(value.captured_at)) ? Number(value.captured_at) : null,
+  };
+}
+
+/**
+ * Resolve the diff shown for a job.
+ *
+ * Priority:
+ *   1. the frozen `final_diff_summary` persisted at finalize time;
+ *   2. a live incremental diff against the job's own workspace baseline;
+ *   3. the legacy `git diff HEAD` summary for jobs dispatched before baselines.
+ */
+function diffSummaryForMeta(
+  meta: Dict,
+  status: string,
+  includeDiff = false,
+  maxLines = 250,
+  cacheTtlMs = 0,
+): Dict {
+  const terminal = status !== "" && status !== "running";
+  if (terminal) {
+    const frozen = normalizeFinalDiffSummary(meta.final_diff_summary);
+    if (frozen !== null) {
+      if (includeDiff) {
+        const cwd = String(meta.effective_cwd ?? "");
+        const baseline =
+          (typeof frozen.baseline_tree === "string" && frozen.baseline_tree) ||
+          workspaceBaselineTree(meta);
+        const frozenEndTree =
+          typeof frozen.end_tree === "string" && frozen.end_tree ? frozen.end_tree : null;
+        let incremental: Dict | null = null;
+        if (baseline && frozenEndTree && fs.existsSync(cwd)) {
+          // Both trees were frozen at finalize time. Diffing the live workspace
+          // here would show post-completion user edits and silently change the
+          // task's terminal report on every poll.
+          incremental = git_ops.getTreeRangeDiffSummary(
+            cwd,
+            baseline,
+            frozenEndTree,
+            true,
+            maxLines,
+          ) as Dict | null;
+        } else if (baseline && fs.existsSync(cwd)) {
+          // Legacy frozen summary without an end tree: best-effort fallback.
+          incremental = git_ops.getIncrementalDiffSummary(
+            cwd,
+            baseline,
+            true,
+            maxLines,
+            0,
+          ) as Dict | null;
+        }
+        if (incremental !== null) {
+          frozen.diff = incremental.diff;
+          frozen.diff_truncated = incremental.diff_truncated;
+          frozen.end_tree = incremental.end_tree;
+        }
+      }
+      return frozen;
+    }
+  }
+  const cwd = String(meta.effective_cwd ?? "");
+  const baseline = workspaceBaselineTree(meta);
+  if (baseline !== null && fs.existsSync(cwd)) {
+    const incremental = git_ops.getIncrementalDiffSummary(
+      cwd,
+      baseline,
+      includeDiff,
+      maxLines,
+      cacheTtlMs,
+    );
+    if (incremental !== null) {
+      return incremental as Dict;
+    }
+  }
+  return safeDiffSummary(cwd, includeDiff, maxLines, cacheTtlMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -798,10 +1164,13 @@ export interface JobManagerOptions {
   probeCapabilities?: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
   /** Disables all state directory / metadata writes (used by read-only workbenches). */
   readOnly?: boolean;
+  /** Antigravity data root used to sample conversation wake anchors. */
+  appDataDir?: string;
+  app_data_dir?: string;
 }
 
 export interface DispatchTaskOptions {
-  executor: string;
+  executor?: string;
   prompt: string;
   cwd: string;
   role?: string;
@@ -838,6 +1207,17 @@ export interface DispatchTaskOptions {
   allowed_paths?: string[] | null;
   originConversationId?: string | null;
   origin_conversation_id?: string | null;
+  /**
+   * Internal: inherit a resume chain's baseline instead of capturing a fresh
+   * one. Public callers normally omit it.
+   */
+  workspaceBaseline?: WorkspaceBaseline | null;
+  workspace_baseline?: WorkspaceBaseline | null;
+}
+
+export interface WorkspaceBaseline {
+  tree: string;
+  captured_at: number;
 }
 
 export interface ResumeTaskOptions {
@@ -871,6 +1251,16 @@ export interface DashboardOptions {
   batch_id?: string | null;
   projectRoot?: string | null;
   project_root?: string | null;
+  /** `session` scopes to every task from one conversation across batches. */
+  scope?: "session" | "project" | null;
+  conversationId?: string | null;
+  conversation_id?: string | null;
+  /** Conversation title resolved by the cockpit's context monitor. */
+  conversationTitle?: string | null;
+  conversation_title?: string | null;
+  /** Cross-project auto-follow: ignore the sticky project hint. */
+  autoFollow?: boolean;
+  auto_follow?: boolean;
 }
 
 export interface AppJobActionOptions {
@@ -896,6 +1286,18 @@ export interface AppJobActionOptions {
   window?: string | null;
   conversationId?: string | null;
   conversation_id?: string | null;
+  scope?: "session" | "project" | null;
+  settings?: Dict | null;
+  nodeId?: string | null;
+  node_id?: string | null;
+  forceRefresh?: boolean;
+  force_refresh?: boolean;
+  /** Cross-project auto-follow for refresh/state reads. */
+  autoFollow?: boolean;
+  auto_follow?: boolean;
+  /** A manual `+` open waits for the first hook/tool activity after this time. */
+  unboundSince?: number | null;
+  unbound_since?: number | null;
 }
 
 interface DoneEvent {
@@ -911,6 +1313,7 @@ export class JobManager {
   readonly activeContextPath: string;
   readonly conversationBindingPath: string;
   readonly pluginRoot: string;
+  readonly appDataDir: string;
 
   private readonly clock: () => number;
   private readonly cliBuilder: typeof buildCliCommand;
@@ -921,6 +1324,8 @@ export class JobManager {
   private readonly procs = new Map<string, ChildProcess>();
   private readonly doneEvents = new Map<string, DoneEvent>();
   private readonly finalizing = new Set<string>();
+  /** meta.json parsed values keyed by path, invalidated by (size, mtime). */
+  private readonly metaCache = new Map<string, { size: number; mtimeNs: bigint; value: Dict }>();
   private cockpitStateBuilder: ((options: Dict) => Dict) | null = null;
 
   constructor(stateDir: string, options: JobManagerOptions = {}) {
@@ -930,6 +1335,8 @@ export class JobManager {
     this.activeContextPath = path.join(this.stateDir, "active_context.json");
     this.conversationBindingPath = conversationBindingPath(this.stateDir);
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
+    this.appDataDir =
+      options.appDataDir ?? options.app_data_dir ?? antigravityDataDir();
     this.clock = options.now ?? (() => Date.now() / 1000);
     this.cliBuilder = options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
     this.usesDefaultCliBuilder = !(options.buildCliCommand ?? options.build_cli_command);
@@ -950,7 +1357,18 @@ export class JobManager {
 
   /** Best-effort external CLI availability for the dashboard and dispatch. */
   capabilities(): EnvironmentCapabilities {
-    return this.capabilityProbe({ env: this.env });
+    let defaultExecutor: string | null = null;
+    try {
+      defaultExecutor = resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env);
+    } catch {
+      defaultExecutor = null;
+    }
+    return this.capabilityProbe({
+      env: this.env,
+      stateDir: this.stateDir,
+      pluginRoot: this.pluginRoot,
+      defaultExecutor,
+    });
   }
 
   /**
@@ -982,6 +1400,167 @@ export class JobManager {
     }
   }
 
+  /**
+   * Conversation id from `active_conversation.json` without the wake TTL.
+   *
+   * The side panel wants to keep showing the session the user opened even if
+   * they paused long enough for auto-wake delivery to expire. `updatedAt` is
+   * the hook write time (epoch seconds) so session resolution can compare it
+   * with the hook-active tracker and transcript freshness.
+   */
+  boundConversationBinding(): { conversationId: string; updatedAt: number } | null {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.conversationBindingPath, "utf8"));
+      if (!isDict(raw)) {
+        return null;
+      }
+      const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
+      if (!id || !UUID_RE.test(id)) {
+        return null;
+      }
+      const at = typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0;
+      return { conversationId: id, updatedAt: at };
+    } catch {
+      return null;
+    }
+  }
+
+  boundConversationId(): string | null {
+    return this.boundConversationBinding()?.conversationId ?? null;
+  }
+
+  /**
+   * Resolve the side panel's auto-follow conversation without ever using the
+   * wake-routing binding as the first choice.
+   *
+   * Order: panel-active tracker for the target project, then the freshest job
+   * dispatched from that project, and only then the wake binding as the
+   * lowest-priority legacy fallback. `active_conversation.json` stays the
+   * exclusive wake-routing source; this helper only reads it.
+   */
+  resolveAutoFollowConversation(projectRoot: string | null = null): string | null {
+    const panel = selectPanelActiveSession(
+      readPanelActiveSessions(this.stateDir),
+      projectRoot,
+    );
+    const binding = this.boundConversationBinding();
+    if (panel && (!binding || panel.updated_at >= binding.updatedAt)) {
+      return panel.conversation_id;
+    }
+    // Project-scoped fallback: the freshest conversation that dispatched a job
+    // into this project. This is what a context-monitor scan would surface for
+    // a project with no hook tracker yet.
+    const target =
+      projectRoot && projectRoot !== ALL_PROJECTS_ROOT
+        ? JobManager.coerceProjectRoot(projectRoot)
+        : null;
+    if (target) {
+      let bestId: string | null = null;
+      let bestAt = Number.NEGATIVE_INFINITY;
+      for (const meta of this.loadAllMetas()) {
+        if (JobManager.coerceProjectRoot(meta.project_root) !== target) continue;
+        const id =
+          typeof meta.origin_conversation_id === "string"
+            ? meta.origin_conversation_id.trim()
+            : "";
+        if (!id) continue;
+        const created = Number(meta.created_at ?? meta.updated_at ?? 0);
+        if (Number.isFinite(created) && created > bestAt) {
+          bestAt = created;
+          bestId = id;
+        }
+      }
+      if (bestId && (!binding || bestAt >= binding.updatedAt)) return bestId;
+    }
+    return binding?.conversationId ?? panel?.conversation_id ?? null;
+  }
+
+  /**
+   * Cross-project auto-follow without a context-monitor scan.
+   *
+   * The side panel's hook tracker and recent job origins compete globally on
+   * timestamp, so a newer Project B session cannot be trapped by the Project A
+   * root the panel displayed on its previous poll.
+   */
+  private resolveGlobalAutoFollowTarget(
+    fallbackProjectRoot: string | null,
+  ): {
+    conversationId: string | null;
+    projectRoot: string | null;
+    projectName: string | null;
+    source: "hook_active" | "monitor" | "bound";
+    updatedAt: number;
+  } {
+    // Only genuine human-prompt entries may influence auto-follow; background
+    // wake-ups and tool calls are ignored here.
+    const panel = userPromptPanelSessions(readPanelActiveSessions(this.stateDir))[0] ?? null;
+    let jobCandidate: {
+      conversationId: string;
+      projectRoot: string | null;
+      projectName: string | null;
+      updatedAt: number;
+    } | null = null;
+    for (const meta of this.loadAllMetas()) {
+      const conversationId =
+        typeof meta.origin_conversation_id === "string"
+          ? meta.origin_conversation_id.trim()
+          : "";
+      if (!conversationId) continue;
+      const updatedAt = Number(meta.finished_at ?? meta.updated_at ?? meta.created_at ?? 0);
+      if (jobCandidate && updatedAt <= jobCandidate.updatedAt) continue;
+      jobCandidate = {
+        conversationId,
+        projectRoot: typeof meta.project_root === "string" ? meta.project_root : null,
+        projectName: typeof meta.project_name === "string" ? meta.project_name : null,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+      };
+    }
+    const binding = this.boundConversationBinding();
+    let conversationId: string | null = null;
+    let projectRoot: string | null = null;
+    let projectName: string | null = null;
+    let source: "hook_active" | "monitor" | "bound" = "monitor";
+    let updatedAt = 0;
+    if (panel && (!jobCandidate || panel.updated_at >= jobCandidate.updatedAt)) {
+      conversationId = panel.conversation_id;
+      projectRoot = panel.project_root;
+      updatedAt = panel.updated_at;
+      source = "hook_active";
+    } else if (jobCandidate) {
+      conversationId = jobCandidate.conversationId;
+      projectRoot = jobCandidate.projectRoot;
+      projectName = jobCandidate.projectName;
+      updatedAt = jobCandidate.updatedAt;
+      source = "monitor";
+    }
+    // The wake-routing binding never overrides genuine human prompt activity.
+    if (!panel && binding && (!conversationId || binding.updatedAt > updatedAt)) {
+      conversationId = binding.conversationId;
+      projectRoot = null;
+      projectName = null;
+      updatedAt = binding.updatedAt;
+      source = "bound";
+    }
+    if (conversationId && !projectRoot) {
+      for (const meta of this.loadAllMetas()) {
+        if (meta.origin_conversation_id !== conversationId) continue;
+        if (typeof meta.project_root !== "string" || !meta.project_root) continue;
+        projectRoot = meta.project_root;
+        projectName = typeof meta.project_name === "string" ? meta.project_name : null;
+        break;
+      }
+    }
+    const fallback = this.normalizeProjectRoot(fallbackProjectRoot);
+    const root = projectRoot ?? (fallback === ALL_PROJECTS_ROOT ? null : fallback);
+    return {
+      conversationId,
+      projectRoot: root,
+      projectName: projectName ?? (root ? path.basename(root) || null : null),
+      source,
+      updatedAt,
+    };
+  }
+
   private childEnv(): NodeJS.ProcessEnv {
     if (this.env === process.env) {
       return process.env;
@@ -999,6 +1578,40 @@ export class JobManager {
 
   private metaPath(jobId: string): string {
     return path.join(this.jobsDir, jobId, "meta.json");
+  }
+
+  /**
+   * Parse a meta.json without re-parsing unchanged files.
+   *
+   * The dashboard re-reads every job on each poll; meta.json is only written
+   * by this process or the executor's own writer, both of which replace the
+   * file atomically, so (size, mtime) is a safe freshness key.
+   */
+  private readMetaFile(source: string): Dict | null {
+    const signature = fileStatSig(source);
+    if (!signature) {
+      this.metaCache.delete(source);
+      return null;
+    }
+    const cached = this.metaCache.get(source);
+    if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
+      // Shallow copy: callers enrich metas (project identity, liveness) in
+      // place, and those edits must not leak into the next reader.
+      return { ...cached.value };
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(source, "utf8"));
+    } catch {
+      this.metaCache.delete(source);
+      return null;
+    }
+    if (!isDict(raw)) {
+      this.metaCache.delete(source);
+      return null;
+    }
+    this.metaCache.set(source, { size: signature.size, mtimeNs: signature.mtimeNs, value: raw });
+    return { ...raw };
   }
 
   /** Return meta paths from this manager's state dir, newest names last. */
@@ -1027,6 +1640,7 @@ export class JobManager {
     const tmp = path.join(jobDir, "meta.json.tmp");
     fs.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
     fs.renameSync(tmp, path.join(jobDir, "meta.json"));
+    this.metaCache.delete(path.join(jobDir, "meta.json"));
   }
 
   /** camelCase alias for the atomic meta writer. */
@@ -1039,7 +1653,10 @@ export class JobManager {
     if (!fs.existsSync(target)) {
       throw new Error(`Unknown job_id: ${jobId}`);
     }
-    const meta = JSON.parse(fs.readFileSync(target, "utf8"));
+    const meta = this.readMetaFile(target);
+    if (meta === null) {
+      throw new Error(`Invalid meta for job_id: ${jobId}`);
+    }
     return this.ensureProjectIdentity(meta);
   }
 
@@ -1135,11 +1752,45 @@ export class JobManager {
     return this.saveActiveContext(projectRoot, projectName, batchId);
   }
 
+  /** Public environment used for read overrides and child processes. */
+  environment(): Record<string, string | undefined> {
+    return this.env;
+  }
+
+  /** Effective unified settings (env overrides applied, persisted choices clamped). */
+  getSettings(): UnifiedSettings {
+    return readUnifiedSettings(this.stateDir, {
+      pluginRoot: this.pluginRoot,
+      env: this.env,
+    });
+  }
+
+  get_settings(): UnifiedSettings {
+    return this.getSettings();
+  }
+
   /**
-   * Atomically persist the task-splitting granularity into the state-dir
-   * `config.json` while preserving unrelated keys (`cockpit_api`, etc.).
-   * The value is re-read from disk after the rename so callers observe the
-   * committed value even when env overrides mask it in the dashboard.
+   * Persist a partial settings patch into `<stateDir>/config.json` while
+   * preserving unrelated keys (`cockpit_api`, user annotations, …).
+   */
+  updateSettings(patch: Dict): UnifiedSettings {
+    const updated = updateUnifiedSettings(this.stateDir, patch, {
+      pluginRoot: this.pluginRoot,
+      env: this.env,
+    });
+    if ("sidebar_title_status" in patch) {
+      void syncAllSidebarTitles(this.stateDir, { env: this.env }).catch(() => undefined);
+    }
+    return updated;
+  }
+
+  update_settings(patch: Dict): UnifiedSettings {
+    return this.updateSettings(patch);
+  }
+
+  /**
+   * Atomically persist the task-splitting granularity. The committed value is
+   * returned even when an env override masks it in the dashboard.
    */
   setDelegationGranularity(granularity: string): string {
     const normalized = normalizeDelegationGranularity(granularity);
@@ -1150,39 +1801,49 @@ export class JobManager {
         )}.`,
       );
     }
-    const configPath = path.join(this.stateDir, "config.json");
-    let existing: Dict = {};
-    try {
-      const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      if (isDict(raw)) {
-        existing = raw;
-      }
-    } catch {
-      existing = {};
-    }
-    const payload = { ...existing, delegation_granularity: normalized };
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    const tempPath = path.join(
-      this.stateDir,
-      `.config.json.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`,
+    const settings = setDelegationGranularitySetting(this.stateDir, normalized, {
+      pluginRoot: this.pluginRoot,
+      env: {},
+    });
+    return (
+      normalizeDelegationGranularity(readConfig(this.stateDir).delegation_granularity) ??
+      settings
     );
-    try {
-      fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      fs.renameSync(tempPath, configPath);
-    } catch (error) {
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // best-effort temp cleanup
-      }
-      throw error;
-    }
-    const committed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    return normalizeDelegationGranularity(committed?.delegation_granularity) ?? normalized;
   }
 
   set_delegation_granularity(granularity: string): string {
     return this.setDelegationGranularity(granularity);
+  }
+
+  /** Dedicated writer for the unified default executor. */
+  setDefaultExecutor(executor: string): (typeof VALID_EXECUTORS)[number] {
+    const normalized = normalizeExecutorSetting(executor);
+    if (normalized === null) {
+      throw new Error(
+        `Invalid default executor '${String(executor)}'. Expected one of ${JSON.stringify(
+          VALID_EXECUTORS,
+        )}.`,
+      );
+    }
+    setDefaultExecutorSetting(this.stateDir, normalized, {
+      pluginRoot: this.pluginRoot,
+      env: {},
+    });
+    return (
+      normalizeExecutorSetting(readConfig(this.stateDir).default_executor) ?? normalized
+    );
+  }
+
+  set_default_executor(executor: string): (typeof VALID_EXECUTORS)[number] {
+    return this.setDefaultExecutor(executor);
+  }
+
+  getDefaultExecutor(): (typeof VALID_EXECUTORS)[number] {
+    return resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env);
+  }
+
+  get_default_executor(): (typeof VALID_EXECUTORS)[number] {
+    return this.getDefaultExecutor();
   }
 
   /** Register the cockpit payload builder to avoid a jobs -> bridge import cycle. */
@@ -1280,7 +1941,12 @@ export class JobManager {
         ? { ...(optionsArg ?? {}), executor: arg, prompt: promptArg ?? "", cwd: cwdArg ?? "" }
         : arg;
 
-    const executor = opts.executor;
+    const requestedExecutor =
+      typeof opts.executor === "string" && opts.executor.trim()
+        ? opts.executor.trim().toLowerCase()
+        : undefined;
+    const executor =
+      requestedExecutor ?? resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env);
     const prompt = opts.prompt;
     const role = opts.role ?? "implementer";
     if (!EXECUTOR_SET.has(executor)) {
@@ -1315,7 +1981,7 @@ export class JobManager {
     const projectName = opts.projectName ?? opts.project_name ?? null;
 
     const baseCwd = validateCwd(opts.cwd);
-    if (this.usesDefaultCliBuilder && !this.capabilities()[executor as "claude" | "codex"]) {
+    if (this.usesDefaultCliBuilder && !this.capabilities()[executor as keyof EnvironmentCapabilities]) {
       throw new Error(missingExecutorMessage(executor));
     }
     const stamp = new Date(this.clock() * 1000);
@@ -1361,7 +2027,28 @@ export class JobManager {
       model,
       resumeSessionId,
       isGit,
+      worktreeInfo ? String(worktreeInfo.worktree_root) : null,
+      this.env,
     );
+
+    // Capture the pre-task workspace exactly once. A resume inherits the chain
+    // root's baseline so the whole retry chain diffs against "before the first
+    // attempt", not against each attempt. Worktrees are isolated from HEAD and
+    // do not need (or want) a main-workspace snapshot.
+    let workspaceBaseline: WorkspaceBaseline | null =
+      opts.workspaceBaseline ?? opts.workspace_baseline ?? null;
+    if (!workspaceBaseline && !worktreeInfo) {
+      const tree = git_ops.captureWorkspaceTree(effectiveCwd);
+      if (tree) {
+        workspaceBaseline = { tree, captured_at: this.clock() };
+      }
+    }
+    const wakeAnchor: WakeAnchor | null = originConversationId
+      ? readWakeAnchor(originConversationId, {
+          nowSec: this.clock(),
+          appDataDir: this.appDataDir,
+        })
+      : null;
 
     const meta: Dict = {
       job_id: jobId,
@@ -1387,6 +2074,8 @@ export class JobManager {
       max_turns: maxTurns,
       allowed_paths: allowedPaths,
       origin_conversation_id: originConversationId,
+      workspace_baseline: workspaceBaseline,
+      wake_anchor: wakeAnchor,
       loop_health: "ok",
       loop_warning_reason: null,
       last_output_at: null,
@@ -1403,6 +2092,15 @@ export class JobManager {
     };
 
     this._save_meta(meta);
+    // A newer batch in this conversation supersedes any older deferred
+    // completion; prune it before the title refresh below so 🔔 cannot linger.
+    try {
+      pruneStalePendingCompletions(this.stateDir, originConversationId);
+    } catch {
+      // Inbox hygiene must never block dispatch.
+    }
+    // Fire-and-forget: a title prefix must never delay dispatch.
+    scheduleSidebarTitleSync(this.stateDir, originConversationId, { env: this.env });
     this.createDoneEvent(jobId);
     this.saveActiveContext(resolvedRoot, resolvedName, batchId);
 
@@ -1508,6 +2206,13 @@ export class JobManager {
         meta.exit_code = 1;
         meta.finished_at = this.clock();
         this._save_meta(meta);
+        scheduleSidebarTitleSync(
+          this.stateDir,
+          typeof meta.origin_conversation_id === "string"
+            ? meta.origin_conversation_id
+            : null,
+          { env: this.env },
+        );
       } catch {
         // ignore
       }
@@ -1716,10 +2421,17 @@ export class JobManager {
     this.finalizing.add(jobId);
 
     let parsedSessionId: string | null = null;
+    let dshFailed = false;
+    let dshFailureReason: string | null = null;
     try {
       if (fs.existsSync(stdoutPath)) {
         if (executor === "claude") {
           parsedSessionId = extractClaudeResult(stdoutPath, lastMsgPath)[0];
+        } else if (executor === "dsh") {
+          const dshResult = dsh.extractDshResultDetailed(stdoutPath, lastMsgPath);
+          parsedSessionId = dshResult.sessionId;
+          dshFailed = dshResult.failed;
+          dshFailureReason = dshResult.failureReason;
         } else {
           const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
           parsedSessionId = sessionId;
@@ -1761,10 +2473,36 @@ export class JobManager {
           meta.loop_warning_reason = loopWarningReason;
         }
       } else if (exitCode === 0) {
-        meta.status = "completed";
+        // A dsh run can exit 0 while its own stream reports a semantic failure
+        // (failed/denied final). Trust the terminal event over the shell code.
+        if (executor === "dsh" && dshFailed) {
+          meta.status = "failed";
+          meta.failure_reason = dshFailureReason ?? "dsh_semantic_failure";
+        } else {
+          meta.status = "completed";
+        }
       } else {
         meta.status = "failed";
+        if (executor === "dsh" && dshFailureReason) {
+          meta.failure_reason = dshFailureReason;
+        }
       }
+    }
+
+    // The job just left "running"; any diff cached while it was live is stale.
+    try {
+      const effectiveCwdValue =
+        typeof meta.effective_cwd === "string" ? meta.effective_cwd : "";
+      if (effectiveCwdValue) {
+        git_ops.invalidateDiffCache(effectiveCwdValue);
+      }
+      const originalCwdValue =
+        typeof meta.original_cwd === "string" ? meta.original_cwd : "";
+      if (originalCwdValue && originalCwdValue !== effectiveCwdValue) {
+        git_ops.invalidateDiffCache(originalCwdValue);
+      }
+    } catch {
+      // Cache invalidation is best effort; never block finalization.
     }
 
     if (parsedSessionId) {
@@ -1786,11 +2524,48 @@ export class JobManager {
       meta.loop_warning_reason = loopWarningReason;
     }
 
+    // Freeze the real task-only diff against the pre-dispatch baseline. Doing
+    // it before the final meta write means every later poll reads the same
+    // numbers even if the user keeps editing the workspace.
+    const baselineTree = workspaceBaselineTree(meta);
+    if (baselineTree !== null) {
+      try {
+        const effectiveCwdValue =
+          typeof meta.effective_cwd === "string" ? meta.effective_cwd : "";
+        const finalDiff = effectiveCwdValue
+          ? git_ops.getIncrementalDiffSummary(effectiveCwdValue, baselineTree)
+          : null;
+        if (finalDiff !== null) {
+          meta.final_diff_summary = {
+            is_git_repo: true,
+            baseline_tree: finalDiff.baseline_tree,
+            end_tree: finalDiff.end_tree,
+            changed_files: finalDiff.changed_files,
+            changed_files_total: finalDiff.changed_files_total,
+            changed_file_stats: finalDiff.changed_file_stats,
+            insertions: finalDiff.insertions,
+            deletions: finalDiff.deletions,
+            diff_stat: finalDiff.diff_stat,
+            captured_at: finishedAt,
+          };
+        }
+      } catch {
+        // A diff snapshot failure must never prevent the job from finalizing.
+      }
+    }
+
     try {
       this._save_meta(meta);
     } catch {
       // best effort
     }
+    scheduleSidebarTitleSync(
+      this.stateDir,
+      typeof meta.origin_conversation_id === "string"
+        ? meta.origin_conversation_id
+        : null,
+      { env: this.env },
+    );
     this.procs.delete(jobId);
     this.finalizing.delete(jobId);
     this.completeDone(jobId);
@@ -1886,9 +2661,11 @@ export class JobManager {
       } else {
         let summaryText = "";
         if (fs.existsSync(lastMsgPath)) {
-          summaryText = fs.readFileSync(lastMsgPath, "utf8").trim();
+          summaryText = readSummaryText(lastMsgPath, 2400);
         } else if (meta.executor === "claude") {
           [, summaryText] = extractClaudeResult(stdoutPath, lastMsgPath);
+        } else if (meta.executor === "dsh") {
+          [, summaryText] = dsh.extractDshResult(stdoutPath, lastMsgPath);
         }
         if (!summaryText) {
           summaryText = readTail(stderrPath, 25) || readTail(stdoutPath, 25);
@@ -1899,9 +2676,11 @@ export class JobManager {
           item.summary_truncated = true;
         }
 
-        const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+        const diffInfo = diffSummaryForMeta(meta, String(meta.status ?? ""));
         if (diffInfo.is_git_repo) {
           item.changed_files = diffInfo.changed_files ?? [];
+          item.changed_files_count = diffInfo.changed_files_total ?? item.changed_files.length;
+          item.changed_file_stats = diffInfo.changed_file_stats ?? [];
           item.diff_stat = diffInfo.diff_stat ?? "";
         }
       }
@@ -1935,6 +2714,13 @@ export class JobManager {
 
     const jobId = opts.jobId ?? opts.job_id ?? "";
     const prev = this.loadMeta(jobId);
+    // Inspecting/resuming a deferred job acknowledges its inbox entry; the
+    // pending module notifies the sidebar-title lifecycle synchronously.
+    try {
+      autoConfirmPendingForJob(this.stateDir, jobId);
+    } catch {
+      // Best-effort inbox hygiene.
+    }
     if (prev.status === "running") {
       throw new Error(`Job ${jobId} is still running; wait for completion or cancel before resuming.`);
     }
@@ -1971,6 +2757,10 @@ export class JobManager {
         ? (opts.allowedPaths ?? opts.allowed_paths)
         : prev.allowed_paths ?? null;
 
+    // A retry chain measures the whole chain against the first attempt's
+    // pre-task snapshot, so earlier attempts' edits are not re-reported as new.
+    const inheritedBaseline = this.chainRootBaseline(prev);
+
     return this.dispatchTask({
       executor: prev.executor,
       prompt: opts.prompt,
@@ -1997,7 +2787,39 @@ export class JobManager {
         this.currentConversationId() ??
         prev.origin_conversation_id ??
         null,
+      workspaceBaseline: inheritedBaseline,
     });
+  }
+
+  /** Walk `parent_job_id` to the chain root and return its workspace baseline. */
+  private chainRootBaseline(meta: Dict): WorkspaceBaseline | null {
+    const seen = new Set<string>();
+    let current: Dict | null = meta;
+    while (current) {
+      const jobId = typeof current.job_id === "string" ? current.job_id : "";
+      if (jobId) {
+        if (seen.has(jobId)) break;
+        seen.add(jobId);
+      }
+      const baseline = isDict(current.workspace_baseline)
+        ? current.workspace_baseline
+        : null;
+      if (typeof baseline?.tree === "string" && baseline.tree) {
+        return {
+          tree: baseline.tree,
+          captured_at: Number(baseline.captured_at) || this.clock(),
+        };
+      }
+      const parentId =
+        typeof current.parent_job_id === "string" ? current.parent_job_id : "";
+      if (!parentId) break;
+      try {
+        current = this.loadMeta(parentId);
+      } catch {
+        current = null;
+      }
+    }
+    return null;
   }
 
   resume_task(
@@ -2014,13 +2836,11 @@ export class JobManager {
     const metas: Dict[] = [];
     const seen = new Set<string>();
     for (const source of this.metaSources()) {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(fs.readFileSync(source, "utf8"));
-      } catch {
+      const raw = this.readMetaFile(source);
+      if (raw === null) {
         continue;
       }
-      if (!isDict(raw) || !raw.job_id) {
+      if (!raw.job_id) {
         continue;
       }
       const jobId = String(raw.job_id);
@@ -2119,7 +2939,7 @@ export class JobManager {
     const stderrPath = String(meta.stderr_path);
     const lastMsgPath = String(meta.last_msg_path);
     const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
-    const tele = { ...analysis.telemetry };
+    const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealthRaw, loopWarningRaw] = telemetry.evaluateLoopHealth(tele, {
       status: meta.status ?? null,
       timeoutReason: meta.timeout_reason ?? null,
@@ -2198,23 +3018,53 @@ export class JobManager {
 
     let changedFiles: string[] = [];
     let changedFilesCount = 0;
+    let changedFileStats: Array<{ path: string; additions: number; deletions: number }> = [];
     let diffStat = "";
     if (meta.mode === "workspace_write" || (isDict(meta.worktree) && Object.keys(meta.worktree).length > 0)) {
-      const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+      const diffInfo = diffSummaryForMeta(
+        meta,
+        status,
+        false,
+        250,
+        status === "running" ? RUNNING_DIFF_TTL_MS : FINISHED_DIFF_TTL_MS,
+      );
       if (diffInfo.is_git_repo) {
         changedFiles = diffInfo.changed_files ?? [];
         changedFilesCount = diffInfo.changed_files_total ?? changedFiles.length;
+        changedFileStats = Array.isArray(diffInfo.changed_file_stats) ? diffInfo.changed_file_stats : [];
         diffStat = diffInfo.diff_stat ?? "";
+      }
+    }
+    // A read-only job does not get a git diff computed, but a persisted file
+    // list still proves it wrote something. Exposing it keeps the "read-only
+    // explorer touched nothing" attention rule honest.
+    if (changedFiles.length === 0 && Array.isArray(meta.changed_files)) {
+      changedFiles = meta.changed_files.map(String);
+      changedFilesCount = Math.max(changedFilesCount, changedFiles.length);
+    }
+    if (changedFilesCount === 0) {
+      const persistedCount = Number(meta.changed_files_count);
+      if (Number.isFinite(persistedCount) && persistedCount > 0) {
+        changedFilesCount = Math.trunc(persistedCount);
       }
     }
 
     let summaryPreview = snapshot.last_text || "";
     if (!summaryPreview && fs.existsSync(lastMsgPath)) {
-      summaryPreview = fs.readFileSync(lastMsgPath, "utf8").trim();
+      summaryPreview = readSummaryText(lastMsgPath);
     }
 
     const finishedAt = meta.finished_at ?? null;
     const elapsed = roundHalfEven((Number(finishedAt) || this.clock()) - Number(meta.created_at ?? this.clock()), 1);
+    const stderrTail = readTail(stderrPath, 5);
+    const failureCode = failureCodeFor(status, meta, loopHealth);
+    const failureDetail =
+      failureCode === null
+        ? null
+        : conciseFailureDetail(meta.failure_reason) ??
+          conciseFailureDetail(meta.loop_warning_reason) ??
+          conciseFailureDetail(stderrTail) ??
+          null;
 
     const diffScope = telemetry.buildDiffScope(changedFiles, changedFilesCount, diffStat, meta.allowed_paths ?? null);
     const checks = telemetry.buildChecks(analysis.checks, summaryPreview);
@@ -2242,6 +3092,7 @@ export class JobManager {
       attempt_index: attemptIndex === undefined || attemptIndex === null ? 0 : attemptIndex,
       attempt_count: attemptCount === undefined || attemptCount === null ? 1 : attemptCount,
       assignment_reason: meta.assignment_reason ?? null,
+      origin_conversation_id: meta.origin_conversation_id ?? null,
       executor: meta.executor ?? null,
       role: meta.role ?? null,
       mode: meta.mode ?? null,
@@ -2270,6 +3121,9 @@ export class JobManager {
       verification,
       last_output_at: meta.last_output_at ?? null,
       created_at: meta.created_at ?? null,
+      updated_at: meta.updated_at ?? null,
+      started_at: meta.started_at ?? null,
+      ended_at: meta.ended_at ?? null,
       finished_at: finishedAt,
       elapsed_sec: elapsed,
       exit_code: meta.exit_code ?? null,
@@ -2281,12 +3135,29 @@ export class JobManager {
       worktree_status: worktreeStatus,
       changed_files: changedFiles,
       changed_files_count: changedFilesCount,
+      changed_file_stats: changedFileStats,
       diff_stat: diffStat,
+      workspace_baseline: meta.workspace_baseline ?? null,
+      final_diff_summary: meta.final_diff_summary ?? null,
+      wake_anchor: meta.wake_anchor ?? null,
+      wake_deferred_at: meta.wake_deferred_at ?? null,
+      wake_deferred_reason: meta.wake_deferred_reason ?? null,
       current_step: snapshot.steps.length ? snapshot.steps[snapshot.steps.length - 1] : null,
       steps_total: snapshot.steps_total ?? 0,
       steps: snapshot.steps ?? [],
       summary_preview: clipText(summaryPreview, 600),
-      stderr_tail: readTail(stderrPath, 5),
+      stderr_tail: stderrTail,
+      failure_code: failureCode,
+      failure_duration_sec: failureCode === null ? null : elapsed,
+      failure_touched_files: failureCode !== null && changedFilesCount > 0,
+      failure_detail: failureDetail,
+      // Persisted Main-Brain resolution. `cockpit_bridge` reads these to clear
+      // attention (resolved_by = "brain") on every later poll.
+      resolved_by_brain: meta.resolved_by_brain === true,
+      resolved_reason:
+        typeof meta.resolved_reason === "string" ? meta.resolved_reason : null,
+      resolved_at:
+        typeof meta.resolved_at === "number" ? meta.resolved_at : null,
     };
   }
 
@@ -2577,20 +3448,58 @@ export class JobManager {
 
     const selectedJobIdOpt = optionsObj.selectedJobId ?? optionsObj.selected_job_id ?? null;
     const batchIdOpt = optionsObj.batchId ?? optionsObj.batch_id ?? null;
-    const projectRootOpt = optionsObj.projectRoot ?? optionsObj.project_root ?? null;
-    const limit = Math.max(1, Math.min(Math.trunc(Number(optionsObj.limit ?? 40)), 200));
+    const autoFollow =
+      optionsObj.autoFollow === true || optionsObj.auto_follow === true;
+    let projectRootOpt = optionsObj.projectRoot ?? optionsObj.project_root ?? null;
+    const requestedScope =
+      autoFollow || optionsObj.scope === "session" ? "session" : "project";
+    let conversationId =
+      optionsObj.conversationId ?? optionsObj.conversation_id ?? null;
+    if (typeof conversationId === "string") {
+      conversationId = conversationId.trim() || null;
+    } else {
+      conversationId = null;
+    }
     const baseMetasAll = this.loadAllMetas();
+    if (!conversationId && autoFollow) {
+      // Cross-project auto-follow: the globally freshest tracker/job session
+      // wins, and its own project replaces the previously displayed root.
+      const target = this.resolveGlobalAutoFollowTarget(projectRootOpt);
+      conversationId = target.conversationId;
+      if (target.projectRoot) projectRootOpt = target.projectRoot;
+    } else if (!conversationId && requestedScope === "session") {
+      // UI auto-follow (scope=session without an explicit/host id) resolves the
+      // live panel session, not the wake-routing binding by default. A stale
+      // binding must never hide a fresher 0-message conversation.
+      conversationId = this.resolveAutoFollowConversation(projectRootOpt);
+    }
+    // An explicit `scope: "session"` is absolute: project/batch hints must
+    // never silently narrow it back to a single batch. Only a project scope
+    // (the default) filters by projectRoot/batchId.
+    const sessionScoped = requestedScope === "session" && Boolean(conversationId);
+    const conversationTitle =
+      optionsObj.conversationTitle ?? optionsObj.conversation_title ?? null;
+
+    const limit = Math.max(1, Math.min(Math.trunc(Number(optionsObj.limit ?? 40)), 200));
     const unfilteredMetas = baseMetasAll;
     let baseMetas = baseMetasAll;
     const [resolvedRoot, resolvedName] = this.resolveDashboardProject(projectRootOpt, baseMetasAll);
     const activeProject = { project_root: resolvedRoot, project_name: resolvedName };
-    if (resolvedRoot !== null && resolvedRoot !== ALL_PROJECTS_ROOT) {
+    if (sessionScoped) {
+      baseMetas = baseMetasAll.filter(
+        (meta) =>
+          typeof meta.origin_conversation_id === "string" &&
+          meta.origin_conversation_id === conversationId,
+      );
+    } else if (resolvedRoot !== null && resolvedRoot !== ALL_PROJECTS_ROOT) {
       baseMetas = baseMetas.filter(
         (meta) => JobManager.coerceProjectRoot(meta.project_root) === resolvedRoot,
       );
     }
     let allMetas = baseMetas;
-    const batchScope = batchIdOpt === ALL_BATCHES ? "all" : "batch";
+    // A session scope intentionally spans every batch/round in that session.
+    const batchScope =
+      sessionScoped ? "all" : batchIdOpt === ALL_BATCHES ? "all" : "batch";
     let focusBatchId: string | null = batchScope === "batch" ? batchIdOpt : null;
     if (batchScope === "batch") {
       if (!focusBatchId && resolvedRoot !== ALL_PROJECTS_ROOT) {
@@ -2603,7 +3512,9 @@ export class JobManager {
     const selectedMeta = selectedJobIdOpt
       ? baseMetas.find((meta) => meta.job_id === selectedJobIdOpt) ?? null
       : null;
-    const visibleMetas = allMetas.slice(0, limit);
+    // The whole session is the unit of the side panel: never truncate it to the
+    // generic page limit (still bounded by the 200-job metadata scan above).
+    const visibleMetas = sessionScoped ? allMetas : allMetas.slice(0, limit);
     if (selectedMeta && !visibleMetas.some((meta) => meta.job_id === selectedMeta.job_id)) {
       visibleMetas.push(selectedMeta);
     }
@@ -2641,6 +3552,7 @@ export class JobManager {
       interrupted: statusCounts.get("interrupted") ?? 0,
       claude_count: allJobs.filter((job) => job.executor === "claude").length,
       codex_count: allJobs.filter((job) => job.executor === "codex").length,
+      dsh_count: allJobs.filter((job) => job.executor === "dsh").length,
       active_worktrees: allJobs.filter((job) => job.worktree_status === "isolated").length,
     };
 
@@ -2660,12 +3572,19 @@ export class JobManager {
     return {
       generated_at: this.clock(),
       capabilities: this.capabilities(),
+      default_executor: resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env),
       active_project: activeProject,
       delegation_granularity: getDelegationGranularity(this.stateDir, {
         pluginRoot: this.pluginRoot,
         env: this.env,
       }),
+      settings: this.getSettings(),
       projects: this.dashboardProjects(unfilteredMetas, activeProject),
+      session: {
+        conversation_id: conversationId,
+        title: conversationTitle ?? null,
+        scoped: sessionScoped,
+      },
       focus_batch_id: finalFocusBatchId,
       batch_scope: batchScope,
       latest_batch_id: JobManager.latestBatchId(baseMetas),
@@ -2675,6 +3594,9 @@ export class JobManager {
       project_health_summary: projectHealthSummary,
       batches: JobManager.dashboardBatches(batchJobs),
       jobs,
+      // Untruncated jobs for the active scope. The display list is capped by
+      // `limit`, but scorecard/attention totals must cover the whole scope.
+      ...(allJobs !== jobs ? { all_jobs: allJobs } : {}),
       selected_details: selectedDetails,
       selected_job_detail: selectedDetails,
     };
@@ -2691,6 +3613,8 @@ export class JobManager {
     const projectRootOpt = options.projectRoot ?? options.project_root ?? null;
     const batchIdOpt = options.batchId ?? options.batch_id ?? null;
     const selectedJobIdOpt = options.selectedJobId ?? options.selected_job_id ?? null;
+    const autoFollow =
+      options.autoFollow === true || options.auto_follow === true;
 
     if (action === "get_cockpit_state") {
       const state = this.buildCockpitState({
@@ -2698,8 +3622,11 @@ export class JobManager {
         batchId: batchIdOpt,
         window: options.window ?? null,
         conversationId: options.conversationId ?? options.conversation_id ?? null,
+        scope: options.scope ?? null,
         limit: options.limit ?? 40,
         selectedJobId: selectedJobIdOpt || jobIdOpt,
+        autoFollow,
+        unboundSince: options.unboundSince ?? options.unbound_since ?? null,
       });
       const summary = {
         action,
@@ -2718,6 +3645,8 @@ export class JobManager {
         selectedJobId: selectedJobIdOpt || jobIdOpt,
         batchId: batchIdOpt,
         projectRoot: projectRootOpt,
+        scope: options.scope ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null,
       });
       state.surface = surface;
       const summary = {
@@ -2732,12 +3661,153 @@ export class JobManager {
       return { _content: summary, _structured: state };
     }
 
+    if (action === "update_settings") {
+      try {
+        if (!isDict(options.settings)) {
+          throw new Error("settings must be an object.");
+        }
+        const settings = this.updateSettings(options.settings);
+        let state: Dict;
+        try {
+          state = this.buildCockpitState({
+            projectRoot: projectRootOpt,
+            batchId: batchIdOpt,
+            window: options.window ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null,
+            scope: options.scope ?? null,
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+          });
+        } catch {
+          state = this.getDashboardState({
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+            batchId: batchIdOpt,
+            projectRoot: projectRootOpt,
+            scope: options.scope ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null,
+          });
+        }
+        state.surface = surface;
+        return {
+          ok: true,
+          action,
+          settings,
+          _content: {
+            action,
+            surface,
+            ok: true,
+            settings,
+            default_executor: settings.default_executor,
+            delegation_granularity: settings.delegation_granularity,
+          },
+          _structured: state,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          action,
+          error: error instanceof Error ? error.message : String(error),
+          _isError: true,
+        };
+      }
+    }
+
+    if (action === "probe_executors") {
+      const capabilities = probeEnvironmentCapabilities({
+        env: this.env,
+        stateDir: this.stateDir,
+        pluginRoot: this.pluginRoot,
+        defaultExecutor: this.getDefaultExecutor(),
+        forceRefresh: true,
+      });
+      const executors = capabilities.executors ?? [];
+      return {
+        ok: true,
+        action,
+        executors,
+        capabilities,
+        _content: {
+          action,
+          surface,
+          ok: true,
+          executors,
+          capabilities,
+        },
+        _structured: { ...capabilities, executors },
+      };
+    }
+
+    if (action === "dismiss_attention") {
+      try {
+        // Auto-follow dismissal follows the live panel session; the wake
+        // binding is only a lowest-priority fallback.
+        const conversationId =
+          options.conversationId ??
+          options.conversation_id ??
+          this.resolveAutoFollowConversation(projectRootOpt);
+        const dismissed = dismissAttention(this.stateDir, {
+          jobId: jobIdOpt,
+          nodeId: options.nodeId ?? options.node_id ?? null,
+          conversationId,
+          dismissedAt: this.clock(),
+        });
+        scheduleSidebarTitleSync(this.stateDir, conversationId, { env: this.env });
+        let state: Dict;
+        try {
+          state = this.buildCockpitState({
+            projectRoot: projectRootOpt,
+            batchId: batchIdOpt,
+            window: options.window ?? null,
+            conversationId,
+            scope: options.scope ?? null,
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+          });
+        } catch {
+          state = this.getDashboardState({
+            limit: options.limit ?? 40,
+            selectedJobId: selectedJobIdOpt || jobIdOpt,
+            batchId: batchIdOpt,
+            projectRoot: projectRootOpt,
+            scope: options.scope ?? null,
+            conversationId: options.conversationId ?? options.conversation_id ?? null,
+          });
+        }
+        state.surface = surface;
+        return {
+          ok: true,
+          action,
+          dismissed,
+          attention_open_count: state.attention_open_count,
+          _content: {
+            action,
+            surface,
+            ok: true,
+            dismissed,
+            attention_open_count: state.attention_open_count,
+          },
+          _structured: state,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          action,
+          error: error instanceof Error ? error.message : String(error),
+          _isError: true,
+        };
+      }
+    }
+
     if (action === "refresh") {
       const state = this.getDashboardState({
         limit: options.limit ?? 40,
         selectedJobId: selectedJobIdOpt || jobIdOpt,
         batchId: batchIdOpt,
         projectRoot: projectRootOpt,
+        scope: options.scope ?? null,
+        conversationId: options.conversationId ?? options.conversation_id ?? null,
+        autoFollow,
       });
       const activeProject = state.active_project ?? {};
       const activeRoot = activeProject.project_root;
@@ -2788,7 +3858,7 @@ export class JobManager {
     } else {
       throw new Error(
         `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, ` +
-          "get_details, set_granularity, or get_cockpit_state.",
+          "get_details, set_granularity, update_settings, probe_executors, dismiss_attention, or get_cockpit_state.",
       );
     }
 
@@ -2814,6 +3884,8 @@ export class JobManager {
     options: {
       includeDiff?: boolean;
       include_diff?: boolean;
+      includeLogs?: boolean;
+      include_logs?: boolean;
       diffMaxLines?: number;
       diff_max_lines?: number;
       logTailLines?: number;
@@ -2822,19 +3894,24 @@ export class JobManager {
   ): Dict {
     const includeDiff = options.includeDiff ?? options.include_diff ?? false;
     const diffMaxLines = options.diffMaxLines ?? options.diff_max_lines ?? 250;
-    const logTailLines = options.logTailLines ?? options.log_tail_lines ?? 60;
+    const includeLogs = options.includeLogs ?? options.include_logs ?? false;
+    const explicitTail = options.logTailLines ?? options.log_tail_lines;
+    // Logs are opt-in: either `include_logs: true` or an explicit
+    // `log_tail_lines > 0`. Bare `get_task_details(job_id)` stays ~2-4KB.
+    const withLogs = includeLogs || (explicitTail !== undefined && Number(explicitTail) > 0);
+    const logTailLines = Math.max(1, Math.trunc(Number(explicitTail ?? (includeLogs ? 60 : 0))) || 60);
 
     const meta = this.loadMeta(jobId);
     const lastMsgPath = String(meta.last_msg_path);
     const stdoutPath = String(meta.stdout_path);
     const stderrPath = String(meta.stderr_path);
 
-    let fullMsg = fs.existsSync(lastMsgPath) ? fs.readFileSync(lastMsgPath, "utf8").trim() : "";
+    let fullMsg = fs.existsSync(lastMsgPath) ? readSummaryText(lastMsgPath, 6000) : "";
     const [truncatedMsg, msgTruncated] = truncateText(fullMsg, 6000);
     fullMsg = truncatedMsg;
 
     const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
-    const tele = { ...analysis.telemetry };
+    const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealth, loopWarningBase] = telemetry.evaluateLoopHealth(tele, {
       status: meta.status ?? null,
       timeoutReason: meta.timeout_reason ?? null,
@@ -2847,7 +3924,7 @@ export class JobManager {
 
     let diffScope = telemetry.buildDiffScope([], 0, "", meta.allowed_paths ?? null);
     if (meta.mode === "workspace_write" || (isDict(meta.worktree) && Object.keys(meta.worktree).length > 0)) {
-      const diffInfo = safeDiffSummary(String(meta.effective_cwd), false);
+      const diffInfo = diffSummaryForMeta(meta, String(meta.status ?? ""));
       if (diffInfo.is_git_repo) {
         diffScope = telemetry.buildDiffScope(
           diffInfo.changed_files ?? [],
@@ -2883,11 +3960,32 @@ export class JobManager {
       verification,
       last_message: fullMsg,
       last_message_truncated: msgTruncated,
-      stdout_tail: readTail(stdoutPath, logTailLines),
-      stderr_tail: readTail(stderrPath, logTailLines),
     };
+    const normalizedStatus = String(meta.status ?? "").toLowerCase();
+    const succeeded = normalizedStatus === "completed" && (meta.exit_code === 0 || meta.exit_code === null || meta.exit_code === undefined);
+    const failed = /fail|timed_out|timeout|interrupt|cancel|error|tripped/.test(normalizedStatus);
+    if (withLogs) {
+      const stdoutTail = readBoundedTail(stdoutPath, logTailLines, STDOUT_TOTAL_BYTE_CAP);
+      const stderrTail = readBoundedTail(stderrPath, Math.min(logTailLines, 40), STDERR_TOTAL_BYTE_CAP);
+      details.stdout_tail = stdoutTail.text;
+      details.stderr_tail = filterBenignStderr(stderrTail.text, succeeded);
+      if (stdoutTail.truncated) details.stdout_tail_truncated = true;
+      if (stderrTail.truncated) details.stderr_tail_truncated = true;
+    } else {
+      // Compact default: no raw NDJSON stdout; only a tiny stderr hint on failure.
+      details.stdout_tail = "";
+      const stderrHint = failed
+        ? readBoundedTail(stderrPath, 5, 1024).text
+        : "";
+      details.stderr_tail = filterBenignStderr(stderrHint, succeeded);
+    }
     if (includeDiff) {
-      details.git = safeDiffSummary(String(meta.effective_cwd), true, diffMaxLines);
+      details.git = diffSummaryForMeta(
+        meta,
+        String(meta.status ?? ""),
+        true,
+        diffMaxLines,
+      );
     }
     return details;
   }
@@ -2897,12 +3995,21 @@ export class JobManager {
     options: {
       includeDiff?: boolean;
       include_diff?: boolean;
+      includeLogs?: boolean;
+      include_logs?: boolean;
       diffMaxLines?: number;
       diff_max_lines?: number;
       logTailLines?: number;
       log_tail_lines?: number;
     } = {},
   ): Dict {
+    // Reading task details is an acknowledgement: drop any deferred completion
+    // entry for this job so it can never become a zombie pending item.
+    try {
+      autoConfirmPendingForJob(this.stateDir, jobId);
+    } catch {
+      // Best-effort inbox hygiene.
+    }
     return this.getTaskDetails(jobId, options);
   }
 
@@ -2935,7 +4042,12 @@ export class JobManager {
     return this.mergeWorktree(jobId, cleanup);
   }
 
-  manageJob(action: string, jobId?: string | null, limit = 20): Dict {
+  manageJob(
+    action: string,
+    jobId?: string | null,
+    limit = 20,
+    options: { reason?: string | null } = {},
+  ): Dict {
     if (action === "list") {
       const byId = new Map<string, Dict>();
       const order = new Map<string, number>();
@@ -2984,6 +4096,13 @@ export class JobManager {
       } else {
         canceled = latest.status === "canceled";
       }
+      scheduleSidebarTitleSync(
+        this.stateDir,
+        typeof latest.origin_conversation_id === "string"
+          ? latest.origin_conversation_id
+          : null,
+        { env: this.env },
+      );
       if (proc && proc.exitCode === null && proc.signalCode === null) {
         void this.terminateProcessGroup(proc);
       } else if (canceled) {
@@ -3019,11 +4138,56 @@ export class JobManager {
       return result;
     }
 
-    throw new Error(`Invalid action '${action}'. Expected 'list', 'cancel', or 'cleanup_worktree'.`);
+    if (action === "resolve") {
+      // Main Brain owns resolution: only a terminal failed/timed-out/canceled
+      // job can be marked resolved, and the flag persists in meta so every later
+      // cockpit poll treats its attention as cleared (resolved_by = "brain").
+      if (!TERMINAL_RESOLVABLE_STATUSES.has(String(meta.status ?? "").trim().toLowerCase())) {
+        throw new Error(
+          `Cannot resolve job ${jobId} while its status is '${meta.status ?? "unknown"}'; ` +
+            "only failed, timed_out, interrupted, or canceled jobs can be resolved.",
+        );
+      }
+      const reasonRaw = options.reason;
+      const reason =
+        typeof reasonRaw === "string" && reasonRaw.trim()
+          ? reasonRaw.trim()
+          : null;
+      const latest = this.loadMeta(jobId);
+      latest.resolved_by_brain = true;
+      latest.resolved_reason = reason;
+      latest.resolved_at = this.clock();
+      if (!latest.resolved_by) latest.resolved_by = "brain";
+      this._save_meta(latest);
+      scheduleSidebarTitleSync(
+        this.stateDir,
+        typeof latest.origin_conversation_id === "string"
+          ? latest.origin_conversation_id
+          : null,
+        { env: this.env },
+      );
+      return {
+        job_id: jobId,
+        status: latest.status,
+        resolved: true,
+        resolved_by_brain: true,
+        resolved_reason: reason,
+        resolved_at: latest.resolved_at,
+      };
+    }
+
+    throw new Error(
+      `Invalid action '${action}'. Expected 'list', 'cancel', 'cleanup_worktree', or 'resolve'.`,
+    );
   }
 
-  manage_job(action: string, jobId?: string | null, limit = 20): Dict {
-    return this.manageJob(action, jobId, limit);
+  manage_job(
+    action: string,
+    jobId?: string | null,
+    limit = 20,
+    options: { reason?: string | null } = {},
+  ): Dict {
+    return this.manageJob(action, jobId, limit, options);
   }
 
   /** Lightweight job rows for the context monitor, deduplicated by job_id. */
@@ -3084,6 +4248,7 @@ export class JobManager {
 
 // Snake_case aliases for parity with the Python module surface.
 export const _extract_claude_result = extractClaudeResult;
+export const _extract_dsh_result = dsh.extractDshResult;
 export const _scan_codex_jsonl = scanCodexJsonl;
 export const _normalize_timeout = normalizeTimeout;
 export const _normalize_idle_timeout = normalizeIdleTimeout;

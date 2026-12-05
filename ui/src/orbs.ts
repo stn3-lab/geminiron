@@ -1,21 +1,19 @@
 /**
- * Thinking Orbs — thin vanilla binding over the MIT-licensed `thinking-orbs`
- * engine (https://libraries.dev/orbs, © Jakub Antalík).
+ * Public orb façade.
  *
- * We import the library's pure geometry/engine entry point (no React runtime):
- * `resolvePreset` picks the hand-tuned preset for a state, `MODE_FRAMES`
- * produces a complete z-sorted frame, and `paintFrame` draws it with an
- * optional ink tint. A single shared RAF manager drives every mounted canvas,
- * pauses while the document is hidden, honours `prefers-reduced-motion`, and
- * drops detached canvases without leaking.
+ * The visual grammar lives in `orbFamily.ts`: harness silhouette, model core,
+ * lifecycle dust motion, and health colour/clock. This module only owns the
+ * DOM contract, keyed clocks, and the shared RAF manager. A single loop drives
+ * every mounted canvas, pauses while the document is hidden, honours
+ * `prefers-reduced-motion`, and drops detached canvases without leaking.
  *
  * Zero-flicker guarantee: canvases are keyed and updated in place. The
  * animation clock for a key is snapshotted across remounts, so polling never
  * resets an orb's animation phase.
  */
 
-import { MODE_FRAMES, paintFrame, resolvePreset } from "thinking-orbs/engine";
-import type { ModeOpts, OrbSize, OrbState as LibraryOrbState } from "thinking-orbs/engine";
+import { EXECUTORS, normalizeExecutor } from "./executorRegistry";
+import { brainOrbState, brainOrbPalette, drawOrbFamily, resolveOrbFamily, type BrainOrbState } from "./orbFamily";
 
 export type OrbStage =
   | "idle"
@@ -36,23 +34,14 @@ export type OrbState =
   | "failed"
   | "completed";
 
-export type OrbVendor = "agy" | "claude" | "codex";
+export type OrbVendor = "agy" | "dsh" | "claude" | "codex";
 
 export const VENDOR_COLORS: Record<OrbVendor, string> = {
-  agy: "#7C6BFF",
-  claude: "#D97757",
-  codex: "#10A37F",
+  agy: EXECUTORS.agy.hue,
+  dsh: EXECUTORS.dsh.hue,
+  claude: EXECUTORS.claude.hue,
+  codex: EXECUTORS.codex.hue,
 };
-
-const PROVIDER_COLORS: Record<string, string> = {
-  deepseek: "#4D8EFF",
-  google: "#7C6BFF",
-  openai: "#10A37F",
-  anthropic: "#D97757",
-};
-
-const AMBER = "#F59E0B";
-const CRIMSON = "#EF4444";
 
 const STATES: readonly OrbState[] = [
   "queued",
@@ -65,57 +54,6 @@ const STATES: readonly OrbState[] = [
   "completed",
 ];
 
-/**
- * Each of our eight agent states maps to a distinct hand-tuned Thinking Orb
- * preset, with a per-state clock multiplier on top of the library's baked
- * speed. Grayscale ink is tinted per vendor/model, and slow/failed states take
- * the amber/crimson accents regardless of vendor.
- */
-const STATE_PRESET: Record<OrbState, { library: LibraryOrbState; speed: number }> = {
-  queued: { library: "breathing", speed: 0.55 },
-  thinking: { library: "searching", speed: 1 },
-  executing: { library: "working", speed: 1 },
-  verifying: { library: "connecting", speed: 1 },
-  slow_warn: { library: "listening", speed: 0.45 },
-  stalled: { library: "breathing", speed: 0.22 },
-  failed: { library: "solving", speed: 0.5 },
-  completed: { library: "shaping", speed: 0.65 },
-};
-
-const STATE_TINTS: Partial<Record<OrbState, string>> = {
-  slow_warn: AMBER,
-  stalled: AMBER,
-  failed: CRIMSON,
-};
-
-interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
-
-const rgbCache = new Map<string, Rgb>();
-
-function hexToRgb(hex: string): Rgb {
-  const cached = rgbCache.get(hex);
-  if (cached) return cached;
-  const raw = hex.replace("#", "");
-  const value = Number.parseInt(raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw, 16);
-  const rgb: Rgb = { r: (value >> 16) & 255, g: (value >> 8) & 255, b: value & 255 };
-  rgbCache.set(hex, rgb);
-  return rgb;
-}
-
-function tintFor(state: OrbState, vendor: OrbVendor, provider: string): Rgb {
-  const stateTint = STATE_TINTS[state];
-  if (stateTint) return hexToRgb(stateTint);
-  const providerTint = provider ? PROVIDER_COLORS[provider] : undefined;
-  return hexToRgb(providerTint ?? VENDOR_COLORS[vendor]);
-}
-
-function presetSizeFor(size: number): OrbSize {
-  return size >= 48 ? 64 : 32;
-}
 
 export function normalizeStage(value: string): OrbStage {
   const stage = value.trim().toLowerCase();
@@ -142,12 +80,7 @@ export function normalizeOrbState(value: string): OrbState | null {
 }
 
 export function vendorFrom(value: string): OrbVendor {
-  const vendor = value.trim().toLowerCase();
-  if (vendor === "agy" || vendor === "google" || vendor === "gemini" || vendor === "antigravity" || vendor === "orchestrator") {
-    return "agy";
-  }
-  if (vendor === "claude" || vendor === "anthropic") return "claude";
-  return "codex";
+  return normalizeExecutor(value);
 }
 
 export function normalizeProvider(value: string): string {
@@ -170,6 +103,8 @@ export interface OrbViewOptions {
   provider?: string;
   size?: number;
   key?: string;
+  /** State-driven Brain Orb palette; only meaningful on the Brain Orb. */
+  brainState?: BrainOrbState;
 }
 
 function escapeAttr(value: string): string {
@@ -182,13 +117,15 @@ export function renderOrb(options: OrbViewOptions): string {
   const provider = options.provider ? normalizeProvider(options.provider) : "";
   const key = options.key ? ` data-orb-key="${escapeAttr(options.key)}"` : "";
   const providerAttr = provider ? ` data-orb-provider="${provider}"` : "";
-  return `<span class="orb" style="--orb-size:${size}px" aria-hidden="true"><canvas class="orb-canvas" data-orb data-orb-state="${options.state}" data-orb-vendor="${options.vendor}"${providerAttr}${key} data-orb-size="${size}"></canvas></span>`;
+  const brainAttr = options.brainState ? ` data-orb-brain-state="${options.brainState}"` : "";
+  return `<span class="orb" style="--orb-size:${size}px" aria-hidden="true"><canvas class="orb-canvas" data-orb data-orb-state="${options.state}" data-orb-vendor="${options.vendor}"${providerAttr}${brainAttr}${key} data-orb-size="${size}"></canvas></span>`;
 }
 
 export interface OrbUpdate {
   orbState?: OrbState;
   vendor?: OrbVendor;
   modelProvider?: string;
+  brainState?: BrainOrbState;
 }
 
 /**
@@ -213,6 +150,13 @@ export function updateOrb(canvas: HTMLCanvasElement, update: OrbUpdate): void {
       changed = true;
     } else if (!provider && canvas.dataset.orbProvider) {
       delete canvas.dataset.orbProvider;
+      changed = true;
+    }
+  }
+  if (update.brainState) {
+    const next = brainOrbState(update.brainState);
+    if (canvas.dataset.orbBrainState !== next) {
+      canvas.dataset.orbBrainState = next;
       changed = true;
     }
   }
@@ -260,11 +204,7 @@ class ThinkingOrbCanvas {
   private state: OrbState;
   private vendor: OrbVendor;
   private provider = "";
-
-  private mode = MODE_FRAMES.orbits;
-  private opts: ModeOpts = {};
-  private speed = 1;
-  private tint: Rgb = hexToRgb(VENDOR_COLORS.codex);
+  private brainState: BrainOrbState | null = null;
 
   private size = 38;
   private dpr = 0;
@@ -275,36 +215,33 @@ class ThinkingOrbCanvas {
     this.ctx = ctx;
     this.key = canvas.dataset.orbKey ?? "";
     this.state = normalizeOrbState(canvas.dataset.orbState ?? "") ?? "queued";
-    this.vendor = vendorFrom(canvas.dataset.orbVendor ?? "codex");
+    this.vendor = vendorFrom(canvas.dataset.orbVendor ?? "dsh");
     this.provider = canvas.dataset.orbProvider ?? "";
+    this.brainState = canvas.dataset.orbBrainState ? brainOrbState(canvas.dataset.orbBrainState) : null;
     this.time = readClock(this.key) ?? (reduced ? 0.6 : 0);
-    this.resolve();
-  }
-
-  private resolve(): void {
-    const preset = STATE_PRESET[this.state];
-    const resolved = resolvePreset(preset.library, presetSizeFor(Number(this.canvas.dataset.orbSize ?? 38)));
-    this.mode = MODE_FRAMES[resolved.mode];
-    this.opts = resolved.opts;
-    this.speed = resolved.speed * preset.speed;
-    this.tint = tintFor(this.state, this.vendor, this.provider);
   }
 
   private readState(): void {
     const state = normalizeOrbState(this.canvas.dataset.orbState ?? "");
     const vendor = vendorFrom(this.canvas.dataset.orbVendor ?? this.vendor);
     const provider = this.canvas.dataset.orbProvider ?? "";
-    if (state === this.state && vendor === this.vendor && provider === this.provider) return;
+    const brainState = this.canvas.dataset.orbBrainState ? brainOrbState(this.canvas.dataset.orbBrainState) : null;
+    if (
+      state === this.state &&
+      vendor === this.vendor &&
+      provider === this.provider &&
+      brainState === this.brainState
+    ) return;
     this.state = state ?? this.state;
     this.vendor = vendor;
     this.provider = provider;
-    this.resolve();
+    this.brainState = brainState;
   }
 
   private measure(): void {
     const rect = this.canvas.getBoundingClientRect();
     const fallback = Number(this.canvas.dataset.orbSize ?? 38);
-    const size = Math.max(16, Math.min(120, Math.round(rect.width || fallback)));
+    const size = Math.max(16, Math.min(512, Math.round(rect.width || fallback)));
     const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
     if (size === this.size && dpr === this.dpr) return;
     this.size = size;
@@ -317,8 +254,17 @@ class ThinkingOrbCanvas {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.size, this.size);
-    const frame = this.mode(this.size, this.time, this.opts);
-    paintFrame(ctx, frame, true, this.tint);
+    const palette = this.brainState ? brainOrbPalette(this.brainState) : null;
+    drawOrbFamily(
+      ctx,
+      this.size,
+      {
+        ...resolveOrbFamily(this.state, this.vendor, this.provider),
+        ...(palette ? { palette: { hue: palette.hue, accent: palette.accent } } : {}),
+      },
+      this.time,
+      this.dpr,
+    );
   }
 
   prime(): void {
@@ -330,7 +276,9 @@ class ThinkingOrbCanvas {
   step(dt: number): void {
     this.readState();
     this.measure();
-    this.time += dt * this.speed;
+    // Pass wall time through; the health clock (slow/stalled) is applied once
+    // inside the renderer so slowness cannot be squared.
+    this.time += dt;
     this.draw();
     writeClock(this.key, this.time);
   }

@@ -293,6 +293,139 @@ test("error item trips consecutive", () => {
 });
 
 // ---------------------------------------------------------------------------
+// DeepSeek Harness telemetry
+// ---------------------------------------------------------------------------
+
+test("dsh usage separates uncached, cache-read, cache-write, and output", () => {
+  telemetry.clearCache();
+  const text = jsonl(
+    { type: "session", sessionId: "session-usage", cwd: "/tmp/project" },
+    { type: "status", phase: "turn_start", turn: 1 },
+    {
+      type: "status",
+      phase: "step_end",
+      turn: 1,
+      step: 1,
+      usage: {
+        inputTokens: 57,
+        outputTokens: 56,
+        totalTokens: 6001,
+        cacheReadTokens: 5888,
+        cacheWriteTokens: 0,
+      },
+    },
+    {
+      type: "status",
+      phase: "step_end",
+      turn: 1,
+      step: 2,
+      usage: {
+        inputTokens: 43,
+        outputTokens: 44,
+        totalTokens: 6007,
+        cacheReadTokens: 5920,
+        cacheCreationTokens: 3,
+      },
+    },
+    { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+  );
+  const tele = readTele(text, "dsh");
+  assert.equal(tele.input_tokens, 57 + 5888 + 0 + 43 + 5920 + 3);
+  assert.equal(tele.cached_input_tokens, 5888 + 5920);
+  assert.equal(tele.cache_creation_tokens, 3);
+  assert.equal(tele.output_tokens, 100);
+  assert.equal(tele.net_new_input_tokens, 100 + 3);
+  assert.equal(tele.total_tokens, 11911 + 100);
+  assert.equal(tele.cache_hit_rate, 0.9914);
+  assert.equal(tele.turns, 1);
+  assert.equal(tele.cost_usd, null);
+  assert.equal(tele.has_data, true);
+});
+
+test("dsh live usage matches the verified 57 + 5888 + 56 = 6001 example", () => {
+  telemetry.clearCache();
+  const tele = readTele(
+    jsonl({
+      type: "status",
+      phase: "step_end",
+      turn: 1,
+      step: 1,
+      usage: { inputTokens: 57, outputTokens: 56, totalTokens: 6001, cacheReadTokens: 5888 },
+    }),
+    "dsh",
+  );
+  assert.equal(tele.input_tokens, 5945);
+  assert.equal(tele.cached_input_tokens, 5888);
+  assert.equal(tele.cache_creation_tokens, 0);
+  assert.equal(tele.output_tokens, 56);
+  assert.equal(tele.net_new_input_tokens, 57);
+  assert.equal(tele.total_tokens, 6001);
+  assert.equal(tele.cache_hit_rate, 0.9904);
+  assert.equal(tele.cost_usd, null);
+});
+
+test("dsh turns and tool errors reset on successful tool result", () => {
+  telemetry.clearCache();
+  const text = jsonl(
+    { type: "status", phase: "turn_start", turn: 1 },
+    { type: "tool_call", callId: "ok-1", tool: "bash", input: { command: "true" } },
+    { type: "tool_result", callId: "ok-1", status: "completed", result: "" },
+    { type: "tool_call", callId: "bad-1", tool: "bash", input: { command: "false" } },
+    { type: "tool_result", callId: "bad-1", status: "completed", result: "[exit code: 1]\n" },
+    { type: "tool_call", callId: "bad-2", tool: "shell", input: { command: "false" } },
+    { type: "tool_result", callId: "bad-2", status: "failed", result: "boom" },
+    { type: "tool_call", callId: "ok-2", tool: "pwsh", input: { command: "true" } },
+    { type: "tool_result", callId: "ok-2", status: "success", result: "ok" },
+    { type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } },
+    { type: "status", phase: "turn_start", turn: 2 },
+    { type: "status", phase: "turn_end", turn: 2, reason: { kind: "completed" } },
+  );
+  const tele = readTele(text, "dsh");
+  assert.equal(tele.turns, 2);
+  assert.equal(tele.tool_calls, 4);
+  assert.equal(tele.total_errors, 2);
+  assert.equal(tele.consecutive_errors, 0);
+});
+
+test("dsh verification checks are matched by callId and classify commands", () => {
+  telemetry.clearCache();
+  const text = jsonl(
+    { type: "tool_call", callId: "t-tests", tool: "bash", input: { command: "npm test" } },
+    {
+      type: "tool_call",
+      callId: "t-types",
+      tool: "shell",
+      input: { command: "/bin/zsh -lc 'npx tsc --noEmit'" },
+    },
+    { type: "tool_call", callId: "t-build", tool: "pwsh", input: { command: "npm run build" } },
+    { type: "tool_call", callId: "t-lint", tool: "bash", input: { command: "npm run lint" } },
+    { type: "tool_result", callId: "t-tests", status: "completed", result: "12 tests passed\n" },
+    { type: "tool_result", callId: "t-types", status: "success", result: "ok" },
+    { type: "tool_result", callId: "t-build", status: "completed", result: "[exit code: 1]\n" },
+    { type: "tool_result", callId: "t-lint", status: "ok", result: "" },
+  );
+  const detected = readChecksFile(text, "dsh");
+  assert.equal(detected.tests.status, "passed");
+  assert.equal(detected.typecheck.status, "passed");
+  assert.equal(detected.build.status, "failed");
+  assert.equal(detected.lint.status, "passed");
+});
+
+test("dsh error events and failed turn reasons count", () => {
+  telemetry.clearCache();
+  const tele = readTele(
+    jsonl(
+      { type: "status", phase: "turn_end", turn: 1, reason: { kind: "error" } },
+      { type: "error", message: "provider failed" },
+    ),
+    "dsh",
+  );
+  assert.equal(tele.total_errors, 2);
+  assert.equal(tele.consecutive_errors, 2);
+  assert.equal(tele.has_data, true);
+});
+
+// ---------------------------------------------------------------------------
 // Verification gate
 // ---------------------------------------------------------------------------
 
@@ -673,6 +806,44 @@ test("reviewer linkage and cross engine", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("dsh implementer reviewed by claude or codex is cross-reviewed", () => {
+  for (const reviewerExecutor of ["claude", "codex"]) {
+    const review = telemetry.computeReview(
+      { job_id: "impl-dsh", executor: "dsh", role: "implementer", batch_id: "b-dsh" },
+      [
+        {
+          job_id: `rev-${reviewerExecutor}`,
+          executor: reviewerExecutor,
+          role: "reviewer",
+          batch_id: "b-dsh",
+          depends_on: ["impl-dsh"],
+          status: "completed",
+          exit_code: 0,
+        },
+      ],
+    );
+    assert.equal(review.status, "approved");
+    assert.equal(review.cross_reviewed, true);
+    assert.equal(review.reviewer_executor, reviewerExecutor);
+  }
+
+  const sameExecutor = telemetry.computeReview(
+    { job_id: "impl-dsh-2", executor: "dsh", role: "implementer", batch_id: "b-dsh-2" },
+    [
+      {
+        job_id: "rev-dsh",
+        executor: "dsh",
+        role: "reviewer",
+        batch_id: "b-dsh-2",
+        depends_on: ["impl-dsh-2"],
+        status: "completed",
+        exit_code: 0,
+      },
+    ],
+  );
+  assert.equal(sameExecutor.cross_reviewed, false);
 });
 
 test("running reviewer is pending", () => {

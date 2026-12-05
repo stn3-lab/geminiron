@@ -361,15 +361,15 @@ test("buckets reconcile and details expand", () => {
 
     const expectedTotal = 4000 + 160_600;
     assert.equal(context.total_used_tokens, expectedTotal);
-    assert.equal(context.window_limit, 1_000_000);
+    assert.equal(context.window_limit, 512_000);
     assert.equal(
       context.buckets.reduce((sum: number, bucket: Dict) => sum + bucket.tokens, 0),
       expectedTotal,
     );
-    assert.equal(context.autocompact_buffer_tokens, 50_000);
+    assert.equal(context.autocompact_buffer_tokens, 25_600);
     assert.equal(
       context.free_space_tokens,
-      Math.max(0, 1_000_000 - expectedTotal - 50_000),
+      Math.max(0, 512_000 - expectedTotal - 25_600),
     );
 
     const keys = context.buckets.map((bucket: Dict) => bucket.key);
@@ -380,7 +380,13 @@ test("buckets reconcile and details expand", () => {
       "mcp_tools",
       "skills",
       "memory_files",
+      "host_context",
     ]);
+    assert.ok(
+      context.buckets.every(
+        (bucket: Dict) => typeof bucket.key === "string" && bucket.key.length > 0,
+      ),
+    );
     const byKey = Object.fromEntries(context.buckets.map((bucket: Dict) => [bucket.key, bucket]));
     assert.equal(byKey.messages.estimated, false);
     assert.equal(byKey.system_prompt.estimated, true);
@@ -463,7 +469,7 @@ function alertMonitor(base: string, total: number, idleMinutes: number): Context
 
 test("warning threshold", () => {
   withTemp((base) => {
-    const ids = alertIds(alertMonitor(base, 160_000, 5).snapshot("conv-alert", "5h", null) as Dict);
+    const ids = alertIds(alertMonitor(base, 350_000, 5).snapshot("conv-alert", "5h", null) as Dict);
     assert.ok(ids.has("context_warning"));
     assert.equal(ids.has("context_critical"), false);
   });
@@ -471,7 +477,7 @@ test("warning threshold", () => {
 
 test("critical threshold", () => {
   withTemp((base) => {
-    const alerts = (alertMonitor(base, 360_000, 5).snapshot("conv-alert", "5h", null) as Dict)
+    const alerts = (alertMonitor(base, 450_000, 5).snapshot("conv-alert", "5h", null) as Dict)
       .alerts as Dict[];
     const critical = alerts.filter((alert) => alert.id === "context_critical");
     assert.equal(critical.length, 1);
@@ -764,6 +770,48 @@ test("executor aggregation with backfill", () => {
     assert.equal(byExecutor.claude.jobs, 2);
     assert.equal(byExecutor.codex.jobs, 1);
     assert.ok(byExecutor.codex.total_tokens > 0);
+  });
+});
+
+test("dsh jobs aggregate under the harness executor with deepseek provider", () => {
+  withTemp((base) => {
+    const { antigravity, plugins, state } = setupDirs(base);
+    writeTranscript(antigravity, "conv-dsh", [
+      modelStep(0, new Date(NOW.getTime() - 3600_000), 1000, 0),
+    ]);
+    writeJob(
+      state,
+      "dsh-live",
+      "dsh",
+      new Date(NOW.getTime() - 30 * 60_000),
+      { model: "deepseek-v4.1-flash" },
+      [
+        JSON.stringify({ type: "session", sessionId: "session-dsh", cwd: "/tmp/project" }),
+        JSON.stringify({
+          type: "status",
+          phase: "step_end",
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 57, outputTokens: 56, totalTokens: 6001, cacheReadTokens: 5888 },
+        }),
+        JSON.stringify({ type: "status", phase: "turn_end", turn: 1, reason: { kind: "completed" } }),
+      ].join("\n"),
+    );
+
+    const usage = (makeMonitor(antigravity, plugins, state).snapshot(
+      null,
+      "today",
+      null,
+    ) as Dict).usage;
+    const dshRow = usage.executors.by_executor.find((row: Dict) => row.executor === "dsh");
+    assert.ok(dshRow);
+    assert.equal(dshRow.input_tokens, 5945);
+    assert.equal(dshRow.uncached_input_tokens, 57);
+    assert.equal(dshRow.cached_input_tokens, 5888);
+    assert.equal(dshRow.output_tokens, 56);
+    assert.equal(dshRow.total_tokens, 6001);
+    assert.equal(usage.executors.by_model[0].executor, "dsh");
+    assert.equal(usage.executors.by_model[0].model, "deepseek-v4.1-flash");
   });
 });
 

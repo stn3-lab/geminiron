@@ -1,11 +1,12 @@
-// Parse Claude Code stream-json and Codex --json output into dashboard steps.
+// Parse Claude Code stream-json, Codex --json, and DeepSeek Harness --json
+// output into dashboard steps.
 //
 // 1:1 port of `server/stream_parser.py`. The vendor/model/orb display helpers
 // ported from `server/jobs.py` live here too because they are pure parsing/
 // presentation concerns and jobs.ts does not exist yet in Wave 1.
 
 import * as fs from "node:fs";
-import { parseIsoTimestamp, pyString, pyStringify } from "./utils";
+import { fileStatSig, parseIsoTimestamp, pyString, pyStringify } from "./utils";
 
 type Dict = Record<string, any>;
 
@@ -106,6 +107,13 @@ export function normalizeModelName(value: unknown): string | null {
 
 function eventModel(event: Dict): unknown {
   const eventType = event.type;
+  if (
+    eventType === "model" ||
+    eventType === "session" ||
+    (eventType === "status" && (event.phase === "turn_start" || event.phase === "session_start"))
+  ) {
+    return event.model ?? event.modelId ?? event.model_id;
+  }
   if (eventType === "system" && event.subtype === "init") {
     return event.model;
   }
@@ -521,6 +529,140 @@ export class StreamTracker {
       return;
     }
 
+    if (eventType === "session") {
+      this.lastEvent = "session";
+      if (typeof event.sessionId === "string" && event.sessionId.trim()) {
+        this.sessionId = event.sessionId.trim();
+      }
+      this.addStep(
+        "system",
+        "Session started",
+        "completed",
+        firstTruthy(event.cwd, event.model, ""),
+        timestamp,
+      );
+      return;
+    }
+
+    if (eventType === "status") {
+      const phase = toStr(event.phase).trim().toLowerCase();
+      this.lastEvent = `status:${phase || "unknown"}`;
+      if (phase === "turn_start") {
+        this.addStep(
+          "turn",
+          `Turn ${toStr(event.turn) || "?"} started`,
+          "in_progress",
+          "",
+          timestamp,
+        );
+      } else if (phase === "step_start") {
+        const detail = [event.turn, event.step]
+          .filter((value) => value !== null && value !== undefined && value !== "")
+          .join(".");
+        this.addStep(
+          "step",
+          `Step ${toStr(event.step) || "?"} started`,
+          "in_progress",
+          detail ? `turn ${detail}` : "",
+          timestamp,
+        );
+      } else if (phase === "step_end") {
+        this.addStep("step", "Step completed", "completed", "", timestamp);
+      } else if (phase === "turn_end") {
+        const reason = toStr(firstTruthy(isDict(event.reason) ? event.reason.kind : null)).toLowerCase();
+        const failed = Boolean(reason) && !["completed", "success", "ok"].includes(reason);
+        this.addStep(
+          failed ? "error" : "turn",
+          failed ? "Turn failed" : "Turn completed",
+          failed ? "failed" : "completed",
+          failed ? reason : "",
+          timestamp,
+        );
+      } else {
+        this.addStep("status", pyTitle(phase || "Status"), "completed", "", timestamp);
+      }
+      return;
+    }
+
+    if (eventType === "thinking") {
+      this.lastEvent = "thinking";
+      const thinking = firstTruthy(event.text, event.thinking, "");
+      this.addStep("thinking", "Thinking", "completed", thinking, timestamp);
+      return;
+    }
+
+    if (eventType === "tool_call") {
+      const toolName = toStr(firstTruthy(event.tool, event.name, "tool"));
+      const toolId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const toolInput = event.input;
+      const target = toolTarget(toolInput);
+      const label = `Tool: ${toolName}${target ? ` (${target})` : ""}`;
+      this.lastEvent = "tool_call";
+      let step = toolId ? this.toolSteps.get(toolId) : undefined;
+      if (!step) {
+        step = this.addStep("tool_use", label, "in_progress", toolInput, timestamp);
+        if (toolId) {
+          this.toolSteps.set(toolId, step);
+          this.toolDetails.set(toolId, clip(pyString(toolInput)));
+        }
+      } else {
+        this.updateStep(step, { detail: toolInput, timestamp });
+        step.label = oneLine(label, DETAIL_LIMIT);
+      }
+      return;
+    }
+
+    if (eventType === "tool_result") {
+      const toolId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
+      const resultText = firstTruthy(event.result, event.text, event.output, "");
+      const resultStatus = toStr(event.status).trim().toLowerCase();
+      const failed =
+        (resultStatus !== "" && !["completed", "success", "ok"].includes(resultStatus)) ||
+        Boolean(event.isError) ||
+        Boolean(event.is_error) ||
+        Boolean(event.error) ||
+        /\[exit code:\s*[1-9]\d*\]/i.test(pyString(resultText));
+      this.lastEvent = "tool_result";
+      const status = failed ? "failed" : "completed";
+      const step = toolId ? this.toolSteps.get(toolId) : undefined;
+      if (step) {
+        const prefix = toolId ? this.toolDetails.get(toolId) ?? "" : "";
+        const combined = prefix ? `${prefix} | result: ${pyString(resultText)}` : resultText;
+        this.updateStep(step, { status, detail: combined, timestamp });
+      } else {
+        this.addStep("tool_result", "Tool result", status, resultText, timestamp);
+      }
+      return;
+    }
+
+    if (eventType === "text") {
+      const text = toStr(event.text);
+      this.lastEvent = "text";
+      if (text.trim()) {
+        this.lastText = text;
+      }
+      this.addStep("text", "Assistant message", "completed", text, timestamp);
+      return;
+    }
+
+    if (eventType === "final") {
+      this.lastEvent = "final";
+      const reason = toStr(firstTruthy(isDict(event.reason) ? event.reason.kind : null)).toLowerCase();
+      this.isError = Boolean(reason) && !["completed", "success", "ok"].includes(reason);
+      const text = toStr(firstTruthy(event.text, event.result, ""));
+      if (text.trim()) {
+        this.lastText = text;
+      }
+      this.addStep(
+        "result",
+        "Final result",
+        this.isError ? "failed" : "completed",
+        text || reason,
+        timestamp,
+      );
+      return;
+    }
+
     if (eventType === "turn.started") {
       this.lastEvent = "turn.started";
       this.addStep("turn", "Turn started", "in_progress", "", timestamp);
@@ -764,11 +906,38 @@ export function parseText(raw: string): Snapshot {
   return tracker.snapshot();
 }
 
+interface SnapshotCacheEntry {
+  size: number;
+  mtimeNs: bigint;
+  value: Snapshot;
+}
+
+// The side panel polls every couple of seconds and each refresh re-derives a
+// snapshot for every known job. Stdout logs can be tens of megabytes, so the
+// parsed result is memoized against (size, mtime) while the cheap stat stays
+// live. Entries are evicted in insertion order once the bound is reached.
+const SNAPSHOT_CACHE = new Map<string, SnapshotCacheEntry>();
+const SNAPSHOT_CACHE_LIMIT = 512;
+
+function cloneSnapshot(snapshot: Snapshot): Snapshot {
+  return { ...snapshot, steps: snapshot.steps.map((step) => ({ ...step })) };
+}
+
+/** Drop memoized snapshots; used by tests and after destructive rewrites. */
+export function clearSnapshotCache(): void {
+  SNAPSHOT_CACHE.clear();
+}
+
 /** Read and parse a job stdout log. The executor hint is accepted for parity. */
 export function parseStdout(stdoutPath: string, executor?: string | null): Snapshot {
   void executor;
-  if (!fs.existsSync(stdoutPath)) {
+  const signature = fileStatSig(stdoutPath);
+  if (!signature) {
     return new StreamTracker().snapshot();
+  }
+  const cached = SNAPSHOT_CACHE.get(stdoutPath);
+  if (cached && cached.size === signature.size && cached.mtimeNs === signature.mtimeNs) {
+    return cloneSnapshot(cached.value);
   }
   let raw: string;
   try {
@@ -776,7 +945,19 @@ export function parseStdout(stdoutPath: string, executor?: string | null): Snaps
   } catch {
     return new StreamTracker().snapshot();
   }
-  return parseText(raw);
+  const snapshot = parseText(raw);
+  if (SNAPSHOT_CACHE.size >= SNAPSHOT_CACHE_LIMIT) {
+    const oldest = SNAPSHOT_CACHE.keys().next();
+    if (!oldest.done) {
+      SNAPSHOT_CACHE.delete(oldest.value);
+    }
+  }
+  SNAPSHOT_CACHE.set(stdoutPath, {
+    size: signature.size,
+    mtimeNs: signature.mtimeNs,
+    value: snapshot,
+  });
+  return cloneSnapshot(snapshot);
 }
 
 // ---------------------------------------------------------------------------
@@ -801,6 +982,7 @@ const ORB_SEARCH_STAGES = new Set(["searching", "reading", "explore"]);
 /** Map an executor identifier to the model vendor. */
 export function vendor(executor?: string | null): string {
   const normalized = toStr(executor).trim().toLowerCase();
+  if (normalized === "dsh" || normalized === "deepseek") return "deepseek";
   if (normalized === "claude") return "anthropic";
   if (normalized === "codex") return "openai";
   if (normalized === "agy" || normalized === "gemini") return "google";
