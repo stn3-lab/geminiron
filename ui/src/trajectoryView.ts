@@ -9,6 +9,7 @@
  */
 
 import type { App } from "@modelcontextprotocol/ext-apps";
+import { parseToolResult } from "./toolResult";
 import { escapeHtml } from "./format";
 import { onLanguageChange, t } from "./i18n";
 import { executorBadge } from "./executorRegistry";
@@ -80,33 +81,6 @@ function toolResultMessage(result: unknown): string {
   const error = record.error;
   if (typeof error === "string") parts.push(error);
   return parts.join(" ").trim() || t("trajectory.failed");
-}
-
-function parseMaybeJson(value: unknown): unknown {
-  if (typeof value !== "string") return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
-}
-
-function parseToolResult(result: unknown): unknown {
-  const record =
-    result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
-  const structured = parseMaybeJson(record.structuredContent);
-  if (structured !== null && structured !== undefined) return structured;
-  const content = Array.isArray(record.content) ? record.content : [];
-  for (const entry of content) {
-    if (entry && typeof entry === "object") {
-      const text = (entry as Record<string, unknown>).text;
-      if (typeof text === "string") {
-        const parsed = parseMaybeJson(text);
-        if (parsed !== null && parsed !== undefined) return parsed;
-      }
-    }
-  }
-  return result;
 }
 
 function clockOf(iso: string): string {

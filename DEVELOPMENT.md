@@ -416,11 +416,28 @@ The plugin ships with a single-file MCP App bundle, so no frontend toolchain is 
 ```bash
 npm run typecheck                          # typecheck root + ui
 npm run build:all                          # build dist/*.mjs and dist/ui/dashboard.html
+npm --prefix ui run analyze                # build, then print dashboard.html byte composition
 npm test                                   # run the complete node:test suite
 ./scripts/publish.sh                       # build, test, and sync to ~/.gemini/config/plugins/geminiron
 ./scripts/publish.sh --build-ui            # accepted for compatibility; the UI bundle is always rebuilt
 ./scripts/package-release.sh               # verify, then pack release/geminiron-v<version>.tar.gz
 ```
+
+`npm --prefix ui run analyze` runs the normal UI build with esbuild `metafile: true` and prints
+`dist/ui/dashboard.html`'s exact byte breakdown: the inline `<script>`/`<style>` totals plus the top
+bundled modules and totals grouped by third-party dependency (`@modelcontextprotocol/ext-apps`,
+`zod`, `thinking-orbs`, …), our own `src/` directory (`src/app/`, `src/cockpit/`, …) and inline CSS.
+Use it before changing the size budget.
+
+`ui/build.mjs` enforces two different ceilings on purpose:
+
+- **1 MiB performance budget (soft):** the build prints a warning and still succeeds, so a feature can
+  land and be slimmed down afterwards.
+- **10 MiB platform hard limit (error):** the real maximum size of an Antigravity `ui://` MCP App
+  resource; exceeding it fails the build because the host would refuse to load the bundle.
+
+The old `>= 1 MiB` failure conflated the `CallToolResult` 1 MiB *tool-response* envelope with the HTML
+resource limit, so it was demoted to the soft budget above.
 
 `publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares
 `~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`. It ships only the user-level
