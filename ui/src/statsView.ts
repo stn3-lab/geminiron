@@ -11,6 +11,7 @@
 
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { escapeHtml, formatCount, formatPercent, formatTokens } from "./format";
+import { onLanguageChange, t } from "./i18n";
 import {
   emptyTrajectoryPayload,
   normalizeTrajectoryPayload,
@@ -58,7 +59,7 @@ function toolResultMessage(result: unknown): string {
       if (typeof text === "string") parts.push(text);
     }
   }
-  return parts.join(" ").trim() || "统计请求未成功完成";
+  return parts.join(" ").trim() || t("stats.failed");
 }
 
 function parseMaybeJson(value: unknown): unknown {
@@ -211,27 +212,34 @@ export class StatsView {
   private readonly onVisibility = (): void => {
     if (!document.hidden && this.root.isConnected) void this.refresh();
   };
+  private readonly unsubscribeLanguage: () => void;
 
   constructor(root: HTMLElement, options: StatsViewOptions) {
     this.root = root;
     this.app = options.app;
     this.projectRoot = options.projectRoot;
     this.root.classList.add("st");
+    // A live language switch must repaint the mounted table and its toolbar.
+    this.unsubscribeLanguage = onLanguageChange(() => {
+      if (this.disposed) return;
+      this.renderChrome();
+      this.render();
+    });
     this.root.innerHTML = `
       <div class="st-shell">
         <div class="stscroll" data-st-scroll>
-          <div class="st-body" data-st-body><div class="st-empty">正在读取统计…</div></div>
+          <div class="st-body" data-st-body><div class="st-empty">${escapeHtml(t("stats.loading"))}</div></div>
         </div>
-        <div class="st-toolbar" role="toolbar" aria-label="统计控制">
-          <label class="st-check"><input type="checkbox" data-st-totals checked /> 合计行</label>
-          <label class="st-check"><input type="checkbox" data-st-events /> 事件</label>
-          <label class="st-check"><input type="checkbox" data-st-delta /> 上下文增量</label>
-          <span class="st-mode" role="group" aria-label="上下文口径">
-            <button type="button" class="st-mode-btn is-active" data-st-context="latest" title="轮次行显示最后一步的提示词大小">最新</button>
-            <button type="button" class="st-mode-btn" data-st-context="cumulative" title="轮次行显示该轮各步提示词大小之和">累计</button>
+        <div class="st-toolbar" role="toolbar" aria-label="${escapeHtml(t("stats.toolbar"))}">
+          <label class="st-check"><input type="checkbox" data-st-totals checked /> ${escapeHtml(t("stats.totals"))}</label>
+          <label class="st-check"><input type="checkbox" data-st-events /> ${escapeHtml(t("stats.events"))}</label>
+          <label class="st-check"><input type="checkbox" data-st-delta /> ${escapeHtml(t("stats.contextDelta"))}</label>
+          <span class="st-mode" role="group" aria-label="${escapeHtml(t("stats.contextMode"))}">
+            <button type="button" class="st-mode-btn is-active" data-st-context="latest" title="${escapeHtml(t("stats.latestTitle"))}">${escapeHtml(t("stats.latest"))}</button>
+            <button type="button" class="st-mode-btn" data-st-context="cumulative" title="${escapeHtml(t("stats.cumulativeTitle"))}">${escapeHtml(t("stats.cumulative"))}</button>
           </span>
           <span class="st-toolbar-spacer"></span>
-          <button type="button" class="st-button" data-st-expand>展开全部</button>
+          <button type="button" class="st-button" data-st-expand>${escapeHtml(t("stats.expandAll"))}</button>
         </div>
       </div>`;
     this.root.querySelector<HTMLInputElement>("[data-st-totals]")?.addEventListener("change", (event) => {
@@ -272,8 +280,44 @@ export class StatsView {
     void this.refresh();
   }
 
+  /** Relabel the static toolbar in place after a live language switch. */
+  private renderChrome(): void {
+    const setText = (selector: string, text: string): void => {
+      const element = this.root.querySelector<HTMLElement>(selector);
+      if (element) element.textContent = text;
+    };
+    const setTitle = (selector: string, text: string): void => {
+      const element = this.root.querySelector<HTMLElement>(selector);
+      if (element) element.setAttribute("title", text);
+    };
+    const toolbar = this.root.querySelector<HTMLElement>(".st-toolbar");
+    if (toolbar) toolbar.setAttribute("aria-label", t("stats.toolbar"));
+    const modeGroup = this.root.querySelector<HTMLElement>(".st-mode");
+    if (modeGroup) modeGroup.setAttribute("aria-label", t("stats.contextMode"));
+    const totals = this.root.querySelector<HTMLElement>("[data-st-totals]")?.closest("label");
+    if (totals) {
+      const input = totals.querySelector("input");
+      totals.replaceChildren(input ?? document.createElement("input"), document.createTextNode(` ${t("stats.totals")}`));
+    }
+    const events = this.root.querySelector<HTMLElement>("[data-st-events]")?.closest("label");
+    if (events) {
+      const input = events.querySelector("input");
+      events.replaceChildren(input ?? document.createElement("input"), document.createTextNode(` ${t("stats.events")}`));
+    }
+    const delta = this.root.querySelector<HTMLElement>("[data-st-delta]")?.closest("label");
+    if (delta) {
+      const input = delta.querySelector("input");
+      delta.replaceChildren(input ?? document.createElement("input"), document.createTextNode(` ${t("stats.contextDelta")}`));
+    }
+    setText('[data-st-context="latest"]', t("stats.latest"));
+    setTitle('[data-st-context="latest"]', t("stats.latestTitle"));
+    setText('[data-st-context="cumulative"]', t("stats.cumulative"));
+    setTitle('[data-st-context="cumulative"]', t("stats.cumulativeTitle"));
+    setText("[data-st-expand]", this.state.expand === "all" ? t("stats.collapseAll") : t("stats.expandAll"));
+  }
+
   private async call(args: Record<string, unknown>): Promise<unknown> {
-    if (!this.app) throw new Error("宿主尚未连接统计数据通道");
+    if (!this.app) throw new Error(t("stats.noHostChannel"));
     const result = await this.app.callServerTool({ name: TOOL_NAME, arguments: args });
     if (result.isError) throw new Error(toolResultMessage(result));
     return parseToolResult(result);
@@ -282,7 +326,7 @@ export class StatsView {
   async refresh(): Promise<void> {
     if (this.disposed || !this.app) return;
     if (!this.app.getHostCapabilities()?.serverTools) {
-      this.renderError("宿主暂未提供统计数据通道");
+      this.renderError(t("stats.noHostChannel"));
       return;
     }
     const requestId = ++this.requestSeq;
@@ -388,39 +432,39 @@ export class StatsView {
       .join("");
     const older =
       start > 0
-        ? `<div class="st-older"><span>还有 ${formatCount(start)} 轮更早的记录</span><button type="button" class="st-button" data-st-older>加载更早</button></div>`
+        ? `<div class="st-older"><span>${escapeHtml(t("stats.older", { n: formatCount(start) }))}</span><button type="button" class="st-button" data-st-older>${escapeHtml(t("stats.loadOlder"))}</button></div>`
         : "";
     body.innerHTML = `
       <div class="st-head">
-        <div class="st-title">${escapeHtml(this.payload.title || "会话统计")}</div>
-        <div class="st-sub">${escapeHtml(this.payload.project_name || "未归属项目")} · ${
-          stats.estimated ? "时间口径为时间戳推算" : "原生计时"
+        <div class="st-title">${escapeHtml(this.payload.title || t("stats.title"))}</div>
+        <div class="st-sub">${escapeHtml(this.payload.project_name || t("stats.noProject"))} · ${
+          stats.estimated ? escapeHtml(t("stats.timeEstimated")) : escapeHtml(t("stats.timeNative"))
         }</div>
       </div>
       <div class="st-pills">
-        <div class="st-pill"><span class="st-pill-label">轮次</span><strong>${formatCount(stats.turns)}</strong><span class="st-pill-sub">${formatCount(stats.steps)} 步</span></div>
-        <div class="st-pill"><span class="st-pill-label">模型</span><strong>${formatDuration(stats.llm_ms)}</strong><span class="st-pill-sub">${percentText(stats.cache_hit_rate)} 缓存</span></div>
-        <div class="st-pill"><span class="st-pill-label">工具</span><strong>${formatDuration(stats.tool_ms)}</strong><span class="st-pill-sub">${formatCount(stats.by_kind.tool ?? 0)} 次</span></div>
-        <div class="st-pill"><span class="st-pill-label">首 token</span><strong>${ttftAvg === null ? "未记录" : formatDuration(ttftAvg)}</strong><span class="st-pill-sub">${
-          stats.ttft_steps > 0 ? `${formatCount(stats.ttft_steps)} 步文本均值` : "原生计时不可用"
+        <div class="st-pill"><span class="st-pill-label">${escapeHtml(t("stats.turns"))}</span><strong>${formatCount(stats.turns)}</strong><span class="st-pill-sub">${escapeHtml(t("stats.stepsCount", { n: formatCount(stats.steps) }))}</span></div>
+        <div class="st-pill"><span class="st-pill-label">${escapeHtml(t("stats.model"))}</span><strong>${formatDuration(stats.llm_ms)}</strong><span class="st-pill-sub">${escapeHtml(t("stats.cache", { pct: percentText(stats.cache_hit_rate) }))}</span></div>
+        <div class="st-pill"><span class="st-pill-label">${escapeHtml(t("stats.tools"))}</span><strong>${formatDuration(stats.tool_ms)}</strong><span class="st-pill-sub">${escapeHtml(t("stats.calls", { n: formatCount(stats.by_kind.tool ?? 0) }))}</span></div>
+        <div class="st-pill"><span class="st-pill-label">${escapeHtml(t("stats.firstToken"))}</span><strong>${ttftAvg === null ? escapeHtml(t("stats.notRecorded")) : formatDuration(ttftAvg)}</strong><span class="st-pill-sub">${
+          stats.ttft_steps > 0 ? escapeHtml(t("stats.ttftAvg", { n: formatCount(stats.ttft_steps) })) : escapeHtml(t("stats.nativeTimingUnavailable"))
         }</span></div>
-        <div class="st-pill"><span class="st-pill-label">文本生成</span><strong>${formatDuration(stats.decode_ms)}</strong><span class="st-pill-sub">${
-          speed === null ? "速度不可用" : `${speed.toFixed(1)} tok/s`
+        <div class="st-pill"><span class="st-pill-label">${escapeHtml(t("stats.textGeneration"))}</span><strong>${formatDuration(stats.decode_ms)}</strong><span class="st-pill-sub">${
+          speed === null ? escapeHtml(t("stats.speedUnavailable")) : `${speed.toFixed(1)} tok/s`
         }</span></div>
-        <div class="st-pill"><span class="st-pill-label">Token</span><strong>${formatTokens(stats.total_prompt_tokens)}</strong><span class="st-pill-sub">${formatTokens(
-          stats.output_tokens,
-        )} 输出</span></div>
+        <div class="st-pill"><span class="st-pill-label">Token</span><strong>${formatTokens(stats.total_prompt_tokens)}</strong><span class="st-pill-sub">${escapeHtml(
+          t("stats.output"),
+        )} ${formatTokens(stats.output_tokens)}</span></div>
       </div>
       <div class="st-composition">
-        <span class="st-composition-label">时间构成</span>
+        <span class="st-composition-label">${escapeHtml(t("stats.composition"))}</span>
         <span class="st-bar is-model" style="width:${barShare(totals.llm, Math.max(totals.llm + totals.tool, 1)) * 100}%"></span>
         <span class="st-bar is-tool" style="width:${barShare(totals.tool, Math.max(totals.llm + totals.tool, 1)) * 100}%"></span>
-        <span class="st-composition-value">模型 ${formatDuration(totals.llm)} · 工具 ${formatDuration(totals.tool)}</span>
+        <span class="st-composition-value">${escapeHtml(t("stats.compositionValue", { llm: formatDuration(totals.llm), tool: formatDuration(totals.tool) }))}</span>
       </div>
       <div class="st-source">${
         stats.estimated
-          ? "未读到 AGY 会话数据库，时间口径退化为 transcript 秒级时间戳；为避免失真，TPS 不计算。"
-          : "计时来自 AGY 会话数据库的步骤元数据（微秒精度）；首 token 与 TPS 只统计文本回答步骤，工具参数不计入解码速度。"
+          ? escapeHtml(t("stats.estimatedNote"))
+          : escapeHtml(t("stats.nativeNote"))
       }</div>
       ${older}
       <div class="st-table-wrap">
@@ -440,24 +484,24 @@ export class StatsView {
           </colgroup>
           <thead>
             <tr>
-              <th>范围</th>
-              <th>触发</th>
-              <th>执行内容</th>
-              <th class="is-num">上下文</th>
-              <th class="is-num">输出</th>
-              <th class="is-num st-optional-cache">缓存</th>
-              <th class="is-num st-optional-ttft">首 token</th>
-              <th class="is-num">模型</th>
+              <th>${escapeHtml(t("stats.range"))}</th>
+              <th>${escapeHtml(t("stats.trigger"))}</th>
+              <th>${escapeHtml(t("stats.content"))}</th>
+              <th class="is-num">${escapeHtml(t("stats.colContext"))}</th>
+              <th class="is-num">${escapeHtml(t("stats.colOutput"))}</th>
+              <th class="is-num st-optional-cache">${escapeHtml(t("stats.cacheCol"))}</th>
+              <th class="is-num st-optional-ttft">${escapeHtml(t("stats.colFirstToken"))}</th>
+              <th class="is-num">${escapeHtml(t("stats.colModel"))}</th>
               <th class="is-num st-optional-tps">TPS</th>
-              <th class="is-num">工具</th>
-              <th class="is-num">时间构成</th>
+              <th class="is-num">${escapeHtml(t("stats.colTools"))}</th>
+              <th class="is-num">${escapeHtml(t("stats.colComposition"))}</th>
             </tr>
           </thead>
-          <tbody>${rows || `<tr><td colspan="11" class="st-empty-cell">暂无统计</td></tr>`}</tbody>
+          <tbody>${rows || `<tr><td colspan="11" class="st-empty-cell">${escapeHtml(t("stats.empty"))}</td></tr>`}</tbody>
           ${
             this.state.showTotals && allTurns.length > 0
               ? `<tfoot><tr class="st-total-row">
-                  <td colspan="3" class="st-total-label">合计 <span class="st-total-meta">· ${formatCount(allTurns.length)} 轮 · ${formatCount(stats.steps)} 步</span></td>
+                  <td colspan="3" class="st-total-label">${escapeHtml(t("stats.total"))} <span class="st-total-meta">${escapeHtml(t("stats.totalMeta", { turns: formatCount(allTurns.length), steps: formatCount(stats.steps) }))}</span></td>
                   <td class="is-num">${formatShortTokens(totals.context)}</td>
                   <td class="is-num">${formatShortTokens(totals.output)}</td>
                   <td class="is-num st-optional-cache">${percentText(stats.cache_hit_rate)}</td>
@@ -470,7 +514,10 @@ export class StatsView {
                     stats.llm_ms,
                     stats.tool_ms,
                     stats.llm_ms + stats.tool_ms,
-                    `模型 ${formatDuration(stats.llm_ms)} · 工具 ${formatDuration(stats.tool_ms)}`,
+                    t("stats.modelTools", {
+                      llm: formatDuration(stats.llm_ms),
+                      tool: formatDuration(stats.tool_ms),
+                    }),
                   )}</td>
                 </tr></tfoot>`
               : ""
@@ -500,11 +547,11 @@ export class StatsView {
     const did = calls.length
       ? `${toolPills(calls)}${
           calls.length > 3 ? `<span class="st-tool-more">+${calls.length - 3}</span>` : ""
-        }${turn.tool_errors > 0 ? `<span class="st-fail-pill">失败 ${turn.tool_errors}</span>` : ""}`
-      : `<span class="st-did-label">${turn.kind === "between" ? "轮次外事件" : "回答"}</span>`;
+        }${turn.tool_errors > 0 ? `<span class="st-fail-pill">${escapeHtml(t("stats.failedPill", { n: turn.tool_errors }))}</span>` : ""}`
+      : `<span class="st-did-label">${turn.kind === "between" ? escapeHtml(t("stats.betweenEvents")) : escapeHtml(t("stats.answer"))}</span>`;
     const marker =
       turn.cache_hit_rate > 0 && turn.cache_hit_rate < 0.5
-        ? `<span class="st-marker is-warn" title="缓存命中低于 50%">缓存低</span>`
+        ? `<span class="st-marker is-warn" title="${escapeHtml(t("stats.lowCacheTitle"))}">${escapeHtml(t("stats.lowCache"))}</span>`
         : "";
     const deltaText =
       this.state.showContextDelta && delta !== null && delta !== 0
@@ -514,7 +561,7 @@ export class StatsView {
       <tr class="st-turn-row" data-st-turn="${escapeHtml(key)}">
         <td class="st-turn-cell">
           <button type="button" class="st-toggle" data-st-toggle-turn="${escapeHtml(key)}" aria-expanded="${open}">
-            ${open ? "▾" : "▸"} ${turn.kind === "between" ? "轮次外" : `第 ${turn.turn_number} 轮`}
+            ${open ? "▾" : "▸"} ${turn.kind === "between" ? escapeHtml(t("stats.between")) : escapeHtml(t("trajectory.turnNumber", { n: turn.turn_number }))}
           </button>
           <span class="st-turn-clock">${clockOf(turn.started_at)}</span>
           ${marker}
@@ -522,7 +569,10 @@ export class StatsView {
         <td class="st-prompt" title="${escapeHtml(turn.label)}">${escapeHtml(turn.label || "—")}</td>
         <td class="st-did" title="${escapeHtml(
           calls.length
-            ? `共调用 ${callTotal} 次：${calls.map((call) => `${call.name} ×${call.count}`).join(" · ")}`
+            ? t("stats.callTotal", {
+                n: callTotal,
+                calls: calls.map((call) => `${call.name} ×${call.count}`).join(" · "),
+              })
             : turn.label,
         )}">${did}</td>
         <td class="is-num">${formatShortTokens(context)}${deltaText}</td>
@@ -537,7 +587,11 @@ export class StatsView {
           turn.llm_ms,
           turn.tool_ms,
           scale,
-          `模型 ${formatDuration(turn.llm_ms)} · 工具 ${formatDuration(turn.tool_ms)} · 总用时 ${formatDuration(turn.wall_ms)}`,
+          t("stats.turnMeta", {
+            llm: formatDuration(turn.llm_ms),
+            tool: formatDuration(turn.tool_ms),
+            wall: formatDuration(turn.wall_ms),
+          }),
         )}</td>
       </tr>
       ${open ? this.renderTurnBody(turn) : ""}`;
@@ -556,7 +610,7 @@ export class StatsView {
     const shown = mode === "all" ? pool : pool.slice(-STEP_LIMIT);
     const controls: string[] = [];
     if (turn.step_details.length > STEP_LIMIT || filter !== null) {
-      controls.push(`<span class="st-more-text">共 ${turn.step_details.length} 步</span>`);
+      controls.push(`<span class="st-more-text">${escapeHtml(t("stats.stepsUsed", { n: turn.step_details.length }))}</span>`);
       const tools = new Map<string, number>();
       for (const call of turn.tool_calls) tools.set(call.name, call.count);
       for (const [name, count] of tools) {
@@ -570,23 +624,23 @@ export class StatsView {
       }
       if (filter !== null) {
         controls.push(
-          `<span class="st-more-text">${pool.length} 步用到 ${escapeHtml(filter)}</span>`,
+          `<span class="st-more-text">${escapeHtml(t("stats.stepsFiltered", { n: pool.length, filter }))}</span>`,
         );
         controls.push(
-          `<button type="button" class="st-chip" data-st-clear-filter="${escapeHtml(key)}">取消筛选</button>`,
+          `<button type="button" class="st-chip" data-st-clear-filter="${escapeHtml(key)}">${escapeHtml(t("stats.clearFilter"))}</button>`,
         );
       }
       if (mode === "all" && pool.length > STEP_LIMIT) {
         controls.push(
           `<button type="button" class="st-chip" data-st-step-mode="${escapeHtml(
             key,
-          )}" data-st-mode="tail">只看最新 ${STEP_LIMIT} 步</button>`,
+          )}" data-st-mode="tail">${escapeHtml(t("stats.tailOnly", { n: STEP_LIMIT }))}</button>`,
         );
       } else if (shown.length < pool.length) {
         controls.push(
           `<button type="button" class="st-chip" data-st-step-mode="${escapeHtml(
             key,
-          )}" data-st-mode="all">显示全部 ${pool.length} 步</button>`,
+          )}" data-st-mode="all">${escapeHtml(t("stats.showAll", { n: pool.length }))}</button>`,
         );
       }
     }
@@ -616,7 +670,11 @@ export class StatsView {
 
   private renderEvent(event: TrajectoryStepStat, turn: TrajectoryTurnStat): string {
     const label =
-      event.kind === "compaction" ? "压缩" : event.kind === "error" ? "错误" : "系统";
+      event.kind === "compaction"
+        ? t("stats.kind.compaction")
+        : event.kind === "error"
+          ? t("stats.kind.error")
+          : t("stats.kind.system");
     return `
       <tr class="st-event-row">
         <td class="st-step-cell"><span class="st-event-tag">${label}</span><span class="st-step-clock">${clockOf(
@@ -638,7 +696,7 @@ export class StatsView {
           null,
           event.tool_ms,
           Math.max(turn.wall_ms ?? 0, event.wall_ms ?? 0),
-          `事件 ${formatDuration(event.wall_ms)}`,
+          t("stats.eventDuration", { duration: formatDuration(event.wall_ms) }),
         )}</td>
       </tr>`;
   }
@@ -655,15 +713,15 @@ export class StatsView {
       .join("");
     const errors =
       step.tool_errors > 0
-        ? `<span class="st-fail-pill">失败 ${step.tool_errors}</span>`
+        ? `<span class="st-fail-pill">${escapeHtml(t("stats.failedPill", { n: step.tool_errors }))}</span>`
         : "";
     const pending =
       step.tool_pending > 0
-        ? `<span class="st-marker is-warn">待返回 ${step.tool_pending}</span>`
+        ? `<span class="st-marker is-warn">${escapeHtml(t("stats.pending", { n: step.tool_pending }))}</span>`
         : "";
     const did = step.tool_calls.length
       ? `${calls}${errors}${pending}`
-      : `<span class="st-did-label">回答</span>`;
+      : `<span class="st-did-label">${escapeHtml(t("stats.answer"))}</span>`;
     const detail = this.details.get(step.step_index);
     return `
       <tr class="st-step-row" data-st-step="${step.step_index}" data-st-turn="${escapeHtml(
@@ -671,7 +729,7 @@ export class StatsView {
       )}" tabindex="0">
         <td class="st-step-cell">
           <button type="button" class="st-toggle" data-st-toggle-step="${step.step_index}" aria-expanded="${open}">
-            ${open ? "▾" : "▸"} 步骤 #${step.step_index}
+            ${open ? "▾" : "▸"} ${escapeHtml(t("stats.stepNumber", { n: step.step_index }))}
           </button>
           ${pending}
         </td>
@@ -689,7 +747,7 @@ export class StatsView {
           step.model_ms,
           step.tool_ms,
           Math.max(turn.wall_ms ?? 0, step.wall_ms ?? 0),
-          `总用时 ≈${shortDuration(step.wall_ms)}${
+          `${t("stats.stepDurationApprox", { duration: shortDuration(step.wall_ms) })}${
             step.tool_calls.length
               ? ` · ${step.tool_calls.map((call) => `${call.name} ×${call.count}`).join(" ")}`
               : ""
@@ -712,13 +770,13 @@ export class StatsView {
   ): string {
     const loading = this.loadingDetails.has(step.step_index);
     const body = loading
-      ? `<div class="st-empty">正在读取详情…</div>`
+      ? `<div class="st-empty">${escapeHtml(t("stats.loadingDetail"))}</div>`
       : detail === null
-        ? `<div class="st-empty">详情不可用</div>`
+        ? `<div class="st-empty">${escapeHtml(t("stats.detailUnavailable"))}</div>`
         : detail === undefined
           ? ""
           : `${detail.text ? `<pre class="st-detail-text">${escapeHtml(detail.text)}</pre>` : ""}${
-              detail.text_truncated ? `<div class="st-detail-note">正文已截断</div>` : ""
+              detail.text_truncated ? `<div class="st-detail-note">${escapeHtml(t("stats.textTruncated"))}</div>` : ""
             }${
               detail.tool_calls.length
                 ? `<div class="st-detail-calls">${detail.tool_calls
@@ -731,15 +789,15 @@ export class StatsView {
                             ? ` · ≈${shortDuration(call.duration_ms)}`
                             : ""
                         }</summary>
-                         <div class="st-call-label">参数</div>
-                         <pre class="st-detail-text">${escapeHtml(call.args_text || "无参数")}</pre>
-                         <div class="st-call-label">结果</div>
+                         <div class="st-call-label">${escapeHtml(t("stats.args"))}</div>
+                         <pre class="st-detail-text">${escapeHtml(call.args_text || t("stats.noArgs"))}</pre>
+                         <div class="st-call-label">${escapeHtml(t("stats.result"))}</div>
                          <pre class="st-detail-text">${escapeHtml(
-                           call.result_text || call.error || "无结果",
+                           call.result_text || call.error || t("stats.noResult"),
                          )}</pre>
                          ${
                            call.subtools.length
-                             ? `<div class="st-call-label">子调用</div>${call.subtools
+                             ? `<div class="st-call-label">${escapeHtml(t("stats.subcall"))}</div>${call.subtools
                                  .map(
                                    (sub) =>
                                      `<pre class="st-detail-text is-sub">${escapeHtml(
@@ -757,9 +815,9 @@ export class StatsView {
     return `
       <div class="st-detail-head">
         <span class="st-detail-title">${escapeHtml(step.label)}</span>
-        <span class="st-detail-meta">步骤 #${step.step_index} · ${escapeHtml(step.status || "—")}</span>
+        <span class="st-detail-meta">${escapeHtml(t("stats.stepMeta", { n: step.step_index, status: step.status || "—" }))}</span>
       </div>
-      ${body || `<pre class="st-detail-text">${escapeHtml(step.detail || "无详情")}</pre>`}`;
+      ${body || `<pre class="st-detail-text">${escapeHtml(step.detail || t("stats.noDetail"))}</pre>`}`;
   }
 
   private bindRows(): void {
@@ -840,7 +898,10 @@ export class StatsView {
 
   private syncToolbar(): void {
     const button = this.root.querySelector<HTMLElement>("[data-st-expand]");
-    if (button) button.textContent = this.state.expand === "all" ? "折叠全部" : "展开全部";
+    if (button) {
+      button.textContent =
+        this.state.expand === "all" ? t("stats.collapseAll") : t("stats.expandAll");
+    }
     this.root.querySelectorAll<HTMLElement>("[data-st-context]").forEach((element) => {
       element.classList.toggle(
         "is-active",
@@ -861,7 +922,7 @@ export class StatsView {
     this.state.stepFilters.clear();
     this.state.visibleTurns = TURN_PAGE;
     const body = this.root.querySelector<HTMLElement>("[data-st-body]");
-    if (body) body.innerHTML = `<div class="st-empty">正在读取统计…</div>`;
+    if (body) body.innerHTML = `<div class="st-empty">${escapeHtml(t("stats.loading"))}</div>`;
     void this.refresh();
   }
 
@@ -873,6 +934,7 @@ export class StatsView {
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeLanguage();
     document.removeEventListener("visibilitychange", this.onVisibility);
     this.root.replaceChildren();
   }

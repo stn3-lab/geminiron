@@ -76,8 +76,8 @@ function cleanLoopReason(job: Job): string {
     .trim();
   const fallback =
     job.loopHealth === "tripped"
-      ? "连续错误或重复动作触发了循环保护，任务已暂停。"
-      : "检测到重复动作或错误增多，请留意该任务。";
+      ? t("side.detail.loopTrippedReason")
+      : t("side.detail.loopWarningReason");
   // Drop internal English/slug payloads rather than leaking implementation detail.
   if (!raw || /^[\x00-\x7F\s\-_.,:;!?()[\]/|]+$/.test(raw)) return fallback;
   return raw;
@@ -88,7 +88,7 @@ function cleanLoopReason(job: Job): string {
  * ------------------------------------------------------------------ */
 
 function detailMeta(job: Job): string {
-  return `${vendorLabel(job.vendor)} · ${job.modelLabel} · ${phaseLabel(job.phase)}阶段 · 耗时 ${formatElapsedCompact(jobElapsed(job))}`;
+  return `${vendorLabel(job.vendor)} · ${job.modelLabel} · ${t("side.detail.stageSuffix", { phase: phaseLabel(job.phase) })} · ${t("side.detail.elapsedSuffix", { duration: formatElapsedCompact(jobElapsed(job)) })}`;
 }
 
 function fileCount(job: Job): number {
@@ -98,9 +98,9 @@ function fileCount(job: Job): number {
 function tabsMarkup(job: Job, selected: InspectorTab): string {
   const count = fileCount(job);
   const tabs: { key: InspectorTab; label: string }[] = [
-    { key: "overview", label: "概览" },
-    { key: "files", label: "改动" },
-    { key: "logs", label: "日志" },
+    { key: "overview", label: t("side.detail.tab.overview") },
+    { key: "files", label: t("side.detail.tab.files") },
+    { key: "logs", label: t("side.detail.tab.logs") },
   ];
   return tabs
     .map(({ key, label }) => {
@@ -121,23 +121,23 @@ function actionButton(
   const armed = view.armedAction === `${job.id}:${key}`;
   const attr = key === "cross_review" ? `data-request-review="${escapeHtml(job.id)}"` : `data-action="${key}" data-job-id="${escapeHtml(job.id)}"`;
   const toneClass = tone === "danger" ? " is-danger" : tone === "quiet" ? " is-quiet" : "";
-  return `<button class="detail-action${toneClass}${armed ? " armed" : ""}" type="button" ${attr} ${busy ? "disabled" : ""}>${busy ? "处理中…" : armed ? "再次确认" : label}</button>`;
+  return `<button class="detail-action${toneClass}${armed ? " armed" : ""}" type="button" ${attr} ${busy ? "disabled" : ""}>${busy ? t("side.detail.processing") : armed ? t("side.detail.confirmAgain") : label}</button>`;
 }
 
 function actionsMarkup(job: Job, view: SidePanelView): string {
   const kind = statusKind(job.status);
   const buttons: string[] = [];
-  if (kind === "running") buttons.push(actionButton("cancel", "取消", view, job, "danger"));
+  if (kind === "running") buttons.push(actionButton("cancel", t("side.detail.cancel"), view, job, "danger"));
   if (kind === "done" && job.worktreeStatus === "isolated") {
-    buttons.push(actionButton("merge_worktree", "合并分支", view, job));
+    buttons.push(actionButton("merge_worktree", t("side.detail.merge"), view, job));
   }
   if (job.worktreeStatus === "isolated" && kind !== "running") {
-    buttons.push(actionButton("cleanup_worktree", "清理", view, job, "quiet"));
+    buttons.push(actionButton("cleanup_worktree", t("side.detail.cleanup"), view, job, "quiet"));
   }
   const review = job.verification?.review;
   const role = job.role.toLowerCase();
   if (kind === "done" && role === "implementer" && !review?.crossReviewed && view.hostCanMessage) {
-    buttons.push(actionButton("cross_review", "交叉审查", view, job));
+    buttons.push(actionButton("cross_review", t("side.detail.crossReview"), view, job));
   }
   return buttons.join("");
 }
@@ -145,7 +145,7 @@ function actionsMarkup(job: Job, view: SidePanelView): string {
 function detailShellMarkup(job: Job, view: SidePanelView): string {
   return `
     <div class="detail-subheader">
-      <button class="detail-back" type="button" data-back-overview>← 返回总览</button>
+      <button class="detail-back" type="button" data-back-overview>${escapeHtml(t("side.detail.back"))}</button>
       <span class="detail-state state-${statusKind(job.status)}${
         job.loopHealth === "tripped" ? " is-tripped" : job.loopHealth === "warning" ? " is-warning" : ""
       }" data-detail-status>${escapeHtml(sideStatusLabel(job))}</span>
@@ -158,7 +158,7 @@ function detailShellMarkup(job: Job, view: SidePanelView): string {
       </div>
     </div>
     <div class="detail-actions" data-detail-actions>${actionsMarkup(job, view)}</div>
-    <div class="detail-tabs" role="tablist" aria-label="任务详情">${tabsMarkup(job, view.selectedTab)}</div>
+    <div class="detail-tabs" role="tablist" aria-label="${escapeHtml(t("side.detail.aria"))}">${tabsMarkup(job, view.selectedTab)}</div>
     <div class="detail-panel" data-inspector-panel></div>`;
 }
 
@@ -175,7 +175,7 @@ function telemetryValues(job: Job): Record<string, string> {
   const costText =
     telemetry.costUsd !== null
       ? `${formatCount(telemetry.totalErrors)} / ${formatCost(telemetry.costUsd)}`
-      : `${formatCount(telemetry.totalErrors)} 次`;
+      : t("side.detail.errorsOnly", { n: formatCount(telemetry.totalErrors) });
   return {
     input: formatTokens(telemetry.inputTokens),
     cached: formatPercent(telemetry.cacheHitRate),
@@ -190,13 +190,13 @@ function checkLabel(check: { name: string; label: string }): string {
   const label = (check.label || check.name).trim();
   if (/[一-鿿]/.test(label)) return label;
   const name = check.name.toLowerCase();
-  if (/test|unit|spec|pytest|vitest|jest/.test(name)) return "单测";
-  if (/type|tsc|mypy|pyright/.test(name)) return "类型检查";
-  if (/build|bundle|compile/.test(name)) return "构建";
-  if (/lint|format/.test(name)) return "规范检查";
-  if (/scope|diff|path/.test(name)) return "改动范围";
-  if (/review|cross/.test(name)) return "审查";
-  return "验收检查";
+  if (/test|unit|spec|pytest|vitest|jest/.test(name)) return t("side.detail.unit");
+  if (/type|tsc|mypy|pyright/.test(name)) return t("side.detail.typeCheck");
+  if (/build|bundle|compile/.test(name)) return t("side.detail.build");
+  if (/lint|format/.test(name)) return t("side.detail.lint");
+  if (/scope|diff|path/.test(name)) return t("side.detail.scope");
+  if (/review|cross/.test(name)) return t("side.detail.review");
+  return t("side.detail.checks");
 }
 
 function checkRow(
@@ -219,7 +219,7 @@ function checkRow(
 
 function checksMarkup(job: Job): string {
   const verification = job.verification;
-  if (!verification) return `<div class="detail-empty">暂无验收数据</div>`;
+  if (!verification) return `<div class="detail-empty">${escapeHtml(t("side.detail.noVerification"))}</div>`;
   const rows: string[] = [];
   for (const check of verification.checks) {
     if (check.status === "unknown") continue;
@@ -230,19 +230,33 @@ function checksMarkup(job: Job): string {
   if (scope) {
     const outside = scope.outsideAllowedPaths;
     const status = outside.length ? "warning" : "passed";
-    const value = `${formatCount(scope.filesChanged)} 个文件 · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`;
-    rows.push(checkRow("改动范围", status, value, outside.length ? `范围外：${outside.join("、")}` : ""));
+    const value = `${t("side.detail.filesCount", { n: formatCount(scope.filesChanged) })} · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`;
+    rows.push(
+      checkRow(
+        t("side.detail.scope"),
+        status,
+        value,
+        outside.length ? t("side.detail.outside", { paths: outside.join(", ") }) : "",
+      ),
+    );
   }
   const review = verification.review;
   if (review && review.status !== "not_required") {
     const status =
       review.status === "approved" ? "passed" : review.status === "changes_requested" ? "failed" : "warning";
     const reviewer = review.reviewerExecutor || "AGY";
-    rows.push(checkRow("交叉审查", status, `${reviewer} · ${reviewLabel(review.status)}`, review.summary || ""));
+    rows.push(
+      checkRow(
+        t("side.detail.crossReview"),
+        status,
+        `${reviewer} · ${reviewLabel(review.status)}`,
+        review.summary || "",
+      ),
+    );
   } else {
-    rows.push(checkRow("交叉审查", "unknown", "未交叉审查"));
+    rows.push(checkRow(t("side.detail.crossReview"), "unknown", t("side.detail.notCrossReviewed")));
   }
-  if (!rows.length) return `<div class="detail-empty">暂无可验收的检查项</div>`;
+  if (!rows.length) return `<div class="detail-empty">${escapeHtml(t("side.detail.noChecks"))}</div>`;
   return rows.join("");
 }
 
@@ -272,10 +286,10 @@ function filesMarkup(job: Job): string {
   const scope = job.verification?.diffScope;
   const files = job.changedFiles;
   const header = scope
-    ? `${formatCount(scope.filesChanged)} 个文件 · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`
-    : `${formatCount(files.length)} 个文件`;
+    ? `${t("side.detail.filesCount", { n: formatCount(scope.filesChanged) })} · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`
+    : t("side.detail.filesCount", { n: formatCount(files.length) });
   const headerMarkup = `<div class="detail-files-header mono">${escapeHtml(header)}</div>`;
-  if (!files.length) return `${headerMarkup}<div class="detail-empty">暂无改动文件</div>`;
+  if (!files.length) return `${headerMarkup}<div class="detail-empty">${escapeHtml(t("side.detail.noFiles"))}</div>`;
   const rows = files
     .map((file) => {
       const status = fileStatus(file);
@@ -368,30 +382,33 @@ function overviewPanelMarkup(job: Job): string {
   const values = telemetryValues(job);
   const calloutActive = job.loopHealth !== "ok";
   const calloutTone = job.loopHealth === "tripped" ? " is-tripped" : "";
-  const calloutTitle = job.loopHealth === "tripped" ? "循环已熔断" : "循环预警";
-  const cacheTitle = telemetry?.hasData ? `缓存 ${formatTokens(telemetry.cachedInputTokens)}` : "";
+  const calloutTitle =
+    job.loopHealth === "tripped" ? t("labels.loopTripped") : t("labels.loopWarning");
+  const cacheTitle = telemetry?.hasData
+    ? t("side.detail.cacheTitle", { tokens: formatTokens(telemetry.cachedInputTokens) })
+    : "";
   return `
     <div class="detail-callout${calloutTone}" data-detail-callout ${calloutActive ? "" : "hidden"}>
       <strong data-detail-callout-title>${calloutTitle}</strong>
       <span data-detail-callout-reason>${escapeHtml(cleanLoopReason(job))}</span>
     </div>
     <section class="detail-section">
-      <div class="detail-section-title">遥测</div>
+      <div class="detail-section-title">${escapeHtml(t("side.detail.telemetry"))}</div>
       <div class="detail-kv-grid">
-        ${kvMarkup("总输入", "input", values.input)}
-        ${kvMarkup("缓存命中", "cached", values.cached, cacheTitle)}
-        ${kvMarkup("净新增", "net", values.net)}
-        ${kvMarkup("输出", "output", values.output)}
-        ${kvMarkup("轮次 / 调用", "turns", values.turns)}
-        ${kvMarkup("报错 / 费用", "cost", values.cost)}
+        ${kvMarkup(t("side.detail.input"), "input", values.input)}
+        ${kvMarkup(t("side.detail.cached"), "cached", values.cached, cacheTitle)}
+        ${kvMarkup(t("side.detail.net"), "net", values.net)}
+        ${kvMarkup(t("side.detail.output"), "output", values.output)}
+        ${kvMarkup(t("side.detail.turnsCalls"), "turns", values.turns)}
+        ${kvMarkup(t("side.detail.errorsCost"), "cost", values.cost)}
       </div>
     </section>
     <section class="detail-section">
-      <div class="detail-section-title">验收</div>
+      <div class="detail-section-title">${escapeHtml(t("side.detail.verification"))}</div>
       <div class="detail-checks" data-detail-checks>${checksMarkup(job)}</div>
     </section>
     <section class="detail-section">
-      <div class="detail-section-title">摘要</div>
+      <div class="detail-section-title">${escapeHtml(t("side.detail.summary"))}</div>
       <div class="markdown" data-detail-summary>${renderMarkdownLite(summaryPreview(job))}</div>
     </section>`;
 }
@@ -400,7 +417,7 @@ function logText(job: Job): string {
   const chunks: string[] = [];
   if (job.logs.stdout.length) chunks.push(job.logs.stdout.join("\n"));
   if (job.logs.stderr.length) chunks.push(`[stderr]\n${job.logs.stderr.join("\n")}`);
-  if (!chunks.length) return "暂无日志输出。";
+  if (!chunks.length) return t("side.detail.noLogs");
   return chunks.join("\n\n").split("\n").slice(-200).join("\n");
 }
 
@@ -427,7 +444,7 @@ function shellMarkup(): string {
         <button type="button" class="side-tab" role="tab" aria-selected="false" data-side-tab="stats">${t("tab.stats")}</button>
       </nav>
       <div class="side-body" data-side-body>
-        <section class="side-cockpit" data-side-cockpit aria-label="GeminIron 驾驶舱"></section>
+        <section class="side-cockpit" data-side-cockpit aria-label="${escapeHtml(t("side.detail.cockpitAria"))}"></section>
         <div class="side-loading" data-side-loading>${t("common.loading")}</div>
         <div class="side-message-slot" data-side-messages></div>
         <div class="side-view side-detail" data-side-detail hidden></div>
@@ -838,7 +855,10 @@ export class SidePanel {
       callout.className = `detail-callout${job.loopHealth === "tripped" ? " is-tripped" : ""}`;
       if (active) {
         const title = callout.querySelector<HTMLElement>("[data-detail-callout-title]");
-        if (title) title.textContent = job.loopHealth === "tripped" ? "循环已熔断" : "循环预警";
+        if (title) {
+      title.textContent =
+        job.loopHealth === "tripped" ? t("labels.loopTripped") : t("labels.loopWarning");
+    }
         const reason = callout.querySelector<HTMLElement>("[data-detail-callout-reason]");
         if (reason) reason.textContent = cleanLoopReason(job);
       }

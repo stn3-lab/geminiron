@@ -1083,21 +1083,33 @@ test("app context monitor action refreshes and saves settings in the unified pay
     const update = response(
       await callTool(srv, "app_context_monitor_action", {
         action: "update_settings",
-        settings: { compact_warn_tokens: 234_000, theme: "light" },
+        settings: {
+          context_warn_pct: 65,
+          ttl_warning_minutes: 3,
+          strict_delegate: false,
+          poll_guard_enabled: false,
+        },
         conversation_id: conversationId,
         window: "7d",
       }),
     );
     assert.equal(update.result.isError, false);
     const updateState = update.result.structuredContent;
-    assert.equal(updateState.settings.compact_warn_tokens, 234_000);
-    assert.equal(updateState.settings.theme, "light");
+    assert.equal(updateState.settings.context_warn_pct, 65);
+    assert.equal(updateState.settings.ttl_warning_minutes, 3);
+    assert.equal(updateState.settings.strict_delegate, false);
+    assert.equal(updateState.settings.poll_guard_enabled, false);
     assert.equal(updateState.window, "7d");
     const persisted = JSON.parse(
-      fs.readFileSync(path.join(stateDir, "monitor_settings.json"), "utf8"),
+      fs.readFileSync(path.join(stateDir, "config.json"), "utf8"),
     );
-    assert.equal(persisted.compact_warn_tokens, 234_000);
-    assert.equal(persisted.theme, "light");
+    assert.equal(persisted.context_warn_pct, 65);
+    assert.equal(persisted.strict_delegate, false);
+    assert.equal(
+      fs.existsSync(path.join(stateDir, "monitor_settings.json")),
+      false,
+      "legacy split-brain settings file is retired",
+    );
   } finally {
     cleanup(stateDir, configDir, antigravityDir);
   }

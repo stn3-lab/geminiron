@@ -37,7 +37,9 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   pickUnifiedSettingsPatch,
   readUnifiedSettings,
+  resetUnifiedSettings,
   updateUnifiedSettings,
+  type SettingsReadOptions,
 } from "./settings";
 import type {
   TrajectoryConversationRef,
@@ -65,21 +67,16 @@ export const DEFAULT_WINDOW: UsageWindow = "since_reset";
 export const VALID_WINDOWS: readonly UsageWindow[] = ["5h", "since_reset", "today", "7d", "all"];
 
 /**
- * The UI contract predates the unified settings keys. Extending it locally keeps
- * the persisted payload wire-compatible while the UI can adopt the new fields
- * on its own schedule (this phase intentionally does not edit `ui/`).
+ * `<stateDir>/config.json` is the single source of truth for user settings.
+ * The monitor payload re-exports those values (minus `env_overrides`) so the
+ * Context & Usage surface and the cockpit never disagree.
+ *
+ * The old `monitor_settings.json` keys (`compact_warn_tokens`, `theme`,
+ * `reset_mode`, `weekly_reset_*`, `custom_reset_iso`, `context_window_override`)
+ * were unreachable from the UI and split-brain: they are no longer read or
+ * persisted. The weekly reset window remains a pure internal default below.
  */
-export interface MonitorSettingsV2 extends MonitorSettings {
-  context_warn_pct: number;
-  context_critical_pct: number;
-  ttl_warning_enabled: boolean;
-  ttl_warning_minutes: number;
-  language: "auto" | "zh" | "en";
-  delegation_granularity?: string;
-  default_executor?: string;
-  developer_tools_enabled?: boolean;
-  sidebar_title_status?: boolean;
-}
+export interface MonitorSettingsV2 extends MonitorSettings {}
 
 export interface SessionTokenUsage {
   uncached_input_tokens: number;
@@ -93,33 +90,28 @@ export interface SessionTokenUsage {
 }
 
 export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
-  compact_warn_tokens: 150_000,
-  reset_mode: "weekly",
-  weekly_reset_weekday: 4,
-  weekly_reset_hour: 6,
-  custom_reset_iso: "",
-  context_window_override: 0,
-  theme: "auto",
+  delegation_granularity: DEFAULT_UNIFIED_SETTINGS.delegation_granularity,
+  default_executor: DEFAULT_UNIFIED_SETTINGS.default_executor,
+  strict_delegate: DEFAULT_UNIFIED_SETTINGS.strict_delegate,
+  poll_guard_enabled: DEFAULT_UNIFIED_SETTINGS.poll_guard_enabled,
   context_warn_pct: DEFAULT_UNIFIED_SETTINGS.context_warn_pct,
   context_critical_pct: DEFAULT_UNIFIED_SETTINGS.context_critical_pct,
   ttl_warning_enabled: DEFAULT_UNIFIED_SETTINGS.ttl_warning_enabled,
   ttl_warning_minutes: DEFAULT_UNIFIED_SETTINGS.ttl_warning_minutes,
   language: DEFAULT_UNIFIED_SETTINGS.language,
-  delegation_granularity: DEFAULT_UNIFIED_SETTINGS.delegation_granularity,
-  default_executor: DEFAULT_UNIFIED_SETTINGS.default_executor,
   developer_tools_enabled: DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
   sidebar_title_status: DEFAULT_UNIFIED_SETTINGS.sidebar_title_status,
 };
 
-export const SETTINGS_BOUNDS = {
-  compact_warn_tokens: [20_000, 900_000] as const,
-  weekly_reset_weekday: [0, 6] as const,
-  weekly_reset_hour: [0, 23] as const,
-  context_window_override: [0, 2_000_000] as const,
-  context_warn_pct: [30, 90] as const,
-  context_critical_pct: [40, 98] as const,
-  ttl_warning_minutes: [1, 30] as const,
-};
+/**
+ * Weekly reset window: an internal product default, not a user setting. The
+ * `since_reset` window keeps the documented Thursday 06:00 boundary; there is
+ * no UI or config persistence for it anymore.
+ */
+const INTERNAL_RESET_WEEKDAY = 4;
+const INTERNAL_RESET_HOUR = 6;
+/** No context-window override: the model's real window is authoritative. */
+const INTERNAL_WINDOW_OVERRIDE = 0;
 
 const WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;
 const KNOWN_STEP_TYPES = new Set([
@@ -271,12 +263,6 @@ function pyStripChars(value: string, chars: string): string {
 function formatMonthDay(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, "0");
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-function formatLocalDateTime(date: Date): string {
-  return `${formatMonthDay(date)} ${String(date.getHours()).padStart(2, "0")}:${String(
-    date.getMinutes(),
-  ).padStart(2, "0")}`;
 }
 
 function formatLocalDateKey(date: Date): string {
@@ -957,117 +943,72 @@ export class ContextMonitor {
     return this.stateDir;
   }
 
+  /**
+   * Retained for wire/back-compat with older callers. User settings no longer
+   * live here; `<stateDir>/config.json` is the single source of truth.
+   */
   get settingsPath(): string {
-    return path.join(this.stateDir, "monitor_settings.json");
+    return path.join(this.stateDir, "config.json");
   }
 
   get settings_path(): string {
     return this.settingsPath;
   }
 
-  loadSettings(): MonitorSettingsV2 {
-    let raw: Dict = {};
-    try {
-      const data = JSON.parse(fs.readFileSync(this.settingsPath, "utf8"));
-      if (isRecord(data)) {
-        raw = data;
-      }
-    } catch {
-      raw = {};
-    }
-    const monitorSettings = this._coerceSettings(raw, DEFAULT_SETTINGS);
+  /** Effective settings from `config.json` (env overrides applied). */
+  loadSettings(options: SettingsReadOptions = {}): MonitorSettingsV2 {
     let unified;
     try {
-      unified = readUnifiedSettings(this.stateDir);
+      unified = readUnifiedSettings(this.stateDir, options);
     } catch {
       // A malformed env override must not make Context Monitor snapshots fail.
-      unified = readUnifiedSettings(this.stateDir, { env: {} });
+      unified = readUnifiedSettings(this.stateDir, {
+        ...options,
+        env: {},
+      });
     }
     // `env_overrides` names process-level locks; it must never be persisted as
-    // monitor state or leak into the legacy monitor settings shape.
-    const { env_overrides: _envOverrides, ...unifiedSettings } = unified;
-    return {
-      ...monitorSettings,
-      ...unifiedSettings,
-      // Keep the legacy compact warning visible for older consumers; alert
-      // thresholds themselves are driven by the percentage settings below.
-      compact_warn_tokens: monitorSettings.compact_warn_tokens,
-    };
+    // monitor state or leak into the settings shape.
+    const { env_overrides: _envOverrides, ...settings } = unified;
+    return { ...settings };
   }
 
-  load_settings(): MonitorSettingsV2 {
-    return this.loadSettings();
+  load_settings(options: SettingsReadOptions = {}): MonitorSettingsV2 {
+    return this.loadSettings(options);
   }
 
-  private _coerceSettings(raw: unknown, base: MonitorSettingsV2): MonitorSettingsV2 {
-    const merged: Dict = { ...base };
-    if (!isRecord(raw)) {
-      return merged as MonitorSettingsV2;
-    }
-    for (const [key, bounds] of Object.entries(SETTINGS_BOUNDS)) {
-      if (!(key in raw)) {
-        continue;
-      }
-      const value = raw[key];
-      if (typeof value === "boolean" || typeof value !== "number" || !Number.isFinite(value)) {
-        continue;
-      }
-      merged[key] = Math.max(bounds[0], Math.min(bounds[1], Math.trunc(value)));
-    }
-    const warn = Number(merged.context_warn_pct);
-    const minimum = Math.max(Math.trunc(warn) + 5, 40);
-    const criticalCandidate =
-      typeof raw.context_critical_pct === "number" &&
-      Number.isFinite(raw.context_critical_pct)
-        ? raw.context_critical_pct
-        : Number(merged.context_critical_pct);
-    merged.context_critical_pct = Math.max(
-      minimum,
-      Math.min(98, Math.trunc(criticalCandidate)),
-    );
-    if (typeof raw.ttl_warning_enabled === "boolean") {
-      merged.ttl_warning_enabled = raw.ttl_warning_enabled;
-    }
-    if (raw.language === "auto" || raw.language === "zh" || raw.language === "en") {
-      merged.language = raw.language;
-    }
-    const mode = raw.reset_mode;
-    if (typeof mode === "string" && (mode === "weekly" || mode === "custom")) {
-      merged.reset_mode = mode;
-    }
-    const custom = raw.custom_reset_iso;
-    if (typeof custom === "string") {
-      merged.custom_reset_iso = custom.trim();
-    }
-    const theme = raw.theme;
-    if (theme === "auto" || theme === "light" || theme === "dark") {
-      merged.theme = theme;
-    }
-    return merged as MonitorSettingsV2;
-  }
-
+  /**
+   * Persist a validated partial patch to `<stateDir>/config.json` and return
+   * the effective settings. Unknown keys (legacy monitor fields) are ignored —
+   * never written into `monitor_settings.json`, which is no longer authoritative.
+   */
   updateSettings(changes?: Dict | null): MonitorSettingsV2 {
     const patch = changes ?? {};
     // Unified keys are validated strictly and persisted to config.json; wrong
-    // types surface as errors so app_job_action can return `_isError`.
+    // types/out-of-range values surface as errors so the MCP/HTTP layer can
+    // return a clear 400 instead of silently ignoring them.
     const unifiedPatch = pickUnifiedSettingsPatch(patch);
     if (Object.keys(unifiedPatch).length > 0) {
       updateUnifiedSettings(this.stateDir, unifiedPatch, { env: {} });
-    }
-    const current = this.loadSettings();
-    const updated = this._coerceSettings(patch, current);
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    try {
-      const { env_overrides: _envOverrides, ...persisted } = updated as Dict;
-      atomicWriteJson(this.settingsPath, persisted);
-    } catch {
-      // Persistence is best-effort, matching the Python monitor.
     }
     return this.loadSettings();
   }
 
   update_settings(changes?: Dict | null): MonitorSettingsV2 {
     return this.updateSettings(changes);
+  }
+
+  /** Restore every non-env-locked unified setting to its built-in default. */
+  resetSettings(options: SettingsReadOptions = {}): MonitorSettingsV2 {
+    resetUnifiedSettings(this.stateDir, {
+      env: options.env ?? process.env,
+      pluginRoot: options.pluginRoot,
+    });
+    return this.loadSettings(options);
+  }
+
+  reset_settings(options: SettingsReadOptions = {}): MonitorSettingsV2 {
+    return this.resetSettings(options);
   }
 
   // -- transcript parsing ------------------------------------------------
@@ -3115,7 +3056,7 @@ export class ContextMonitor {
   }
 
   private _emptyContext(settings: MonitorSettingsV2): Dict {
-    const limit = windowLimitFor("", asInt(settings.context_window_override));
+    const limit = windowLimitFor("", INTERNAL_WINDOW_OVERRIDE);
     const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
     return {
       conversation_id: null,
@@ -3226,7 +3167,7 @@ export class ContextMonitor {
       : 0;
     const limit = windowLimitFor(
       conversation.model,
-      asInt(settings.context_window_override),
+      INTERNAL_WINDOW_OVERRIDE,
     );
     const autocompactBuffer = roundHalfEven(limit * AUTOCOMPACT_RATIO);
 
@@ -3621,7 +3562,7 @@ export class ContextMonitor {
     return conversations.slice(0, MAX_CONVERSATIONS).map((conversation) => {
       const limit = windowLimitFor(
         conversation.model,
-        asInt(settings.context_window_override),
+        INTERNAL_WINDOW_OVERRIDE,
       );
       let total = conversation.total_used;
       if (activeContext && activeContext.conversation_id === conversation.id) {
@@ -3798,14 +3739,8 @@ export class ContextMonitor {
       return [key, earliest ?? now, "全部时间"];
     }
 
-    if (settings.reset_mode === "custom") {
-      const custom = parseIsoLocal(settings.custom_reset_iso);
-      if (custom !== null) {
-        return [key, custom, `自自定义重置起 (${formatLocalDateTime(custom)})`];
-      }
-    }
-    const weekday = asInt(settings.weekly_reset_weekday, 4);
-    const hour = asInt(settings.weekly_reset_hour, 6);
+    const weekday = INTERNAL_RESET_WEEKDAY;
+    const hour = INTERNAL_RESET_HOUR;
     const start = ContextMonitor._weeklyReset(now, weekday, hour);
     return [
       key,

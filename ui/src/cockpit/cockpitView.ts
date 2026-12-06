@@ -30,6 +30,7 @@ import { emptyScorecard, renderDualBarScorecard } from "./scorecard";
 import { MiniTopology, pendingCapsuleMarkup } from "./miniTopo";
 import { GitGraphView } from "./gitGraphView";
 import { SettingsView } from "./settingsView";
+import { storeLanguage, type UiLanguage } from "../i18n";
 
 export type CockpitMode = "drawer" | "embedded";
 /** Retained for callers/tests: "graph" now opens the inline accordion. */
@@ -401,6 +402,8 @@ function emptyState(): CockpitState {
     settings: {
       delegationGranularity: "balanced",
       defaultExecutor: "dsh",
+      strictDelegate: true,
+      pollGuardEnabled: true,
       contextWarnPct: 60,
       contextCriticalPct: 80,
       ttlWarningEnabled: true,
@@ -437,6 +440,7 @@ export class CockpitController {
 
   private state: CockpitState | null = null;
   private language: ResolvedLanguage = "zh";
+  private languageSetting: UiLanguage | "" = "";
   private pollTimer: number | undefined;
   private slowTimer: number | undefined;
   private polling = false;
@@ -567,6 +571,9 @@ export class CockpitController {
       updateSettings: this.adapter.updateSettings
         ? (patch) => this.adapter.updateSettings!(patch)
         : undefined,
+      resetSettings: this.adapter.resetSettings
+        ? () => this.adapter.resetSettings!()
+        : undefined,
       probeExecutors: this.adapter.probeExecutors
         ? async () => {
             const executors = await this.adapter.probeExecutors!();
@@ -676,6 +683,12 @@ export class CockpitController {
     const guarded = this.settings?.guardState(state) ?? state;
     this.state = guarded;
     this.language = setLanguage(guarded.settings.language);
+    if (guarded.settings.language !== this.languageSetting) {
+      // Keep the local first-paint mirror aligned with the authoritative
+      // backend setting; the cockpit cache never stores live settings.
+      this.languageSetting = guarded.settings.language;
+      storeLanguage(guarded.settings.language);
+    }
     this.renderContent(guarded);
     // Pass the authoritative poll snapshot so the guard can prune echoed
     // values; the guarded copy above is only for this paint.
@@ -691,7 +704,7 @@ export class CockpitController {
       // capsule from any other conversation while the panel has no owner.
       this.graphSection.hidden = true;
       this.starHost.hidden = true;
-      this.root.dataset.language = getLanguage();
+      this.root.dataset.uiLanguage = getLanguage();
       return;
     }
     this.graphSection.hidden = false;
@@ -704,7 +717,7 @@ export class CockpitController {
       n: state.nodes.filter((node) => node.id !== "brain").length,
     });
     this.applyView();
-    this.root.dataset.language = getLanguage();
+    this.root.dataset.uiLanguage = getLanguage();
   }
 
   private renderUnbound(state: CockpitState, unbound: boolean): void {

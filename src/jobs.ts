@@ -32,6 +32,7 @@ import {
   readConfig,
   readUnifiedSettings,
   resolveDefaultExecutor as resolveDefaultExecutorSetting,
+  resolveDefaultExecutorSafe as resolveDefaultExecutorSafeSetting,
   resolveGranularity,
   setDefaultExecutor as setDefaultExecutorSetting,
   setDelegationGranularity as setDelegationGranularitySetting,
@@ -294,6 +295,15 @@ export function getDelegationGranularity(
     pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
     env: options.env ?? process.env,
   });
+}
+
+/** Never-throwing variant for read-only dashboard/probe surfaces. */
+export function resolveDefaultExecutorSafe(
+  pluginRoot: string = PLUGIN_ROOT,
+  stateDir?: string,
+  env: Record<string, string | undefined> = process.env,
+): (typeof VALID_EXECUTORS)[number] {
+  return resolveDefaultExecutorSafeSetting(pluginRoot, stateDir, env);
 }
 
 /** Resolve the default executor from env, then config, then `dsh`. */
@@ -1357,12 +1367,11 @@ export class JobManager {
 
   /** Best-effort external CLI availability for the dashboard and dispatch. */
   capabilities(): EnvironmentCapabilities {
-    let defaultExecutor: string | null = null;
-    try {
-      defaultExecutor = resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env);
-    } catch {
-      defaultExecutor = null;
-    }
+    const defaultExecutor: string | null = resolveDefaultExecutorSafe(
+      this.pluginRoot,
+      this.stateDir,
+      this.env,
+    );
     return this.capabilityProbe({
       env: this.env,
       stateDir: this.stateDir,
@@ -1838,8 +1847,9 @@ export class JobManager {
     return this.setDefaultExecutor(executor);
   }
 
+  /** Read-only default executor; a malformed env typo never breaks a snapshot. */
   getDefaultExecutor(): (typeof VALID_EXECUTORS)[number] {
-    return resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env);
+    return resolveDefaultExecutorSafe(this.pluginRoot, this.stateDir, this.env);
   }
 
   get_default_executor(): (typeof VALID_EXECUTORS)[number] {
@@ -3572,7 +3582,7 @@ export class JobManager {
     return {
       generated_at: this.clock(),
       capabilities: this.capabilities(),
-      default_executor: resolveDefaultExecutor(this.pluginRoot, this.stateDir, this.env),
+      default_executor: resolveDefaultExecutorSafe(this.pluginRoot, this.stateDir, this.env),
       active_project: activeProject,
       delegation_granularity: getDelegationGranularity(this.stateDir, {
         pluginRoot: this.pluginRoot,

@@ -201,14 +201,24 @@ export interface ExecutorModelUsageRow {
   cost_usd: number;
 }
 
+/**
+ * Effective settings echoed in the Context & Usage payload. `<stateDir>/
+ * config.json` is the single source of truth; the retired legacy fields
+ * (`compact_warn_tokens`, `reset_mode`, `weekly_reset_*`, `custom_reset_iso`,
+ * `context_window_override`, `theme`) are no longer surfaced.
+ */
 export interface MonitorSettings {
-  compact_warn_tokens: number;
-  reset_mode: "weekly" | "custom";
-  weekly_reset_weekday: number;
-  weekly_reset_hour: number;
-  custom_reset_iso: string;
-  context_window_override: number;
-  theme: "auto" | "light" | "dark";
+  delegation_granularity: "coarse" | "balanced" | "fine";
+  default_executor: "dsh" | "claude" | "codex";
+  strict_delegate: boolean;
+  poll_guard_enabled: boolean;
+  context_warn_pct: number;
+  context_critical_pct: number;
+  ttl_warning_enabled: boolean;
+  ttl_warning_minutes: number;
+  language: "auto" | "zh" | "en";
+  developer_tools_enabled: boolean;
+  sidebar_title_status: boolean;
 }
 
 export interface ContextMonitorPayload {
@@ -257,13 +267,22 @@ export interface ContextMonitorPayload {
 
 export const USAGE_WINDOWS: readonly UsageWindow[] = ["5h", "since_reset", "today", "7d", "all"];
 
+/** Static English wire fallbacks; live UI copy goes through `windowPillLabel`. */
 export const WINDOW_PILL_LABEL: Record<UsageWindow, string> = {
   "5h": "5h",
-  since_reset: "自重置",
-  today: "今日",
-  "7d": "7天",
-  all: "全部",
+  since_reset: "Since reset",
+  today: "Today",
+  "7d": "7d",
+  all: "All",
 };
+
+export function windowPillLabel(window: UsageWindow): string {
+  if (window === "5h") return "5h";
+  if (window === "since_reset") return t("window.sinceReset");
+  if (window === "today") return t("window.today");
+  if (window === "7d") return t("window.7d");
+  return t("window.all");
+}
 
 export const MODEL_TIER_LABEL: Record<ModelTier, string> = {
   high: "High",
@@ -272,8 +291,16 @@ export const MODEL_TIER_LABEL: Record<ModelTier, string> = {
   other: "Other",
 };
 
-/** Backend weekday numbering: Python `datetime.weekday()` (0=周一 … 6=周日). */
-export const WEEKDAY_LABEL = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;
+/** Backend weekday numbering: Python `datetime.weekday()` (0=Monday … 6=Sunday). */
+export const WEEKDAY_LABEL = [
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+  "Sunday",
+] as const;
 
 export const BUCKET_COLOR: Record<string, string> = {
   messages: "#3b82f6",
@@ -306,13 +333,17 @@ export const FALLBACK_BUCKET_COLOR = "#64748b";
 export const TRACK_COLOR = "rgba(255,255,255,0.08)";
 
 export const DEFAULT_SETTINGS: MonitorSettings = {
-  compact_warn_tokens: 150_000,
-  reset_mode: "weekly",
-  weekly_reset_weekday: 4,
-  weekly_reset_hour: 6,
-  custom_reset_iso: "",
-  context_window_override: 0,
-  theme: "auto",
+  delegation_granularity: "balanced",
+  default_executor: "dsh",
+  strict_delegate: true,
+  poll_guard_enabled: true,
+  context_warn_pct: 60,
+  context_critical_pct: 80,
+  ttl_warning_enabled: true,
+  ttl_warning_minutes: 5,
+  language: "auto",
+  developer_tools_enabled: false,
+  sidebar_title_status: true,
 };
 
 export const DEFAULT_TURN_SUMMARY: TurnSummary = {
@@ -326,6 +357,8 @@ export const DEFAULT_TURN_SUMMARY: TurnSummary = {
   latest_cache_hit_rate: 0,
   latest_is_cold_start: false,
 };
+
+import { t } from "./i18n";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -569,7 +602,7 @@ function normalizeContext(value: unknown): ContextBreakdown {
 
   return {
     conversation_id: asString(context.conversation_id) || null,
-    title: asString(context.title, "未命名对话"),
+    title: asString(context.title, t("monitor.untitled")),
     project_name: asString(context.project_name),
     model: asString(context.model),
     model_tier: normalizeModelTier(context.model_tier),
@@ -617,7 +650,7 @@ function normalizeConversations(value: unknown): MonitorConversationItem[] {
       const used = asNonNegative(item.total_used_tokens);
       return {
         id,
-        title: asString(item.title, "未命名对话"),
+        title: asString(item.title, t("monitor.untitled")),
         project_name: asString(item.project_name),
         project_root: asString(item.project_root) || null,
         model: asString(item.model),
@@ -678,7 +711,7 @@ function normalizeUsage(value: unknown): ContextMonitorPayload["usage"] {
       if (!id) return null;
       return {
         conversation_id: id,
-        title: asString(row.title, "未命名对话"),
+        title: asString(row.title, t("monitor.untitled")),
         project_name: asString(row.project_name),
         calls: Math.round(asNonNegative(row.calls)),
         uncached_input_tokens: asNonNegative(row.uncached_input_tokens),
@@ -830,23 +863,43 @@ function normalizeUsage(value: unknown): ContextMonitorPayload["usage"] {
 
 export function normalizeSettings(value: unknown): MonitorSettings {
   const settings = asRecord(value);
-  const resetMode = asString(settings.reset_mode).trim().toLowerCase();
-  const theme = asString(settings.theme).trim().toLowerCase();
+  const granularity = asString(settings.delegation_granularity).trim().toLowerCase();
+  const executor = asString(settings.default_executor).trim().toLowerCase();
+  const language = asString(settings.language).trim().toLowerCase();
   return {
-    compact_warn_tokens:
-      asNonNegative(settings.compact_warn_tokens) || DEFAULT_SETTINGS.compact_warn_tokens,
-    reset_mode: resetMode === "custom" ? "custom" : "weekly",
-    weekly_reset_weekday: Math.min(
-      6,
-      Math.max(0, Math.round(asNumber(settings.weekly_reset_weekday, DEFAULT_SETTINGS.weekly_reset_weekday))),
+    delegation_granularity:
+      granularity === "coarse" || granularity === "fine" ? granularity : "balanced",
+    default_executor: executor === "claude" || executor === "codex" ? executor : "dsh",
+    strict_delegate: asBoolean(settings.strict_delegate, DEFAULT_SETTINGS.strict_delegate),
+    poll_guard_enabled: asBoolean(
+      settings.poll_guard_enabled,
+      DEFAULT_SETTINGS.poll_guard_enabled,
     ),
-    weekly_reset_hour: Math.min(
-      23,
-      Math.max(0, Math.round(asNumber(settings.weekly_reset_hour, DEFAULT_SETTINGS.weekly_reset_hour))),
+    context_warn_pct: Math.min(
+      90,
+      Math.max(30, Math.round(asNumber(settings.context_warn_pct, DEFAULT_SETTINGS.context_warn_pct))),
     ),
-    custom_reset_iso: asString(settings.custom_reset_iso),
-    context_window_override: asNonNegative(settings.context_window_override),
-    theme: theme === "light" || theme === "dark" ? theme : "auto",
+    context_critical_pct: Math.min(
+      98,
+      Math.max(40, Math.round(asNumber(settings.context_critical_pct, DEFAULT_SETTINGS.context_critical_pct))),
+    ),
+    ttl_warning_enabled: asBoolean(
+      settings.ttl_warning_enabled,
+      DEFAULT_SETTINGS.ttl_warning_enabled,
+    ),
+    ttl_warning_minutes: Math.min(
+      30,
+      Math.max(1, Math.round(asNumber(settings.ttl_warning_minutes, DEFAULT_SETTINGS.ttl_warning_minutes))),
+    ),
+    language: language === "zh" || language === "en" ? language : "auto",
+    developer_tools_enabled: asBoolean(
+      settings.developer_tools_enabled,
+      DEFAULT_SETTINGS.developer_tools_enabled,
+    ),
+    sidebar_title_status: asBoolean(
+      settings.sidebar_title_status,
+      DEFAULT_SETTINGS.sidebar_title_status,
+    ),
   };
 }
 
@@ -861,7 +914,7 @@ export function emptyMonitorPayload(window: UsageWindow = "since_reset"): Contex
     conversations: [],
     context: {
       conversation_id: null,
-      title: "未命名对话",
+      title: t("monitor.untitled"),
       project_name: "",
       model: "",
       model_tier: "other",

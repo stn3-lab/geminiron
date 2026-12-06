@@ -10,6 +10,7 @@
 
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { escapeHtml } from "./format";
+import { onLanguageChange, t } from "./i18n";
 import { executorBadge } from "./executorRegistry";
 import {
   TRAJECTORY_DEFAULT_LIMIT,
@@ -35,14 +36,18 @@ import {
 
 const TOOL_NAME = "app_trajectory_action";
 const KIND_LABEL: Record<TrajectoryStepKind, string> = {
-  user: "用户",
-  assistant: "消息",
-  tool: "工具",
-  subtool: "子调用",
-  system: "系统",
-  compaction: "压缩",
-  error: "错误",
+  user: "trajectory.kind.user",
+  assistant: "trajectory.kind.assistant",
+  tool: "trajectory.kind.tool",
+  subtool: "trajectory.kind.subtool",
+  system: "trajectory.kind.system",
+  compaction: "trajectory.kind.compaction",
+  error: "trajectory.kind.error",
 };
+
+function kindLabel(kind: TrajectoryStepKind): string {
+  return t(KIND_LABEL[kind]);
+}
 const KIND_ICON: Record<TrajectoryStepKind, string> = {
   user: "◍",
   assistant: "✦",
@@ -74,7 +79,7 @@ function toolResultMessage(result: unknown): string {
   }
   const error = record.error;
   if (typeof error === "string") parts.push(error);
-  return parts.join(" ").trim() || "轨迹请求未成功完成";
+  return parts.join(" ").trim() || t("trajectory.failed");
 }
 
 function parseMaybeJson(value: unknown): unknown {
@@ -135,13 +140,13 @@ function elapsed(ms: number | null): string {
 function timelineModeLabel(mode: TimelineMode): string {
   switch (mode) {
     case "sequence":
-      return "等宽";
+      return t("trajectory.mode.sequence");
     case "duration":
-      return "相对时长 · 空闲已压缩";
+      return t("trajectory.mode.duration");
     case "time":
-      return "时间点 · 真实时间";
+      return t("trajectory.mode.time");
     case "actual":
-      return "真实时长 · 真实时间";
+      return t("trajectory.mode.actual");
   }
 }
 
@@ -290,6 +295,7 @@ export class TrajectoryView {
   private disposed = false;
   private searchTimer: number | undefined;
   private readonly onKeyDown = (event: KeyboardEvent): void => this.handleKeyDown(event);
+  private readonly unsubscribeLanguage: () => void;
   private static readonly STORAGE_KEY = "geminiron:trajectory:v2";
 
   constructor(root: HTMLElement, options: TrajectoryViewOptions) {
@@ -298,6 +304,22 @@ export class TrajectoryView {
     this.projectRoot = options.projectRoot;
     this.root.classList.add("tj");
     this.root.addEventListener("keydown", this.onKeyDown);
+    // A live language switch must repaint the already-mounted ledger.
+    this.unsubscribeLanguage = onLanguageChange(() => {
+      if (this.disposed) return;
+      this.renderAll();
+      this.syncToolbar();
+      if (this.state.selectedStep !== null) {
+        const step = this.findStep(this.state.selectedStep);
+        if (step) this.renderInspector(step, this.detail, false);
+      }
+      if (this.selectedExecutor !== null) {
+        const executor = this.payload.executors.find(
+          (entry) => entry.job_id === this.selectedExecutor,
+        );
+        if (executor) this.renderInspectorExecutor(executor, this.executor, false);
+      }
+    });
     const cached = TrajectoryView.readCache(options.projectRoot);
     if (cached) {
       this.payload = cached;
@@ -340,26 +362,26 @@ export class TrajectoryView {
 
   private renderShell(): void {
     this.root.innerHTML = `
-      <div class="tj-toolbar" role="toolbar" aria-label="轨迹工具栏">
+      <div class="tj-toolbar" role="toolbar" aria-label="${escapeHtml(t("trajectory.toolbar"))}">
         <div class="tj-toolbar-group">
-          <button type="button" class="tj-tool" data-tj-duration aria-pressed="true" title="按记录时长或等宽次数绘制时间轴">◷ 时长</button>
-          <button type="button" class="tj-tool" data-tj-actual-time aria-pressed="false" title="保留记录之间的真实空闲间隔；关闭时压缩空闲">↔ 实际时间</button>
-          <button type="button" class="tj-tool" data-tj-toggle-turns aria-pressed="false" title="收起或展开所有轮次">⊟ 轮次</button>
-          <button type="button" class="tj-tool" data-tj-zoom-out title="缩小时间轴">−</button>
-          <button type="button" class="tj-tool" data-tj-zoom-in title="放大时间轴">＋</button>
-          <button type="button" class="tj-tool" data-tj-zoom-reset title="重置时间轴缩放（也可双击）">⤢</button>
-          <button type="button" class="tj-tool" data-tj-toggle-calls aria-pressed="false" title="收起或展开工具结果">⊟ 调用</button>
-          <button type="button" class="tj-tool" data-tj-toggle-subcalls aria-pressed="false" title="收起或展开子调用">⊟ 子调用</button>
+          <button type="button" class="tj-tool" data-tj-duration aria-pressed="true" title="${escapeHtml(t("trajectory.durationTitle"))}">◷ ${escapeHtml(t("trajectory.duration"))}</button>
+          <button type="button" class="tj-tool" data-tj-actual-time aria-pressed="false" title="${escapeHtml(t("trajectory.actualTimeTitle"))}">↔ ${escapeHtml(t("trajectory.actualTime"))}</button>
+          <button type="button" class="tj-tool" data-tj-toggle-turns aria-pressed="false" title="${escapeHtml(t("trajectory.toggleTurnsTitle"))}">⊟ ${escapeHtml(t("trajectory.toggleTurns"))}</button>
+          <button type="button" class="tj-tool" data-tj-zoom-out title="${escapeHtml(t("trajectory.zoomOut"))}">−</button>
+          <button type="button" class="tj-tool" data-tj-zoom-in title="${escapeHtml(t("trajectory.zoomIn"))}">＋</button>
+          <button type="button" class="tj-tool" data-tj-zoom-reset title="${escapeHtml(t("trajectory.zoomReset"))}">⤢</button>
+          <button type="button" class="tj-tool" data-tj-toggle-calls aria-pressed="false" title="${escapeHtml(t("trajectory.toggleCallsTitle"))}">⊟ ${escapeHtml(t("trajectory.toggleCalls"))}</button>
+          <button type="button" class="tj-tool" data-tj-toggle-subcalls aria-pressed="false" title="${escapeHtml(t("trajectory.toggleSubcallsTitle"))}">⊟ ${escapeHtml(t("trajectory.toggleSubcalls"))}</button>
         </div>
         <span class="tj-toolbar-spacer"></span>
         <label class="tj-search">
           <span aria-hidden="true">⌕</span>
-          <input type="search" data-tj-search placeholder="搜索轨迹" aria-label="搜索轨迹" />
+          <input type="search" data-tj-search placeholder="${escapeHtml(t("trajectory.search"))}" aria-label="${escapeHtml(t("trajectory.search"))}" />
         </label>
       </div>
-      <section class="tj-timeline" data-tj-timeline aria-label="时间轴概览"></section>
+      <section class="tj-timeline" data-tj-timeline aria-label="${escapeHtml(t("trajectory.timelineOverview"))}"></section>
       <div class="tj-ledger" data-tj-ledger></div>
-      <aside class="tj-inspector" data-tj-inspector hidden aria-label="事件详情"></aside>
+      <aside class="tj-inspector" data-tj-inspector hidden aria-label="${escapeHtml(t("trajectory.eventDetail"))}"></aside>
       <div class="tj-status" data-tj-status role="status"></div>
     `;
     this.renderFromCache();
@@ -436,7 +458,7 @@ export class TrajectoryView {
     this.renderTimeline();
     this.renderLedger();
     this.syncToolbar();
-    this.setStatus("显示缓存，正在读取最新轨迹…");
+    this.setStatus(t("trajectory.showingCache"));
   }
 
   private handleKeyDown(event: KeyboardEvent): void {
@@ -463,7 +485,7 @@ export class TrajectoryView {
   }
 
   private async call(args: Record<string, unknown>): Promise<unknown> {
-    if (!this.app) throw new Error("宿主尚未连接轨迹数据通道");
+    if (!this.app) throw new Error(t("trajectory.noHostChannel"));
     const result = await this.app.callServerTool({ name: TOOL_NAME, arguments: args });
     if (result.isError) throw new Error(toolResultMessage(result));
     return parseToolResult(result);
@@ -472,7 +494,7 @@ export class TrajectoryView {
   async refresh(options: { older?: boolean } = {}): Promise<void> {
     if (this.disposed || !this.app) return;
     if (!this.app.getHostCapabilities()?.serverTools) {
-      this.setStatus("宿主暂未提供轨迹数据通道");
+      this.setStatus(t("trajectory.hostNoChannel"));
       return;
     }
     // A tab is constructed with a project root and also receives the host app
@@ -488,7 +510,9 @@ export class TrajectoryView {
     const requestId = ++this.requestSeq;
     if (!options.older) this.inflightRoot = targetRoot;
     this.state.loading = true;
-    this.setStatus(options.older ? "加载更早的历史…" : "正在读取轨迹…");
+    this.setStatus(
+      options.older ? t("trajectory.loadingOlder") : t("trajectory.loading"),
+    );
     try {
       const args: Record<string, unknown> = {
         action: "refresh",
@@ -581,7 +605,7 @@ export class TrajectoryView {
       if (this.disposed || this.state.selectedStep !== step.step_index) return;
       const panel = this.root.querySelector<HTMLElement>("[data-tj-inspector]");
       if (panel) {
-        panel.innerHTML = `<div class="tj-inspector-head"><span class="tj-inspector-title">事件详情</span><button type="button" class="tj-icon-btn" data-tj-close aria-label="关闭详情">×</button></div><div class="tj-empty">${escapeHtml(
+        panel.innerHTML = `<div class="tj-inspector-head"><span class="tj-inspector-title">${escapeHtml(t("trajectory.eventDetail"))}</span><button type="button" class="tj-icon-btn" data-tj-close aria-label="${escapeHtml(t("trajectory.closeDetail"))}">×</button></div><div class="tj-empty">${escapeHtml(
           error instanceof Error ? error.message : String(error),
         )}</div>`;
         panel
@@ -718,21 +742,20 @@ export class TrajectoryView {
     const duration = this.root.querySelector<HTMLElement>("[data-tj-duration]");
     if (duration) {
       duration.setAttribute("aria-pressed", String(this.state.actualDuration));
-      duration.textContent = this.state.actualDuration ? "◷ 时长" : "◷ 等宽";
+      duration.textContent = this.state.actualDuration
+        ? `◷ ${t("trajectory.duration")}`
+        : `◷ ${t("trajectory.mode.sequence")}`;
       duration.setAttribute(
         "title",
-        this.state.actualDuration ? "切换为等宽次数" : "切换为记录时长",
+        this.state.actualDuration
+          ? t("trajectory.durationTitle")
+          : t("trajectory.durationTitle"),
       );
     }
     const actualTime = this.root.querySelector<HTMLElement>("[data-tj-actual-time]");
     if (actualTime) {
       actualTime.setAttribute("aria-pressed", String(this.state.actualTime));
-      actualTime.setAttribute(
-        "title",
-        this.state.actualTime
-          ? "压缩记录之间的空闲间隔"
-          : "保留记录之间的真实空闲间隔",
-      );
+      actualTime.setAttribute("title", t("trajectory.actualTimeTitle"));
     }
     const hasCalls = this.payload.turns.some((turn) =>
       turn.steps.some((step) => step.kind === "assistant" && step.tool_calls.length > 0),
@@ -762,7 +785,7 @@ export class TrajectoryView {
       this.viewport = null;
       this.timelineRange = null;
       host.innerHTML = `<div class="tj-timeline-empty">${
-        mode === "sequence" ? "暂无事件" : "暂无计时数据"
+        mode === "sequence" ? t("trajectory.emptyEvents") : t("trajectory.emptyTiming")
       }</div>`;
       return;
     }
@@ -783,16 +806,16 @@ export class TrajectoryView {
     const pointWidth = mode === "time";
     host.innerHTML = `
       <div class="tj-timeline-head">
-        <span>时间轴</span>
+        <span>${escapeHtml(t("trajectory.timeline"))}</span>
         <span data-tj-timeline-summary></span>
       </div>
-      <div class="tj-timeline-plot" role="img" aria-label="事件时间轴" data-tj-timeline-mode="${mode}"${
+      <div class="tj-timeline-plot" role="img" aria-label="${escapeHtml(t("trajectory.eventTimeline"))}" data-tj-timeline-mode="${mode}"${
         pointWidth ? ' data-points="true"' : ""
       }>
-        <span class="tj-timeline-lane-label">输入</span>
-        <span class="tj-timeline-lane-label">模型</span>
-        <span class="tj-timeline-lane-label is-tool">工具</span>
-        <div class="tj-timeline-track" tabindex="0" title="滚轮缩放 · 右键拖动平移 · 拖拽框选 · 双击重置">
+        <span class="tj-timeline-lane-label">${escapeHtml(t("trajectory.input"))}</span>
+        <span class="tj-timeline-lane-label">${escapeHtml(t("trajectory.model"))}</span>
+        <span class="tj-timeline-lane-label is-tool">${escapeHtml(t("trajectory.toolLane"))}</span>
+        <div class="tj-timeline-track" tabindex="0" title="${escapeHtml(t("trajectory.trackTitle"))}">
           <span class="tj-timeline-spans"></span>
         </div>
       </div>`;
@@ -830,13 +853,15 @@ export class TrajectoryView {
     if (!host) return;
     const summary = host.querySelector<HTMLElement>("[data-tj-timeline-summary]");
     if (summary) {
-      summary.textContent = `${timelineModeLabel(mode)} · ${model.spans.length} 个事件${
+      summary.textContent = `${timelineModeLabel(mode)} · ${t("trajectory.eventsCount", {
+        n: model.spans.length,
+      })}${
         mode === "sequence" ? "" : ` · ${timelineDuration(model.end - model.start)}`
       }${
         domain.zoomed
           ? mode === "sequence"
-            ? " · 已放大"
-            : ` · 已缩放 ${timelineDuration(domain.duration)}`
+            ? ` · ${t("trajectory.zoomed")}`
+            : ` · ${t("trajectory.zoomedBy", { duration: timelineDuration(domain.duration) })}`
           : ""
       }`;
     }
@@ -1180,8 +1205,8 @@ export class TrajectoryView {
         this.state.error
           ? escapeHtml(this.state.error)
           : this.payload.conversation_id
-            ? "没有匹配的事件"
-            : "暂无可读取的会话"
+            ? t("trajectory.noMatch")
+            : t("trajectory.noSession")
       }</div>`;
       this.renderExecutors();
       return;
@@ -1193,8 +1218,8 @@ export class TrajectoryView {
         const rows = collapsed
           ? `<button type="button" class="tj-collapsed" data-tj-turn="${escapeHtml(
               turn.id,
-            )}">已收起 ${turn.steps.length} 行 · ${escapeHtml(
-              turn.label || "本轮",
+            )}">${escapeHtml(t("trajectory.collapsedRows", { n: turn.steps.length }))} · ${escapeHtml(
+              turn.label || t("trajectory.thisTurn"),
             )}</button>`
           : this.renderTurnRows(turn, focus);
         return `
@@ -1204,13 +1229,16 @@ export class TrajectoryView {
                 turn.id,
               )}" aria-expanded="${!collapsed}">
                 <span class="tj-caret${collapsed ? "" : " is-open"}">›</span>
-                <span>${turn.kind === "between" ? "轮次外" : `第 ${turn.turn_number} 轮`}</span>
+                <span>${turn.kind === "between" ? escapeHtml(t("trajectory.betweenTurns")) : escapeHtml(t("trajectory.turnNumber", { n: turn.turn_number }))}</span>
                 <span class="tj-turn-label">${escapeHtml(turn.label || "")}</span>
               </button>
-              <span class="tj-turn-meta">${turn.steps.length} 行 · ${compactTokens(
-                turn.usage.total_prompt_tokens,
-              )} 上下文 · ${compactTokens(turn.usage.output_tokens)} 输出 · ≈${elapsed(
-                turn.wall_ms,
+              <span class="tj-turn-meta">${escapeHtml(
+                t("trajectory.rowMeta", {
+                  n: turn.steps.length,
+                  context: compactTokens(turn.usage.total_prompt_tokens),
+                  output: compactTokens(turn.usage.output_tokens),
+                  duration: elapsed(turn.wall_ms),
+                }),
               )}</span>
             </header>
             <div class="tj-turn-body">${rows}</div>
@@ -1219,7 +1247,7 @@ export class TrajectoryView {
       .join("");
     const older = this.payload.truncated
       ? `<button type="button" class="tj-load-older" data-tj-older ${this.state.loading ? "disabled" : ""}>${
-          this.state.loading ? "加载中…" : "加载更早的历史"
+          this.state.loading ? t("trajectory.loadingShort") : t("trajectory.loadOlder")
         }</button>`
       : "";
     ledger.innerHTML = `${older}${turns}`;
@@ -1322,7 +1350,7 @@ export class TrajectoryView {
       isMessage && calls.length
         ? `<div class="tj-calls${callCollapsed ? " is-collapsed" : ""}">
             <button type="button" class="tj-calls-toggle" data-tj-call-toggle="${step.step_index}" aria-expanded="${!callCollapsed}">
-              ${callCollapsed ? "▸" : "▾"} ${calls.length} 个调用
+              ${callCollapsed ? "▸" : "▾"} ${escapeHtml(t("trajectory.callsCount", { n: calls.length }))}
             </button>
             <div class="tj-call-list">
               ${calls
@@ -1365,20 +1393,20 @@ export class TrajectoryView {
       <article class="tj-row" data-tj-step="${step.step_index}" data-kind="${step.kind}" data-depth="${indent}" data-selected="${
         selected ? "true" : "false"
       }"${outsideFocus ? ' data-tj-outside-focus="true"' : ""} tabindex="0" role="button" aria-label="${escapeHtml(
-        `${KIND_LABEL[step.kind]} ${step.label}`,
+        `${kindLabel(step.kind)} ${step.label}`,
       )}">
         <span class="tj-row-time" title="${dateTimeOf(step.created_at)}">${clockOf(step.created_at)}</span>
-        <span class="tj-row-kind"><span class="tj-badge is-${step.kind}" title="${KIND_LABEL[step.kind]}">${KIND_ICON[step.kind]}</span><span class="tj-kind-label">${KIND_LABEL[step.kind]}</span></span>
+        <span class="tj-row-kind"><span class="tj-badge is-${step.kind}" title="${escapeHtml(kindLabel(step.kind))}">${KIND_ICON[step.kind]}</span><span class="tj-kind-label">${escapeHtml(kindLabel(step.kind))}</span></span>
         <span class="tj-row-main" style="--tj-indent:${indent}">
           <span class="tj-row-text">${escapeHtml(step.label || "—")}</span>
-          ${parentMissing ? `<span class="tj-row-orphan">父调用不在当前页</span>` : ""}
+          ${parentMissing ? `<span class="tj-row-orphan">${escapeHtml(t("trajectory.orphanParent"))}</span>` : ""}
           ${resultMarkup}
           ${callMarkup}
           ${subMarkup}
         </span>
         <span class="tj-row-metric">${compactTokens(usage?.input_tokens ?? 0)}</span>
         <span class="tj-row-metric">${compactTokens(usage?.output_tokens ?? 0)}</span>
-        <span class="tj-row-metric">${step.thinking_len ? `${compactTokens(step.thinking_len)}字` : "—"}</span>
+        <span class="tj-row-metric">${step.thinking_len ? escapeHtml(t("trajectory.thinkingChars", { n: compactTokens(step.thinking_len) })) : "—"}</span>
         <span class="tj-row-time-end">${time || "—"}</span>
       </article>`;
   }
@@ -1401,8 +1429,8 @@ export class TrajectoryView {
     host.hidden = false;
     host.innerHTML = `
       <header class="tj-executors-head">
-        <span>执行器</span>
-        <span>${executors.length} 个任务 · 点击查看 stdout/stderr</span>
+        <span>${escapeHtml(t("trajectory.executor"))}</span>
+        <span>${escapeHtml(t("trajectory.executorSummary", { n: executors.length }))}</span>
       </header>
       <div class="tj-executor-list">
         ${executors
@@ -1412,9 +1440,14 @@ export class TrajectoryView {
             )}">
               <span class="tj-executor-title">${escapeHtml(executor.title)}</span>
               <span class="tj-executor-meta">${escapeHtml(executorBadge(executor.executor))} · ${escapeHtml(
-                executor.model || "模型未记录",
+                executor.model || t("trajectory.modelNotRecorded"),
               )} · ${escapeHtml(executor.status)} · ${elapsed(executor.duration_ms)}</span>
-              <span class="tj-executor-stats">${compactTokens(executor.total_tokens, "0")} tok · ${executor.event_count} 事件</span>
+              <span class="tj-executor-stats">${escapeHtml(
+                t("trajectory.executorStats", {
+                  tokens: compactTokens(executor.total_tokens, "0"),
+                  n: executor.event_count,
+                }),
+              )}</span>
             </button>`,
           )
           .join("")}
@@ -1446,16 +1479,16 @@ export class TrajectoryView {
     panel.innerHTML = `
       <div class="tj-inspector-head">
         <div class="tj-inspector-titlewrap">
-          <span class="tj-inspector-kind is-${step.kind}">${KIND_LABEL[step.kind]}</span>
+          <span class="tj-inspector-kind is-${step.kind}">${escapeHtml(kindLabel(step.kind))}</span>
           <span class="tj-inspector-title" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
         </div>
-        <button type="button" class="tj-icon-btn" data-tj-close aria-label="关闭详情">×</button>
+        <button type="button" class="tj-icon-btn" data-tj-close aria-label="${escapeHtml(t("trajectory.closeDetail"))}">×</button>
       </div>
       <div class="tj-inspector-meta">
         <span>#${step.step_index}</span>
         <span>${escapeHtml(step.model || "—")}</span>
-        <span>${step.usage ? `${compactTokens(step.usage.input_tokens)} 输入 · ${compactTokens(step.usage.output_tokens)} 输出` : "无用量"}</span>
-        <span>${step.duration_ms === null ? "未记录时长" : `${step.duration_estimated ? "≈" : ""}${elapsed(step.duration_ms)}`}</span>
+        <span>${step.usage ? escapeHtml(t("trajectory.inputUsage", { n: compactTokens(step.usage.input_tokens), m: compactTokens(step.usage.output_tokens) })) : escapeHtml(t("trajectory.noUsage"))}</span>
+        <span>${step.duration_ms === null ? escapeHtml(t("trajectory.noDuration")) : `${step.duration_estimated ? "≈" : ""}${elapsed(step.duration_ms)}`}</span>
       </div>
       <nav class="tj-inspector-tabs">${tabs}</nav>
       <div class="tj-inspector-body" data-tj-inspector-body>${this.renderInspectorBody(detail, loading)}</div>`;
@@ -1471,49 +1504,45 @@ export class TrajectoryView {
   }
 
   private static tabLabel(tab: InspectorTab): string {
-    if (tab === "overview") return "概览";
-    if (tab === "input") return "输入";
-    if (tab === "output") return "结果";
-    if (tab === "usage") return "用量";
-    return "计时";
+    return t(`trajectory.tab.${tab}`);
   }
 
   private renderInspectorBody(
     detail: TrajectoryStepDetail | null,
     loading: boolean,
   ): string {
-    if (loading) return `<div class="tj-empty">正在读取详情…</div>`;
-    if (!detail) return `<div class="tj-empty">详情不可用</div>`;
+    if (loading) return `<div class="tj-empty">${escapeHtml(t("trajectory.loadingDetail"))}</div>`;
+    if (!detail) return `<div class="tj-empty">${escapeHtml(t("trajectory.detailUnavailable"))}</div>`;
     const tab = this.state.inspectorTab;
     if (tab === "overview") {
       return `
         <div class="tj-kv">
-          <span>状态</span><b>${escapeHtml(detail.status || "—")}</b>
-          <span>类型</span><b>${escapeHtml(detail.type || "—")}</b>
-          <span>来源行</span><b>#${detail.source_step_index ?? "—"}</b>
-          <span>层级</span><b>${detail.depth === 0 ? "根" : `第 ${detail.depth} 层`}</b>
+          <span>${escapeHtml(t("trajectory.status"))}</span><b>${escapeHtml(detail.status || "—")}</b>
+          <span>${escapeHtml(t("trajectory.type"))}</span><b>${escapeHtml(detail.type || "—")}</b>
+          <span>${escapeHtml(t("trajectory.sourceRow"))}</span><b>#${detail.source_step_index ?? "—"}</b>
+          <span>${escapeHtml(t("trajectory.depth"))}</span><b>${detail.depth === 0 ? escapeHtml(t("trajectory.root")) : escapeHtml(t("trajectory.depthLevel", { n: detail.depth }))}</b>
         </div>
-        ${detail.text ? `<pre class="tj-pre">${escapeHtml(detail.text)}</pre>${detail.text_truncated ? `<div class="tj-truncated">内容已截断</div>` : ""}` : ""}
-        ${detail.thinking ? `<details class="tj-detail-block"><summary>思考</summary><pre class="tj-pre">${escapeHtml(detail.thinking)}</pre></details>` : ""}
+        ${detail.text ? `<pre class="tj-pre">${escapeHtml(detail.text)}</pre>${detail.text_truncated ? `<div class="tj-truncated">${escapeHtml(t("trajectory.truncated"))}</div>` : ""}` : ""}
+        ${detail.thinking ? `<details class="tj-detail-block"><summary>${escapeHtml(t("trajectory.thinking"))}</summary><pre class="tj-pre">${escapeHtml(detail.thinking)}</pre></details>` : ""}
       `;
     }
     if (tab === "input") {
       if (detail.tool_calls.length === 0) {
-        return `<pre class="tj-pre">${escapeHtml(detail.text || "这一行没有参数")}</pre>`;
+        return `<pre class="tj-pre">${escapeHtml(detail.text || t("trajectory.noArgs"))}</pre>`;
       }
       return detail.tool_calls
         .map(
           (call) =>
             `<div class="tj-detail-sub">${escapeHtml(call.server && call.tool ? `${call.server}.${call.tool}` : call.name)}</div>
-             <pre class="tj-pre">${escapeHtml(call.args_text || "无参数")}</pre>${
-               call.args_truncated ? `<div class="tj-truncated">参数已截断</div>` : ""
+             <pre class="tj-pre">${escapeHtml(call.args_text || t("trajectory.noArgsShort"))}</pre>${
+               call.args_truncated ? `<div class="tj-truncated">${escapeHtml(t("trajectory.argsTruncated"))}</div>` : ""
              }`,
         )
         .join("");
     }
     if (tab === "output") {
       if (detail.tool_calls.length === 0) {
-        return `<pre class="tj-pre">${escapeHtml(detail.text || detail.thinking || "无输出")}</pre>`;
+        return `<pre class="tj-pre">${escapeHtml(detail.text || detail.thinking || t("trajectory.noOutput"))}</pre>`;
       }
       return detail.tool_calls
         .map(
@@ -1521,11 +1550,11 @@ export class TrajectoryView {
             `<div class="tj-detail-sub">${escapeHtml(call.name)} ${
               call.duration_ms === null ? "" : `· ${call.duration_estimated ? "≈" : ""}${elapsed(call.duration_ms)}`
             }</div>
-             <pre class="tj-pre">${escapeHtml(call.result_text || call.error || "无结果")}</pre>${
-               call.result_truncated ? `<div class="tj-truncated">结果已截断</div>` : ""
+             <pre class="tj-pre">${escapeHtml(call.result_text || call.error || t("trajectory.noResult"))}</pre>${
+               call.result_truncated ? `<div class="tj-truncated">${escapeHtml(t("trajectory.resultTruncated"))}</div>` : ""
              }${
                call.subtools.length
-                 ? `<div class="tj-detail-sub">子调用</div>${call.subtools
+                 ? `<div class="tj-detail-sub">${escapeHtml(t("trajectory.subcall"))}</div>${call.subtools
                      .map((sub) => `<pre class="tj-pre is-sub">${escapeHtml(sub.name)} · ${escapeHtml(sub.result_text)}</pre>`)
                      .join("")}`
                  : ""
@@ -1542,23 +1571,23 @@ export class TrajectoryView {
         cache_hit_rate: 0,
       };
       return `<div class="tj-kv">
-        <span>输入</span><b>${compactTokens(usage.input_tokens) || "—"}</b>
-        <span>缓存读</span><b>${compactTokens(usage.cache_read_tokens) || "—"}</b>
-        <span>缓存命中</span><b>${percent(usage.cache_hit_rate)}</b>
-        <span>输出</span><b>${compactTokens(usage.output_tokens) || "—"}</b>
-        <span>上下文</span><b>${compactTokens(usage.total_prompt_tokens) || "—"}</b>
+        <span>${escapeHtml(t("trajectory.input"))}</span><b>${compactTokens(usage.input_tokens) || "—"}</b>
+        <span>${escapeHtml(t("trajectory.cacheRead"))}</span><b>${compactTokens(usage.cache_read_tokens) || "—"}</b>
+        <span>${escapeHtml(t("trajectory.cacheHit"))}</span><b>${percent(usage.cache_hit_rate)}</b>
+        <span>${escapeHtml(t("trajectory.output"))}</span><b>${compactTokens(usage.output_tokens) || "—"}</b>
+        <span>${escapeHtml(t("trajectory.contextUsage"))}</span><b>${compactTokens(usage.total_prompt_tokens) || "—"}</b>
       </div>`;
     }
     const calls = detail.tool_calls;
     return `<div class="tj-kv">
-      <span>步耗时</span><b>${detail.duration_estimated ? "≈" : ""}${elapsed(detail.duration_ms)}</b>
-      <span>工具耗时</span><b>${calls.map((call) => `${call.duration_estimated ? "≈" : ""}${elapsed(call.duration_ms)}`).join(" · ") || "—"}</b>
-      <span>开始</span><b>${dateTimeOf(detail.created_at)}</b>
+      <span>${escapeHtml(t("trajectory.stepDuration"))}</span><b>${detail.duration_estimated ? "≈" : ""}${elapsed(detail.duration_ms)}</b>
+      <span>${escapeHtml(t("trajectory.toolDuration"))}</span><b>${calls.map((call) => `${call.duration_estimated ? "≈" : ""}${elapsed(call.duration_ms)}`).join(" · ") || "—"}</b>
+      <span>${escapeHtml(t("trajectory.start"))}</span><b>${dateTimeOf(detail.created_at)}</b>
     </div>
     <div class="tj-source">${
       detail.duration_estimated
-        ? "该步骤缺少原生计时，耗时为相邻 transcript 事件推算。"
-        : "原生计时来自 AGY 步骤元数据（微秒精度）：模型生成结束由独立时间戳给出。"
+        ? escapeHtml(t("trajectory.timingFallback"))
+        : escapeHtml(t("trajectory.timingNative"))
     }</div>`;
   }
 
@@ -1575,10 +1604,10 @@ export class TrajectoryView {
     panel.innerHTML = `
       <div class="tj-inspector-head">
         <div class="tj-inspector-titlewrap">
-          <span class="tj-inspector-kind is-tool">执行器</span>
+          <span class="tj-inspector-kind is-tool">${escapeHtml(t("trajectory.executor"))}</span>
           <span class="tj-inspector-title">${escapeHtml(executor.title)}</span>
         </div>
-        <button type="button" class="tj-icon-btn" data-tj-close aria-label="关闭详情">×</button>
+        <button type="button" class="tj-icon-btn" data-tj-close aria-label="${escapeHtml(t("trajectory.closeDetail"))}">×</button>
       </div>
       <div class="tj-inspector-meta">
         <span>${escapeHtml(executor.executor)}</span>
@@ -1588,28 +1617,30 @@ export class TrajectoryView {
       </div>
       <div class="tj-inspector-body">
         <div class="tj-kv">
-          <span>任务</span><b>${escapeHtml(executor.job_id)}</b>
-          <span>项目</span><b>${escapeHtml(executor.project_name || "—")}</b>
-          <span>耗时</span><b>${elapsed(executor.duration_ms)}</b>
-          <span>Token</span><b>${compactTokens(executor.total_tokens, "0")} · 缓存 ${compactTokens(
-            executor.cache_read_tokens,
-            "0",
+          <span>${escapeHtml(t("trajectory.job"))}</span><b>${escapeHtml(executor.job_id)}</b>
+          <span>${escapeHtml(t("trajectory.project"))}</span><b>${escapeHtml(executor.project_name || "—")}</b>
+          <span>${escapeHtml(t("trajectory.durationLabel"))}</span><b>${elapsed(executor.duration_ms)}</b>
+          <span>${escapeHtml(t("trajectory.tokenLabel"))}</span><b>${escapeHtml(
+            t("trajectory.tokenSummary", {
+              n: compactTokens(executor.total_tokens, "0"),
+              cached: compactTokens(executor.cache_read_tokens, "0"),
+            }),
           )}</b>
         </div>
         ${
           loading
-            ? `<div class="tj-empty">正在读取日志…</div>`
-            : `<details class="tj-detail-block" open><summary>stdout · ${executor.stdout_lines} 行</summary><pre class="tj-pre">${escapeHtml(
-                detail?.stdout || executor.stdout_preview || "无 stdout",
+            ? `<div class="tj-empty">${escapeHtml(t("trajectory.loadingLog"))}</div>`
+            : `<details class="tj-detail-block" open><summary>${escapeHtml(t("trajectory.stdoutLines", { n: executor.stdout_lines }))}</summary><pre class="tj-pre">${escapeHtml(
+                detail?.stdout || executor.stdout_preview || t("trajectory.noStdout"),
               )}</pre></details>
               ${
                 detail?.stderr || executor.stderr_preview
-                  ? `<details class="tj-detail-block"><summary>stderr · ${executor.stderr_lines} 行</summary><pre class="tj-pre">${escapeHtml(
+                  ? `<details class="tj-detail-block"><summary>${escapeHtml(t("trajectory.stderrLines", { n: executor.stderr_lines }))}</summary><pre class="tj-pre">${escapeHtml(
                       detail?.stderr || executor.stderr_preview,
                     )}</pre></details>`
                   : ""
               }
-              ${detail?.truncated ? `<div class="tj-truncated">日志已截断</div>` : ""}`
+              ${detail?.truncated ? `<div class="tj-truncated">${escapeHtml(t("trajectory.logTruncated"))}</div>` : ""}`
         }
       </div>`;
     panel.querySelector<HTMLElement>("[data-tj-close]")?.addEventListener("click", () => this.closeInspector());
@@ -1645,6 +1676,7 @@ export class TrajectoryView {
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeLanguage();
     if (this.searchTimer !== undefined) window.clearTimeout(this.searchTimer);
     this.root.removeEventListener("keydown", this.onKeyDown);
     this.root.replaceChildren();

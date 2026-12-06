@@ -158,7 +158,7 @@ function makeExecutable(target: string, version = "1.2.3"): void {
 // Unified settings
 // ---------------------------------------------------------------------------
 
-test("unified settings persist atomically, preserve unknown keys, and clamp values", () => {
+test("unified settings persist atomically, preserve unknown keys, and reject invalid ranges", () => {
   const base = tmp();
   const state = path.join(base, "state");
   const plugins = path.join(base, "plugins");
@@ -182,20 +182,24 @@ test("unified settings persist atomically, preserve unknown keys, and clamp valu
       {
         delegation_granularity: "fine",
         default_executor: "claude",
-        context_warn_pct: 999,
-        context_critical_pct: 10,
+        strict_delegate: false,
+        poll_guard_enabled: false,
+        context_warn_pct: 70,
+        context_critical_pct: 80,
         ttl_warning_enabled: false,
-        ttl_warning_minutes: 999,
+        ttl_warning_minutes: 1,
         language: "zh",
       },
       { env: {}, pluginRoot: plugins },
     );
     assert.equal(updated.delegation_granularity, "fine");
     assert.equal(updated.default_executor, "claude");
-    assert.equal(updated.context_warn_pct, 90);
-    assert.equal(updated.context_critical_pct, 95);
+    assert.equal(updated.strict_delegate, false);
+    assert.equal(updated.poll_guard_enabled, false);
+    assert.equal(updated.context_warn_pct, 70);
+    assert.equal(updated.context_critical_pct, 80);
     assert.equal(updated.ttl_warning_enabled, false);
-    assert.equal(updated.ttl_warning_minutes, 30);
+    assert.equal(updated.ttl_warning_minutes, 1);
     assert.equal(updated.language, "zh");
 
     const saved = readConfig(state);
@@ -208,11 +212,21 @@ test("unified settings persist atomically, preserve unknown keys, and clamp valu
       env: {
         GEMINIRON_GRANULARITY: "coarse",
         GEMINIRON_DEFAULT_EXECUTOR: "codex",
+        GEMINIRON_STRICT_DELEGATE: "1",
+        GEMINIRON_POLL_GUARD_DISABLE: "false",
       },
       pluginRoot: plugins,
     });
     assert.equal(effective.delegation_granularity, "coarse");
     assert.equal(effective.default_executor, "codex");
+    assert.equal(effective.strict_delegate, true);
+    assert.equal(effective.poll_guard_enabled, true);
+    assert.deepEqual(effective.env_overrides, {
+      delegation_granularity: "GEMINIRON_GRANULARITY",
+      default_executor: "GEMINIRON_DEFAULT_EXECUTOR",
+      strict_delegate: "GEMINIRON_STRICT_DELEGATE",
+      poll_guard_enabled: "GEMINIRON_POLL_GUARD_DISABLE",
+    });
     assert.equal(readConfig(state).delegation_granularity, "fine");
     assert.equal(readConfig(state).default_executor, "claude");
 
@@ -221,17 +235,19 @@ test("unified settings persist atomically, preserve unknown keys, and clamp valu
     assert.equal(readConfig(state).keep_me, 42);
 
     const before = fs.readFileSync(configPath, "utf8");
-    assert.throws(
-      () =>
-        updateUnifiedSettings(state, { language: "klingon" }, { env: {}, pluginRoot: plugins }),
-      /Invalid language/,
-    );
-    assert.equal(fs.readFileSync(configPath, "utf8"), before);
-    assert.throws(
-      () => updateUnifiedSettings(state, { context_warn_pct: "high" }, { env: {}, pluginRoot: plugins }),
-      /context_warn_pct/,
-    );
-    assert.equal(fs.readFileSync(configPath, "utf8"), before);
+    for (const [patch, pattern] of [
+      [{ language: "klingon" }, /Invalid language/],
+      [{ context_warn_pct: "high" }, /context_warn_pct/],
+      [{ context_warn_pct: 999 }, /context_warn_pct must be between 30 and 90/],
+      [{ context_critical_pct: 10 }, /context_critical_pct must be between 40 and 98/],
+      [{ ttl_warning_minutes: 999 }, /ttl_warning_minutes must be between 1 and 30/],
+    ] as Array<[Record<string, unknown>, RegExp]>) {
+      assert.throws(
+        () => updateUnifiedSettings(state, patch, { env: {}, pluginRoot: plugins }),
+        pattern,
+      );
+      assert.equal(fs.readFileSync(configPath, "utf8"), before);
+    }
   } finally {
     cleanup(base);
   }
@@ -733,7 +749,9 @@ test("cockpit nodes expose effective_cwd and context exposes project/settings fi
       "developer_tools_enabled",
       "env_overrides",
       "language",
+      "poll_guard_enabled",
       "sidebar_title_status",
+      "strict_delegate",
       "ttl_warning_enabled",
       "ttl_warning_minutes",
     ]);

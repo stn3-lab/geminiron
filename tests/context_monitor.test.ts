@@ -424,22 +424,28 @@ test("buckets reconcile and details expand", () => {
   });
 });
 
-test("context window override and claude limit", () => {
+test("context window comes from the model; the retired override is ignored", () => {
   withTemp((base) => {
     const { monitor, project } = bucketFixture(base);
-    monitor.updateSettings({ context_window_override: 250_000 });
+    // The old `context_window_override` setting was unreachable from the UI and
+    // split-brained; it must not be persisted nor change the live window.
+    monitor.updateSettings({ context_window_override: 250_000 } as Dict);
     const payload = monitor.snapshot("conv-e", "5h", project) as Dict;
-    assert.equal(payload.context.window_limit, 250_000);
-    assert.equal(payload.context.autocompact_buffer_tokens, 12_500);
+    assert.equal(payload.context.window_limit, 512_000);
+    assert.equal(payload.context.autocompact_buffer_tokens, 25_600);
     assert.equal(windowLimitFor("claude-sonnet-4", 0), 200_000);
     assert.equal(windowLimitFor("claude-sonnet-4", 500_000), 500_000);
+    assert.equal(
+      fs.existsSync(path.join(base, "monitor_settings.json")),
+      false,
+      "legacy monitor_settings.json is never written again",
+    );
   });
 });
 
 test("unloaded mcp not counted as loaded", () => {
   withTemp((base) => {
     const { monitor } = bucketFixture(base);
-    monitor.updateSettings({ context_window_override: 0 });
     const payload = monitor.snapshot("conv-e", "5h", null) as Dict;
     const servers = payload.context.details.mcp_tools.servers;
     const loaded = servers[0].tools.filter((tool: Dict) => tool.loaded);
@@ -579,7 +585,7 @@ test("window filters and model rollup", () => {
   });
 });
 
-test("since reset weekly and custom", () => {
+test("since reset uses the internal weekly boundary; retired custom reset is ignored", () => {
   withTemp((base) => {
     const monitor = usageFixture(base);
     const payload = monitor.snapshot(null, "since_reset", null) as Dict;
@@ -592,11 +598,14 @@ test("since reset weekly and custom", () => {
     assert.ok(start.getTime() > NOW.getTime() - 7 * 86_400_000);
     assert.equal(payload.usage.gemini.calls, 3);
 
+    // Custom reset windows were retired: the weekly boundary is an internal
+    // default, and a stale patch must not change it.
     const custom = new Date(NOW.getTime() - (9 * 24 + 1) * 3600_000).toISOString();
     monitor.updateSettings({ reset_mode: "custom", custom_reset_iso: custom });
     const customPayload = monitor.snapshot(null, "since_reset", null) as Dict;
-    assert.ok(customPayload.window_label.includes("自自定义重置起"));
-    assert.equal(customPayload.usage.gemini.calls, 5);
+    assert.ok(customPayload.window_label.includes("周五 06:00"));
+    // The two calls that only a 9-day custom window would include stay out.
+    assert.equal(customPayload.usage.gemini.calls, 3);
   });
 });
 
@@ -841,74 +850,92 @@ test("backfill is cached by signature", () => {
 // Settings
 // ---------------------------------------------------------------------------
 
-test("defaults and persistence", () => {
+test("defaults and persistence come only from config.json", () => {
   withTemp((base) => {
     const { antigravity, plugins, state } = setupDirs(base);
     const monitor = makeMonitor(antigravity, plugins, state);
     assert.deepEqual(monitor.loadSettings(), DEFAULT_SETTINGS);
 
     const updated = monitor.updateSettings({
-      compact_warn_tokens: 200_000,
-      reset_mode: "weekly",
-      weekly_reset_weekday: 3,
-      weekly_reset_hour: 7,
-      context_window_override: 500_000,
+      context_warn_pct: 70,
+      context_critical_pct: 75,
+      ttl_warning_minutes: 3,
+      language: "en",
     });
-    assert.equal(updated.compact_warn_tokens, 200_000);
-    assert.equal(updated.weekly_reset_weekday, 3);
-    assert.ok(fs.statSync(path.join(state, "monitor_settings.json")).isFile());
+    assert.equal(updated.context_warn_pct, 70);
+    assert.equal(updated.context_critical_pct, 75);
+    assert.equal(updated.ttl_warning_minutes, 3);
+    assert.equal(updated.language, "en");
+    assert.equal(
+      fs.existsSync(path.join(state, "monitor_settings.json")),
+      false,
+      "unified settings never create the legacy monitor_settings.json",
+    );
+    const persisted = JSON.parse(fs.readFileSync(path.join(state, "config.json"), "utf8"));
+    assert.equal(persisted.context_warn_pct, 70);
+    assert.equal(persisted.context_critical_pct, 75);
 
     const reloaded = makeMonitor(antigravity, plugins, state);
-    assert.equal(reloaded.loadSettings().context_window_override, 500_000);
+    assert.equal(reloaded.loadSettings().context_warn_pct, 70);
+    assert.equal(reloaded.loadSettings().ttl_warning_minutes, 3);
   });
 });
 
-test("theme setting persists and invalid values fall back to auto", () => {
+test("retired monitor settings are ignored and never persisted", () => {
   withTemp((base) => {
     const { antigravity, plugins, state } = setupDirs(base);
     const monitor = makeMonitor(antigravity, plugins, state);
-    assert.equal(monitor.loadSettings().theme, "auto");
-
-    const updated = monitor.updateSettings({ theme: "dark" });
-    assert.equal(updated.theme, "dark");
+    const updated = monitor.updateSettings({
+      compact_warn_tokens: 200_000,
+      reset_mode: "custom",
+      weekly_reset_weekday: 1,
+      weekly_reset_hour: 2,
+      custom_reset_iso: new Date().toISOString(),
+      context_window_override: 500_000,
+      theme: "dark",
+    } as Dict);
+    assert.equal(updated.context_warn_pct, DEFAULT_SETTINGS.context_warn_pct);
     assert.equal(
-      JSON.parse(fs.readFileSync(path.join(state, "monitor_settings.json"), "utf8")).theme,
-      "dark",
+      Object.keys(updated).some((key) =>
+        [
+          "compact_warn_tokens",
+          "reset_mode",
+          "weekly_reset_weekday",
+          "weekly_reset_hour",
+          "custom_reset_iso",
+          "context_window_override",
+          "theme",
+        ].includes(key),
+      ),
+      false,
+      "retired keys must not reappear in the effective settings",
     );
-
-    const reloaded = makeMonitor(antigravity, plugins, state);
-    assert.equal(reloaded.loadSettings().theme, "dark");
-
-    const light = reloaded.updateSettings({ theme: "light" });
-    assert.equal(light.theme, "light");
-    const invalid = reloaded.updateSettings({ theme: "sepia" });
-    assert.equal(invalid.theme, "light");
+    assert.equal(
+      fs.existsSync(path.join(state, "config.json")),
+      false,
+      "a retired-only patch writes nothing",
+    );
+    assert.equal(fs.existsSync(path.join(state, "monitor_settings.json")), false);
   });
 });
 
-test("validation clamps out of range", () => {
+test("validation rejects invalid unified values with a clear error", () => {
   withTemp((base) => {
     const { antigravity, plugins, state } = setupDirs(base);
-    const updated = makeMonitor(antigravity, plugins, state).updateSettings({
-      compact_warn_tokens: 5,
-      weekly_reset_weekday: 99,
-      weekly_reset_hour: -4,
-      context_window_override: 9_999_999,
-      reset_mode: "bogus",
-    });
-    assert.equal(updated.compact_warn_tokens, 20_000);
-    assert.equal(updated.weekly_reset_weekday, 6);
-    assert.equal(updated.weekly_reset_hour, 0);
-    assert.equal(updated.context_window_override, 2_000_000);
-    assert.equal(updated.reset_mode, "weekly");
-  });
-});
-
-test("corrupt settings fall back to defaults", () => {
-  withTemp((base) => {
-    const { antigravity, plugins, state } = setupDirs(base);
-    fs.writeFileSync(path.join(state, "monitor_settings.json"), "{not json", "utf8");
-    assert.deepEqual(makeMonitor(antigravity, plugins, state).loadSettings(), DEFAULT_SETTINGS);
+    const monitor = makeMonitor(antigravity, plugins, state);
+    assert.throws(
+      () => monitor.updateSettings({ ttl_warning_minutes: 0 } as Dict),
+      /ttl_warning_minutes must be between 1 and 30/,
+    );
+    assert.throws(
+      () => monitor.updateSettings({ context_warn_pct: 95 } as Dict),
+      /context_warn_pct must be between 30 and 90/,
+    );
+    assert.throws(
+      () => monitor.updateSettings({ ttl_warning_enabled: "yes" } as Dict),
+      /ttl_warning_enabled must be a boolean/,
+    );
+    assert.deepEqual(monitor.loadSettings(), DEFAULT_SETTINGS);
   });
 });
 
@@ -997,8 +1024,8 @@ test("subagent only transcript is labelled", () => {
 test("tool metadata and resource contract", () => {
   assert.equal(monitorModule.SURFACE, "context_monitor");
   assert.deepEqual([...VALID_WINDOWS], ["5h", "since_reset", "today", "7d", "all"]);
-  assert.equal(DEFAULT_SETTINGS.weekly_reset_weekday, 4);
-  assert.equal(DEFAULT_SETTINGS.weekly_reset_hour, 6);
+  assert.equal(DEFAULT_SETTINGS.strict_delegate, true);
+  assert.equal(DEFAULT_SETTINGS.poll_guard_enabled, true);
   assert.equal(typeof ContextMonitor.prototype.snapshot, "function");
 });
 
@@ -1007,7 +1034,7 @@ test("monitor state respects explicit state dir", () => {
     const { antigravity, plugins, state } = setupDirs(base);
     const monitor = makeMonitor(antigravity, plugins, state);
     assert.equal(monitor.stateDir, state);
-    assert.equal(monitor.settingsPath, path.join(state, "monitor_settings.json"));
+    assert.equal(monitor.settingsPath, path.join(state, "config.json"));
   });
 });
 
@@ -1112,11 +1139,11 @@ test("app action refresh and update settings", () => {
     const refresh = monitor.snapshot("conv-server", "today", null) as Dict;
     assert.equal(refresh.window, "today");
 
-    monitor.updateSettings({ compact_warn_tokens: 250_000, weekly_reset_hour: 9 });
+    monitor.updateSettings({ context_warn_pct: 70, ttl_warning_minutes: 9 });
     const update = monitor.snapshot("conv-server", "today", null) as Dict;
-    assert.equal(update.settings.compact_warn_tokens, 250_000);
-    assert.equal(update.settings.weekly_reset_hour, 9);
-    assert.ok(fs.statSync(path.join(state, "monitor_settings.json")).isFile());
+    assert.equal(update.settings.context_warn_pct, 70);
+    assert.equal(update.settings.ttl_warning_minutes, 9);
+    assert.ok(fs.statSync(path.join(state, "config.json")).isFile());
   });
 });
 

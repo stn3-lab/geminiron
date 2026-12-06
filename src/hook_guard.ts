@@ -11,6 +11,11 @@ import * as path from "node:path";
 import { shlexSplit } from "./utils";
 import { CONVERSATION_UUID_RE } from "./conversation_id";
 import { conversationBindingPath, conversationIdlePath, resolveStateDir } from "./constants";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  normalizeBooleanSetting,
+  readConfig,
+} from "./settings";
 import { recordBrainIdle, recordBrainRunning } from "./brain_state";
 import {
   consumeWakeInflight,
@@ -424,11 +429,67 @@ function editReason(filePath: string): string {
   );
 }
 
-const STRICT_OFF_VALUES = new Set(["0", "false", "off", "no"]);
+/**
+ * Read the hook guard's two safety switches from `<stateDir>/config.json` on
+ * every invocation, so a Settings change takes effect without restarting AGY.
+ *
+ * Precedence for each switch is: explicit non-empty environment variable >
+ * `config.json` > default `true`. Values are read fresh (no cache): the hook
+ * process is short-lived and a hot-reloaded toggle must win immediately.
+ */
+export function readHookGuardConfig(
+  env: Record<string, string | undefined> = process.env,
+): { strict_delegate: boolean; poll_guard_enabled: boolean; state_dir: string } {
+  let stateDir = "";
+  let config: Record<string, unknown> = {};
+  // Only read the file when at least one switch is not env-locked; the hook is
+  // invoked on every tool call and a locked deployment should stay free.
+  try {
+    stateDir = resolveStateDir(env);
+    if (
+      normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE) === null ||
+      normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE) === null
+    ) {
+      config = readConfig(stateDir);
+    }
+  } catch {
+    // Unreadable/corrupt config falls back to the documented defaults.
+    config = {};
+  }
+  const strictEnv = normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE);
+  const strict =
+    strictEnv !== null
+      ? strictEnv
+      : typeof config.strict_delegate === "boolean"
+        ? config.strict_delegate
+        : DEFAULT_UNIFIED_SETTINGS.strict_delegate;
+  // `GEMINIRON_POLL_GUARD_DISABLE` is inverted: truthy disables the guard.
+  const disableEnv = normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE);
+  const pollGuard =
+    disableEnv !== null
+      ? !disableEnv
+      : typeof config.poll_guard_enabled === "boolean"
+        ? config.poll_guard_enabled
+        : DEFAULT_UNIFIED_SETTINGS.poll_guard_enabled;
+  return {
+    strict_delegate: strict,
+    poll_guard_enabled: pollGuard,
+    state_dir: stateDir,
+  };
+}
 
 function strictDelegationEnabled(env: Record<string, string | undefined>): boolean {
-  const value = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
-  return !STRICT_OFF_VALUES.has(value);
+  return readHookGuardConfig(env).strict_delegate;
+}
+
+function pollGuardEnabled(env: Record<string, string | undefined>): boolean {
+  if (
+    env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" ||
+    env.AGY_DIRECT_EDIT_EMERGENCY === "1"
+  ) {
+    return false;
+  }
+  return readHookGuardConfig(env).poll_guard_enabled;
 }
 
 function normPath(value: unknown): string {
@@ -591,7 +652,10 @@ export function isSanctionedWaiter(command: string): boolean {
   return false;
 }
 
-function checkCommand(args: Dict): Dict | null {
+function checkCommand(args: Dict, env: Record<string, string | undefined>): Dict | null {
+  if (!pollGuardEnabled(env)) {
+    return null;
+  }
   const command = collect(args, COMMAND_KEYS).join(" ").replace(/\\/g, "/");
   if (!command.trim()) {
     return null;
@@ -607,7 +671,13 @@ function checkCommand(args: Dict): Dict | null {
   return null;
 }
 
-function checkLogRead(args: Dict): Dict | null {
+function checkLogRead(
+  args: Dict,
+  env: Record<string, string | undefined>,
+): Dict | null {
+  if (!pollGuardEnabled(env)) {
+    return null;
+  }
   for (const filePath of collect(args, PATH_KEYS)) {
     if (LOG_PATH_RE.test(normPath(filePath))) {
       return deny(logReason());
@@ -784,10 +854,7 @@ function loadPollLog(target: string, nowSec: number): Dict {
 }
 
 function checkWaitOrPoll(args: Dict, env: Record<string, string | undefined>): Dict | null {
-  if (
-    env.GEMINIRON_POLL_GUARD_DISABLE === "1" ||
-    env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1"
-  ) {
+  if (!pollGuardEnabled(env)) {
     return null;
   }
   const signature = pollSignature(args);
@@ -866,10 +933,7 @@ function jobStatus(stateDir: string, jobId: string): string | null {
  * seconds; the side panel shows the same data without any model tokens.
  */
 function checkGetTaskDetails(args: Dict, env: Record<string, string | undefined>): Dict | null {
-  if (
-    env.GEMINIRON_POLL_GUARD_DISABLE === "1" ||
-    env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1"
-  ) {
+  if (!pollGuardEnabled(env)) {
     return null;
   }
   const jobId = detailJobId(args);
@@ -991,6 +1055,12 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     }
   }
   if (SCHEDULE_TOOLS.has(tool)) {
+    // The schedule guard is part of the poll guard: disabling polling also
+    // allows `schedule` timers (its own running-jobs check still applies when
+    // the guard is enabled).
+    if (!pollGuardEnabled(env)) {
+      return null;
+    }
     return checkSchedule(args, resolveStateDir(env));
   }
   if (MCP_CALL_TOOLS.has(tool) && isWaitOrPoll(args)) {
@@ -1000,10 +1070,10 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     return checkGetTaskDetails(args, env);
   }
   if (RUN_TOOLS.has(tool)) {
-    return checkCommand(args);
+    return checkCommand(args, env);
   }
   if (READ_TOOLS.has(tool)) {
-    return checkLogRead(args);
+    return checkLogRead(args, env);
   }
   if (EDIT_TOOLS.has(tool)) {
     return checkEdit(args, payload, env);

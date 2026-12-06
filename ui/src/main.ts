@@ -56,9 +56,13 @@ import type {
   WorktreeInfo,
 } from "./model";
 import { SidePanel } from "./sidePanel";
-import { i18n } from "./i18n";
+import { i18n, t } from "./i18n";
 import type { InspectorTab, SidePanelView } from "./sidePanel";
 import { normalizeCockpitState } from "./cockpit/cockpitContract";
+import {
+  applyStoredLanguageOnBoot,
+  sanitizeCachedCockpit,
+} from "./cockpit/firstPaint";
 import { createFetchCoordinator } from "./cockpit/fetchCoordinator";
 import type { CockpitState } from "./cockpit/cockpitContract";
 import { SidePanelCockpitAdapter } from "./cockpit/sidePanelAdapter";
@@ -119,14 +123,14 @@ const POLL_MS = 2500;
 const ALL_PROJECTS = "__all__";
 const ALL_BATCHES = "__all__";
 const PHASES = ["explore", "plan", "execute", "review", "verify"] as const;
-const STAGE_LABELS: Record<OrbStage, string> = {
-  idle: "待命",
-  preparing: "准备开始…",
-  thinking: "思考中…",
-  working: "执行中…",
-  verifying: "验证检查中…",
-  done: "已完成",
-  blocked: "需要关注",
+const STAGE_LABEL_KEYS: Record<OrbStage, string> = {
+  idle: "main.stage.idle",
+  preparing: "main.stage.preparing",
+  thinking: "main.stage.thinking",
+  working: "main.stage.working",
+  verifying: "main.stage.verifying",
+  done: "main.stage.done",
+  blocked: "main.stage.blocked",
 };
 
 const app = new App({ name: "Agent Flow", version: "0.3.0" }, {}, { autoResize: false });
@@ -517,7 +521,9 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
     if (job.loopHealth === "tripped") loopTrippedJobs += 1;
     if (job.loopHealth !== "ok" && (!hotspotJobId || job.loopHealth === "tripped")) {
       hotspotJobId = job.id;
-      hotspotReason = job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警");
+      hotspotReason =
+        job.loopWarningReason ||
+        (job.loopHealth === "tripped" ? t("main.loopTripped") : t("main.loopWarning"));
     }
     if (job.verification?.gateStatus === "passed") gatePassedJobs += 1;
     if (job.verification?.gateStatus === "warning") gateWarningJobs += 1;
@@ -625,11 +631,14 @@ function normalizeStep(value: unknown, fallbackIndex: number): StepInfo | null {
   }
   const step = asRecord(value);
   if (Object.keys(step).length === 0) return null;
-  const rawLabel = asString(first(step.label, step.title, step.name, step.message, step.kind), `步骤 ${fallbackIndex + 1}`);
+  const rawLabel = asString(
+    first(step.label, step.title, step.name, step.message, step.kind),
+    t("main.step", { n: fallbackIndex + 1 }),
+  );
   return {
     index: asNumber(first(step.index, step.step_index, step.id)) ?? fallbackIndex,
     kind: asString(first(step.kind, step.type), "step"),
-    label: cleanStepLabel(rawLabel) || `步骤 ${fallbackIndex + 1}`,
+    label: cleanStepLabel(rawLabel) || t("main.step", { n: fallbackIndex + 1 }),
     status: asString(first(step.status, step.state), "pending"),
     detail: cleanShellText(asString(first(step.detail, step.description, step.output, step.text))),
     timestamp: timestamp(first(step.timestamp, step.created_at, step.time, step.started_at)),
@@ -762,7 +771,7 @@ function deriveIdleState(status: string, idleSec: number, explicit: unknown): Id
 function defaultActivity(job: Json, stage: OrbStage): string {
   const explicit = asString(first(job.activity_label, job.activityLabel));
   if (explicit.trim()) return explicit;
-  return STAGE_LABELS[stage];
+  return t(STAGE_LABEL_KEYS[stage]);
 }
 
 function normalizeJob(value: unknown): Job | null {
@@ -784,7 +793,9 @@ function normalizeJob(value: unknown): Job | null {
   const projectRoot = asString(first(job.project_root, job.projectRoot, originalCwd, effectiveCwd));
   const projectName = asString(
     first(job.project_name, job.projectName),
-    projectRoot === ALL_PROJECTS ? "全部项目" : basename(projectRoot) || "当前项目",
+    projectRoot === ALL_PROJECTS
+      ? t("main.allProjects")
+      : basename(projectRoot) || t("main.currentProject"),
   );
   const worktree =
     nestedWorktree ??
@@ -835,7 +846,7 @@ function normalizeJob(value: unknown): Job | null {
     dependsOn,
     attemptCount: asNumber(first(job.attempt_count, job.attemptCount)),
     taskTitle: asString(first(job.task_title, job.title)),
-    batchId: asString(first(job.batch_id, job.batch, job.group_id), "临时任务"),
+    batchId: asString(first(job.batch_id, job.batch, job.group_id), t("main.tempTask")),
     projectRoot,
     projectName,
     executor,
@@ -932,7 +943,7 @@ function normalizeBatches(value: unknown, jobs: readonly Job[]): BatchInfo[] {
 function deriveBatchTitle(id: string, batchJobs: readonly Job[]): string {
   const titled = batchJobs
     .map(jobTitle)
-    .find((title) => title && title !== "协作任务");
+    .find((title) => title && title !== t("main.defaultRole"));
   return titled || id;
 }
 
@@ -959,7 +970,10 @@ function normalizeProjects(value: unknown, jobs: readonly Job[]): ProjectInfo[] 
     if (!projectRoot) continue;
     projects.set(projectRoot, {
       projectRoot,
-      projectName: asString(first(project.project_name, project.name), basename(projectRoot) || "当前项目"),
+      projectName: asString(
+      first(project.project_name, project.name),
+      basename(projectRoot) || t("main.currentProject"),
+    ),
       running: asNumber(project.running) ?? 0,
       total: asNumber(project.total) ?? 0,
       updatedAt: timestamp(project.updated_at),
@@ -976,7 +990,8 @@ function deriveProjects(jobs: readonly Job[]): ProjectInfo[] {
   }
   return [...grouped.entries()].map(([projectRoot, projectJobs]) => ({
     projectRoot,
-    projectName: projectJobs[0]?.projectName || basename(projectRoot) || "当前项目",
+    projectName:
+      projectJobs[0]?.projectName || basename(projectRoot) || t("main.currentProject"),
     running: projectJobs.filter((job) => statusKind(job.status) === "running").length,
     total: projectJobs.length,
     updatedAt: Math.max(...projectJobs.map((job) => job.lastActivityAt ?? job.createdAt ?? 0)),
@@ -1203,7 +1218,7 @@ function originOrbState(nodes: readonly FlowNode<Job>[]): OrbState {
 
 function originMarkup(nodes: readonly FlowNode<Job>[]): string {
   return `
-    <div class="origin-node" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy" aria-label="AGY 调度器">
+    <div class="origin-node" data-flow-node="${AGY_ROOT_ID}" data-vendor="agy" aria-label="${escapeHtml(t("main.agyScheduler"))}">
       <span class="flow-port port-exit" data-port-node="${AGY_ROOT_ID}" data-port-kind="exit" aria-hidden="true"></span>
       <div class="origin-orb">${renderOrb({ state: originOrbState(nodes), vendor: "agy", size: 40, key: "__agy_root__" })}</div>
       <span class="origin-title mono">AGY</span>
@@ -1223,14 +1238,14 @@ function workerCardMarkup(node: FlowNode<Job>): string {
   const stateClass = job.orbState.replaceAll("_", "-");
   const gate = inlineGateState(job);
   const gateMarkup = gate
-    ? `<span class="pill-gate is-${gate}" data-pill-gate title="验收${gateLabel(gate)}">${gateSymbol(gate)}</span>`
+    ? `<span class="pill-gate is-${gate}" data-pill-gate title="${escapeHtml(t("main.verificationTitle", { status: gateLabel(gate) }))}">${gateSymbol(gate)}</span>`
     : `<span class="pill-gate" data-pill-gate hidden></span>`;
   const loopMarkup =
     job.loopHealth === "ok"
       ? `<span class="pill-loop" data-pill-loop hidden></span>`
-      : `<span class="pill-loop is-${job.loopHealth}" data-pill-loop>${job.loopHealth === "tripped" ? "熔断" : "循环"}</span>`;
+      : `<span class="pill-loop is-${job.loopHealth}" data-pill-loop>${job.loopHealth === "tripped" ? escapeHtml(t("main.loopTrippedShort")) : escapeHtml(t("main.loopWarningShort"))}</span>`;
   return `
-    <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" data-orb-state="${job.orbState}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(title)}" title="${escapeHtml(title)}">
+    <article class="worker-pill orb-${stateClass} state-${kind}${idleState === "warn" ? " is-slow" : ""}${idleState === "stalled" ? " is-stalled" : ""}" data-flow-node="${escapeHtml(node.id)}" data-job-id="${escapeHtml(job.id)}" data-vendor="${job.vendor}" data-orb-state="${job.orbState}" tabindex="0" role="button" aria-label="${escapeHtml(t("main.viewJob", { title }))}" title="${escapeHtml(title)}">
       <span class="flow-port port-entry" data-port-node="${escapeHtml(node.id)}" data-port-kind="entry" aria-hidden="true"></span>
       <span class="flow-port port-exit" data-port-node="${escapeHtml(node.id)}" data-port-kind="exit" aria-hidden="true"></span>
       <div class="pill-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 38, key: job.id })}</div>
@@ -1249,7 +1264,7 @@ function nodeTiers(nodes: readonly FlowNode<Job>[]): string {
     .sort(([left], [right]) => left - right)
     .map(
       ([depth, column]) => `
-        <section class="flow-tier" data-depth="${depth}" aria-label="协作层 ${depth + 1}">
+        <section class="flow-tier" data-depth="${depth}" aria-label="${escapeHtml(t("main.collabLayer", { n: depth + 1 }))}">
           <div class="tier-grid">${column.map(workerCardMarkup).join("")}</div>
         </section>`,
     )
@@ -1260,7 +1275,7 @@ function emptyMarkup(): string {
   return `
     <div class="canvas-empty">
       <div class="empty-orb">${renderOrb({ state: "queued", vendor: "agy", size: 64, key: "__empty__" })}</div>
-      <p class="empty-title">暂无协作任务</p>
+      <p class="empty-title">${escapeHtml(t("main.noCollabTasks"))}</p>
       <span class="empty-hint mono">AGY · standby</span>
     </div>`;
 }
@@ -1269,7 +1284,7 @@ function flowScrollMarkup(nodes: readonly FlowNode<Job>[]): string {
   return `
     <div class="flow-scroll">
       ${originMarkup(nodes)}
-      <div class="flow-tiers" aria-label="Agent 协作节点">${nodeTiers(nodes)}</div>
+      <div class="flow-tiers" aria-label="${escapeHtml(t("main.collabNodes"))}">${nodeTiers(nodes)}</div>
     </div>`;
 }
 
@@ -1288,13 +1303,13 @@ function actionMarkup(job: Job): string {
     const key = `${job.id}:${action}`;
     const armed = state.armedAction === key;
     const busy = state.busyActions.has(key);
-    return `<button class="drawer-action${quiet ? " quiet" : ""}${armed ? " armed" : ""}" type="button" data-action="${action}" data-job-id="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "处理中…" : armed ? "再次确认" : label}</button>`;
+    return `<button class="drawer-action${quiet ? " quiet" : ""}${armed ? " armed" : ""}" type="button" data-action="${action}" data-job-id="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? t("main.drawer.processing") : armed ? t("main.drawer.confirmAgain") : label}</button>`;
   };
   const kind = statusKind(job.status);
-  if (kind === "running") buttons.push(button("cancel", "取消任务", true));
+  if (kind === "running") buttons.push(button("cancel", t("main.drawer.cancel"), true));
   if (job.worktreeStatus === "isolated" && (kind === "done" || kind === "issues")) {
-    if (kind === "done") buttons.push(button("merge_worktree", "合并分支"));
-    buttons.push(button("cleanup_worktree", "清理工作树", true));
+    if (kind === "done") buttons.push(button("merge_worktree", t("main.drawer.merge")));
+    buttons.push(button("cleanup_worktree", t("main.drawer.cleanup"), true));
   }
   return buttons.join("");
 }
@@ -1304,7 +1319,7 @@ function crossReviewMarkup(job: Job): string {
   if (kind !== "done" || job.role.toLowerCase() !== "implementer") return "";
   if (job.verification?.review?.crossReviewed || !state.hostCapabilities?.message) return "";
   const busy = state.busyActions.has(`${job.id}:cross_review`);
-  return `<button class="drawer-action" type="button" data-request-review="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "请求中…" : "请求交叉审查"}</button>`;
+  return `<button class="drawer-action" type="button" data-request-review="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? t("main.drawer.requesting") : t("main.drawer.crossReview")}</button>`;
 }
 
 function drawerGateChipsMarkup(job: Job): string {
@@ -1314,7 +1329,8 @@ function drawerGateChipsMarkup(job: Job): string {
         (chip) =>
           `<span class="gate-chip is-${chip.status}" title="${escapeHtml(chip.label)} · ${escapeHtml(gateLabel(chip.status))}"><i aria-hidden="true">${gateSymbol(chip.status)}</i>${escapeHtml(chip.label)}</span>`,
       )
-      .join("") || `<span class="gate-chip is-muted"><i aria-hidden="true">–</i>暂无验收</span>`
+      .join("") ||
+    `<span class="gate-chip is-muted"><i aria-hidden="true">–</i>${escapeHtml(t("main.drawer.noGate"))}</span>`
   );
 }
 
@@ -1335,7 +1351,7 @@ function drawerHealthMarkup(job: Job): string {
         <div><span>Errors</span><strong data-drawer-tel="errors">${telemetry?.hasData ? formatCount(telemetry.totalErrors) : "—"}</strong></div>
       </div>
       <div class="drawer-gatechips" data-drawer-gatechips>${chips}</div>
-      <div class="drawer-loop ${job.loopHealth === "tripped" ? "is-tripped" : "is-warning"}" data-drawer-loop ${job.loopHealth === "ok" ? "hidden" : ""}>${escapeHtml(job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警"))}</div>
+      <div class="drawer-loop ${job.loopHealth === "tripped" ? "is-tripped" : "is-warning"}" data-drawer-loop ${job.loopHealth === "ok" ? "hidden" : ""}>${escapeHtml(job.loopWarningReason || (job.loopHealth === "tripped" ? t("main.loopTripped") : t("main.loopWarning")))}</div>
     </section>`;
 }
 
@@ -1343,7 +1359,7 @@ function retryMarkup(job: Job): string {
   if (statusKind(job.status) === "running") return "";
   if (!state.hostCapabilities?.message) return "";
   const busy = state.busyActions.has(`${job.id}:retry`);
-  return `<button class="drawer-action" type="button" data-retry-job="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? "重试中…" : "重试"}</button>`;
+  return `<button class="drawer-action" type="button" data-retry-job="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? t("main.drawer.retrying") : t("main.drawer.retry")}</button>`;
 }
 
 function drawerMarkup(): string {
@@ -1357,7 +1373,7 @@ function drawerMarkup(): string {
   const actions = `${actionMarkup(job)}${crossReviewMarkup(job)}${retryMarkup(job)}`;
   return `
     <div class="drawer-layer" data-drawer-layer>
-      <button class="drawer-backdrop" type="button" data-close-drawer aria-label="关闭详情"></button>
+      <button class="drawer-backdrop" type="button" data-close-drawer aria-label="${escapeHtml(t("main.drawer.close"))}"></button>
       <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="false" aria-labelledby="drawer-title">
         <header class="drawer-head">
           <div class="drawer-orb">${renderOrb({ state: job.orbState, vendor: job.vendor, provider: job.modelProvider, size: 40, key: `drawer:${job.id}` })}</div>
@@ -1366,7 +1382,7 @@ function drawerMarkup(): string {
             <h2 id="drawer-title" data-drawer-title>${escapeHtml(title)}</h2>
             <span class="drawer-badge mono orb-${stateClass}" data-drawer-badge>${escapeHtml(orbStatusLabel(job))}</span>
           </div>
-          <button class="drawer-close" type="button" data-close-drawer aria-label="关闭详情">×</button>
+          <button class="drawer-close" type="button" data-close-drawer aria-label="${escapeHtml(t("main.drawer.close"))}">×</button>
         </header>
         <div class="drawer-scroll" id="drawer-scroll">
           <div class="drawer-meta-grid mono">
@@ -1451,7 +1467,7 @@ function setClass(element: Element | null, className: string): void {
 }
 
 function inlineBatchTitle(): string {
-  if (state.batchScope === "all") return "全部批次";
+  if (state.batchScope === "all") return t("main.allBatches");
   return (
     scopedBatches().find((batch) => batch.id === state.activeBatchId)?.title ||
     state.activeProject.projectName ||
@@ -1463,19 +1479,22 @@ function inlineHealthMicro(): { text: string; tone: "good" | "warn" | "bad" | "m
   const health = state.dashboard?.healthSummary;
   if (!health) return { text: "", tone: "muted" };
   if (health.loopTrippedJobs > 0) {
-    return { text: `已熔断 · ${health.loopTrippedJobs}`, tone: "bad" };
+    return { text: t("main.health.tripped", { n: health.loopTrippedJobs }), tone: "bad" };
   }
   if (health.warningJobs > 0) {
-    return { text: `循环预警 · ${health.warningJobs}`, tone: "warn" };
+    return { text: t("main.health.warning", { n: health.warningJobs }), tone: "warn" };
   }
   const rate = normalizeRate(health.cacheHitRate);
   if (health.totalTokens > 0) {
     return {
-      text: `缓存 ${formatPercent(rate)} · ${formatTokens(health.totalTokens)}`,
+      text: t("main.health.cache", {
+        pct: formatPercent(rate),
+        tokens: formatTokens(health.totalTokens),
+      }),
       tone: cacheTone(rate),
     };
   }
-  return { text: `共 ${formatCount(health.totalJobs)} 任务`, tone: "good" };
+  return { text: t("main.health.jobs", { n: formatCount(health.totalJobs) }), tone: "good" };
 }
 
 function inlineHeaderMarkup(): string {
@@ -1508,7 +1527,7 @@ function patchInlineHeader(shell: HTMLElement): void {
 function ensureShell(): { shell: HTMLElement; stage: HTMLElement } {
   let shell = root.querySelector<HTMLElement>(".app-shell");
   if (!shell) {
-    root.innerHTML = `<div class="app-shell">${inlineHeaderMarkup()}<button class="refresh-btn" type="button" data-refresh-now aria-label="刷新" title="刷新">↻</button><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main><div id="drawer-mount"></div></div>`;
+    root.innerHTML = `<div class="app-shell">${inlineHeaderMarkup()}<button class="refresh-btn" type="button" data-refresh-now aria-label="${escapeHtml(t("main.refresh"))}" title="${escapeHtml(t("main.refresh"))}">↻</button><div class="canvas-banner-slot"></div><main class="aux-stage" id="canvas-stage"><svg class="flow-lines" aria-hidden="true" preserveAspectRatio="none"></svg></main><div id="drawer-mount"></div></div>`;
     shell = root.querySelector<HTMLElement>(".app-shell");
   }
   const stage = root.querySelector<HTMLElement>("#canvas-stage");
@@ -1569,7 +1588,7 @@ function applyNodeState(node: FlowNode<Job>): void {
   if (element.dataset.jobId !== job.id) element.dataset.jobId = job.id;
   if (element.dataset.vendor !== job.vendor) element.dataset.vendor = job.vendor;
   if (element.dataset.orbState !== job.orbState) element.dataset.orbState = job.orbState;
-  const aria = `查看 ${title}`;
+  const aria = t("main.viewJob", { title });
   if (element.getAttribute("aria-label") !== aria) element.setAttribute("aria-label", aria);
   if (element.getAttribute("title") !== title) element.setAttribute("title", title);
   setText(mounted.statusEl, orbStatusLabel(job));
@@ -1580,7 +1599,12 @@ function applyNodeState(node: FlowNode<Job>): void {
     mounted.gateEl.hidden = !gate;
     mounted.gateEl.className = gate ? `pill-gate is-${gate}` : "pill-gate";
     mounted.gateEl.textContent = gate ? gateSymbol(gate) : "";
-    if (gate) mounted.gateEl.setAttribute("title", `验收${gateLabel(gate)}`);
+    if (gate) {
+      mounted.gateEl.setAttribute(
+        "title",
+        t("main.verificationTitle", { status: gateLabel(gate) }),
+      );
+    }
   }
   if (mounted.loopEl) {
     mounted.loopEl.hidden = job.loopHealth === "ok";
@@ -1591,7 +1615,11 @@ function applyNodeState(node: FlowNode<Job>): void {
           ? "pill-loop is-warning"
           : "pill-loop";
     mounted.loopEl.textContent =
-      job.loopHealth === "tripped" ? "熔断" : job.loopHealth === "warning" ? "循环" : "";
+      job.loopHealth === "tripped"
+        ? t("main.loopTrippedShort")
+        : job.loopHealth === "warning"
+          ? t("main.loopWarningShort")
+          : "";
   }
   if (mounted.orb) {
     updateOrb(mounted.orb, {
@@ -1734,7 +1762,8 @@ function renderDrawer(): void {
         job.loopHealth === "tripped" ? "drawer-loop is-tripped" : "drawer-loop is-warning";
       setText(
         loopEl,
-        job.loopWarningReason || (job.loopHealth === "tripped" ? "循环已熔断" : "循环预警"),
+        job.loopWarningReason ||
+        (job.loopHealth === "tripped" ? t("main.loopTripped") : t("main.loopWarning")),
       );
     }
     const actionsEl = drawer.querySelector("[data-actions]");
@@ -2270,7 +2299,7 @@ function toolResultMessage(result: unknown): string {
     const value = record[key];
     if (typeof value === "string") parts.push(value);
   }
-  return parts.join(" ").trim() || "请求未成功完成";
+  return parts.join(" ").trim() || t("main.requestFailed");
 }
 
 
@@ -2374,7 +2403,7 @@ async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {
       commitDashboard(fallback.payload);
       return;
     }
-    if (manual) setNotice("暂时无法连接到调度器，正在保留当前画布。", "danger");
+    if (manual) setNotice(t("main.schedulerUnavailable"), "danger");
   } finally {
     state.polling = false;
     if (state.pendingDashboardOptions) {
@@ -2385,11 +2414,21 @@ async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {
   }
 }
 
+/**
+ * Read the last cockpit snapshot for a same-session first paint.
+ *
+ * The cached `settings` block is deliberately stripped: it is stale by
+ * definition and used to win over fresh backend settings (language, developer
+ * tools, hook guards) for a whole poll. Only session/context-derived visuals
+ * may be hydrated; settings always come from the live backend payload.
+ */
 function readCachedCockpit(): CockpitState | null {
   try {
     const raw = window.localStorage?.getItem("geminiron:cockpit:v1");
     if (!raw) return null;
-    return JSON.parse(raw) as CockpitState;
+    // Session/context visuals may hydrate, but the cached settings block is
+    // replaced by safe defaults: only the live backend payload may set them.
+    return sanitizeCachedCockpit(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -2628,14 +2667,22 @@ async function runJobAction(action: ActionName, job: Job): Promise<void> {
     if (result.isError) throw new Error(toolResultMessage(result));
     const payload = asRecord(parseToolResult(result));
     if (payload.error || payload.applied === false || payload.cleaned === false) {
-      setNotice(asString(first(payload.error, payload.message), "调度器没有应用这次操作。"), "danger");
+      setNotice(
+      asString(first(payload.error, payload.message), t("main.actionNotApplied")),
+      "danger",
+    );
     } else {
-      const label = action === "cancel" ? "任务已取消" : action === "merge_worktree" ? "改动已合并" : "工作区已清理";
+      const label =
+      action === "cancel"
+        ? t("main.cancelled")
+        : action === "merge_worktree"
+          ? t("main.merged")
+          : t("main.cleaned");
       setNotice(label, "success");
     }
     await fetchDashboard({ manual: true });
   } catch (error) {
-    setNotice(`操作失败：${describeError(error)}`, "danger");
+    setNotice(t("main.actionFailed", { error: describeError(error) }), "danger");
   } finally {
     state.busyActions.delete(key);
     refreshView();
@@ -2681,14 +2728,14 @@ async function runRetry(job: Job): Promise<void> {
       content: [
         {
           type: "text",
-          text: `请重试任务「${jobTitle(job)}」，保持目标与约束不变，并说明上次失败的原因。`,
+          text: t("main.retryPrompt", { title: jobTitle(job) }),
         },
       ],
     });
     if (result.isError) throw new Error("Host rejected the retry request.");
-    setNotice("已请求重新执行该任务。", "success");
+    setNotice(t("main.retryRequested"), "success");
   } catch (error) {
-    setNotice(`重试失败：${describeError(error)}`, "danger");
+    setNotice(t("main.retryFailed", { error: describeError(error) }), "danger");
   } finally {
     state.busyActions.delete(key);
     refreshView();
@@ -2707,14 +2754,18 @@ async function requestCrossReview(job: Job): Promise<void> {
       content: [
         {
           type: "text",
-          text: `请由 AGY 调度一个与 ${vendorLabel(job.vendor)} 不同的执行器，对已完成任务「${jobTitle(job)}」（job_id: ${job.id}）进行独立交叉审查。请重点检查实现正确性、回归风险、验收证据与改动范围，并回传结构化 review 结论。`,
+          text: t("main.crossReviewPrompt", {
+        vendor: vendorLabel(job.vendor),
+        title: jobTitle(job),
+        id: job.id,
+      }),
         },
       ],
     });
     if (result.isError) throw new Error("Host rejected the cross-review request.");
-    setNotice("已请求 AGY 调度独立交叉审查。", "success");
+    setNotice(t("main.crossReviewRequested"), "success");
   } catch (error) {
-    setNotice(`交叉审查请求失败：${describeError(error)}`, "danger");
+    setNotice(t("main.crossReviewFailed", { error: describeError(error) }), "danger");
   } finally {
     state.busyActions.delete(key);
     refreshView();
@@ -2878,6 +2929,11 @@ function adoptOpenResultSession(
 }
 
 async function boot(): Promise<void> {
+  // First paint must use the stored language immediately: waiting for the
+  // host/tool snapshot would flash the default locale (and a `zh` <-> `en`
+  // repaint) on every open. The backend snapshot then re-applies the
+  // authoritative setting through the cockpit controller.
+  applyStoredLanguageOnBoot();
   // A cached snapshot is only safe to paint when the host/tool input has
   // already pinned that exact conversation. Auto-follow must never flash
   // another session's Star Map, so it starts from the clean loading state.
@@ -2919,7 +2975,9 @@ async function boot(): Promise<void> {
   try {
     await app.connect();
   } catch (error) {
-    state.toolError = `无法连接宿主：${error instanceof Error ? error.message : String(error)}`;
+    state.toolError = t("main.hostConnectFailed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     render();
     return;
   }

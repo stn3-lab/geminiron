@@ -23,7 +23,8 @@ import {
   findAttentionDismissal,
   readAttentionDismissed,
 } from "./attention";
-import { readUnifiedSettings } from "./settings";
+import { readUnifiedSettings, resetUnifiedSettings } from "./settings";
+import { syncAllSidebarTitles } from "./sidebar_title";
 import {
   detectBrainActivitySync,
   type BrainActivitySource,
@@ -1703,10 +1704,12 @@ function cockpitContext(
     total_tokens: asInt(context.total_used_tokens),
     window_limit: asInt(context.window_limit),
     used_pct: asNumber(context.used_pct),
+    // Derived from the live percentage threshold; the retired
+    // `compact_warn_tokens` legacy setting is never consulted.
     warn_tokens:
       windowLimit > 0
         ? Math.max(0, roundHalfEven(windowLimit * (warnPct / 100)))
-        : asInt(settings.compact_warn_tokens, 150_000),
+        : 0,
     cache_hit_rate: asNumber(turnSummary.latest_cache_hit_rate),
     is_latest_cold_start: Boolean(turnSummary.latest_is_cold_start),
     idle_sec: Math.max(0, asNumber(context.idle_sec)),
@@ -3321,11 +3324,37 @@ export class CockpitHttpBridge {
           diffMaxLines: asInt(body.diff_max_lines, 250),
           logTailLines: asInt(body.log_tail_lines, 80),
         });
-      } else if (action === "update_settings" || action === "update_monitor_settings") {
-        if (!isDict(body.settings)) {
+      } else if (
+        action === "update_settings" ||
+        action === "update_monitor_settings" ||
+        action === "reset_settings"
+      ) {
+        if ("reset" in body && typeof body.reset !== "boolean") {
+          throw new Error("reset must be a boolean.");
+        }
+        const wantsReset =
+          action === "reset_settings" ||
+          body.reset === true ||
+          (isDict(body.settings) && body.settings.reset === true);
+        if (!wantsReset && !isDict(body.settings)) {
           throw new Error("settings must be an object.");
         }
-        result = this.contextMonitor.updateSettings(body.settings);
+        if (wantsReset) {
+          resetUnifiedSettings(this.jobManager.stateDir, {
+            env: this.jobManager.environment(),
+            pluginRoot: this.pluginRoot,
+          });
+          result = this.contextMonitor.loadSettings();
+        } else {
+          result = this.contextMonitor.updateSettings(body.settings);
+        }
+        // A sidebar-title toggle (or a reset that clears it) must take effect
+        // immediately; pass the bridge's manager env, not bare process.env.
+        if (wantsReset || (isDict(body.settings) && "sidebar_title_status" in body.settings)) {
+          void syncAllSidebarTitles(this.jobManager.stateDir, {
+            env: this.jobManager.environment(),
+          }).catch(() => undefined);
+        }
       } else if (action === "probe_executors") {
         const capabilities = await probeEnvironmentCapabilitiesAsync({
           forceRefresh: true,
@@ -3382,8 +3411,16 @@ export class CockpitHttpBridge {
       this.sendJson(req, res, 200, {
         ok: true,
         action,
-        ...(action === "update_settings" || action === "update_monitor_settings"
-          ? { settings: state.settings }
+        ...(action === "update_settings" ||
+        action === "update_monitor_settings" ||
+        action === "reset_settings"
+          ? {
+              settings: state.settings,
+              reset:
+                action === "reset_settings" ||
+                body.reset === true ||
+                (isDict(body.settings) && body.settings.reset === true),
+            }
           : {}),
         ...(action === "dismiss_attention" ? { dismissed: result } : {}),
         result,

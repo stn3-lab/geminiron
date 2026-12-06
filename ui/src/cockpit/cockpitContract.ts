@@ -14,6 +14,7 @@
  * Internal Git plumbing (worktrees, branches, merges) never appears here.
  */
 
+import { t } from "../i18n";
 import { normalizeOrbState, vendorFrom } from "../orbs";
 import type { OrbState, OrbVendor } from "../orbs";
 import { normalizeProvider } from "../orbs";
@@ -364,6 +365,10 @@ export interface CockpitEnvOverrides {
   delegationGranularity?: string;
   /** Env var name that currently locks the default-executor control. */
   defaultExecutor?: string;
+  /** Env var name that currently locks the strict-delegation guard. */
+  strictDelegate?: string;
+  /** Env var name that currently locks the poll guard. */
+  pollGuardEnabled?: string;
   /** Env var name that currently locks the sidebar-title-status control. */
   sidebarTitleStatus?: string;
 }
@@ -371,6 +376,10 @@ export interface CockpitEnvOverrides {
 export interface CockpitUiSettings {
   delegationGranularity: CockpitGranularity;
   defaultExecutor: string;
+  /** Hook guard: deny direct AGY code edits while delegating (default true). */
+  strictDelegate: boolean;
+  /** Hook guard: block raw executor log reads and poll loops (default true). */
+  pollGuardEnabled: boolean;
   contextWarnPct: number;
   contextCriticalPct: number;
   ttlWarningEnabled: boolean;
@@ -468,12 +477,12 @@ export function standaloneReadinessHint(
   if (state.lifecycle !== "idle") return null;
   return hasDispatchExecutor(state.capabilities)
     ? null
-    : "仅上下文监控 · 未检测到 dsh / claude / codex CLI";
+    : t("cockpit.standalone");
 }
 
 /** Clearer takeover copy shared by the quick action and node cards. */
-export const TAKEOVER_LABEL = "交由大脑修复";
-export const TAKEOVER_TITLE = "发送诊断与修复指令给 AGY 主大脑接手当前任务";
+export const TAKEOVER_LABEL = t("cockpit.takeoverLabel");
+export const TAKEOVER_TITLE = t("cockpit.takeoverTitle");
 
 export interface CockpitJobDetails {
   summary?: string;
@@ -497,6 +506,8 @@ export interface CockpitAdapter {
   openFile?(path: string, cwd?: string | null): Promise<void>;
   /** Persist a partial unified settings patch (`update_settings`). */
   updateSettings?(patch: Record<string, unknown>): Promise<CockpitSettingsSaveResult | void>;
+  /** Restore every non-env-locked default (`reset_settings`). */
+  resetSettings?(): Promise<CockpitSettingsSaveResult | void>;
   /** Bypass the capability cache and refresh local agent status. */
   probeExecutors?(): Promise<CockpitExecutorStatus[]>;
   /** Dismiss an unresolved attention item (`dismiss_attention`). */
@@ -918,7 +929,7 @@ function readJob(value: unknown): JobView | null {
         return firstText(pick(rec(dependency), "job_id", "jobId", "id"));
       })
       .filter(Boolean),
-    title: firstText(pick(job, "task_title", "taskTitle", "title"), "执行任务"),
+    title: firstText(pick(job, "task_title", "taskTitle", "title"), t("cockpit.taskDefault")),
     batchId: firstText(pick(job, "batch_id", "batchId")),
     executor: (str(pick(job, "executor", "agent")) || "dsh").toLowerCase(),
     vendor: vendorFrom(str(pick(job, "vendor", "executor", "agent"))),
@@ -935,7 +946,7 @@ function readJob(value: unknown): JobView | null {
     ),
     activity:
       activity ||
-      (status === "unknown" ? "等待调度" : ""),
+      (status === "unknown" ? t("cockpit.waitingDispatch") : ""),
     startedAt: stamp(pick(job, "started_at", "startedAt", "created_at", "createdAt")),
     finishedAt: stamp(pick(job, "finished_at", "finishedAt", "ended_at", "endedAt")),
     checks: readChecks(verification.checks),
@@ -977,10 +988,10 @@ function readJob(value: unknown): JobView | null {
  * ------------------------------------------------------------------ */
 
 const GATE_DEFS = [
-  { key: "unit", name: "tests", label: "单测", re: /unit|test|spec|vitest|jest|pytest|单测|测试/i },
-  { key: "type", name: "typecheck", label: "类型检查", re: /type|tsc|类型/i },
-  { key: "build", name: "build", label: "构建", re: /build|bundle|compile|构建/i },
-  { key: "scope", name: "diff_scope", label: "范围", re: /scope|path|diff|range|范围/i },
+  { key: "unit", name: "tests", labelKey: "cockpit.gate.unit", re: /unit|test|spec|vitest|jest|pytest|单测|测试/i },
+  { key: "type", name: "typecheck", labelKey: "cockpit.gate.type", re: /type|tsc|类型/i },
+  { key: "build", name: "build", labelKey: "cockpit.gate.build", re: /build|bundle|compile|构建/i },
+  { key: "scope", name: "diff_scope", labelKey: "cockpit.gate.scope", re: /scope|path|diff|range|范围/i },
 ] as const;
 
 function gateStatus(value: string): CockpitGateStatus {
@@ -998,7 +1009,7 @@ function gatesFor(job: JobView): CockpitGate[] {
     return {
       key: def.key,
       name: match?.name || def.name,
-      label: def.label,
+      label: t(def.labelKey),
       status: match ? gateStatus(match.status) : "missing",
     };
   });
@@ -1022,7 +1033,9 @@ function reviewFor(job: JobView): CockpitReview | null {
           : "none";
   if (normalized === "none" && !job.review?.crossReviewed && !job.review?.reviewer) return null;
   const implementer = vendorLabel(job.vendor);
-  const reviewer = job.review.reviewer ? humanExecutor(job.review.reviewer) : "审查者";
+  const reviewer = job.review.reviewer
+    ? humanExecutor(job.review.reviewer)
+    : t("cockpit.reviewer");
   return {
     status: normalized,
     summary: job.review.summary,
@@ -1127,12 +1140,12 @@ function gateDetailText(job: JobView): string {
   if (isScope) {
     const outside = job.diffScope?.outside ?? [];
     return outside.length
-      ? `改动范围超出预期目录（${outside.slice(0, 3).join("、")}）`
-      : "改动范围需要确认";
+      ? t("cockpit.scopeOutside", { paths: outside.slice(0, 3).join(", ") })
+      : t("cockpit.scopeConfirm");
   }
   if (check?.detail) return check.detail;
-  if (job.review?.status === "rejected") return "审查打回";
-  return "有验收项需要你确认";
+  if (job.review?.status === "rejected") return t("cockpit.reviewRejected");
+  return t("cockpit.gateConfirm");
 }
 
 /**
@@ -1203,36 +1216,40 @@ function providerFromValues(provider: string, model: string, executor: string): 
 }
 
 function brainPillFor(lifecycle: CockpitLifecycle): string {
-  if (lifecycle === "tripped") return "已停止派发";
-  if (lifecycle === "warn") return "协调卡点中";
-  if (lifecycle === "running") return "等待汇报 · 0 Token";
-  if (lifecycle === "done") return "本轮已汇总";
-  return "待命";
+  return t(`cockpit.brainPill.${lifecycle}`);
 }
 
 function nodePill(job: JobView): string {
-  if (job.loopHealth === "tripped") return "已熔断";
-  if (isFailed(job)) return "失败";
-  if (gateFailed(job)) return "验收未通过";
-  if (isIdleStalled(job)) return "卡顿";
-  if (isLoopWarning(job)) return "循环告警";
-  if (gateWarn(job)) return "门禁提醒";
-  if (isDone(job)) return "✓ 已通过";
-  if (job.orbState === "verifying" || job.stage === "verify") return "验证中";
-  if (isRunning(job)) return "执行中";
-  return "排队中";
+  if (job.loopHealth === "tripped") return t("cockpit.nodePill.tripped");
+  if (isFailed(job)) return t("cockpit.nodePill.failed");
+  if (gateFailed(job)) return t("cockpit.nodePill.gateFailed");
+  if (isIdleStalled(job)) return t("cockpit.nodePill.stalled");
+  if (isLoopWarning(job)) return t("cockpit.nodePill.loopWarn");
+  if (gateWarn(job)) return t("cockpit.nodePill.gateWarn");
+  if (isDone(job)) return t("cockpit.nodePill.passed");
+  if (job.orbState === "verifying" || job.stage === "verify") {
+    return t("cockpit.nodePill.verifying");
+  }
+  if (isRunning(job)) return t("cockpit.nodePill.running");
+  return t("cockpit.nodePill.queued");
 }
 
 function nodeActivity(job: JobView): string {
   if (job.activity) return job.activity;
-  if (job.loopHealth === "tripped") return "连续多轮没有进展，已停止并等待处理。";
-  if (isIdleStalled(job)) return `已 ${formatCompact(job.idleSec)} 没有新的输出，正在等待下一步。`;
-  if (isLoopWarning(job)) return "连续多轮报错或已到轮次上限，已提醒等待处理。";
-  if (gateFailed(job)) return `验收未通过：${gateDetailText(job)}。`;
-  if (gateWarn(job)) return `门禁提醒：${gateDetailText(job)}。`;
-  if (isDone(job)) return "全部验收项通过，结果已交回大脑汇总。";
-  if (isRunning(job)) return "正在执行，进度会自动刷新。";
-  return "等待上游任务完成后开始。";
+  if (job.loopHealth === "tripped") return t("cockpit.nodeActivity.tripped");
+  if (isIdleStalled(job)) {
+    return t("cockpit.nodeActivity.stalled", { idle: formatCompact(job.idleSec) });
+  }
+  if (isLoopWarning(job)) return t("cockpit.nodeActivity.loopWarn");
+  if (gateFailed(job)) {
+    return t("cockpit.nodeActivity.gateFailed", { detail: gateDetailText(job) });
+  }
+  if (gateWarn(job)) {
+    return t("cockpit.nodeActivity.gateWarn", { detail: gateDetailText(job) });
+  }
+  if (isDone(job)) return t("cockpit.nodeActivity.done");
+  if (isRunning(job)) return t("cockpit.nodeActivity.running");
+  return t("cockpit.nodeActivity.waiting");
 }
 
 /** Chronological rounds of one resume/retry chain. */
@@ -1371,8 +1388,8 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
   const nodes: CockpitNode[] = [
     {
       id: "brain",
-      title: "AGY 大脑",
-      subtitle: "规划与汇总",
+      title: t("cockpit.brainTitle"),
+      subtitle: t("cockpit.brainSubtitle"),
       vendor: "agy",
       provider: "google",
       model: "gemini",
@@ -1391,14 +1408,7 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       attemptCount: 1,
       attempts: [],
       activity: "",
-      note:
-        lifecycle === "running"
-          ? "产品规划与调度中枢 · 零 Token 后台等待批次结果。"
-          : lifecycle === "tripped"
-            ? "已停止派发新任务 · 等待你决定是否接管修复。"
-            : lifecycle === "done"
-              ? "本轮结果已汇总 · 随时可以开始下一批需求。"
-              : "产品规划与调度中枢 · 随时待命。",
+      note: t(`cockpit.brainDetail.${lifecycle}`),
       gates: [],
       review: null,
       files: [],
@@ -1468,7 +1478,7 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
   const reviews = workers.map((chain) => reviewFor(chain.latest));
   const hasReview = reviews.some((review) => review !== null);
   let reviewTone: CockpitTone = "queued";
-  let reviewPill = "待审查";
+  let reviewPill = t("cockpit.reviewPill.pending");
   let reviewOrb: OrbState = "queued";
   if (hasReview) {
     const rejected = reviews.some((review) => review?.status === "rejected");
@@ -1476,23 +1486,27 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
     const approved = reviews.every((review) => review === null || review.status === "approved");
     if (rejected) {
       reviewTone = "fail";
-      reviewPill = "打回";
+      reviewPill = t("cockpit.reviewPill.rejected");
       reviewOrb = "failed";
     } else if (pending) {
       reviewTone = "verify";
-      reviewPill = "审查中";
+      reviewPill = t("cockpit.reviewPill.reviewing");
       reviewOrb = "verifying";
     } else if (approved) {
       reviewTone = "pass";
-      reviewPill = "✓ 已通过";
+      reviewPill = t("cockpit.reviewPill.approved");
       reviewOrb = "completed";
     }
     const reviewerEngine = reviewerEngineFor(workers.map((chain) => chain.latest));
     const crossReviewed = reviews.some((review) => review?.crossReviewed === true);
     nodes.push({
       id: "review",
-      title: crossReviewed ? "跨引擎审查" : "审查",
-      subtitle: crossReviewed ? "独立复核" : "同引擎复核",
+      title: crossReviewed
+        ? t("cockpit.review.title.cross")
+        : t("cockpit.review.title.single"),
+      subtitle: crossReviewed
+        ? t("cockpit.review.subtitle.cross")
+        : t("cockpit.review.subtitle.single"),
       vendor: reviewerEngine,
       provider: providerFor({ vendor: reviewerEngine, modelProvider: "", model: "" }),
       model: "",
@@ -1511,7 +1525,8 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       attemptCount: 1,
       attempts: [],
       activity: "",
-      note: reviews.find((review) => review?.summary)?.summary || "独立复核实现正确性与回归风险。",
+      note:
+        reviews.find((review) => review?.summary)?.summary || t("cockpit.review.note"),
       gates: [],
       review: null,
       files: [],
@@ -1756,7 +1771,11 @@ function readTopologyNodes(value: unknown, jobs: readonly JobView[], lifecycle: 
       const attemptCount = Math.max(1, attempts.length, explicitAttempts ?? 0, chain?.attemptCount ?? 0);
       return {
         id: canonicalId,
-        title: firstText(pick(node, "title", "name"), source?.title, "执行节点"),
+        title: firstText(
+      pick(node, "title", "name"),
+      source?.title,
+      t("cockpit.nodeDefault"),
+    ),
         subtitle: firstText(pick(node, "subtitle", "cap"), source ? vendorLabel(source.vendor) : firstText(pick(node, "executor"), "")),
         vendor: vendorFrom(firstText(pick(node, "vendor"), pick(node, "executor"), source?.executor)),
         provider: source
@@ -1792,7 +1811,7 @@ function readTopologyNodes(value: unknown, jobs: readonly JobView[], lifecycle: 
         attemptCount,
         attempts,
         activity: calmBrain
-          ? "产品规划与调度中枢 · 零 Token 后台等待批次结果。"
+          ? t("cockpit.brainActivity.working")
           : firstText(pick(node, "activity"), source?.activity),
         note: firstText(pick(node, "note", "detail"), ""),
         gates: source ? gatesFor(source) : [],
@@ -1891,13 +1910,17 @@ function foldTopologyNodes(
  * Context & savings
  * ------------------------------------------------------------------ */
 
-const SEGMENT_LABELS: Record<CockpitSegmentKey, string> = {
-  system: "系统提示",
-  tools: "内置工具",
-  mcp: "MCP & Skills",
-  rules: "规则与记忆",
-  history: "对话历史",
+const SEGMENT_LABEL_KEYS: Record<CockpitSegmentKey, string> = {
+  system: "cockpit.system",
+  tools: "cockpit.tools",
+  mcp: "cockpit.mcp",
+  rules: "cockpit.rules",
+  history: "cockpit.history",
 };
+
+function segmentLabel(key: CockpitSegmentKey): string {
+  return t(SEGMENT_LABEL_KEYS[key]);
+}
 
 const SEGMENT_ORDER: CockpitSegmentKey[] = ["system", "tools", "mcp", "rules", "history"];
 
@@ -1933,7 +1956,7 @@ function readSegments(context: Json, tokens: number, windowLimit: number): Cockp
     if (!key) continue;
     const bucketTokens = num(pick(bucket, "tokens")) ?? 0;
     const pctValue = pct100(pick(bucket, "pct")) ?? (windowLimit > 0 ? (bucketTokens / windowLimit) * 100 : 0);
-    items.push({ key, label: SEGMENT_LABELS[key], pct: pctValue, tokens: bucketTokens });
+    items.push({ key, label: segmentLabel(key), pct: pctValue, tokens: bucketTokens });
   }
   const legacy = rec(pick(context, "segments", "segs"));
   if (items.length === 0 && Object.keys(legacy).length > 0) {
@@ -1949,11 +1972,11 @@ function readSegments(context: Json, tokens: number, windowLimit: number): Cockp
       const key = mapping[rawKey.toLowerCase()];
       if (!key) continue;
       const pctValue = pct(rawValue) ?? 0;
-      items.push({ key, label: SEGMENT_LABELS[key], pct: pctValue, tokens: Math.round((tokens * pctValue) / 100) });
+      items.push({ key, label: segmentLabel(key), pct: pctValue, tokens: Math.round((tokens * pctValue) / 100) });
     }
   }
   if (items.length === 0 && tokens > 0) {
-    items.push({ key: "history", label: SEGMENT_LABELS.history, pct: windowLimit > 0 ? (tokens / windowLimit) * 100 : 0, tokens });
+    items.push({ key: "history", label: segmentLabel("history"), pct: windowLimit > 0 ? (tokens / windowLimit) * 100 : 0, tokens });
   }
   return mergeSegments(items);
 }
@@ -1969,7 +1992,7 @@ function readSessionTurns(context: Json): CockpitTurn[] {
           newTokens: 0,
           cold: false,
           expected: true,
-          label: firstText(pick(turn, "label"), "压缩检查点"),
+          label: firstText(pick(turn, "label"), t("cockpit.checkpoint")),
         };
       }
       const hit = pct(pick(turn, "cache_hit_rate", "cacheHitRate", "hit"));
@@ -1990,7 +2013,10 @@ function readSessionTurns(context: Json): CockpitTurn[] {
         ),
         cold: bool(pick(turn, "is_cold_start", "isColdStart")),
         expected: kind === "checkpoint" || bool(pick(turn, "expected")),
-        label: firstText(pick(turn, "label"), `第 ${num(pick(turn, "turn_number", "turnNumber")) ?? 0} 轮`),
+        label: firstText(
+          pick(turn, "label"),
+          t("cockpit.turn", { n: num(pick(turn, "turn_number", "turnNumber")) ?? 0 }),
+        ),
       };
     })
     .filter((turn): turn is CockpitTurn => turn !== null)
@@ -2161,12 +2187,20 @@ function readEnvOverrides(source: Json, settings: Json): CockpitEnvOverrides {
     pick(value, "delegation_granularity", "delegationGranularity"),
   );
   const executor = firstText(pick(value, "default_executor", "defaultExecutor"));
+  const strictDelegate = firstText(
+    pick(value, "strict_delegate", "strictDelegate"),
+  );
+  const pollGuard = firstText(
+    pick(value, "poll_guard_enabled", "pollGuardEnabled"),
+  );
   const sidebar = firstText(
     pick(value, "sidebar_title_status", "sidebarTitleStatus"),
   );
   return {
     ...(granularity ? { delegationGranularity: granularity } : {}),
     ...(executor ? { defaultExecutor: executor } : {}),
+    ...(strictDelegate ? { strictDelegate } : {}),
+    ...(pollGuard ? { pollGuardEnabled: pollGuard } : {}),
     ...(sidebar ? { sidebarTitleStatus: sidebar } : {}),
   };
 }
@@ -2190,6 +2224,8 @@ function normalizeSettings(source: Json, context: CockpitContext): CockpitUiSett
     ),
     defaultExecutor:
       firstText(pick(raw, "default_executor", "defaultExecutor"), pick(source, "default_executor", "defaultExecutor"), "dsh").toLowerCase(),
+    strictDelegate: raw.strict_delegate === undefined ? true : bool(pick(raw, "strict_delegate", "strictDelegate"), true),
+    pollGuardEnabled: raw.poll_guard_enabled === undefined ? true : bool(pick(raw, "poll_guard_enabled", "pollGuardEnabled"), true),
     contextWarnPct: Math.round(thresholds.warn),
     contextCriticalPct: Math.round(thresholds.critical),
     ttlWarningEnabled: raw.ttl_warning_enabled === undefined ? true : bool(pick(raw, "ttl_warning_enabled", "ttlWarningEnabled")),
@@ -2216,6 +2252,43 @@ function normalizeSettings(source: Json, context: CockpitContext): CockpitUiSett
           ),
     envOverrides: readEnvOverrides(source, raw),
   };
+}
+
+/**
+ * Normalize an arbitrary settings response (snake_case or camelCase) into the
+ * cockpit's `CockpitUiSettings` shape. Unknown/raw keys are dropped so a bridge
+ * or reset response can never pollute the strongly-typed UI settings object.
+ */
+export function normalizeSettingsPatch(value: unknown): Partial<CockpitUiSettings> {
+  const raw = rec(value);
+  const out: Partial<CockpitUiSettings> = {};
+  const granularity = str(pick(raw, "delegation_granularity", "delegationGranularity"));
+  if (granularity === "coarse" || granularity === "balanced" || granularity === "fine") {
+    out.delegationGranularity = granularity;
+  }
+  const executor = firstText(pick(raw, "default_executor", "defaultExecutor"));
+  if (executor) out.defaultExecutor = executor.toLowerCase();
+  const strict = pick(raw, "strict_delegate", "strictDelegate");
+  if (typeof strict === "boolean") out.strictDelegate = strict;
+  const pollGuard = pick(raw, "poll_guard_enabled", "pollGuardEnabled");
+  if (typeof pollGuard === "boolean") out.pollGuardEnabled = pollGuard;
+  const warn = num(pick(raw, "context_warn_pct", "contextWarnPct"));
+  if (warn !== null) out.contextWarnPct = Math.round(warn);
+  const critical = num(pick(raw, "context_critical_pct", "contextCriticalPct"));
+  if (critical !== null) out.contextCriticalPct = Math.round(critical);
+  const ttlEnabled = pick(raw, "ttl_warning_enabled", "ttlWarningEnabled");
+  if (typeof ttlEnabled === "boolean") out.ttlWarningEnabled = ttlEnabled;
+  const ttlMinutes = num(pick(raw, "ttl_warning_minutes", "ttlWarningMinutes"));
+  if (ttlMinutes !== null) out.ttlWarningMinutes = Math.round(ttlMinutes);
+  const language = str(pick(raw, "language"));
+  if (language === "auto" || language === "zh" || language === "en") out.language = language;
+  const developer = pick(raw, "developer_tools_enabled", "developerToolsEnabled");
+  if (typeof developer === "boolean") out.developerToolsEnabled = developer;
+  const sidebar = pick(raw, "sidebar_title_status", "sidebarTitleStatus");
+  if (typeof sidebar === "boolean") out.sidebarTitleStatus = sidebar;
+  const theme = str(pick(raw, "theme"));
+  if (theme === "auto" || theme === "light" || theme === "dark") out.theme = theme;
+  return out;
 }
 
 const BRAIN_STATES = new Set<CockpitBrainState>(["idle", "working", "warning", "error"]);
@@ -2466,9 +2539,9 @@ function normalizeLedger(source: Json, jobs: readonly JobView[], context: Cockpi
   if (!savedNote) {
     if (brainTokens !== null && localTokens > 0 && brainTokens + localTokens > 0) {
       const share = Math.round((localTokens / (brainTokens + localTokens)) * 100);
-      savedNote = `本地执行器已承接 ${share}% 执行期读写上下文，主会话仅保留决策与验收。`;
+      savedNote = t("cockpit.savedShare", { share });
     } else {
-      savedNote = "本地执行器在隔离环境中完成读写与测试，主会话只接收验收结论。";
+      savedNote = t("cockpit.savedLocal");
     }
   }
   return {
@@ -2536,8 +2609,11 @@ function pulseFor(lifecycle: CockpitLifecycle, jobs: readonly JobView[], nodes: 
   if (lifecycle === "tripped") {
     const count = Math.max(1, jobs.filter((job) => job.loopHealth === "tripped" || isFailed(job) || gateFailed(job)).length);
     return {
-      text: `▲ ${count} 异常熔断${name ? ` · ${first?.title ?? ""}` : ""}`,
-      tip: `${name} 已停止，验收项未通过。可以查看日志尾，或让大脑接管修复。`,
+      text: t("cockpit.pulse.failureText", {
+        n: count,
+        name: name ? ` · ${first?.title ?? ""}` : "",
+      }),
+      tip: t("cockpit.pulse.failureTip", { name }),
     };
   }
   if (lifecycle === "warn") {
@@ -2546,41 +2622,60 @@ function pulseFor(lifecycle: CockpitLifecycle, jobs: readonly JobView[], nodes: 
       const target = stalled[0];
       const idle = formatCompact(target.idleSec);
       return {
-        text: `▲ ${stalled.length} 卡顿 ${idle}${target ? ` · ${target.title}` : ""}`,
-        tip: `${vendorLabel(target.vendor)} · ${target.title} 已 ${idle} 没有新的输出，建议查看日志尾。`,
+        text: t("cockpit.pulse.stalledText", {
+          n: stalled.length,
+          idle,
+          target: target ? ` · ${target.title}` : "",
+        }),
+        tip: t("cockpit.pulse.stalledTip", {
+          vendor: vendorLabel(target.vendor),
+          title: target.title,
+          idle,
+        }),
       };
     }
     const loopWarn = jobs.filter(isLoopWarning);
     if (loopWarn.length > 0) {
       const target = loopWarn[0];
       return {
-        text: `▲ ${loopWarn.length} 循环告警${target ? ` · ${target.title}` : ""}`,
-        tip: `${vendorLabel(target.vendor)} · ${target.title} 连续多轮报错或已到轮次上限，建议查看日志尾后接管。`,
+        text: t("cockpit.pulse.loopText", {
+          n: loopWarn.length,
+          target: target ? ` · ${target.title}` : "",
+        }),
+        tip: t("cockpit.pulse.loopTip", {
+          vendor: vendorLabel(target.vendor),
+          title: target.title,
+        }),
       };
     }
     const gateJobs = jobs.filter(gateWarn);
     const count = Math.max(1, gateJobs.length);
     const target = gateJobs[0] ?? first;
     return {
-      text: `▲ ${count} 项门禁提醒${target ? ` · ${target.title}` : ""}`,
-      tip: target ? `门禁提醒：${gateDetailText(target)}。可查看日志尾或让大脑接管修复。` : "有验收项需要关注。",
+      text: t("cockpit.pulse.gateText", {
+        n: count,
+        target: target ? ` · ${target.title}` : "",
+      }),
+      tip: target
+        ? t("cockpit.pulse.gateTip", { detail: gateDetailText(target) })
+        : t("cockpit.pulse.gateTipNone"),
     };
   }
   if (lifecycle === "running") {
     const running = jobs.filter(isRunning).length || workers.length;
     return {
-      text: `推进中 · ${running} 项运行中`,
-      tip: `正在执行 ${running} 个节点；完成后会自动汇总门禁与审查结果。`,
+      text: t("cockpit.pulse.runningText", { n: running }),
+      tip: t("cockpit.pulse.runningTip", { n: running }),
     };
   }
   if (lifecycle === "done") {
     const passed = jobs.filter(isDone).length || workers.length;
     return {
-      text: `一切正常 · 已完成 ${passed} 项`,
-      tip: "全部节点完成并通过验收，结果已交回大脑汇总。",
+      text: t("cockpit.pulse.doneText", { n: passed }),
+      tip: t("cockpit.pulse.doneTip"),
     };
   }
-  return { text: "待命 · 就绪调度", tip: "提出需求后会按当前粒度自动拆解并派发执行器。" };
+  return { text: t("cockpit.pulse.idleText"), tip: t("cockpit.pulse.idleTip") };
 }
 
 function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): CockpitHotspot | null {
@@ -2600,16 +2695,21 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
     candidates.find(isFailed) ??
     candidates.find(gateFailed);
   if (failed) {
-    const reason = failed.loopHealth === "tripped"
-      ? "连续多轮没有进展，已停止执行"
-      : gateFailed(failed)
-        ? `验收未通过：${gateDetailText(failed)}`
-        : "执行失败或验收未通过";
+    const reason =
+      failed.loopHealth === "tripped"
+        ? t("cockpit.failureReason.tripped")
+        : gateFailed(failed)
+          ? t("cockpit.failureReason.gate", { detail: gateDetailText(failed) })
+          : t("cockpit.failureReason.failed");
     return {
       jobId: failed.id,
       danger: true,
       title: failed.title,
-      text: `${vendorLabel(failed.vendor)}（${failed.title}）${reason}；可以查看日志尾，或让大脑接管修复。`,
+      text: t("cockpit.failureTip.failed", {
+        vendor: vendorLabel(failed.vendor),
+        title: failed.title,
+        reason,
+      }),
     };
   }
   const stalled = candidates.find(isIdleStalled);
@@ -2618,7 +2718,11 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
       jobId: stalled.id,
       danger: false,
       title: stalled.title,
-      text: `${vendorLabel(stalled.vendor)}（${stalled.title}）已 ${formatCompact(stalled.idleSec)} 没有新的输出，建议查看日志尾确认是否卡住。`,
+      text: t("cockpit.failureTip.stalled", {
+        vendor: vendorLabel(stalled.vendor),
+        title: stalled.title,
+        idle: formatCompact(stalled.idleSec),
+      }),
     };
   }
   const loopWarn = candidates.find(isLoopWarning);
@@ -2627,7 +2731,10 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
       jobId: loopWarn.id,
       danger: false,
       title: loopWarn.title,
-      text: `${vendorLabel(loopWarn.vendor)}（${loopWarn.title}）连续多轮报错或已到轮次上限，建议查看日志尾后接管。`,
+      text: t("cockpit.failureTip.loop", {
+        vendor: vendorLabel(loopWarn.vendor),
+        title: loopWarn.title,
+      }),
     };
   }
   const gateJob = candidates.find(gateWarn);
@@ -2636,7 +2743,11 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
       jobId: gateJob.id,
       danger: false,
       title: gateJob.title,
-      text: `${vendorLabel(gateJob.vendor)}（${gateJob.title}）门禁提醒：${gateDetailText(gateJob)}。`,
+      text: t("cockpit.failureTip.gate", {
+        vendor: vendorLabel(gateJob.vendor),
+        title: gateJob.title,
+        detail: gateDetailText(gateJob),
+      }),
     };
   }
   return null;
@@ -2667,12 +2778,21 @@ function hotspotFromPayload(
 
 function progressFor(lifecycle: CockpitLifecycle, nodes: readonly CockpitNode[]): string {
   const workers = nodes.filter((node) => node.col === 1);
-  if (workers.length === 0) return "本轮暂无活跃节点 · 随时待命";
+  if (workers.length === 0) return t("cockpit.progress.none");
   const passed = workers.filter((node) => node.tone === "pass").length;
   const running = workers.filter((node) => ACTIVE_TONES.has(node.tone)).length;
-  if (lifecycle === "done") return `本轮 ${workers.length} 个节点 · 全部验收通过`;
-  if (lifecycle === "tripped") return `本轮 ${workers.length} 个节点 · ${workers.length - passed} 个需要处理`;
-  return `本轮进度：${passed}/${workers.length} 已通过${running ? ` · ${running} 并行中` : ""}`;
+  if (lifecycle === "done") {
+    return t("cockpit.progress.done", { count: workers.length });
+  }
+  if (lifecycle === "tripped") {
+    return t("cockpit.progress.tripped", {
+      count: workers.length,
+      bad: workers.length - passed,
+    });
+  }
+  return running
+    ? t("cockpit.progress.parallel", { passed, count: workers.length, running })
+    : t("cockpit.progress.running", { passed, count: workers.length });
 }
 
 function normalizeSession(source: Json, context: CockpitContext): CockpitSession {
@@ -2739,7 +2859,10 @@ function normalizePendingCompletions(source: Json): CockpitPendingCompletion[] {
       return {
         id: firstText(pick(item, "id"), jobId),
         jobId,
-        title: firstText(pick(item, "task_title", "taskTitle", "title"), "已完成任务"),
+        title: firstText(
+          pick(item, "task_title", "taskTitle", "title"),
+          t("cockpit.completedTask"),
+        ),
         executor: firstText(pick(item, "executor", "agent")),
         completedAt: num(pick(item, "completed_at", "completedAt", "finished_at", "finishedAt")),
         wakeDeferredAt: num(pick(item, "wake_deferred_at", "wakeDeferredAt")),
@@ -2811,10 +2934,10 @@ function deriveScorecard(
     brainUsedPct: context.usedPct,
     offloadRatio: combined > 0 ? Math.round((tokens / combined) * 1000) / 10 : 0,
     offloadRatioBasis:
-      "子代理总 token / (子代理总 token + 当前会话主脑上下文 token)，单位百分比。",
+      t("cockpit.savedBasisShare"),
     estimatedBrainTokensSaved: netNew,
     estimatedBrainTokensSavedBasis:
-      "保守下限：子代理遥测中的净新增输入 token 合计（不含输出与主脑重放成本）。",
+      t("cockpit.savedBasisNet"),
     pendingCompletionsCount: pendingCount,
     comparison: {
       // Never fabricate a main-session row from subagent telemetry. When the
@@ -3008,7 +3131,10 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
 
   const projectRaw = rec(pick(source, "active_project", "activeProject", "project"));
   const projectName =
-    firstText(pick(projectRaw, "project_name", "projectName"), pick(source, "project_name", "projectName")) || "当前项目";
+    firstText(
+      pick(projectRaw, "project_name", "projectName"),
+      pick(source, "project_name", "projectName"),
+    ) || t("cockpit.currentProject");
   const capabilitiesRaw = rec(pick(source, "capabilities"));
   const hasCapabilities = Object.keys(capabilitiesRaw).length > 0;
   const capabilities: CockpitCapabilities = {
@@ -3045,5 +3171,14 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
   };
 }
 
-export const COCKPIT_SEGMENT_LABELS = SEGMENT_LABELS;
-export const GATE_LABELS = GATE_DEFS.map((def) => ({ key: def.key, label: def.label }));
+export const COCKPIT_SEGMENT_LABELS: Record<CockpitSegmentKey, string> = {
+  system: t("cockpit.system"),
+  tools: t("cockpit.tools"),
+  mcp: t("cockpit.mcp"),
+  rules: t("cockpit.rules"),
+  history: t("cockpit.history"),
+};
+export const GATE_LABELS = GATE_DEFS.map((def) => ({
+  key: def.key,
+  label: t(def.labelKey),
+}));

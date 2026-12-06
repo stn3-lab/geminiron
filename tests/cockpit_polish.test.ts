@@ -278,12 +278,16 @@ test("#4 takeover copy exists for the graph while the hover popover stays read-o
   assert.match(topo, /failureBannerMarkup\(node, "popover"\)/);
 });
 
-test("#5 the 额度去向 card is not rendered inside the embedded Cockpit", () => {
-  const monitor = fs.readFileSync(path.join(process.cwd(), "ui/src/monitorView.ts"), "utf8");
-  assert.match(monitor, /export const USAGE_ALLOCATION_IN_EMBEDDED_COCKPIT = false/);
-  assert.match(monitor, /if \(this\.embedded && !USAGE_ALLOCATION_IN_EMBEDDED_COCKPIT\) return ""/);
-  // The standalone dashboard still owns the allocation card.
-  assert.match(monitor, /额度去向/);
+test("#5 the legacy standalone monitor surface stays retired", () => {
+  // The orphaned Context & Usage view (and its unreachable settings drawer) was
+  // deleted; telemetry is rendered by the Cockpit's Brain Orb.
+  assert.equal(
+    fs.existsSync(path.join(process.cwd(), "ui/src/monitorView.ts")),
+    false,
+    "ui/src/monitorView.ts must stay retired",
+  );
+  const cockpit = fs.readFileSync(path.join(process.cwd(), "ui/src/cockpit/cockpitView.ts"), "utf8");
+  assert.doesNotMatch(cockpit, /USAGE_ALLOCATION_IN_EMBEDDED_COCKPIT/);
 });
 
 test("#7 the standalone Context card is gone; telemetry lives on the Brain Orb", () => {

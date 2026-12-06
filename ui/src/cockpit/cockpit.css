@@ -4975,3 +4975,63 @@ canvas.gi-orb-16 {
 .gi-cockpit.is-unbound .gi-inline-graph {
   display: none;
 }
+
+/* Hook guards + Reset-to-defaults (Settings drawer) */
+.gi-settings-error {
+  margin: 0 18px 10px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--gi-crimson, #dc2626) 46%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gi-crimson, #dc2626) 10%, transparent);
+  color: var(--gi-crimson, #dc2626);
+  font-size: var(--gi-text-sm);
+  line-height: 1.45;
+}
+
+.gi-settings-reset {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 18px 4px;
+  border-top: 1px solid var(--gi-p3-border);
+}
+
+.gi-settings-danger {
+  align-self: flex-start;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--gi-crimson, #dc2626) 52%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gi-crimson, #dc2626) 8%, transparent);
+  color: var(--gi-crimson, #dc2626);
+  font-size: var(--gi-text-sm);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.gi-settings-danger:hover,
+.gi-settings-danger:focus-visible {
+  border-color: var(--gi-crimson, #dc2626);
+  background: color-mix(in srgb, var(--gi-crimson, #dc2626) 16%, transparent);
+  outline: none;
+}
+
+.gi-settings-guard {
+  align-items: center;
+}
+
+/* Hook Safety Guards: keep the two pill switches from touching vertically */
+.gi-settings-guards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gi-settings-guard {
+  align-items: center;
+  padding: 2px 0;
+}
+
+.gi-settings-guards + .gi-settings-hint {
+  margin-top: 10px;
+}

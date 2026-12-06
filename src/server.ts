@@ -17,7 +17,13 @@ import {
 import { normalizeConversationId } from "./conversation_id";
 import { probeEnvironmentCapabilitiesAsync } from "./capabilities";
 import { dismissAttention } from "./attention";
-import { syncAllSidebarTitles, syncSidebarTitleForConversation } from "./sidebar_title";
+import { normalizeBooleanSetting, resetUnifiedSettings } from "./settings";
+import {
+  startSidebarTitleReconciler,
+  syncAllSidebarTitles,
+  syncSidebarTitleForConversation,
+  type SidebarTitleReconcilerHandle,
+} from "./sidebar_title";
 import {
   reportPendingCompletions,
   startNotifier,
@@ -86,6 +92,20 @@ const LOOP_PROPERTIES = {
 const UNIFIED_SETTINGS_SCHEMA_PROPERTIES = {
   delegation_granularity: { type: "string", enum: ["coarse", "balanced", "fine"] },
   default_executor: { type: "string", enum: ["dsh", "claude", "codex"] },
+  strict_delegate: {
+    type: "boolean",
+    default: true,
+    description:
+      "Hook guard: deny direct AGY code edits outside Brain artifacts (default true). " +
+      "Hot-reloaded by dist/hook-guard.mjs; env GEMINIRON_STRICT_DELEGATE wins.",
+  },
+  poll_guard_enabled: {
+    type: "boolean",
+    default: true,
+    description:
+      "Hook guard: block raw executor log reads and poll loops (default true). " +
+      "Hot-reloaded by dist/hook-guard.mjs; env GEMINIRON_POLL_GUARD_DISABLE wins (inverted).",
+  },
   context_warn_pct: { type: "integer", minimum: 30, maximum: 90 },
   context_critical_pct: { type: "integer", minimum: 40, maximum: 98 },
   ttl_warning_enabled: { type: "boolean" },
@@ -96,6 +116,18 @@ const UNIFIED_SETTINGS_SCHEMA_PROPERTIES = {
     default: false,
     description:
       "Expose developer-only cockpit controls (default false; persisted in config.json).",
+  },
+  sidebar_title_status: {
+    type: "boolean",
+    default: true,
+    description:
+      "Show live job-status prefixes (⚡/🔴/🔔) on left-sidebar conversation titles.",
+  },
+  reset: {
+    type: "boolean",
+    default: false,
+    description:
+      "When true, restore every non-env-locked setting to its default instead of applying the patch.",
   },
 };
 
@@ -454,6 +486,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
             "get_cockpit_state",
             "update_monitor_settings",
             "update_settings",
+            "reset_settings",
             "probe_executors",
             "dismiss_attention",
             "report_pending",
@@ -492,10 +525,11 @@ export const TOOL_DEFINITIONS: Dict[] = [
           description:
             "Scope for cockpit/dashboard state. Side panel defaults to the current session.",
         },
-        theme: {
-          type: "string",
-          enum: ["auto", "light", "dark"],
-          description: "Optional persisted monitor theme for update_monitor_settings.",
+        reset: {
+          type: "boolean",
+          default: false,
+          description:
+            "When true, update_settings restores every non-env-locked default instead of saving a patch.",
         },
         include_diff: { type: "boolean", default: true },
         cleanup: { type: "boolean", default: false },
@@ -552,8 +586,10 @@ export const TOOL_DEFINITIONS: Dict[] = [
       properties: {
         action: {
           type: "string",
-          enum: ["refresh", "update_settings"],
-          description: "refresh returns a fresh payload; update_settings persists then returns one.",
+          enum: ["refresh", "update_settings", "reset_settings"],
+          description:
+            "refresh returns a fresh payload; update_settings persists then returns one; " +
+            "reset_settings restores every non-env-locked default.",
         },
         conversation_id: { type: "string" },
         window: {
@@ -561,10 +597,10 @@ export const TOOL_DEFINITIONS: Dict[] = [
           enum: ["5h", "since_reset", "today", "7d", "all"],
         },
         project_root: { type: "string" },
-        theme: {
-          type: "string",
-          enum: ["auto", "light", "dark"],
-          description: "Optional persisted monitor theme.",
+        reset: {
+          type: "boolean",
+          default: false,
+          description: "When true, restore every non-env-locked default instead of saving a patch.",
         },
         settings: {
           type: "object",
@@ -978,6 +1014,19 @@ function resolvePanelSession(
   return resolvePanelConversation(args, meta);
 }
 
+/**
+ * Start the idle sidebar-title reconciler with the manager's scoped
+ * environment (never bare `process.env`). Returns null when explicitly
+ * disabled via `GEMINIRON_SIDEBAR_TITLE_RECONCILE_DISABLE=1`.
+ */
+export function startManagedSidebarTitleReconciler(
+  manager: JobManager,
+): SidebarTitleReconcilerHandle | null {
+  const env = manager.environment();
+  if (env.GEMINIRON_SIDEBAR_TITLE_RECONCILE_DISABLE === "1") return null;
+  return startSidebarTitleReconciler(manager.stateDir, { env });
+}
+
 export class MCPServer {
   readonly manager: JobManager;
   readonly monitor: ContextMonitor;
@@ -993,12 +1042,34 @@ export class MCPServer {
   /**
    * A sidebar-title toggle must take effect immediately: fire a background
    * re-sync of every tracked conversation after the setting is persisted.
+   *
+   * The manager's own environment (not the bare process env) is authoritative
+   * so tests and embedded hosts observe their configured state dir/env.
    */
   private syncSidebarTitlesIfPatched(patch: unknown): void {
-    if (!isRecord(patch) || !("sidebar_title_status" in patch)) return;
+    if (!isRecord(patch)) return;
+    if (!("sidebar_title_status" in patch) && patch.reset !== true) return;
     void syncAllSidebarTitles(this.manager.stateDir, {
-      env: process.env,
+      env: this.manager.environment(),
     }).catch(() => undefined);
+  }
+
+  /** Build the effective settings summary echoed by update_settings. */
+  private settingsSummary(settings: Dict): Dict {
+    return {
+      delegation_granularity: settings.delegation_granularity,
+      default_executor: settings.default_executor,
+      strict_delegate: settings.strict_delegate,
+      poll_guard_enabled: settings.poll_guard_enabled,
+      context_warn_pct: settings.context_warn_pct,
+      context_critical_pct: settings.context_critical_pct,
+      ttl_warning_enabled: settings.ttl_warning_enabled,
+      ttl_warning_minutes: settings.ttl_warning_minutes,
+      language: settings.language,
+      developer_tools_enabled: settings.developer_tools_enabled,
+      sidebar_title_status: settings.sidebar_title_status,
+      env_overrides: settings.env_overrides ?? {},
+    };
   }
 
   async handleRequest(req: Dict): Promise<Dict | null> {
@@ -1455,10 +1526,18 @@ export class MCPServer {
           _structured: cockpitState,
         };
       }
-      if (args.action === "update_settings" || args.action === "update_monitor_settings") {
+      if (
+        args.action === "update_settings" ||
+        args.action === "update_monitor_settings" ||
+        args.action === "reset_settings"
+      ) {
         const settingsPatch = args.settings;
+        const wantsReset =
+          args.reset === true ||
+          args.action === "reset_settings" ||
+          (isRecord(settingsPatch) && settingsPatch.reset === true);
         if (
-          args.action === "update_settings" &&
+          !wantsReset &&
           (typeof settingsPatch !== "object" ||
             settingsPatch === null ||
             Array.isArray(settingsPatch))
@@ -1471,8 +1550,23 @@ export class MCPServer {
           };
         }
         try {
-          const savedSettings = this.monitor.updateSettings(settingsPatch ?? {});
-          this.syncSidebarTitlesIfPatched(settingsPatch);
+          const effectivePatch: Dict = isRecord(settingsPatch) ? settingsPatch : {};
+          let savedSettings;
+          if (wantsReset) {
+            resetUnifiedSettings(this.manager.stateDir, {
+              env: this.manager.environment(),
+              pluginRoot: this.manager.pluginRoot,
+            });
+            savedSettings = this.monitor.loadSettings({
+              env: this.manager.environment(),
+              pluginRoot: this.manager.pluginRoot,
+            });
+          } else {
+            savedSettings = this.monitor.updateSettings(effectivePatch);
+          }
+          this.syncSidebarTitlesIfPatched(
+            wantsReset ? { ...effectivePatch, reset: true } : effectivePatch,
+          );
           const cockpitState = buildCockpitState(this.manager, this.monitor, {
             projectRoot: args.project_root ?? null,
             batchId: args.batch_id ?? null,
@@ -1487,7 +1581,7 @@ export class MCPServer {
           // is authoritative (it already applies env overrides); only fill in a
           // patched key that the monitor persisted but the snapshot omitted.
           const settings: Dict = { ...cockpitState.settings };
-          for (const key of Object.keys(settingsPatch ?? {})) {
+          for (const key of Object.keys(effectivePatch)) {
             if (!(key in settings) && key in savedSettings) {
               settings[key] = (savedSettings as Dict)[key];
             }
@@ -1503,26 +1597,17 @@ export class MCPServer {
           cockpitState.delegation_granularity = String(
             settings.delegation_granularity ?? "balanced",
           );
-          const settingsSummary = {
-            delegation_granularity: settings.delegation_granularity,
-            default_executor: settings.default_executor,
-            context_warn_pct: settings.context_warn_pct,
-            context_critical_pct: settings.context_critical_pct,
-            ttl_warning_enabled: settings.ttl_warning_enabled,
-            ttl_warning_minutes: settings.ttl_warning_minutes,
-            language: settings.language,
-            developer_tools_enabled: settings.developer_tools_enabled,
-            sidebar_title_status: settings.sidebar_title_status,
-            env_overrides: settings.env_overrides ?? {},
-          };
+          const settingsSummary = this.settingsSummary(settings);
           return {
             ok: true,
             action: args.action,
+            reset: wantsReset,
             settings,
             settings_summary: settingsSummary,
             _content: {
               ok: true,
               action: args.action,
+              reset: wantsReset,
               settings,
               settings_summary: settingsSummary,
               default_executor: cockpitState.default_executor,
@@ -1719,8 +1804,25 @@ export class MCPServer {
     if (name === "app_context_monitor_action") {
       const action = args.action;
       if (action === "update_settings") {
-        this.monitor.updateSettings(args.settings ?? {});
-        this.syncSidebarTitlesIfPatched(args.settings);
+        if (
+          args.reset === true ||
+          (isRecord(args.settings) && args.settings.reset === true)
+        ) {
+          resetUnifiedSettings(this.manager.stateDir, {
+            env: this.manager.environment(),
+            pluginRoot: this.manager.pluginRoot,
+          });
+          this.syncSidebarTitlesIfPatched({ reset: true });
+        } else {
+          this.monitor.updateSettings(args.settings ?? {});
+          this.syncSidebarTitlesIfPatched(args.settings);
+        }
+      } else if (action === "reset_settings") {
+        resetUnifiedSettings(this.manager.stateDir, {
+          env: this.manager.environment(),
+          pluginRoot: this.manager.pluginRoot,
+        });
+        this.syncSidebarTitlesIfPatched({ reset: true });
       } else if (action !== "refresh") {
         throw new Error(`Unknown context monitor action: ${action}`);
       }
@@ -1824,18 +1926,25 @@ export async function main(): Promise<void> {
   const server = new MCPServer(manager);
   const bridge = new CockpitHttpBridge(manager, server.monitor);
   let notifier: NotifierHandle | null = null;
-  if (process.env.GEMINIRON_NOTIFIER_DISABLE !== "1") {
+  // Same boolean vocabulary as the hook guard (`1/true/on/yes` vs
+  // `0/false/off/no`); an unparsable value keeps the notifier enabled.
+  if (normalizeBooleanSetting(process.env.GEMINIRON_NOTIFIER_DISABLE) !== true) {
     notifier = startNotifier({
       stateDir: manager.stateDir,
       log: (line) => process.stderr.write(`${line}\n`),
     });
   }
+  // Idle reconciliation (兜底巡检): the startup pass repairs stale persisted
+  // `⚡ `/`🔴 `/`🔔 ` prefixes left by a crash, and the periodic loop retries
+  // dirty conversations once the language server is reachable again.
+  const sidebarReconciler = startManagedSidebarTitleReconciler(manager);
   let shuttingDown = false;
   const shutdown = async (code = 0): Promise<void> => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
+    sidebarReconciler?.stop();
     notifier?.stop();
     try {
       await bridge.stop();

@@ -1,8 +1,19 @@
 // Safe live status prefixes for Antigravity's left-sidebar conversation titles.
 //
 // The language server owns the conversation record. We only ever touch
-// `annotations.title`, and every failure is silent: title decoration must never
-// block, slow, or fail job dispatch/finalization.
+// `annotations.title`, and title decoration must never block, slow, or fail job
+// dispatch/finalization.
+//
+// Reliability rules (a stuck `⚡ ` is the bug this module exists to prevent):
+//  - every failed GetConversation / UpdateConversation / discovery attempt emits
+//    one structured diagnostic to stderr (never stdout: MCP owns JSON-RPC there),
+//  - per-conversation syncs are serialized and a trigger arriving mid-flight is
+//    coalesced into a trailing pass instead of being dropped,
+//  - transient failures schedule a bounded exponential-backoff retry that
+//    re-reads live state every attempt,
+//  - a periodic idle-reconciliation sweep (plus the startup pass) repairs any
+//    persisted active prefix whose live desired state says it should be gone,
+//    and performs zero HTTP calls when there is nothing to reconcile.
 //
 // State lives in `<stateDir>/sidebar_titles.json` so a restart can still strip
 // its own prefix without inventing a "custom title" the user never typed.
@@ -25,12 +36,17 @@ import { resolveSidebarTitleStatus } from "./settings";
 import { atomicWriteJson, withFileLock } from "./utils";
 
 type Dict = Record<string, any>;
+type TimerHandle = ReturnType<typeof setTimeout>;
 
 export const SIDEBAR_TITLES_FILE = "sidebar_titles.json";
 export const SIDEBAR_RUNNING_PREFIX = "⚡ ";
 export const SIDEBAR_ATTENTION_PREFIX = "🔴 ";
 export const SIDEBAR_PENDING_PREFIX = "🔔 ";
 export const SIDEBAR_TITLE_RPC_TIMEOUT_MS = 2000;
+/** Bounded exponential backoff: 1s, 3s, 8s, 20s (tests inject shorter ones). */
+export const SIDEBAR_TITLE_RETRY_DELAYS_MS: readonly number[] = [1000, 3000, 8000, 20000];
+/** Idle reconciliation cadence (兜底巡检). */
+export const SIDEBAR_TITLE_RECONCILE_INTERVAL_MS = 30_000;
 
 /**
  * Managed status prefix: one emoji, an optional emoji presentation variation
@@ -72,6 +88,34 @@ export interface SidebarTitleSyncOptions {
   conversation?: Dict | null;
   /** Force a prefix decision regardless of the persisted toggle (tests). */
   enabled?: boolean;
+  /** Override the per-request RPC timeout (tests use tiny values). */
+  timeoutMs?: number;
+  /** Override the bounded retry schedule; `[]` disables retries. */
+  retryDelaysMs?: readonly number[];
+  /** Override the idle reconciliation cadence; `0` disables the interval. */
+  reconcileIntervalMs?: number;
+}
+
+export interface SidebarTitleDiagnostic {
+  event: string;
+  conversation_id?: string;
+  phase?: string;
+  reason?: string;
+  status?: number;
+  detail?: string;
+  attempt?: number;
+  will_retry?: boolean;
+  retry_in_ms?: number;
+  pending_resync?: boolean;
+}
+
+/** Structured stderr diagnostic; stdout is reserved for MCP JSON-RPC. */
+export function logSidebarTitleDiagnostic(diagnostic: SidebarTitleDiagnostic): void {
+  try {
+    console.error(`[geminiron] sidebar_title ${JSON.stringify(diagnostic)}`);
+  } catch {
+    // Diagnostics must never throw (e.g. a replaced console.error in tests).
+  }
 }
 
 function isDict(value: unknown): value is Dict {
@@ -80,6 +124,22 @@ function isDict(value: unknown): value is Dict {
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error ?? "unknown error");
+}
+
+/** Classify a transport exception into a stable diagnostic reason. */
+function classifyTransportError(error: unknown): string {
+  const name = isDict(error) ? asString(error.name) : "";
+  const message = errorMessage(error).toLowerCase();
+  if (name === "TimeoutError" || name === "AbortError") return "timeout";
+  if (message.includes("timeout") || message.includes("timed out") || message.includes("aborted")) {
+    return "timeout";
+  }
+  return "exception";
 }
 
 export function sidebarTitlesPath(stateDir: string): string {
@@ -223,6 +283,31 @@ export function computeDesiredSidebarPrefix(
   return "";
 }
 
+/** Current desired prefix, honoring the persisted/env toggle. */
+function desiredPrefixFor(
+  stateDir: string,
+  conversationId: string,
+  options: SidebarTitleSyncOptions,
+  nowSec: number,
+): string {
+  let enabled: boolean;
+  if (options.enabled !== undefined) {
+    enabled = options.enabled;
+  } else {
+    try {
+      enabled = resolveSidebarTitleStatus(stateDir, { env: options.env ?? process.env });
+    } catch {
+      enabled = true;
+    }
+  }
+  if (!enabled) return "";
+  return computeDesiredSidebarPrefix(conversationJobs(stateDir, conversationId), {
+    stateDir,
+    conversationId,
+    now: nowSec,
+  });
+}
+
 export interface SidebarTitleDecision {
   /** When true the conversation is too new/empty to touch. */
   skip: boolean;
@@ -240,6 +325,8 @@ export interface SidebarTitleDecision {
  *  - auto-summary titles are restored to `""` on settle so Antigravity keeps
  *    owning the summary, unless the user renamed the conversation meanwhile,
  *  - custom titles only ever lose the managed prefix.
+ *  - when the desired state is idle, the final target can never still carry a
+ *    managed prefix (defends against corrupt/lost persisted base titles).
  */
 export function decideSidebarTitle(
   currentTitle: string,
@@ -266,7 +353,7 @@ export function decideSidebarTitle(
       entry: {
         prefix: "",
         had_custom_title: prior?.had_custom_title ?? false,
-        base_title: prior?.base_title ?? "",
+        base_title: stripManagedPrefix(asString(prior?.base_title)),
         updated_at: nowSec,
       },
     };
@@ -276,7 +363,9 @@ export function decideSidebarTitle(
   let baseTitle: string;
   if (prior) {
     hadCustomTitle = prior.had_custom_title;
-    baseTitle = prior.base_title;
+    // Defend against a persisted base that still carries a managed prefix
+    // (old state file / partial crash): restoring it would re-stick `⚡ `.
+    baseTitle = stripManagedPrefix(asString(prior.base_title));
     // The user can rename the conversation while our managed prefix is still
     // active (or Antigravity can refresh an auto-summary). If the visible text
     // no longer matches the last title we owned, treat it as a manual rename:
@@ -284,7 +373,7 @@ export function decideSidebarTitle(
     // every later dispatch/finish cycle keeps the user's words instead of
     // reverting to the original auto-summary (and never restores to "").
     if (current.trim()) {
-      const priorBase = asString(prior.base_title).trim();
+      const priorBase = stripManagedPrefix(asString(prior.base_title)).trim();
       if (strippedCurrent !== priorBase) {
         const summaryOnlyRename =
           !hadCustomTitle && Boolean(summaryText) && strippedCurrent === summaryText;
@@ -324,6 +413,9 @@ export function decideSidebarTitle(
     // The user renamed it while our prefix was active.
     target = strippedCurrent;
   }
+  // Settling to idle must always remove a managed prefix that is still on the
+  // live title, even when local state was missing/stale.
+  if (!prefix) target = stripManagedPrefix(target);
 
   return {
     skip: false,
@@ -377,15 +469,53 @@ function connectionFor(
   return resolveLsConnection(options.env ?? process.env, options.daemonDir);
 }
 
+interface RpcFailure {
+  ok: false;
+  reason: string;
+  phase: "connection" | "transport" | "update" | "response";
+  status?: number;
+  detail?: string;
+}
+
+type RpcResult = { ok: true; payload: unknown } | RpcFailure;
+
 async function postConversation(
   method: string,
   body: unknown,
   options: SidebarTitleSyncOptions,
-): Promise<{ ok: boolean; payload: unknown } | null> {
-  const connection = connectionFor(options);
-  if (!connection) return null;
+): Promise<RpcResult> {
+  let connection: LsConnection | null;
+  try {
+    connection = connectionFor(options);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "service_discovery_failed",
+      phase: "connection",
+      detail: errorMessage(error),
+    };
+  }
+  if (!connection) {
+    return {
+      ok: false,
+      reason: "service_unavailable",
+      phase: "connection",
+      detail: "no reachable ConversationService (LS hub/env missing)",
+    };
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
-  if (typeof fetchImpl !== "function") return null;
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      reason: "fetch_unavailable",
+      phase: "connection",
+      detail: "no fetch implementation",
+    };
+  }
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0
+      ? options.timeoutMs
+      : SIDEBAR_TITLE_RPC_TIMEOUT_MS;
   try {
     const response = await fetchImpl(
       conversationServiceUrl(connection.address, method),
@@ -397,14 +527,61 @@ async function postConversation(
           "x-antigravity-csrf-token": connection.token,
         },
         body: JSON.stringify(body),
-        signal: timeoutSignal(SIDEBAR_TITLE_RPC_TIMEOUT_MS),
+        signal: timeoutSignal(timeoutMs),
       },
     );
-    if (!response.ok) return { ok: false, payload: null };
-    const payload = await response.json().catch(() => null);
-    return { ok: true, payload };
-  } catch {
-    return null;
+    if (!response.ok) {
+      return {
+        ok: false,
+        reason: response.status === 409 ? "concurrency_conflict" : "http_error",
+        phase: "response",
+        status: response.status,
+        detail: `${method} HTTP ${response.status}`,
+      };
+    }
+    // `GetConversation` must be JSON. `UpdateConversation` may legitimately
+    // answer 204/200 with an empty (or non-JSON) body: treat any 2xx as success
+    // instead of misclassifying it as `malformed_response` and retrying.
+    const requireJson = method !== "UpdateConversation";
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      if (!requireJson) return { ok: true, payload: null };
+      return {
+        ok: false,
+        reason: "malformed_response",
+        phase: "response",
+        detail: `${method} body could not be read: ${errorMessage(error)}`,
+      };
+    }
+    if (!text.trim()) {
+      if (!requireJson) return { ok: true, payload: null };
+      return {
+        ok: false,
+        reason: "malformed_response",
+        phase: "response",
+        detail: `${method} returned an empty body`,
+      };
+    }
+    try {
+      return { ok: true, payload: JSON.parse(text) };
+    } catch (error) {
+      if (!requireJson) return { ok: true, payload: null };
+      return {
+        ok: false,
+        reason: "malformed_response",
+        phase: "response",
+        detail: `${method} returned invalid JSON: ${errorMessage(error)}`,
+      };
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      reason: classifyTransportError(error),
+      phase: "transport",
+      detail: errorMessage(error),
+    };
   }
 }
 
@@ -416,7 +593,7 @@ export async function fetchConversation(
   const id = asString(conversationId).trim();
   if (!id) return null;
   const result = await postConversation("GetConversation", { conversationId: id }, options);
-  if (!result) return null;
+  if (!result.ok) return null;
   return isDict(result.payload) ? result.payload : null;
 }
 
@@ -438,51 +615,107 @@ export async function updateConversationTitle(
     },
     options,
   );
-  return result?.ok === true;
+  return result.ok === true;
 }
 
+type SyncAttempt =
+  | { ok: true; changed: boolean; skipped: boolean }
+  | {
+      ok: false;
+      phase: "settings" | "get" | "update" | "sync";
+      reason: string;
+      status?: number;
+      detail?: string;
+    };
+
+function failureFromRpc(prefix: "get" | "update", result: RpcFailure): SyncAttempt {
+  return {
+    ok: false,
+    phase: prefix,
+    reason: result.reason,
+    status: result.status,
+    detail: result.detail,
+  };
+}
+
+/**
+ * One live reconciliation pass. Always recomputes the desired prefix from the
+ * current jobs/pending state, so a retry can never replay a stale decision.
+ */
 async function runSync(
   stateDir: string,
   conversationId: string,
   options: SidebarTitleSyncOptions,
-): Promise<void> {
+): Promise<SyncAttempt> {
   const id = asString(conversationId).trim();
-  if (!id) return;
+  if (!id) return { ok: true, changed: false, skipped: true };
   const nowSec =
     typeof options.now === "number" && Number.isFinite(options.now)
       ? options.now
       : Date.now() / 1000;
-  let enabled: boolean;
-  if (options.enabled !== undefined) {
-    enabled = options.enabled;
-  } else {
-    try {
-      enabled = resolveSidebarTitleStatus(stateDir, { env: options.env ?? process.env });
-    } catch {
-      enabled = true;
-    }
-  }
-  const desiredPrefix = enabled
-    ? computeDesiredSidebarPrefix(conversationJobs(stateDir, id), {
-        stateDir,
-        conversationId: id,
-        now: nowSec,
-      })
-    : "";
 
-  let payload: Dict | null | undefined;
+  let desiredPrefix: string;
+  try {
+    desiredPrefix = desiredPrefixFor(stateDir, id, options, nowSec);
+  } catch (error) {
+    return {
+      ok: false,
+      phase: "settings",
+      reason: "settings_resolution_failed",
+      detail: errorMessage(error),
+    };
+  }
+
+  // --- GetConversation -----------------------------------------------------
+  let payload: Dict | null = null;
   if (options.conversation !== undefined) {
-    payload = isDict(options.conversation) ? options.conversation : null;
+    // Explicit caller-supplied / test payload. `null` means "nothing to do",
+    // not an infrastructure failure, so it must never enter a retry loop.
+    if (options.conversation === null) {
+      return { ok: true, changed: false, skipped: true };
+    }
+    if (!isDict(options.conversation)) {
+      return {
+        ok: false,
+        phase: "get",
+        reason: "malformed_response",
+        detail: "conversation payload is not an object",
+      };
+    }
+    payload = options.conversation;
   } else if (options.getConversation) {
     try {
-      payload = await options.getConversation(id);
-    } catch {
-      payload = null;
+      const result = await options.getConversation(id);
+      if (!isDict(result)) {
+        return {
+          ok: false,
+          phase: "get",
+          reason: "malformed_response",
+          detail: "getConversation returned no conversation object",
+        };
+      }
+      payload = result;
+    } catch (error) {
+      return {
+        ok: false,
+        phase: "get",
+        reason: classifyTransportError(error),
+        detail: errorMessage(error),
+      };
     }
   } else {
-    payload = await fetchConversation(id, options);
+    const result = await postConversation("GetConversation", { conversationId: id }, options);
+    if (!result.ok) return failureFromRpc("get", result);
+    if (!isDict(result.payload)) {
+      return {
+        ok: false,
+        phase: "get",
+        reason: "malformed_response",
+        detail: "GetConversation payload is not an object",
+      };
+    }
+    payload = result.payload;
   }
-  if (!isDict(payload)) return;
 
   const parts = conversationTitleParts(payload);
   const store = readSidebarTitles(stateDir);
@@ -493,34 +726,252 @@ async function runSync(
     desiredPrefix,
     nowSec,
   );
-  if (decision.skip) return;
+  if (decision.skip) {
+    // A tracked entry with a managed prefix that can no longer be applied
+    // (empty brand-new title) must not keep the sweep awake forever.
+    if (store.entries[id] && store.entries[id]!.prefix !== "") {
+      persistEntry(stateDir, id, {
+        ...store.entries[id]!,
+        prefix: "",
+        updated_at: nowSec,
+      });
+    }
+    return { ok: true, changed: false, skipped: true };
+  }
 
+  // --- UpdateConversation --------------------------------------------------
   if (decision.changed) {
-    let updated = false;
     if (options.updateConversation) {
+      let updated: boolean;
       try {
         updated = await options.updateConversation(id, decision.target);
-      } catch {
-        updated = false;
+      } catch (error) {
+        return {
+          ok: false,
+          phase: "update",
+          reason: classifyTransportError(error),
+          detail: errorMessage(error),
+        };
+      }
+      if (updated !== true) {
+        return {
+          ok: false,
+          phase: "update",
+          reason: "update_rejected",
+          detail: "updateConversation returned false",
+        };
       }
     } else {
-      updated = await updateConversationTitle(
-        id,
-        decision.target,
+      const result = await postConversation(
+        "UpdateConversation",
+        {
+          conversationId: id,
+          annotations: {
+            ...conversationAnnotations(payload),
+            title: decision.target,
+          },
+        },
         options,
-        conversationAnnotations(payload),
       );
+      if (!result.ok) return failureFromRpc("update", result);
     }
-    if (!updated) return;
   }
   persistEntry(stateDir, id, decision.entry);
+  return { ok: true, changed: decision.changed, skipped: false };
 }
 
-const syncQueues = new Map<string, Promise<void>>();
+// ---------------------------------------------------------------------------
+// Per-conversation serialization + trailing coalesce + bounded retry
+// ---------------------------------------------------------------------------
+
+interface SidebarTitleRuntimeState {
+  key: string;
+  stateDir: string;
+  conversationId: string;
+  inFlight: boolean;
+  pendingResync: boolean;
+  latestOptions: SidebarTitleSyncOptions;
+  /** Options for retries: the one-shot `conversation` payload is stripped so
+   *  every attempt re-reads live state instead of replaying stale text. */
+  retryOptions: SidebarTitleSyncOptions;
+  waiters: Array<() => void>;
+  retryTimer: TimerHandle | null;
+  retryAttempt: number;
+  dirty: boolean;
+  lastReason: string | null;
+}
+
+const runtimeStates = new Map<string, SidebarTitleRuntimeState>();
+
+function runtimeKey(stateDir: string, conversationId: string): string {
+  return `${stateDir}\u0000${conversationId}`;
+}
+
+function getRuntime(stateDir: string, conversationId: string): SidebarTitleRuntimeState {
+  const key = runtimeKey(stateDir, conversationId);
+  let state = runtimeStates.get(key);
+  if (!state) {
+    state = {
+      key,
+      stateDir,
+      conversationId,
+      inFlight: false,
+      pendingResync: false,
+      latestOptions: {},
+      retryOptions: {},
+      waiters: [],
+      retryTimer: null,
+      retryAttempt: 0,
+      dirty: false,
+      lastReason: null,
+    };
+    runtimeStates.set(key, state);
+  }
+  return state;
+}
+
+function retryOptionsFrom(options: SidebarTitleSyncOptions): SidebarTitleSyncOptions {
+  const { conversation: _ignored, ...rest } = options;
+  return { ...rest };
+}
+
+function retryDelays(options: SidebarTitleSyncOptions): readonly number[] {
+  const raw = options.retryDelaysMs;
+  if (Array.isArray(raw)) {
+    return raw.filter((value) => Number.isFinite(value) && value >= 0);
+  }
+  return SIDEBAR_TITLE_RETRY_DELAYS_MS;
+}
+
+function cancelRetry(state: SidebarTitleRuntimeState): void {
+  if (state.retryTimer !== null) {
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
+  }
+}
+
+function scheduleRetry(state: SidebarTitleRuntimeState, failure: SyncAttempt): void {
+  if (!failure.ok) state.lastReason = failure.reason;
+  const delays = retryDelays(state.retryOptions);
+  const exhausted = state.retryAttempt >= delays.length;
+  const delayMs = exhausted ? undefined : delays[state.retryAttempt];
+  // Every failed pass is diagnosed, even if an earlier retry is still armed.
+  logSidebarTitleDiagnostic({
+    event: "sync_failed",
+    conversation_id: state.conversationId,
+    phase: !failure.ok ? failure.phase : undefined,
+    reason: !failure.ok ? failure.reason : undefined,
+    status: !failure.ok ? failure.status : undefined,
+    detail: !failure.ok ? failure.detail : undefined,
+    attempt: state.retryAttempt + 1,
+    will_retry: !exhausted,
+    retry_in_ms: delayMs,
+    pending_resync: state.pendingResync,
+  });
+  if (state.retryTimer !== null) return;
+  if (exhausted || delayMs === undefined) {
+    logSidebarTitleDiagnostic({
+      event: "retry_exhausted",
+      conversation_id: state.conversationId,
+      phase: !failure.ok ? failure.phase : undefined,
+      reason: !failure.ok ? failure.reason : undefined,
+      attempt: state.retryAttempt,
+      will_retry: false,
+      detail: "awaiting idle reconciliation sweep",
+    });
+    return;
+  }
+  state.retryAttempt += 1;
+  const timer = setTimeout(() => {
+    if (state.retryTimer !== timer) return;
+    state.retryTimer = null;
+    if (state.inFlight) {
+      // Coalesce with the in-flight pass instead of overlapping it.
+      state.pendingResync = true;
+      return;
+    }
+    void enqueueSync(state, state.retryOptions).catch(() => undefined);
+  }, delayMs);
+  // Never keep the Node process (or a test runner) alive for cosmetics.
+  timer.unref?.();
+  state.retryTimer = timer;
+}
+
+async function drainRuntime(state: SidebarTitleRuntimeState): Promise<void> {
+  while (state.pendingResync) {
+    state.pendingResync = false;
+    const options = state.latestOptions;
+    const result = await runSync(state.stateDir, state.conversationId, options);
+    if (result.ok) {
+      state.dirty = false;
+      state.lastReason = null;
+      state.retryAttempt = 0;
+      cancelRetry(state);
+    } else {
+      state.dirty = true;
+      state.retryOptions = retryOptionsFrom(options);
+      scheduleRetry(state, result);
+    }
+  }
+}
+
+function kickRuntime(state: SidebarTitleRuntimeState): void {
+  if (state.inFlight) return;
+  state.inFlight = true;
+  void drainRuntime(state)
+    .catch((error) => {
+      logSidebarTitleDiagnostic({
+        event: "sync_failed",
+        conversation_id: state.conversationId,
+        phase: "sync",
+        reason: "unexpected_exception",
+        detail: errorMessage(error),
+      });
+      state.dirty = true;
+    })
+    .finally(() => {
+      state.inFlight = false;
+      if (state.pendingResync) {
+        // A trigger landed during finalization; run the trailing pass.
+        kickRuntime(state);
+        return;
+      }
+      const waiters = state.waiters;
+      state.waiters = [];
+      for (const resolve of waiters) {
+        try {
+          resolve();
+        } catch {
+          // ignore
+        }
+      }
+      // Keep failed/dirty conversations around so the reconciliation sweep can
+      // find them; otherwise drop the bookkeeping (no leaked runtime state).
+      if (!state.dirty && state.retryTimer === null) {
+        runtimeStates.delete(state.key);
+      }
+    });
+}
+
+function enqueueSync(
+  state: SidebarTitleRuntimeState,
+  options: SidebarTitleSyncOptions,
+): Promise<void> {
+  state.latestOptions = options;
+  // A fresh trigger supersedes a pending retry: evaluate live state now.
+  cancelRetry(state);
+  state.pendingResync = true;
+  const settled = new Promise<void>((resolve) => {
+    state.waiters.push(resolve);
+  });
+  kickRuntime(state);
+  return settled;
+}
 
 /**
- * Serialize title writes per conversation. Rapid dispatch → finish bursts can
- * never reorder an older title over a newer one.
+ * Serialize title writes per conversation. A trigger that arrives while a sync
+ * is in flight is not dropped: it marks the conversation dirty and a trailing
+ * pass re-evaluates fresh state as soon as the in-flight pass settles.
  */
 export function syncSidebarTitle(
   stateDir: string,
@@ -529,19 +980,8 @@ export function syncSidebarTitle(
 ): Promise<void> {
   const id = asString(conversationId).trim();
   if (!id) return Promise.resolve();
-  const key = `${stateDir}\u0000${id}`;
-  const previous = syncQueues.get(key) ?? Promise.resolve();
-  const run = previous.then(
-    () => runSync(stateDir, id, options),
-    () => runSync(stateDir, id, options),
-  );
-  const tracked = run
-    .catch(() => undefined)
-    .finally(() => {
-      if (syncQueues.get(key) === tracked) syncQueues.delete(key);
-    });
-  syncQueues.set(key, tracked);
-  return tracked;
+  const state = getRuntime(stateDir, id);
+  return enqueueSync(state, options);
 }
 
 /** Fire-and-forget trigger used by job transitions. Never blocks the caller. */
@@ -607,4 +1047,248 @@ export async function syncAllSidebarTitles(
   await Promise.all(
     [...ids].map((id) => syncSidebarTitle(stateDir, id, options).catch(() => undefined)),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Idle reconciliation sweep (兜底巡检) + startup recovery
+// ---------------------------------------------------------------------------
+
+export interface SidebarTitleSweepResult {
+  /** Conversations that needed a network reconciliation pass. */
+  candidates: number;
+  /** Conversations actually synced during this sweep. */
+  synced: number;
+  /** Candidates still dirty after the sweep (retryable later). */
+  failures: number;
+  /** Number of conversation ids considered (including clean tracked ones). */
+  checked: number;
+}
+
+function nowSeconds(options: SidebarTitleSyncOptions): number {
+  return typeof options.now === "number" && Number.isFinite(options.now)
+    ? options.now
+    : Date.now() / 1000;
+}
+
+/** Conversation ids that currently have at least one active job on disk. */
+function activeJobConversationIds(stateDir: string): Set<string> {
+  const ids = new Set<string>();
+  const jobsDir = path.join(stateDir, "jobs");
+  let names: string[];
+  try {
+    names = fs.readdirSync(jobsDir);
+  } catch {
+    return ids;
+  }
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(jobsDir, name, "meta.json"), "utf8"));
+      if (!isDict(raw) || !isActiveJob(raw)) continue;
+      const id = asString(raw.origin_conversation_id).trim();
+      if (id) ids.add(id);
+    } catch {
+      // Half-written meta; a later sweep retries.
+    }
+  }
+  return ids;
+}
+
+/**
+ * Reconcile only conversations that can actually be wrong:
+ *  1. runtime states marked dirty by a failed sync / pending retry,
+ *  2. persisted entries with an active managed prefix whose current desired
+ *     prefix differs (e.g. `⚡ ` on disk after the job settled / crashed),
+ *  3. conversations with active jobs whose tracked prefix is not up to date.
+ *
+ * When none of those apply this function makes ZERO HTTP calls.
+ */
+export async function reconcileSidebarTitles(
+  stateDir: string,
+  options: SidebarTitleSyncOptions = {},
+): Promise<SidebarTitleSweepResult> {
+  const store = readSidebarTitles(stateDir);
+  const candidateIds = new Set<string>();
+  const nowSec = nowSeconds(options);
+
+  for (const state of runtimeStates.values()) {
+    if (state.stateDir !== stateDir) continue;
+    if (state.dirty || state.pendingResync || state.retryTimer !== null) {
+      candidateIds.add(state.conversationId);
+    }
+  }
+
+  const trackedIds = new Set<string>([
+    ...Object.keys(store.entries),
+    ...activeJobConversationIds(stateDir),
+  ]);
+  for (const id of trackedIds) {
+    const trackedPrefix = store.entries[id]?.prefix ?? "";
+    let desired: string;
+    try {
+      desired = desiredPrefixFor(stateDir, id, options, nowSec);
+    } catch {
+      // Cannot evaluate local state; leave it for the dirty/retry path.
+      continue;
+    }
+    if (desired !== trackedPrefix) candidateIds.add(id);
+  }
+
+  let synced = 0;
+  await Promise.all(
+    [...candidateIds].map(async (id) => {
+      const runtime = runtimeStates.get(runtimeKey(stateDir, id));
+      // Prefer in-flight/retry options (they carry test transports or a scoped
+      // daemon dir); fall back to the sweep's own options.
+      const syncOptions: SidebarTitleSyncOptions =
+        runtime && (runtime.dirty || runtime.retryTimer !== null)
+          ? { ...options, ...runtime.retryOptions }
+          : options;
+      await syncSidebarTitle(stateDir, id, syncOptions).catch(() => undefined);
+      synced += 1;
+    }),
+  );
+
+  let failures = 0;
+  for (const state of runtimeStates.values()) {
+    if (state.stateDir === stateDir && state.dirty) failures += 1;
+  }
+  return {
+    candidates: candidateIds.size,
+    synced,
+    failures,
+    checked: trackedIds.size,
+  };
+}
+
+export interface SidebarTitleReconcilerHandle {
+  /** Stop the periodic loop (and its startup pass). Idempotent. */
+  stop: () => void;
+  /** Run one reconciliation sweep immediately (used by tests/server). */
+  sweep: () => Promise<SidebarTitleSweepResult>;
+}
+
+let activeReconcilerTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Start the idle reconciliation loop. The first pass runs immediately (startup
+ * recovery of stale persisted prefixes); the interval is `.unref()`ed so the
+ * MCP process can still exit normally.
+ */
+export function startSidebarTitleReconciler(
+  stateDir: string,
+  options: SidebarTitleSyncOptions = {},
+): SidebarTitleReconcilerHandle {
+  stopSidebarTitleReconciler();
+  let stopped = false;
+  const intervalMs =
+    typeof options.reconcileIntervalMs === "number"
+      ? Math.max(0, Math.trunc(options.reconcileIntervalMs))
+      : SIDEBAR_TITLE_RECONCILE_INTERVAL_MS;
+
+  const runSweep = async (): Promise<SidebarTitleSweepResult> => {
+    try {
+      return await reconcileSidebarTitles(stateDir, options);
+    } catch (error) {
+      logSidebarTitleDiagnostic({
+        event: "reconcile_failed",
+        reason: "unexpected_exception",
+        detail: errorMessage(error),
+      });
+      return { candidates: 0, synced: 0, failures: 0, checked: 0 };
+    }
+  };
+
+  let inFlightSweep: Promise<SidebarTitleSweepResult> | null = null;
+  const sweep = (): Promise<SidebarTitleSweepResult> => {
+    if (stopped) {
+      return Promise.resolve({ candidates: 0, synced: 0, failures: 0, checked: 0 });
+    }
+    // A periodic tick / manual call during the startup pass joins that pass
+    // instead of reporting a misleading empty result.
+    if (inFlightSweep !== null) return inFlightSweep;
+    const current = runSweep().finally(() => {
+      if (inFlightSweep === current) inFlightSweep = null;
+    });
+    inFlightSweep = current;
+    return current;
+  };
+
+  // Startup recovery: repair stale persisted active prefixes immediately.
+  void sweep();
+
+  let timer: ReturnType<typeof setInterval> | null = null;
+  if (intervalMs > 0) {
+    timer = setInterval(() => {
+      void sweep();
+    }, intervalMs);
+    timer.unref?.();
+    activeReconcilerTimer = timer;
+  }
+
+  return {
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        if (activeReconcilerTimer === timer) activeReconcilerTimer = null;
+      }
+    },
+    sweep,
+  };
+}
+
+/** Stop the module-level reconciliation interval, if any. */
+export function stopSidebarTitleReconciler(): void {
+  if (activeReconcilerTimer !== null) {
+    clearInterval(activeReconcilerTimer);
+    activeReconcilerTimer = null;
+  }
+}
+
+/**
+ * Test/shutdown cleanup: cancel every pending retry timer and drop runtime
+ * bookkeeping so no unref'd timer or waiter leaks past a test's lifetime.
+ * Safe to call while idle.
+ */
+export function resetSidebarTitleRuntime(): void {
+  stopSidebarTitleReconciler();
+  for (const state of runtimeStates.values()) {
+    cancelRetry(state);
+    state.pendingResync = false;
+    state.dirty = false;
+    const waiters = state.waiters;
+    state.waiters = [];
+    for (const resolve of waiters) {
+      try {
+        resolve();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  runtimeStates.clear();
+}
+
+/** Test/debug introspection: pending retry timers and dirty conversations. */
+export function sidebarTitleRuntimeStats(): {
+  tracked: number;
+  dirty: number;
+  pending_retries: number;
+  in_flight: number;
+} {
+  let dirty = 0;
+  let pendingRetries = 0;
+  let inFlight = 0;
+  for (const state of runtimeStates.values()) {
+    if (state.dirty) dirty += 1;
+    if (state.retryTimer !== null) pendingRetries += 1;
+    if (state.inFlight) inFlight += 1;
+  }
+  return {
+    tracked: runtimeStates.size,
+    dirty,
+    pending_retries: pendingRetries,
+    in_flight: inFlight,
+  };
 }

@@ -1,13 +1,14 @@
 // Unified persisted settings for the GeminIron backend.
 //
 // User choices live in `<stateDir>/config.json` so the MCP server, context
-// monitor, cockpit bridge, and notifier all observe one source of truth.
-// Unknown keys (`cockpit_api`, user annotations, …) are preserved and every
-// write is atomic (sibling temp file + rename).
+// monitor, cockpit bridge, hook guard, and notifier all observe one source of
+// truth. Unknown keys (`cockpit_api`, user annotations, …) are preserved and
+// every write is atomic (sibling temp file + rename).
 //
-// Environment variables remain *read overrides*: `GEMINIRON_GRANULARITY` and
-// `GEMINIRON_DEFAULT_EXECUTOR` win for a process, while `config.json` keeps the
-// user's persisted choice for the next run.
+// Environment variables remain *read overrides*: `GEMINIRON_GRANULARITY`,
+// `GEMINIRON_DEFAULT_EXECUTOR`, `GEMINIRON_STRICT_DELEGATE`, … win for a
+// process, while `config.json` keeps the user's persisted choice for the next
+// run.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -34,12 +35,18 @@ export type Language = (typeof LANGUAGES)[number];
 export interface SettingsEnvOverrides {
   delegation_granularity?: "GEMINIRON_GRANULARITY";
   default_executor?: "GEMINIRON_DEFAULT_EXECUTOR";
+  strict_delegate?: "GEMINIRON_STRICT_DELEGATE";
+  poll_guard_enabled?: "GEMINIRON_POLL_GUARD_DISABLE";
   sidebar_title_status?: "GEMINIRON_SIDEBAR_TITLE_STATUS";
 }
 
 export interface UnifiedSettings {
   delegation_granularity: DelegationGranularity;
   default_executor: ExecutorName;
+  /** Hook guard: deny direct AGY code edits while delegating (default true). */
+  strict_delegate: boolean;
+  /** Hook guard: block raw-log reads and poll loops (default true). */
+  poll_guard_enabled: boolean;
   context_warn_pct: number;
   context_critical_pct: number;
   ttl_warning_enabled: boolean;
@@ -54,6 +61,8 @@ export interface UnifiedSettings {
 export const DEFAULT_UNIFIED_SETTINGS: UnifiedSettings = {
   delegation_granularity: "balanced",
   default_executor: "dsh",
+  strict_delegate: true,
+  poll_guard_enabled: true,
   context_warn_pct: 60,
   context_critical_pct: 80,
   ttl_warning_enabled: true,
@@ -80,6 +89,21 @@ const EXECUTOR_SET = new Set<string>(EXECUTOR_NAMES);
 const GRANULARITY_SET = new Set<string>(GRANULARITIES);
 const LANGUAGE_SET = new Set<string>(LANGUAGES);
 
+/** Corrupt-file and malformed-env warnings are emitted once per signature. */
+const REPORTED_WARNINGS = new Set<string>();
+
+function reportWarning(signature: string, message: string): void {
+  if (REPORTED_WARNINGS.has(signature)) return;
+  // Bound the dedupe set so a long-lived process cannot grow it forever.
+  if (REPORTED_WARNINGS.size > 128) REPORTED_WARNINGS.clear();
+  REPORTED_WARNINGS.add(signature);
+  try {
+    console.error(`[geminiron] ${message}`);
+  } catch {
+    // Diagnostics must never throw (tests replace console.error).
+  }
+}
+
 function isDict(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -89,10 +113,41 @@ function clampInt(value: number, minimum: number, maximum: number): number {
 }
 
 function readJsonObject(target: string): Dict {
+  let raw: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
-    return isDict(parsed) ? parsed : {};
-  } catch {
+    raw = fs.readFileSync(target, "utf8");
+  } catch (error) {
+    // A missing config file is the normal first-run state, not corruption.
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      reportWarning(
+        `read:${target}:${(error as Error)?.message ?? ""}`,
+        `could not read ${target}: ${(error as Error)?.message ?? String(error)}; using safe defaults`,
+      );
+    }
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isDict(parsed)) {
+      reportWarning(
+        `shape:${target}:${raw.length}`,
+        `${target} must contain a JSON object; using safe defaults`,
+      );
+      return {};
+    }
+    return parsed;
+  } catch (error) {
+    let stamp = "";
+    try {
+      const stat = fs.statSync(target);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      stamp = String(raw.length);
+    }
+    reportWarning(
+      `parse:${target}:${stamp}`,
+      `${target} is not valid JSON (${(error as Error)?.message ?? String(error)}); using safe defaults`,
+    );
     return {};
   }
 }
@@ -135,7 +190,7 @@ export function normalizeLanguage(value: unknown): Language | null {
 const TRUTHY_ENV = new Set(["1", "true", "yes", "on"]);
 const FALSY_ENV = new Set(["0", "false", "no", "off"]);
 
-/** Parse the boolean env override; unknown values fall through to config. */
+/** Parse a boolean env/override value; unknown values fall through to config. */
 export function normalizeBooleanSetting(value: unknown): boolean | null {
   if (typeof value === "boolean") return value;
   if (typeof value !== "string") return null;
@@ -199,10 +254,10 @@ export function resolveGranularity(
  *   3. the legacy `<pluginRoot>/config.json` default
  *   4. built-in `dsh`
  *
- * An explicitly malformed environment override is a hard error (a silent typo
- * would otherwise dispatch to the wrong CLI). Malformed persisted config falls
- * through to the plugin default, then to `dsh`, so a bad file never bricks
- * dispatch.
+ * An explicitly malformed environment override is a hard error for dispatch (a
+ * silent typo would otherwise run the wrong CLI). Read-only surfaces call
+ * `resolveDefaultExecutorSafe` instead so a typo can never crash a dashboard
+ * poll. Malformed persisted config falls through safely in both variants.
  */
 export function resolveDefaultExecutor(
   pluginRoot: string = PLUGIN_ROOT,
@@ -234,7 +289,11 @@ export function resolveDefaultExecutor(
   return "dsh";
 }
 
-/** Best-effort variant used by capability probes; never throws. */
+/**
+ * Best-effort variant used by every read-only surface (cockpit, dashboard,
+ * monitor, settings). A malformed env override is reported to stderr once and
+ * ignored so the persisted/plugin/default choice still wins.
+ */
 export function resolveDefaultExecutorSafe(
   pluginRoot: string = PLUGIN_ROOT,
   stateDir?: string,
@@ -242,15 +301,56 @@ export function resolveDefaultExecutorSafe(
 ): ExecutorName {
   try {
     return resolveDefaultExecutor(pluginRoot, stateDir, env);
-  } catch {
-    return "dsh";
+  } catch (error) {
+    reportWarning(
+      `env:GEMINIRON_DEFAULT_EXECUTOR:${String(env.GEMINIRON_DEFAULT_EXECUTOR ?? "")}`,
+      `${(error as Error)?.message ?? String(error)} Falling back to the persisted/default executor.`,
+    );
+    const sanitized: Record<string, string | undefined> = { ...env };
+    delete sanitized.GEMINIRON_DEFAULT_EXECUTOR;
+    try {
+      return resolveDefaultExecutor(pluginRoot, stateDir, sanitized);
+    } catch {
+      return "dsh";
+    }
   }
 }
 
-function validCriticalRange(warn: number): [number, number] {
-  const minimum = Math.max(Math.trunc(warn) + 5, SETTINGS_LIMITS.context_critical_pct[0]);
-  const maximum = SETTINGS_LIMITS.context_critical_pct[1];
-  return [minimum, Math.max(minimum, maximum)];
+/**
+ * Resolve the strict-delegation hook guard:
+ *
+ *   1. explicit non-empty `GEMINIRON_STRICT_DELEGATE`
+ *   2. the user's persisted `<stateDir>/config.json`
+ *   3. built-in `true`
+ */
+export function resolveStrictDelegate(
+  stateDir: string,
+  options: SettingsReadOptions = {},
+): boolean {
+  const env = options.env ?? process.env;
+  const envValue = normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE);
+  if (envValue !== null) return envValue;
+  const stateValue = readConfig(stateDir).strict_delegate;
+  return typeof stateValue === "boolean"
+    ? stateValue
+    : DEFAULT_UNIFIED_SETTINGS.strict_delegate;
+}
+
+/**
+ * Resolve the poll/raw-log guard. `GEMINIRON_POLL_GUARD_DISABLE` is inverted:
+ * a truthy value disables the guard, a falsy value explicitly enables it.
+ */
+export function resolvePollGuardEnabled(
+  stateDir: string,
+  options: SettingsReadOptions = {},
+): boolean {
+  const env = options.env ?? process.env;
+  const disable = normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE);
+  if (disable !== null) return !disable;
+  const stateValue = readConfig(stateDir).poll_guard_enabled;
+  return typeof stateValue === "boolean"
+    ? stateValue
+    : DEFAULT_UNIFIED_SETTINGS.poll_guard_enabled;
 }
 
 /**
@@ -285,16 +385,48 @@ export function settingsEnvOverrides(
   if (normalizeGranularity(env.GEMINIRON_GRANULARITY)) {
     overrides.delegation_granularity = "GEMINIRON_GRANULARITY";
   }
-  if (
-    typeof env.GEMINIRON_DEFAULT_EXECUTOR === "string" &&
-    env.GEMINIRON_DEFAULT_EXECUTOR.trim()
-  ) {
+  if (normalizeExecutor(env.GEMINIRON_DEFAULT_EXECUTOR) !== null) {
     overrides.default_executor = "GEMINIRON_DEFAULT_EXECUTOR";
+  }
+  if (normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE) !== null) {
+    overrides.strict_delegate = "GEMINIRON_STRICT_DELEGATE";
+  }
+  if (normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE) !== null) {
+    overrides.poll_guard_enabled = "GEMINIRON_POLL_GUARD_DISABLE";
   }
   if (normalizeBooleanSetting(env.GEMINIRON_SIDEBAR_TITLE_STATUS) !== null) {
     overrides.sidebar_title_status = "GEMINIRON_SIDEBAR_TITLE_STATUS";
   }
   return overrides;
+}
+
+function readThresholds(config: Dict): { warn: number; critical: number } {
+  const warnRaw = config.context_warn_pct;
+  const warn =
+    typeof warnRaw === "number" && Number.isFinite(warnRaw)
+      ? clampInt(warnRaw, ...SETTINGS_LIMITS.context_warn_pct)
+      : DEFAULT_UNIFIED_SETTINGS.context_warn_pct;
+  const criticalRaw = config.context_critical_pct;
+  const minimum = Math.max(
+    warn + 5,
+    SETTINGS_LIMITS.context_critical_pct[0],
+  );
+  const maximum = SETTINGS_LIMITS.context_critical_pct[1];
+  const candidate =
+    typeof criticalRaw === "number" && Number.isFinite(criticalRaw)
+      ? Math.trunc(criticalRaw)
+      : DEFAULT_UNIFIED_SETTINGS.context_critical_pct;
+  // Persisted files written by older builds (or by hand) may contain an
+  // incoherent or out-of-range pair. Clamp the *final* values so both stay
+  // strictly inside their documented bounds and `critical >= warn + 5`.
+  const critical = Math.min(maximum, Math.max(minimum, candidate));
+  return {
+    warn: Math.min(
+      SETTINGS_LIMITS.context_warn_pct[1],
+      Math.max(SETTINGS_LIMITS.context_warn_pct[0], warn),
+    ),
+    critical,
+  };
 }
 
 /** Read and clamp the unified settings; malformed fields fall back to defaults. */
@@ -303,25 +435,7 @@ export function readUnifiedSettings(
   options: SettingsReadOptions = {},
 ): UnifiedSettings {
   const config = readConfig(stateDir);
-  const warnRaw = config.context_warn_pct;
-  const warn =
-    typeof warnRaw === "number" && Number.isFinite(warnRaw)
-      ? clampInt(
-          warnRaw,
-          SETTINGS_LIMITS.context_warn_pct[0],
-          SETTINGS_LIMITS.context_warn_pct[1],
-        )
-      : DEFAULT_UNIFIED_SETTINGS.context_warn_pct;
-
-  const criticalDefault = clampInt(
-    DEFAULT_UNIFIED_SETTINGS.context_critical_pct,
-    ...validCriticalRange(warn),
-  );
-  const criticalRaw = config.context_critical_pct;
-  const critical =
-    typeof criticalRaw === "number" && Number.isFinite(criticalRaw)
-      ? clampInt(criticalRaw, ...validCriticalRange(warn))
-      : criticalDefault;
+  const { warn, critical } = readThresholds(config);
 
   const ttlMinutesRaw = config.ttl_warning_minutes;
   const ttlMinutes =
@@ -335,11 +449,15 @@ export function readUnifiedSettings(
 
   return {
     delegation_granularity: resolveGranularity(stateDir, options),
-    default_executor: resolveDefaultExecutor(
+    // A malformed GEMINIRON_DEFAULT_EXECUTOR must never break a dashboard or
+    // cockpit poll: report it once, then use the persisted/default executor.
+    default_executor: resolveDefaultExecutorSafe(
       options.pluginRoot ?? PLUGIN_ROOT,
       stateDir,
       options.env ?? process.env,
     ),
+    strict_delegate: resolveStrictDelegate(stateDir, options),
+    poll_guard_enabled: resolvePollGuardEnabled(stateDir, options),
     context_warn_pct: warn,
     context_critical_pct: critical,
     ttl_warning_enabled:
@@ -361,6 +479,8 @@ export function readUnifiedSettings(
 export interface SettingsPatch {
   delegation_granularity?: unknown;
   default_executor?: unknown;
+  strict_delegate?: unknown;
+  poll_guard_enabled?: unknown;
   context_warn_pct?: unknown;
   context_critical_pct?: unknown;
   ttl_warning_enabled?: unknown;
@@ -373,6 +493,8 @@ export interface SettingsPatch {
 const UNIFIED_KEYS = new Set([
   "delegation_granularity",
   "default_executor",
+  "strict_delegate",
+  "poll_guard_enabled",
   "context_warn_pct",
   "context_critical_pct",
   "ttl_warning_enabled",
@@ -381,6 +503,14 @@ const UNIFIED_KEYS = new Set([
   "developer_tools_enabled",
   "sidebar_title_status",
 ]);
+
+const ENV_LOCKED_KEYS: Record<string, keyof SettingsEnvOverrides> = {
+  delegation_granularity: "delegation_granularity",
+  default_executor: "default_executor",
+  strict_delegate: "strict_delegate",
+  poll_guard_enabled: "poll_guard_enabled",
+  sidebar_title_status: "sidebar_title_status",
+};
 
 export function isUnifiedSettingsKey(key: string): boolean {
   return UNIFIED_KEYS.has(key);
@@ -413,9 +543,22 @@ function requireBoolean(value: unknown, key: string): boolean {
   return value;
 }
 
+function requireIntegerInRange(value: unknown, key: string, minimum: number, maximum: number): number {
+  const number = requireNumber(value, key);
+  if (!Number.isInteger(number)) {
+    throw new Error(`${key} must be an integer.`);
+  }
+  if (number < minimum || number > maximum) {
+    throw new Error(`${key} must be between ${minimum} and ${maximum}.`);
+  }
+  return number;
+}
+
 /**
- * Validate + normalize a partial patch. Out-of-range numbers are clamped (the
- * documented behavior); wrong types and unknown enum values are rejected.
+ * Validate + normalize a partial patch. Wrong types and out-of-range values
+ * raise descriptive errors (the MCP/HTTP layer turns them into a 400); the only
+ * automatic adjustment is keeping `context_warn_pct < context_critical_pct`
+ * with the documented five-point gap.
  */
 export function validateSettingsPatch(
   patch: SettingsPatch,
@@ -442,18 +585,45 @@ export function validateSettingsPatch(
     }
     updated.default_executor = value;
   }
+  if ("strict_delegate" in patch) {
+    updated.strict_delegate = requireBoolean(patch.strict_delegate, "strict_delegate");
+  }
+  if ("poll_guard_enabled" in patch) {
+    updated.poll_guard_enabled = requireBoolean(
+      patch.poll_guard_enabled,
+      "poll_guard_enabled",
+    );
+  }
   let warn = current.context_warn_pct;
-  if ("context_warn_pct" in patch) {
-    warn = clampInt(
-      requireNumber(patch.context_warn_pct, "context_warn_pct"),
+  let critical = current.context_critical_pct;
+  const touchesWarn = "context_warn_pct" in patch;
+  const touchesCritical = "context_critical_pct" in patch;
+  if (touchesWarn) {
+    warn = requireIntegerInRange(
+      patch.context_warn_pct,
+      "context_warn_pct",
       SETTINGS_LIMITS.context_warn_pct[0],
       SETTINGS_LIMITS.context_warn_pct[1],
     );
-    updated.context_warn_pct = warn;
   }
-  if ("context_critical_pct" in patch) {
-    const critical = requireNumber(patch.context_critical_pct, "context_critical_pct");
-    updated.context_critical_pct = clampInt(critical, ...validCriticalRange(warn));
+  if (touchesCritical) {
+    critical = requireIntegerInRange(
+      patch.context_critical_pct,
+      "context_critical_pct",
+      SETTINGS_LIMITS.context_critical_pct[0],
+      SETTINGS_LIMITS.context_critical_pct[1],
+    );
+  }
+  if (touchesWarn || touchesCritical) {
+    // Persist both values whenever either changes so warn >= critical can
+    // never be left on disk. Raising the warning line lifts the critical line
+    // with it (the UI clamps identically before sending).
+    const coherentCritical = Math.min(
+      SETTINGS_LIMITS.context_critical_pct[1],
+      Math.max(critical, warn + 5),
+    );
+    updated.context_warn_pct = warn;
+    updated.context_critical_pct = coherentCritical;
   }
   if ("ttl_warning_enabled" in patch) {
     updated.ttl_warning_enabled = requireBoolean(
@@ -462,8 +632,9 @@ export function validateSettingsPatch(
     );
   }
   if ("ttl_warning_minutes" in patch) {
-    updated.ttl_warning_minutes = clampInt(
-      requireNumber(patch.ttl_warning_minutes, "ttl_warning_minutes"),
+    updated.ttl_warning_minutes = requireIntegerInRange(
+      patch.ttl_warning_minutes,
+      "ttl_warning_minutes",
       SETTINGS_LIMITS.ttl_warning_minutes[0],
       SETTINGS_LIMITS.ttl_warning_minutes[1],
     );
@@ -513,6 +684,36 @@ export function updateUnifiedSettings(
       fs.mkdirSync(stateDir, { recursive: true });
       atomicWriteJson(configPath(stateDir), { ...existing, ...validated });
     }
+    return readUnifiedSettings(stateDir, options);
+  });
+}
+
+/**
+ * Reset every non-env-locked unified setting to its built-in default.
+ *
+ * Unrelated keys (`cockpit_api`, user annotations, …) and the persisted values
+ * of env-locked controls are preserved verbatim. The returned settings are
+ * the effective post-reset read (env overrides still apply).
+ */
+export function resetUnifiedSettings(
+  stateDir: string,
+  options: SettingsReadOptions = {},
+): UnifiedSettings {
+  return withFileLock(configPath(stateDir), () => {
+    const existing = readConfig(stateDir);
+    const overrides = settingsEnvOverrides(options.env ?? process.env);
+    const next: Dict = { ...existing };
+    for (const key of UNIFIED_KEYS) {
+      const overrideKey = ENV_LOCKED_KEYS[key];
+      if (overrideKey && overrides[overrideKey]) {
+        // Env-locked: keep whatever the user persisted; the process still
+        // observes the env value and the UI shows the lock.
+        continue;
+      }
+      next[key] = (DEFAULT_UNIFIED_SETTINGS as unknown as Dict)[key];
+    }
+    fs.mkdirSync(stateDir, { recursive: true });
+    atomicWriteJson(configPath(stateDir), next);
     return readUnifiedSettings(stateDir, options);
   });
 }

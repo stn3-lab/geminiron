@@ -3,6 +3,7 @@ import type { Granularity } from "./contract";
 import type { OrbVendor } from "./orbs";
 import { formatElapsed } from "./format";
 import { executorBadge } from "./executorRegistry";
+import { t } from "./i18n";
 
 export const DONE_STATUSES = new Set(["done", "completed", "success", "succeeded"]);
 export const RUNNING_STATUSES = new Set(["running", "active", "queued", "pending", "starting", "in_progress"]);
@@ -45,11 +46,11 @@ export function jobTitle(job: Job): string {
     return line.length > 46 ? `${line.slice(0, 44)}…` : line;
   }
   const role = job.role.toLowerCase();
-  if (role === "explorer") return "代码探索";
-  if (role === "reviewer") return "代码审校";
-  if (role === "tester") return "验证任务";
-  if (role === "implementer") return "实现任务";
-  return "协作任务";
+  if (role === "explorer") return t("labels.role.explorer");
+  if (role === "reviewer") return t("labels.role.reviewer");
+  if (role === "tester") return t("labels.role.tester");
+  if (role === "implementer") return t("labels.role.implementer");
+  return t("labels.role.default");
 }
 
 export function vendorLabel(vendor: OrbVendor): string {
@@ -88,40 +89,42 @@ export function orbStatusLabel(job: Job): string {
  * actionable state for the reader.
  */
 export function sideStatusLabel(job: Job): string {
-  if (job.loopHealth === "tripped") return "循环熔断";
-  if (job.loopHealth === "warning") return "循环预警";
+  if (job.loopHealth === "tripped") return t("labels.loopTripped");
+  if (job.loopHealth === "warning") return t("labels.loopWarning");
   const kind = statusKind(job.status);
-  if (kind === "done") return "已完成";
+  if (kind === "done") return t("labels.done");
   if (kind === "issues") {
-    return /timeout|timed_out|time_out/.test(job.status.toLowerCase()) ? "已超时" : "执行失败";
+    return /timeout|timed_out|time_out/.test(job.status.toLowerCase())
+      ? t("labels.timedOut")
+      : t("labels.failed");
   }
   if (kind === "running") {
     switch (job.orbState) {
       case "thinking":
-        return "思考中";
+        return t("labels.thinking");
       case "verifying":
-        return "验证中";
+        return t("labels.verifying");
       case "executing":
-        return "执行中";
+        return t("labels.executing");
       case "slow_warn":
-        return "响应迟缓";
+        return t("labels.slow");
       case "stalled":
-        return "疑似停滞";
+        return t("labels.stalled");
       case "failed":
-        return "执行失败";
+        return t("labels.failed");
       case "completed":
-        return "已完成";
+        return t("labels.done");
       default:
-        return "排队中";
+        return t("labels.queued");
     }
   }
-  return "待执行";
+  return t("labels.pending");
 }
 
 export function granularityLabel(granularity: Granularity): string {
-  if (granularity === "coarse") return "粗粒度";
-  if (granularity === "fine") return "细粒度";
-  return "均衡";
+  if (granularity === "coarse") return t("labels.granularity.coarse");
+  if (granularity === "fine") return t("labels.granularity.fine");
+  return t("labels.granularity.balanced");
 }
 
 export function jobElapsed(job: Job): number {
@@ -137,20 +140,20 @@ export function elapsedLabel(job: Job): string {
 }
 
 export function phaseLabel(phase: string): string {
-  if (phase === "explore") return "探索";
-  if (phase === "plan") return "规划";
-  if (phase === "execute") return "执行";
-  if (phase === "review") return "审查";
-  if (phase === "verify") return "验证";
-  return "协作";
+  if (phase === "explore") return t("labels.phase.explore");
+  if (phase === "plan") return t("labels.phase.plan");
+  if (phase === "execute") return t("labels.phase.execute");
+  if (phase === "review") return t("labels.phase.review");
+  if (phase === "verify") return t("labels.phase.verify");
+  return t("labels.phase.default");
 }
 
 export function summaryPreview(job: Job): string {
-  return job.summary.trim() || "暂无摘要，任务仍在执行中。";
+  return job.summary.trim() || t("labels.noSummary");
 }
 
 export function timeoutNote(job: Job): string {
   const reason = job.timeoutReason;
   if (!reason) return "";
-  return reason === "idle" ? "Idle timeout · 静默超时" : "Runtime timeout · 运行超时";
+  return reason === "idle" ? t("labels.idleTimeout") : t("labels.runtimeTimeout");
 }

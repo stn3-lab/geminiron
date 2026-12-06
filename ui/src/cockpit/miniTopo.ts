@@ -246,7 +246,7 @@ interface NodeRefs {
 function syntheticBrain(): CockpitNode {
   return {
     id: "brain",
-    title: "AGY 大脑",
+    title: t("graph.brainTitle"),
     subtitle: "AGY",
     vendor: "agy",
     provider: "google",

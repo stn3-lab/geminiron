@@ -384,14 +384,18 @@ test("orb popover is a read-only 150ms hover preview with no pin or actions", ()
  * 5. Settings + i18n
  * ------------------------------------------------------------------ */
 
-test("settings exposes all seven sections and switches zh/en live", async () => {
+test("settings exposes every section and switches zh/en live", async () => {
   const state = await fixtureState();
   setLanguage("zh");
   const zh = renderSettingsMarkup(state);
   for (const key of SETTINGS_SECTION_KEYS) assert.ok(key.length > 0);
-  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 8);
+  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 9);
   assert.match(zh, /外观/);
   assert.match(zh, /调度粒度/);
+  assert.match(zh, /Hook 安全护栏/);
+  assert.match(zh, /data-setting="strict-delegate"/);
+  assert.match(zh, /data-setting="poll-guard"/);
+  assert.match(zh, /data-reset-defaults/);
   assert.match(zh, /上下文预警/);
   assert.match(zh, /TTL 缓存预警/);
   assert.match(zh, /本地 Agent 状态/);

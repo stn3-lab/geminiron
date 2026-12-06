@@ -1242,16 +1242,43 @@ test("bridge state and action endpoints work with a valid token", async () => {
       token: info.token,
       body: JSON.stringify({
         action: "update_monitor_settings",
-        settings: { compact_warn_tokens: 200_000 },
+        settings: { context_warn_pct: 70, ttl_warning_minutes: 1 },
       }),
     });
     assert.equal(settingsResp.status, 200);
-    assert.equal(jsonBody(settingsResp.body).result.compact_warn_tokens, 200_000);
-    assert.equal(
-      JSON.parse(fs.readFileSync(path.join(fixture.state, "monitor_settings.json"), "utf8"))
-        .compact_warn_tokens,
-      200_000,
+    assert.equal(jsonBody(settingsResp.body).result.context_warn_pct, 70);
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(fixture.state, "config.json"), "utf8"),
     );
+    assert.equal(persisted.context_warn_pct, 70);
+    assert.equal(persisted.ttl_warning_minutes, 1);
+    assert.equal(
+      fs.existsSync(path.join(fixture.state, "monitor_settings.json")),
+      false,
+      "unified settings never split into legacy monitor_settings.json",
+    );
+
+    // An invalid value is a visible 400, never a silent success.
+    const rejected = await request(`${info.url}/api/action`, {
+      method: "POST",
+      token: info.token,
+      body: JSON.stringify({
+        action: "update_settings",
+        settings: { ttl_warning_minutes: 0 },
+      }),
+    });
+    assert.equal(rejected.status, 400);
+    assert.match(String(jsonBody(rejected.body).error), /ttl_warning_minutes/);
+
+    // Reset restores defaults but keeps the unrelated keys.
+    const resetResp = await request(`${info.url}/api/action`, {
+      method: "POST",
+      token: info.token,
+      body: JSON.stringify({ action: "reset_settings" }),
+    });
+    assert.equal(resetResp.status, 200);
+    assert.equal(jsonBody(resetResp.body).reset, true);
+    assert.equal(jsonBody(resetResp.body).settings.context_warn_pct, 60);
 
     const cancelResp = await request(`${info.url}/api/action`, {
       method: "POST",

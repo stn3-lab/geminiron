@@ -24,9 +24,9 @@ import type {
   CockpitJobDetails,
   CockpitSettingsSaveResult,
   CockpitState,
-  CockpitUiSettings,
 } from "./cockpitContract";
-import { normalizeCockpitState, normalizeExecutorStatuses } from "./cockpitContract";
+import { t } from "../i18n";
+import { normalizeSettingsPatch, normalizeCockpitState, normalizeExecutorStatuses } from "./cockpitContract";
 import type { SessionRequestToken } from "./sessionState";
 import { buildFileUri, isMethodNotFound } from "./fileUri";
 
@@ -125,7 +125,7 @@ function describeError(error: unknown): string {
   if (typeof error === "string") return error;
   const record = asRecord(error);
   const message = record.message ?? record.error;
-  return typeof message === "string" ? message : "请求未成功完成";
+  return typeof message === "string" ? message : t("main.requestFailed");
 }
 
 /**
@@ -143,33 +143,6 @@ export function dashboardToCockpitPayload(
     delegation_granularity: dashboard.granularity,
     ...(dashboard.capabilities ? { capabilities: dashboard.capabilities } : {}),
   };
-}
-
-function settingsPatchFromRecord(raw: Json): Partial<CockpitUiSettings> {
-  const out: Partial<CockpitUiSettings> = {};
-  const granularity = raw.delegation_granularity ?? raw.delegationGranularity;
-  if (granularity === "coarse" || granularity === "balanced" || granularity === "fine") {
-    out.delegationGranularity = granularity;
-  }
-  const executor = raw.default_executor ?? raw.defaultExecutor;
-  if (typeof executor === "string" && executor) out.defaultExecutor = executor.toLowerCase();
-  const developer = raw.developer_tools_enabled ?? raw.developerToolsEnabled;
-  if (typeof developer === "boolean") out.developerToolsEnabled = developer;
-  const sidebarTitle = raw.sidebar_title_status ?? raw.sidebarTitleStatus;
-  if (typeof sidebarTitle === "boolean") out.sidebarTitleStatus = sidebarTitle;
-  const warn = raw.context_warn_pct ?? raw.contextWarnPct;
-  if (typeof warn === "number" && Number.isFinite(warn)) out.contextWarnPct = Math.round(warn);
-  const critical = raw.context_critical_pct ?? raw.contextCriticalPct;
-  if (typeof critical === "number" && Number.isFinite(critical)) out.contextCriticalPct = Math.round(critical);
-  const ttl = raw.ttl_warning_enabled ?? raw.ttlWarningEnabled;
-  if (typeof ttl === "boolean") out.ttlWarningEnabled = ttl;
-  const ttlMinutes = raw.ttl_warning_minutes ?? raw.ttlWarningMinutes;
-  if (typeof ttlMinutes === "number" && Number.isFinite(ttlMinutes)) out.ttlWarningMinutes = Math.round(ttlMinutes);
-  const language = raw.language;
-  if (language === "auto" || language === "zh" || language === "en") out.language = language;
-  const theme = raw.theme;
-  if (theme === "auto" || theme === "light" || theme === "dark") out.theme = theme;
-  return out;
 }
 
 export class SidePanelCockpitAdapter implements CockpitAdapter {
@@ -257,13 +230,13 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
         arguments: { action: "set_granularity", granularity },
       });
       if (result.isError) {
-        this.host.notify("当前调度器版本暂不支持直接修改粒度，请在大脑中调整。", "info");
+        this.host.notify(t("toast.granularityUnsupported"), "info");
         return;
       }
-      this.host.notify("粒度已更新 · 0 Token 即时生效", "success");
+      this.host.notify(t("toast.granularityUpdated"), "success");
       await this.host.refresh();
     } catch {
-      this.host.notify("粒度切换未生效，请稍后重试。", "info");
+      this.host.notify(t("toast.granularityFailed"), "info");
     }
   }
 
@@ -277,7 +250,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       arguments: { action: "cancel", job_id: jobId },
     });
     if (result.isError) throw new Error(describeError(parsePayload(result)));
-    this.host.notify("已中止该任务", "success");
+    this.host.notify(t("toast.jobCancelled"), "success");
     await this.host.refresh();
   }
 
@@ -339,7 +312,10 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
           : describeError(payload);
       throw new Error(detail);
     }
-    this.host.notify(action === "report_pending" ? "已汇报给大脑" : "已忽略待接续", "success");
+    this.host.notify(
+      action === "report_pending" ? t("toast.reported") : t("toast.dismissed"),
+      "success",
+    );
     await this.host.refresh();
   }
 
@@ -361,7 +337,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
         arguments: { ...requestArgs, action: "update_monitor_settings" },
       });
       if (fallback.isError) {
-        this.host.notify("当前宿主暂不支持在线修改监控设置。", "info");
+        this.host.notify(t("toast.monitorUnsupported"), "info");
         return;
       }
     }
@@ -404,7 +380,43 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     } catch {
       /* ignore a host refresh that throws synchronously */
     }
-    const settings = normalized?.settings ?? settingsPatchFromRecord(
+    const settings = normalized?.settings ?? normalizeSettingsPatch(
+      asRecord(structured.settings ?? summary.settings),
+    );
+    return { settings, state: normalized };
+  }
+
+  async resetSettings(): Promise<CockpitSettingsSaveResult> {
+    const result = await this.host.app.callServerTool({
+      name: "app_job_action",
+      arguments: { action: "reset_settings", ...this.scopedArgs() },
+    });
+    const summary = asRecord(parseContentPayload(result));
+    if (result.isError || summary.ok === false) {
+      throw new Error(describeError(summary));
+    }
+    const structured = asRecord(parsePayload(result));
+    const nested = asRecord(
+      structured.cockpit_state ?? structured.cockpit ?? structured.state,
+    );
+    const snapshot = Object.keys(nested).length > 0 ? nested : structured;
+    const looksLikeSnapshot =
+      "priority_state" in snapshot ||
+      "scorecard" in snapshot ||
+      ("nodes" in snapshot && "context" in snapshot);
+    const dashboard = this.host.dashboard();
+    const normalized = looksLikeSnapshot
+      ? normalizeCockpitState(dashboard ? { ...snapshot, dashboard } : snapshot)
+      : null;
+    if (normalized) {
+      this.host.applyCockpitState?.(normalized, this.host.sessionRequestToken?.());
+    }
+    try {
+      void Promise.resolve(this.host.refresh()).catch(() => undefined);
+    } catch {
+      /* ignore a host refresh that throws synchronously */
+    }
+    const settings = normalized?.settings ?? normalizeSettingsPatch(
       asRecord(structured.settings ?? summary.settings),
     );
     return { settings, state: normalized };
@@ -454,7 +466,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     });
     const payload = asRecord(parseContentPayload(result));
     if (result.isError || payload.ok === false) throw new Error(describeError(payload));
-    this.host.notify("已标记为已解决", "success");
+    this.host.notify(t("toast.attentionResolved"), "success");
     await this.host.refresh();
   }
 
@@ -501,7 +513,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       });
     } catch (error) {
       if (isMethodNotFound(error)) return;
-      this.host.notify("无法自动打开文件，请从完整任务列表中查看。", "info");
+      this.host.notify(t("toast.openFileFailed"), "info");
     }
   }
 
@@ -523,7 +535,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
           content: [{ type: "text", text }],
         });
         if (!result.isError) {
-          this.host.notify("已把接管指令发送给大脑", "success");
+          this.host.notify(t("toast.takeoverSent"), "success");
           return;
         }
       } catch {
@@ -531,7 +543,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       }
     }
     // No host-side prefill path: hand the text to the user as a copyable draft.
-    this.host.notify("请复制以下指令发送：\n" + text, "info");
+    this.host.notify(t("toast.copyInstruction", { text }), "info");
   }
 
   openFullPanel(target: "agent_flow"): void {

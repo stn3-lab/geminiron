@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 // src/hook_guard.ts
-import * as fs4 from "node:fs";
+import * as fs5 from "node:fs";
 import * as os2 from "node:os";
-import * as path5 from "node:path";
+import * as path6 from "node:path";
 
 // src/utils.ts
 import * as fs from "node:fs";
@@ -184,24 +184,115 @@ function resolveStateDir(env = process.env) {
   return canonicalDefaultStateDir();
 }
 
-// src/brain_state.ts
+// src/settings.ts
 import * as fs2 from "node:fs";
 import * as path3 from "node:path";
+var EXECUTOR_NAMES = ["dsh", "claude", "codex"];
+var GRANULARITIES = ["coarse", "balanced", "fine"];
+var LANGUAGES = ["auto", "zh", "en"];
+var DEFAULT_UNIFIED_SETTINGS = {
+  delegation_granularity: "balanced",
+  default_executor: "dsh",
+  strict_delegate: true,
+  poll_guard_enabled: true,
+  context_warn_pct: 60,
+  context_critical_pct: 80,
+  ttl_warning_enabled: true,
+  ttl_warning_minutes: 5,
+  language: "auto",
+  developer_tools_enabled: false,
+  sidebar_title_status: true,
+  env_overrides: {}
+};
+var EXECUTOR_SET = new Set(EXECUTOR_NAMES);
+var GRANULARITY_SET = new Set(GRANULARITIES);
+var LANGUAGE_SET = new Set(LANGUAGES);
+var REPORTED_WARNINGS = /* @__PURE__ */ new Set();
+function reportWarning(signature, message) {
+  if (REPORTED_WARNINGS.has(signature)) return;
+  if (REPORTED_WARNINGS.size > 128) REPORTED_WARNINGS.clear();
+  REPORTED_WARNINGS.add(signature);
+  try {
+    console.error(`[geminiron] ${message}`);
+  } catch {
+  }
+}
+function isDict(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function readJsonObject(target) {
+  let raw;
+  try {
+    raw = fs2.readFileSync(target, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      reportWarning(
+        `read:${target}:${error?.message ?? ""}`,
+        `could not read ${target}: ${error?.message ?? String(error)}; using safe defaults`
+      );
+    }
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isDict(parsed)) {
+      reportWarning(
+        `shape:${target}:${raw.length}`,
+        `${target} must contain a JSON object; using safe defaults`
+      );
+      return {};
+    }
+    return parsed;
+  } catch (error) {
+    let stamp = "";
+    try {
+      const stat = fs2.statSync(target);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      stamp = String(raw.length);
+    }
+    reportWarning(
+      `parse:${target}:${stamp}`,
+      `${target} is not valid JSON (${error?.message ?? String(error)}); using safe defaults`
+    );
+    return {};
+  }
+}
+function configPath(stateDir) {
+  return path3.join(stateDir, "config.json");
+}
+function readConfig(stateDir) {
+  return readJsonObject(configPath(stateDir));
+}
+var TRUTHY_ENV = /* @__PURE__ */ new Set(["1", "true", "yes", "on"]);
+var FALSY_ENV = /* @__PURE__ */ new Set(["0", "false", "no", "off"]);
+function normalizeBooleanSetting(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (TRUTHY_ENV.has(normalized)) return true;
+  if (FALSY_ENV.has(normalized)) return false;
+  return null;
+}
+
+// src/brain_state.ts
+import * as fs3 from "node:fs";
+import * as path4 from "node:path";
 var BRAIN_STATE_FILE = "brain_state.json";
 var BRAIN_HOOK_FRESH_SEC = 10 * 60;
-function isDict(value) {
+function isDict2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function asString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 function brainStatePath(stateDir) {
-  return path3.join(stateDir, BRAIN_STATE_FILE);
+  return path4.join(stateDir, BRAIN_STATE_FILE);
 }
-function readJsonObject(target) {
+function readJsonObject2(target) {
   try {
-    const parsed = JSON.parse(fs2.readFileSync(target, "utf8"));
-    return isDict(parsed) ? parsed : {};
+    const parsed = JSON.parse(fs3.readFileSync(target, "utf8"));
+    return isDict2(parsed) ? parsed : {};
   } catch {
     return {};
   }
@@ -214,9 +305,9 @@ function writeBrainHookState(stateDir, conversationId, status, now) {
   const target = brainStatePath(stateDir);
   const updatedAt = typeof now === "number" && Number.isFinite(now) ? now : Date.now() / 1e3;
   try {
-    fs2.mkdirSync(path3.dirname(target), { recursive: true });
-    const existing = readJsonObject(target);
-    const conversations = isDict(existing.conversations) ? { ...existing.conversations } : {};
+    fs3.mkdirSync(path4.dirname(target), { recursive: true });
+    const existing = readJsonObject2(target);
+    const conversations = isDict2(existing.conversations) ? { ...existing.conversations } : {};
     const record = {
       conversation_id: id,
       status,
@@ -224,13 +315,13 @@ function writeBrainHookState(stateDir, conversationId, status, now) {
     };
     conversations[id] = record;
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    fs2.writeFileSync(
+    fs3.writeFileSync(
       tmp,
       `${JSON.stringify({ version: 1, ...record, conversations })}
 `,
       { mode: 384 }
     );
-    fs2.renameSync(tmp, target);
+    fs3.renameSync(tmp, target);
     return true;
   } catch {
     return false;
@@ -244,27 +335,27 @@ function recordBrainIdle(stateDir, conversationId, now) {
 }
 
 // src/panel_session.ts
-import * as fs3 from "node:fs";
-import * as path4 from "node:path";
+import * as fs4 from "node:fs";
+import * as path5 from "node:path";
 var EMPTY_STATE = { latest: null, by_project: {} };
 var PANEL_OPEN_INTENT_TTL_SEC = 15;
 function panelActiveSessionPath(stateDir) {
-  return path4.join(stateDir, "panel_active_session.json");
+  return path5.join(stateDir, "panel_active_session.json");
 }
 function panelOpenIntentPath(stateDir) {
-  return path4.join(stateDir, "panel_open_intent.json");
+  return path5.join(stateDir, "panel_open_intent.json");
 }
-function isDict2(value) {
+function isDict3(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function normalizeRoot(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed === "__all__") return null;
-  return path4.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+  return path5.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
 }
 function readEntry(value) {
-  if (!isDict2(value)) return null;
+  if (!isDict3(value)) return null;
   const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
   if (!conversationId) return null;
   const updatedAt = Number(value.updated_at);
@@ -281,14 +372,14 @@ function readEntry(value) {
 function readPanelActiveSessions(stateDir) {
   let raw;
   try {
-    raw = JSON.parse(fs3.readFileSync(panelActiveSessionPath(stateDir), "utf8"));
+    raw = JSON.parse(fs4.readFileSync(panelActiveSessionPath(stateDir), "utf8"));
   } catch {
     return { ...EMPTY_STATE, by_project: {} };
   }
-  if (!isDict2(raw)) return { ...EMPTY_STATE, by_project: {} };
+  if (!isDict3(raw)) return { ...EMPTY_STATE, by_project: {} };
   const latest = readEntry(raw.latest) ?? readEntry(raw);
   const byProject = {};
-  if (isDict2(raw.by_project)) {
+  if (isDict3(raw.by_project)) {
     for (const [root, value] of Object.entries(raw.by_project)) {
       const entry = readEntry(value);
       const key = normalizeRoot(root);
@@ -318,15 +409,15 @@ function recordPanelActiveSession(stateDir, options) {
   if (projectRoot) next.by_project[projectRoot] = entry;
   const target = panelActiveSessionPath(stateDir);
   try {
-    fs3.mkdirSync(path4.dirname(target), { recursive: true });
+    fs4.mkdirSync(path5.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs3.writeFileSync(
+    fs4.writeFileSync(
       tmp,
       `${JSON.stringify({ version: 1, latest: entry, by_project: next.by_project })}
 `,
       { mode: 384 }
     );
-    fs3.renameSync(tmp, target);
+    fs4.renameSync(tmp, target);
     return entry;
   } catch {
     return null;
@@ -334,7 +425,7 @@ function recordPanelActiveSession(stateDir, options) {
 }
 var PANEL_OPEN_INTENT_MAX_ENTRIES = 8;
 function readOpenIntent(value) {
-  if (!isDict2(value)) return null;
+  if (!isDict3(value)) return null;
   const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
   if (!conversationId) return null;
   const updatedAt = Number(value.updated_at);
@@ -349,14 +440,14 @@ function readOpenIntent(value) {
 function readOpenIntentEntries(stateDir) {
   let raw;
   try {
-    raw = JSON.parse(fs3.readFileSync(panelOpenIntentPath(stateDir), "utf8"));
+    raw = JSON.parse(fs4.readFileSync(panelOpenIntentPath(stateDir), "utf8"));
   } catch {
     return [];
   }
   if (Array.isArray(raw)) {
     return raw.map(readOpenIntent).filter((entry) => entry !== null);
   }
-  if (isDict2(raw) && Array.isArray(raw.intents)) {
+  if (isDict3(raw) && Array.isArray(raw.intents)) {
     return raw.intents.map(readOpenIntent).filter((entry) => entry !== null);
   }
   const legacy = readOpenIntent(raw);
@@ -364,9 +455,9 @@ function readOpenIntentEntries(stateDir) {
 }
 function writeOpenIntentEntries(stateDir, entries) {
   const target = panelOpenIntentPath(stateDir);
-  fs3.mkdirSync(path4.dirname(target), { recursive: true });
+  fs4.mkdirSync(path5.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.tmp`;
-  fs3.writeFileSync(
+  fs4.writeFileSync(
     tmp,
     `${JSON.stringify({
       version: 2,
@@ -380,7 +471,7 @@ function writeOpenIntentEntries(stateDir, entries) {
 `,
     { mode: 384 }
   );
-  fs3.renameSync(tmp, target);
+  fs4.renameSync(tmp, target);
 }
 function pruneOpenIntentEntries(entries, now, ttlSec) {
   const ttl = Math.max(0, ttlSec);
@@ -427,20 +518,20 @@ function recordPanelOpenIntent(stateDir, options) {
 }
 var WAKE_INFLIGHT_TTL_SEC = 30;
 function wakeInflightPath(stateDir) {
-  return path4.join(stateDir, "wake_inflight.json");
+  return path5.join(stateDir, "wake_inflight.json");
 }
 function readWakeInflightEntries(stateDir) {
   let raw;
   try {
-    raw = JSON.parse(fs3.readFileSync(wakeInflightPath(stateDir), "utf8"));
+    raw = JSON.parse(fs4.readFileSync(wakeInflightPath(stateDir), "utf8"));
   } catch {
     return [];
   }
-  if (!isDict2(raw)) return [];
+  if (!isDict3(raw)) return [];
   const list = Array.isArray(raw.entries) ? raw.entries : [];
   const entries = [];
   for (const value of list) {
-    if (!isDict2(value)) continue;
+    if (!isDict3(value)) continue;
     const conversationId = typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
     if (!conversationId) continue;
     const legacy = Number(value.recorded_at);
@@ -459,9 +550,9 @@ function readWakeInflightEntries(stateDir) {
 }
 function writeWakeInflightEntries(stateDir, entries) {
   const target = wakeInflightPath(stateDir);
-  fs3.mkdirSync(path4.dirname(target), { recursive: true });
+  fs4.mkdirSync(path5.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.tmp`;
-  fs3.writeFileSync(
+  fs4.writeFileSync(
     tmp,
     `${JSON.stringify({
       version: 2,
@@ -475,7 +566,7 @@ function writeWakeInflightEntries(stateDir, entries) {
 `,
     { mode: 384 }
   );
-  fs3.renameSync(tmp, target);
+  fs4.renameSync(tmp, target);
 }
 function pruneWakeInflightEntries(entries, now) {
   return entries.filter(
@@ -593,7 +684,7 @@ var BRAIN_RE = /\/\.gemini\/antigravity[^/]*\/brain\//;
 var SHELL_METACHARACTERS = [";", "&&", "||", "|", "`", "$(", "<", ">", "\n", "\r"];
 var PYTHON_EXECUTABLES = /* @__PURE__ */ new Set(["python", "python3"]);
 var NODE_EXECUTABLES = /* @__PURE__ */ new Set(["node", "agy-node"]);
-function isDict3(value) {
+function isDict4(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function pyTruthy(value) {
@@ -627,7 +718,7 @@ function expandUserString(value) {
     return os2.homedir();
   }
   if (value.startsWith("~/")) {
-    return path5.join(os2.homedir(), value.slice(2));
+    return path6.join(os2.homedir(), value.slice(2));
   }
   return value;
 }
@@ -673,15 +764,15 @@ function recordConversation(payload, env, tool, args) {
   }
   const target = conversationBindingPath(resolveStateDir(env));
   try {
-    fs4.mkdirSync(path5.dirname(target), { recursive: true });
+    fs5.mkdirSync(path6.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs4.writeFileSync(
+    fs5.writeFileSync(
       tmp,
       `${JSON.stringify({ conversation_id: conversationId, at: Math.floor(Date.now() / 1e3) })}
 `,
       { mode: 384 }
     );
-    fs4.renameSync(tmp, target);
+    fs5.renameSync(tmp, target);
   } catch {
   }
 }
@@ -708,12 +799,12 @@ function mcpArgumentBody(args) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      return isDict3(parsed) ? parsed : {};
+      return isDict4(parsed) ? parsed : {};
     } catch {
       return {};
     }
   }
-  return isDict3(raw) ? raw : {};
+  return isDict4(raw) ? raw : {};
 }
 function isArtifactDirectoryPath(value) {
   const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -791,7 +882,7 @@ function hookPromptTexts(payload, depth = 0) {
     const value = payload[key];
     if (typeof value === "string") {
       if (value.trim()) texts.push(value);
-    } else if (isDict3(value)) {
+    } else if (isDict4(value)) {
       texts.push(...hookPromptTexts(value, depth + 1));
     }
   }
@@ -812,10 +903,35 @@ function logReason() {
 function editReason(filePath) {
   return `Blocked direct AGY code edit of ${filePath} because strict delegation is on by default. Dispatch the edit to \`dsh\` (the default executor) via dispatch_task (or resume_task for a follow-up), then review the result. Artifact/scratch writes under ~/.gemini/antigravity/brain/ are always allowed. Explicit opt-out: GEMINIRON_STRICT_DELEGATE=0 (also false/off/no). Emergency bypass: GEMINIRON_DIRECT_EDIT_EMERGENCY=1 (alias AGY_DIRECT_EDIT_EMERGENCY=1).`;
 }
-var STRICT_OFF_VALUES = /* @__PURE__ */ new Set(["0", "false", "off", "no"]);
+function readHookGuardConfig(env = process.env) {
+  let stateDir = "";
+  let config = {};
+  try {
+    stateDir = resolveStateDir(env);
+    if (normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE) === null || normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE) === null) {
+      config = readConfig(stateDir);
+    }
+  } catch {
+    config = {};
+  }
+  const strictEnv = normalizeBooleanSetting(env.GEMINIRON_STRICT_DELEGATE);
+  const strict = strictEnv !== null ? strictEnv : typeof config.strict_delegate === "boolean" ? config.strict_delegate : DEFAULT_UNIFIED_SETTINGS.strict_delegate;
+  const disableEnv = normalizeBooleanSetting(env.GEMINIRON_POLL_GUARD_DISABLE);
+  const pollGuard = disableEnv !== null ? !disableEnv : typeof config.poll_guard_enabled === "boolean" ? config.poll_guard_enabled : DEFAULT_UNIFIED_SETTINGS.poll_guard_enabled;
+  return {
+    strict_delegate: strict,
+    poll_guard_enabled: pollGuard,
+    state_dir: stateDir
+  };
+}
 function strictDelegationEnabled(env) {
-  const value = (env.GEMINIRON_STRICT_DELEGATE ?? "").trim().toLowerCase();
-  return !STRICT_OFF_VALUES.has(value);
+  return readHookGuardConfig(env).strict_delegate;
+}
+function pollGuardEnabled(env) {
+  if (env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1" || env.AGY_DIRECT_EDIT_EMERGENCY === "1") {
+    return false;
+  }
+  return readHookGuardConfig(env).poll_guard_enabled;
 }
 function normPath(value) {
   const text = expandUserString(String(value)).trim();
@@ -824,7 +940,7 @@ function normPath(value) {
 function* stringValues(value) {
   if (typeof value === "string") {
     yield value;
-  } else if (isDict3(value)) {
+  } else if (isDict4(value)) {
     for (const item of Object.values(value)) {
       yield* stringValues(item);
     }
@@ -875,7 +991,7 @@ function collect(args, keys) {
           out.push(String(item));
         }
       }
-    } else if (isDict3(value)) {
+    } else if (isDict4(value)) {
       out.push(...stringValues(value));
     }
   }
@@ -898,7 +1014,7 @@ function normalizeTool(name) {
 }
 function toolParts(payload) {
   const rawCall = firstPyTruthy(payload.toolCall, payload.tool_call, payload.tool, {});
-  const call = isDict3(rawCall) ? rawCall : {};
+  const call = isDict4(rawCall) ? rawCall : {};
   let name = firstStr(call, ["name", "toolName", "tool_name"]);
   if (name === null) {
     name = firstStr(payload, ["toolName", "tool_name", "name", "tool"]);
@@ -916,7 +1032,7 @@ function toolParts(payload) {
     payload.input,
     {}
   );
-  const args = isDict3(rawArgs) ? rawArgs : {};
+  const args = isDict4(rawArgs) ? rawArgs : {};
   return [normalizeTool(name), args];
 }
 function underBrain(normalizedPath, payload) {
@@ -946,7 +1062,7 @@ function isSanctionedWaiter(command) {
   if (parts.length < 2) {
     return false;
   }
-  const executable = path5.basename(parts[0]).toLowerCase();
+  const executable = path6.basename(parts[0]).toLowerCase();
   const script = parts[1].replace(/\\/g, "/");
   if (NODE_EXECUTABLES.has(executable)) {
     return script.endsWith("dist/wait-jobs.mjs") || script.endsWith("wait-jobs.mjs");
@@ -956,7 +1072,10 @@ function isSanctionedWaiter(command) {
   }
   return false;
 }
-function checkCommand(args) {
+function checkCommand(args, env) {
+  if (!pollGuardEnabled(env)) {
+    return null;
+  }
   const command = collect(args, COMMAND_KEYS).join(" ").replace(/\\/g, "/");
   if (!command.trim()) {
     return null;
@@ -969,7 +1088,10 @@ function checkCommand(args) {
   }
   return null;
 }
-function checkLogRead(args) {
+function checkLogRead(args, env) {
+  if (!pollGuardEnabled(env)) {
+    return null;
+  }
   for (const filePath of collect(args, PATH_KEYS)) {
     if (LOG_PATH_RE.test(normPath(filePath))) {
       return deny(logReason());
@@ -992,7 +1114,7 @@ function checkEdit(args, payload, env) {
     if (underBrain(norm, payload)) {
       continue;
     }
-    const suffix = path5.extname(norm).toLowerCase();
+    const suffix = path6.extname(norm).toLowerCase();
     if (CODE_EXTENSIONS.has(suffix)) {
       return deny(editReason(norm));
     }
@@ -1016,10 +1138,10 @@ function checkSchedule(args, stateDir) {
   return null;
 }
 function hasRunningJobs(stateDir) {
-  const jobsDir = path5.join(stateDir, "jobs");
+  const jobsDir = path6.join(stateDir, "jobs");
   let entries;
   try {
-    entries = fs4.readdirSync(jobsDir, { withFileTypes: true });
+    entries = fs5.readdirSync(jobsDir, { withFileTypes: true });
   } catch {
     return false;
   }
@@ -1028,8 +1150,8 @@ function hasRunningJobs(stateDir) {
       continue;
     }
     try {
-      const meta = JSON.parse(fs4.readFileSync(path5.join(jobsDir, entry.name, "meta.json"), "utf8"));
-      if (isDict3(meta) && RUNNING_STATUSES.has(String(meta.status || "").toLowerCase())) {
+      const meta = JSON.parse(fs5.readFileSync(path6.join(jobsDir, entry.name, "meta.json"), "utf8"));
+      if (isDict4(meta) && RUNNING_STATUSES.has(String(meta.status || "").toLowerCase())) {
         return true;
       }
     } catch {
@@ -1064,11 +1186,11 @@ function pollSignature(args) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      body = isDict3(parsed) ? parsed : {};
+      body = isDict4(parsed) ? parsed : {};
     } catch {
       body = {};
     }
-  } else if (isDict3(raw)) {
+  } else if (isDict4(raw)) {
     body = raw;
   }
   const ids = firstPyTruthy(body.job_ids, body.jobIds, args.job_ids, args.jobIds);
@@ -1086,15 +1208,15 @@ function pollStatePath(env) {
   if (override && override.trim()) {
     return override;
   }
-  return path5.join(os2.tmpdir(), "geminiron-agy-guard", "polls.json");
+  return path6.join(os2.tmpdir(), "geminiron-agy-guard", "polls.json");
 }
 function loadPollLog(target, nowSec) {
   try {
-    const raw = JSON.parse(fs4.readFileSync(target, "utf8"));
-    if (isDict3(raw)) {
+    const raw = JSON.parse(fs5.readFileSync(target, "utf8"));
+    if (isDict4(raw)) {
       const pruned = {};
       for (const [key, value] of Object.entries(raw)) {
-        if (isDict3(value) && typeof value.at === "number" && nowSec - value.at < POLL_WINDOW_SEC) {
+        if (isDict4(value) && typeof value.at === "number" && nowSec - value.at < POLL_WINDOW_SEC) {
           pruned[key] = value;
         }
       }
@@ -1105,7 +1227,7 @@ function loadPollLog(target, nowSec) {
   return {};
 }
 function checkWaitOrPoll(args, env) {
-  if (env.GEMINIRON_POLL_GUARD_DISABLE === "1" || env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1") {
+  if (!pollGuardEnabled(env)) {
     return null;
   }
   const signature = pollSignature(args);
@@ -1113,7 +1235,7 @@ function checkWaitOrPoll(args, env) {
   const target = pollStatePath(env);
   const seen = loadPollLog(target, nowSec);
   const key = signature || `jobs:*:${nowSec}`;
-  const record = isDict3(seen[key]) ? seen[key] : {};
+  const record = isDict4(seen[key]) ? seen[key] : {};
   const count = typeof record.count === "number" ? Number(record.count) : 0;
   if (count >= MAX_POLLS_PER_SIGNATURE) {
     return deny(
@@ -1122,11 +1244,11 @@ function checkWaitOrPoll(args, env) {
   }
   seen[key] = { count: count + 1, at: nowSec };
   try {
-    fs4.mkdirSync(path5.dirname(target), { recursive: true });
+    fs5.mkdirSync(path6.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs4.writeFileSync(tmp, `${JSON.stringify(seen)}
+    fs5.writeFileSync(tmp, `${JSON.stringify(seen)}
 `, { mode: 384 });
-    fs4.renameSync(tmp, target);
+    fs5.renameSync(tmp, target);
   } catch {
   }
   return null;
@@ -1144,11 +1266,11 @@ function detailJobId(args) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      body = isDict3(parsed) ? parsed : {};
+      body = isDict4(parsed) ? parsed : {};
     } catch {
       body = {};
     }
-  } else if (isDict3(raw)) {
+  } else if (isDict4(raw)) {
     body = raw;
   }
   for (const candidate of [body.job_id, body.jobId, args.job_id, args.jobId]) {
@@ -1160,14 +1282,14 @@ function detailJobId(args) {
 }
 function jobStatus(stateDir, jobId) {
   try {
-    const meta = JSON.parse(fs4.readFileSync(path5.join(stateDir, "jobs", jobId, "meta.json"), "utf8"));
-    return isDict3(meta) && typeof meta.status === "string" ? meta.status.toLowerCase() : null;
+    const meta = JSON.parse(fs5.readFileSync(path6.join(stateDir, "jobs", jobId, "meta.json"), "utf8"));
+    return isDict4(meta) && typeof meta.status === "string" ? meta.status.toLowerCase() : null;
   } catch {
     return null;
   }
 }
 function checkGetTaskDetails(args, env) {
-  if (env.GEMINIRON_POLL_GUARD_DISABLE === "1" || env.GEMINIRON_DIRECT_EDIT_EMERGENCY === "1") {
+  if (!pollGuardEnabled(env)) {
     return null;
   }
   const jobId = detailJobId(args);
@@ -1183,7 +1305,7 @@ function checkGetTaskDetails(args, env) {
   const target = pollStatePath(env);
   const seen = loadPollLog(target, nowSec);
   const key = `details:${jobId}`;
-  const record = isDict3(seen[key]) ? seen[key] : {};
+  const record = isDict4(seen[key]) ? seen[key] : {};
   const lastAt = typeof record.at === "number" ? Number(record.at) : 0;
   if (lastAt > 0 && nowSec - lastAt < DETAIL_REPEAT_COOLDOWN_SEC) {
     return deny(
@@ -1192,11 +1314,11 @@ function checkGetTaskDetails(args, env) {
   }
   seen[key] = { count: (typeof record.count === "number" ? Number(record.count) : 0) + 1, at: nowSec };
   try {
-    fs4.mkdirSync(path5.dirname(target), { recursive: true });
+    fs5.mkdirSync(path6.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs4.writeFileSync(tmp, `${JSON.stringify(seen)}
+    fs5.writeFileSync(tmp, `${JSON.stringify(seen)}
 `, { mode: 384 });
-    fs4.renameSync(tmp, target);
+    fs5.renameSync(tmp, target);
   } catch {
   }
   return null;
@@ -1245,6 +1367,9 @@ function decide(payload, env = process.env) {
     }
   }
   if (SCHEDULE_TOOLS.has(tool)) {
+    if (!pollGuardEnabled(env)) {
+      return null;
+    }
     return checkSchedule(args, resolveStateDir(env));
   }
   if (MCP_CALL_TOOLS.has(tool) && isWaitOrPoll(args)) {
@@ -1254,10 +1379,10 @@ function decide(payload, env = process.env) {
     return checkGetTaskDetails(args, env);
   }
   if (RUN_TOOLS.has(tool)) {
-    return checkCommand(args);
+    return checkCommand(args, env);
   }
   if (READ_TOOLS.has(tool)) {
-    return checkLogRead(args);
+    return checkLogRead(args, env);
   }
   if (EDIT_TOOLS.has(tool)) {
     return checkEdit(args, payload, env);
@@ -1300,9 +1425,9 @@ function recordStopState(payload, env = process.env) {
   const fullyIdle = payload.fullyIdle === true || payload.fully_idle === true;
   const target = conversationIdlePath(conversationId, resolveStateDir(env));
   try {
-    fs4.mkdirSync(path5.dirname(target), { recursive: true });
+    fs5.mkdirSync(path6.dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}.tmp`;
-    fs4.writeFileSync(
+    fs5.writeFileSync(
       tmp,
       `${JSON.stringify({
         conversation_id: conversationId,
@@ -1314,7 +1439,7 @@ function recordStopState(payload, env = process.env) {
 `,
       { mode: 384 }
     );
-    fs4.renameSync(tmp, target);
+    fs5.renameSync(tmp, target);
     return true;
   } catch {
     return false;
@@ -1322,7 +1447,7 @@ function recordStopState(payload, env = process.env) {
 }
 function evaluateHook(payload, env = process.env) {
   try {
-    const safePayload = isDict3(payload) ? payload : {};
+    const safePayload = isDict4(payload) ? payload : {};
     if (isStopHook(safePayload) || isPreInvocationHook(safePayload)) {
       decide(safePayload, env);
       return {};
@@ -1336,18 +1461,18 @@ function evaluateHook(payload, env = process.env) {
 function main() {
   let output;
   try {
-    const raw = fs4.readFileSync(0, "utf8");
+    const raw = fs5.readFileSync(0, "utf8");
     let payload;
     try {
       payload = raw.trim() ? JSON.parse(raw) : {};
     } catch {
       payload = {};
     }
-    if (isDict3(payload) && isStopHook(payload)) {
+    if (isDict4(payload) && isStopHook(payload)) {
       recordStopState(payload);
       recordBrainLifecycle(payload, "idle");
       output = {};
-    } else if (isDict3(payload) && isPreInvocationHook(payload)) {
+    } else if (isDict4(payload) && isPreInvocationHook(payload)) {
       recordBrainLifecycle(payload, "running");
       if (!isWakeInvocation(payload)) {
         recordPanelSession(payload, process.env, {
@@ -1371,7 +1496,7 @@ function isEntrypoint(expectedName) {
   if (!argv1) {
     return false;
   }
-  return path5.basename(argv1) === expectedName;
+  return path6.basename(argv1) === expectedName;
 }
 if (isEntrypoint("hook-guard.mjs") || isEntrypoint("hook_guard.mjs")) {
   process.exitCode = main();
@@ -1395,6 +1520,7 @@ export {
   main,
   normalizeTool,
   plainString,
+  readHookGuardConfig,
   recordBrainLifecycle,
   recordStopState,
   toolParts

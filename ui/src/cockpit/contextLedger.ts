@@ -9,6 +9,7 @@
  */
 
 import { escapeHtml } from "../format";
+import { onLanguageChange, t } from "../i18n";
 import type { CockpitAdapter, CockpitContext, CockpitLedger, CockpitState, CockpitUsageWindow } from "./cockpitContract";
 
 export interface ContextLedgerOptions {
@@ -45,16 +46,30 @@ function formatMoney(value: number | null): string {
 
 function ttlText(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
-  if (total <= 0) return "⏱ 缓存已过期";
+  if (total <= 0) return t("ledger.ttlExpired");
   const minutes = Math.floor(total / 60);
   const secs = total % 60;
-  return `⏱ 缓存剩 ${minutes}m${String(secs).padStart(2, "0")}s`;
+  return t("ledger.ttlRemaining", {
+    minutes,
+    seconds: String(secs).padStart(2, "0"),
+  });
 }
 
 function turnLabel(index: number, turn: { hit: number; gapSec: number | null; cold: boolean; expected: boolean; label: string; newTokens: number }): string {
-  const gap = turn.gapSec === null ? "" : ` · 距离上轮 ${Math.round(turn.gapSec)}s`;
-  const cold = turn.cold ? " · 非预期冷启动" : turn.expected ? " · 预期冷启动" : "";
-  return `第 ${index + 1} 轮 · 命中 ${Math.round(turn.hit)}%${gap}${turn.newTokens > 0 ? ` · +${formatK(turn.newTokens)} 新输入` : ""}${cold}`;
+  const gap =
+    turn.gapSec === null ? "" : t("ledger.gap", { seconds: Math.round(turn.gapSec) });
+  const cold = turn.cold
+    ? t("ledger.unexpectedCold")
+    : turn.expected
+      ? t("ledger.expectedCold")
+      : "";
+  return t("ledger.turnLabel", {
+    n: index + 1,
+    hit: Math.round(turn.hit),
+    gap,
+    newInput: turn.newTokens > 0 ? t("ledger.newInput", { tokens: formatK(turn.newTokens) }) : "",
+    cold,
+  });
 }
 
 export class ContextLedger {
@@ -80,6 +95,7 @@ export class ContextLedger {
   private ttlAnchor = 0;
   private ttlTimer: number | undefined;
   private disposed = false;
+  private readonly unsubscribeLanguage: () => void;
 
   constructor(root: HTMLElement, options: ContextLedgerOptions = {}) {
     this.adapter = options.adapter;
@@ -102,12 +118,22 @@ export class ContextLedger {
     this.footer = root.querySelector<HTMLElement>("[data-usage-foot]")!;
     this.tooltip = root.querySelector<HTMLElement>("[data-tip]")!;
     root.addEventListener("click", (event) => void this.onClick(event));
+    this.unsubscribeLanguage = onLanguageChange(() => {
+      if (this.disposed || !this.lastState) return;
+      this.meterSignature = "";
+      this.sparkSignature = "";
+      this.ledgerSignature = "";
+      this.footerSignature = "";
+      this.calloutSignature = "";
+      this.update(this.lastState);
+    });
     root.addEventListener("mouseover", (event) => this.onHover(event));
     root.addEventListener("mouseout", (event) => this.onLeave(event));
   }
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeLanguage();
     if (this.ttlTimer !== undefined) window.clearInterval(this.ttlTimer);
     this.ttlTimer = undefined;
   }
@@ -188,22 +214,41 @@ export class ContextLedger {
           `<span><i style="background:${SEGMENT_COLORS[segment.key] ?? "var(--gi-ink-faint)"}"></i>${escapeHtml(segment.label)} ${Math.round(segment.pct)}%</span>`,
       )
       .join("");
-    const reserve = `<span class="gi-ctx-seg is-reserve" style="width:${context.reservePct}%" data-tip="${escapeHtml(`自动压缩保留区 · ${context.reservePct}% · 约 ${formatK((limit * context.reservePct) / 100)} tokens`)}"></span>`;
+    const reserve = `<span class="gi-ctx-seg is-reserve" style="width:${context.reservePct}%" data-tip="${escapeHtml(
+      t("ledger.reserveTip", {
+        pct: context.reservePct,
+        tokens: formatK((limit * context.reservePct) / 100),
+      }),
+    )}"></span>`;
     const cacheTone = context.cacheHit === null ? "" : context.cacheHit < 60 ? "bad" : context.cacheHit < 80 ? "warn" : "";
     const ttlChip = context.ttlRisk
       ? `<span class="gi-ttl-live${context.ttlLeftSec <= 0 ? " is-dead" : ""}" data-ttl-live>${ttlText(context.ttlLeftSec)}</span>`
       : "";
     this.meter.innerHTML = `
       <div class="gi-ctx-head">
-        <strong>主会话上下文 ${formatK(used)} / ${formatK(limit)}</strong>
+        <strong>${escapeHtml(t("ledger.mainContext", { used: formatK(used), limit: formatK(limit) }))}</strong>
         <span class="mono">${Math.round(context.usedPct)}%</span>
       </div>
       <div class="gi-ctx-stack">${bars}${reserve}</div>
-      <div class="gi-ctx-legend">${legend}<span><i class="is-reserve"></i>压缩预留 ${context.reservePct}%</span></div>
+      <div class="gi-ctx-legend">${legend}<span><i class="is-reserve"></i>${escapeHtml(t("ledger.reserve", { pct: context.reservePct }))}</span></div>
       <div class="gi-ctx-sub">
-        <span class="${remain <= 0 ? "bad" : ""}">${remain > 0 ? `距 ${formatK(context.warnLine)} 预警线剩 ${formatK(remain)}` : `已越过 ${formatK(context.warnLine)} 预警线 ${formatK(-remain)}`}</span>
-        <span>自动压缩预留 ${context.reservePct}%</span>
-        <span class="${cacheTone}">缓存 ${context.cacheHit === null ? "—" : `${Math.round(context.cacheHit)}%`}</span>
+        <span class="${remain <= 0 ? "bad" : ""}">${escapeHtml(
+          remain > 0
+            ? t("ledger.remainToWarn", {
+                line: formatK(context.warnLine),
+                remain: formatK(remain),
+              })
+            : t("ledger.overWarn", {
+                line: formatK(context.warnLine),
+                over: formatK(-remain),
+              }),
+        )}</span>
+        <span>${escapeHtml(t("ledger.autoReserve", { pct: context.reservePct }))}</span>
+        <span class="${cacheTone}">${escapeHtml(
+          t("ledger.cache", {
+            pct: context.cacheHit === null ? "—" : `${Math.round(context.cacheHit)}%`,
+          }),
+        )}</span>
         ${ttlChip}
       </div>`;
   }
@@ -222,12 +267,11 @@ export class ContextLedger {
 
     if (turns.length === 0) {
       this.spark.innerHTML = `
-        <div class="gi-spark-head"><strong>最近 12 轮缓存心跳</strong><span>暂无逐轮数据</span></div>
-        <div class="gi-spark-empty">产生一轮对话后，这里会显示每次请求的缓存命中趋势。</div>`;
+        <div class="gi-spark-head"><strong>${escapeHtml(t("ledger.sparkTitle"))}</strong><span>${escapeHtml(t("ledger.sparkNoData"))}</span></div>
+        <div class="gi-spark-empty">${escapeHtml(t("ledger.sparkEmpty"))}</div>`;
       return;
     }
     const latest = turns[turns.length - 1];
-    const latestColor = latest.hit < 60 ? "var(--gi-crimson)" : latest.hit < 80 ? "var(--gi-amber)" : "var(--gi-emerald)";
     const bars = turns
       .map((turn, index) => {
         const cls = turn.cold ? "bad" : turn.expected || turn.hit < 80 ? "mid" : "hi";
@@ -237,18 +281,25 @@ export class ContextLedger {
       .join("");
     const divider =
       context.compactAt !== null && context.compactAt >= 0
-        ? `<span class="gi-spark-divider" style="left:${((context.compactAt / turns.length) * 100).toFixed(1)}%" data-tip="上次 /compact 检查点"></span>`
+        ? `<span class="gi-spark-divider" style="left:${((context.compactAt / turns.length) * 100).toFixed(1)}%" data-tip="${escapeHtml(t("ledger.compactCheckpoint"))}"></span>`
         : "";
     this.spark.innerHTML = `
       <div class="gi-spark-head">
-        <strong>最近 12 轮缓存心跳</strong>
-        <span>最新命中 <span class="mono" style="color:${latestColor}">${Math.round(latest.hit)}%</span>${latest.cold ? " · 意外掉缓存" : ""}${context.turnSource === "executors" ? " · 执行器聚合" : ""}</span>
+        <strong>${escapeHtml(t("ledger.sparkTitle"))}</strong>
+        <span>${escapeHtml(
+          t("ledger.sparkLatest", {
+            pct: `${Math.round(latest.hit)}%`,
+            cold: latest.cold ? t("ledger.sparkUnexpectedDrop") : "",
+            executor:
+              context.turnSource === "executors" ? t("ledger.sparkExecutorAgg") : "",
+          }),
+        )}</span>
       </div>
       <div class="gi-spark-wrap"><div class="gi-spark-bars">${bars}</div>${divider}</div>
       <div class="gi-spark-legend">
-        <span><i style="background:var(--gi-emerald)"></i>≥80% 高命中</span>
-        <span><i style="background:var(--gi-amber)"></i>预期冷启动</span>
-        <span><i style="background:var(--gi-crimson)"></i>意外掉缓存</span>
+        <span><i style="background:var(--gi-emerald)"></i>${escapeHtml(t("ledger.sparkHigh"))}</span>
+        <span><i style="background:var(--gi-amber)"></i>${escapeHtml(t("ledger.sparkExpected"))}</span>
+        <span><i style="background:var(--gi-crimson)"></i>${escapeHtml(t("ledger.sparkUnexpected"))}</span>
         <span><i class="is-divider"></i>┆ /compact</span>
       </div>`;
   }
@@ -263,14 +314,18 @@ export class ContextLedger {
     const brainTurns = ledger.brainTurns ?? (context.idleSec === null && context.turns.length ? context.turns.length : null);
     this.ledger.innerHTML = `
       <div class="gi-ledger-card">
-        <div class="gi-ledger-label"><span>Antigravity 大脑</span><span class="mono">${brainTurns === null ? "—" : `${brainTurns} 轮`}</span></div>
+        <div class="gi-ledger-label"><span>${escapeHtml(t("ledger.brain"))}</span><span class="mono">${brainTurns === null ? "—" : escapeHtml(t("ledger.brainTurns", { n: brainTurns }))}</span></div>
         <div class="gi-ledger-value">${brainTokens === null ? "—" : formatK(brainTokens)}</div>
-        <div class="gi-ledger-sub">仅承担决策、拆分与验收</div>
+        <div class="gi-ledger-sub">${escapeHtml(t("ledger.brainSub"))}</div>
       </div>
       <div class="gi-ledger-card">
-        <div class="gi-ledger-label"><span>本地执行器 DSH / Claude / Codex</span><span class="mono">${ledger.localTurns} 轮</span></div>
+        <div class="gi-ledger-label"><span>${escapeHtml(t("ledger.local"))}</span><span class="mono">${escapeHtml(t("ledger.localTurns", { n: ledger.localTurns }))}</span></div>
         <div class="gi-ledger-value">${formatK(ledger.localTokens)}</div>
-        <div class="gi-ledger-sub">${ledger.localCost === null ? "零主会话膨胀" : `估算 ${formatMoney(ledger.localCost)} · 零主会话膨胀`}</div>
+        <div class="gi-ledger-sub">${escapeHtml(
+          ledger.localCost === null
+            ? t("ledger.localSub")
+            : t("ledger.localSubCost", { cost: formatMoney(ledger.localCost) }),
+        )}</div>
       </div>`;
   }
 
@@ -284,13 +339,16 @@ export class ContextLedger {
     this.callout.hidden = false;
     this.callout.className = `gi-callout${warn ? " is-warn" : ""}`;
     const text = warn
-      ? `主会话 ${formatK(context.tokens)}${context.ttlRisk ? " 且缓存即将过期" : " 已越预警线"}，建议先瘦身或收口交接。`
+      ? t("ledger.calloutWarn", {
+          tokens: formatK(context.tokens),
+          ttl: context.ttlRisk ? t("ledger.calloutTtl") : t("ledger.calloutNoTtl"),
+        })
       : ledger.savedNote;
     this.callout.innerHTML = `<span>${escapeHtml(text)}</span>${
       warn
         ? `<span class="gi-callout-actions">
-             <button class="gi-btn" type="button" data-act="compact">一键 /compact</button>
-             <button class="gi-btn" type="button" data-act="handoff">生成收口交接并开新会话</button>
+             <button class="gi-btn" type="button" data-act="compact">${escapeHtml(t("ledger.compact"))}</button>
+             <button class="gi-btn" type="button" data-act="handoff">${escapeHtml(t("ledger.handoff"))}</button>
            </span>`
         : ""
     }`;
@@ -302,12 +360,12 @@ export class ContextLedger {
     if (signature === this.footerSignature) return;
     this.footerSignature = signature;
     this.footer.innerHTML = `
-      <div class="gi-seg-mini" role="group" aria-label="用量窗口">
+      <div class="gi-seg-mini" role="group" aria-label="${escapeHtml(t("ledger.windowAria"))}">
         <button type="button" data-uw="5h"${this.usageWindow === "5h" ? ' class="is-active"' : ""}>5h</button>
-        <button type="button" data-uw="reset"${this.usageWindow === "reset" ? ' class="is-active"' : ""}>自重置</button>
+        <button type="button" data-uw="reset"${this.usageWindow === "reset" ? ' class="is-active"' : ""}>${escapeHtml(t("ledger.reset"))}</button>
       </div>
       <span class="gi-usage-num mono">${formatK(bucket.tokens)} tok · ${formatMoney(bucket.cost)}</span>
-      ${this.onOpenUsage ? `<button class="gi-link" type="button" data-act="open-usage">查看完整历史 ↗</button>` : ""}`;
+      ${this.onOpenUsage ? `<button class="gi-link" type="button" data-act="open-usage">${escapeHtml(t("ledger.openUsage"))}</button>` : ""}`;
   }
 
   /* ---------------------------- events ---------------------------- */
@@ -331,24 +389,24 @@ export class ContextLedger {
       return;
     }
     if (act === "compact") {
-      await this.prefill("/compact 请压缩当前会话上下文：保留关键决策、尚未交付的任务清单与门禁结果，其余细节丢弃。");
+      await this.prefill(t("ledger.compactPrompt"));
       return;
     }
     if (act === "handoff") {
-      await this.prefill("当前主会话上下文已偏重，请输出一份精简交接摘要（已完成事项、未交付任务、门禁结果与下一步建议），方便我开启新会话继续。");
+      await this.prefill(t("ledger.handoffPrompt"));
     }
   }
 
   private async prefill(text: string): Promise<void> {
     if (!this.adapter?.prefillOrSendPrompt) {
-      this.notify?.("当前环境无法自动预填，请手动复制建议指令。");
+      this.notify?.(t("ledger.noPrefill"));
       return;
     }
     try {
       await this.adapter.prefillOrSendPrompt(text);
-      this.notify?.("已预填指令并聚焦输入框 · 按 ↵ 发送（未自动发送）");
+      this.notify?.(t("ledger.prefilled"));
     } catch {
-      this.notify?.("预填失败，请手动输入指令。");
+      this.notify?.(t("ledger.prefillFailed"));
     }
   }
 

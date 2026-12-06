@@ -5,7 +5,7 @@
 // restoration, user renames, double-prefix protection, the settings toggle,
 // same-batch/Brain resolution, and per-conversation serialization.
 
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -19,10 +19,14 @@ import {
 import {
   computeDesiredSidebarPrefix,
   readSidebarTitles,
+  reconcileSidebarTitles,
+  resetSidebarTitleRuntime,
   SIDEBAR_ATTENTION_PREFIX,
   SIDEBAR_PENDING_PREFIX,
   SIDEBAR_RUNNING_PREFIX,
+  sidebarTitleRuntimeStats,
   sidebarTitlesPath,
+  startSidebarTitleReconciler,
   stripManagedPrefix,
   syncSidebarTitle,
   type SidebarTitleSyncOptions,
@@ -50,6 +54,33 @@ function cleanup(dir: string): void {
     /* ignore */
   }
 }
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function captureStderr(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map((value) => String(value)).join(" "));
+  };
+  return {
+    lines,
+    restore: () => {
+      console.error = original;
+    },
+  };
+}
+
+// Never let an unref'd retry/reconcile timer from one test bleed into the next.
+afterEach(() => {
+  resetSidebarTitleRuntime();
+});
 
 function seedJob(stateDir: string, meta: Dict): void {
   const id = String(meta.job_id);
@@ -587,27 +618,106 @@ test("LS transport reads then writes only annotations.title and preserves metada
   });
 });
 
-test("missing LS connection and write failures are silent no-ops", async () => {
+test("empty 204/200 UpdateConversation bodies count as success (no bogus retries)", async () => {
+  for (const updateResponse of [
+    () => new Response(null, { status: 204 }),
+    () => new Response("", { status: 200 }),
+  ]) {
+    const stderr = captureStderr();
+    const h = harness("", "My task", {
+      conversation: undefined,
+      getConversation: undefined,
+      updateConversation: undefined,
+      connection: { address: "127.0.0.1:1234", token: "csrf-test" },
+      retryDelaysMs: [],
+    });
+    seedJob(h.stateDir, { job_id: "job-running", status: "running" });
+    const calls: string[] = [];
+    h.options.fetchImpl = (async (url: RequestInfo | URL) => {
+      calls.push(String(url));
+      if (String(url).endsWith("/GetConversation")) {
+        return new Response(
+          JSON.stringify({
+            id: CONV,
+            annotations: { title: "", tags: ["keep-me"], pinned: true },
+            state: { summary: "My task" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return updateResponse();
+    }) as typeof fetch;
+
+    try {
+      await assert.doesNotReject(syncSidebarTitle(h.stateDir, CONV, h.options));
+      assert.equal(calls.length, 2, "GetConversation + UpdateConversation");
+      assert.equal(
+        readSidebarTitles(h.stateDir).entries[CONV]?.prefix,
+        SIDEBAR_RUNNING_PREFIX,
+        "an empty-body write is still a successful managed-prefix write",
+      );
+      assert.equal(
+        sidebarTitleRuntimeStats().pending_retries,
+        0,
+        "a valid 2xx must not schedule a retry",
+      );
+      assert.equal(
+        stderr.lines.some((line) => line.includes("malformed_response")),
+        false,
+        "empty UpdateConversation bodies must not be diagnosed as malformed",
+      );
+    } finally {
+      stderr.restore();
+    }
+  }
+});
+
+test("missing LS connection and write failures never throw and are diagnosed", async () => {
+  const stderr = captureStderr();
   const h = harness("", "Summary", {
     conversation: undefined,
     getConversation: undefined,
     connection: null,
+    retryDelaysMs: [],
   });
   seedJob(h.stateDir, { job_id: "job-running", status: "running" });
-  await assert.doesNotReject(syncSidebarTitle(h.stateDir, CONV, h.options));
+  try {
+    await assert.doesNotReject(syncSidebarTitle(h.stateDir, CONV, h.options));
+    assert.ok(
+      stderr.lines.some(
+        (line) =>
+          line.includes("sidebar_title") &&
+          line.includes('"reason":"service_unavailable"') &&
+          line.includes(CONV),
+      ),
+      "a discovery failure emits a structured stderr diagnostic",
+    );
 
-  const failing = harness("Task", "");
-  seedJob(failing.stateDir, { job_id: "job-running", status: "running" });
-  failing.options.updateConversation = async () => false;
-  await assert.doesNotReject(syncSidebarTitle(failing.stateDir, CONV, failing.options));
-  assert.equal(
-    readSidebarTitles(failing.stateDir).entries[CONV],
-    undefined,
-    "a failed LS write never records managed state",
-  );
-  assert.equal(sidebarTitlesPath(failing.stateDir), path.join(failing.stateDir, "sidebar_titles.json"));
-  cleanup(h.stateDir);
-  cleanup(failing.stateDir);
+    const failing = harness("Task", "");
+    seedJob(failing.stateDir, { job_id: "job-running", status: "running" });
+    failing.options.retryDelaysMs = [];
+    failing.options.updateConversation = async () => false;
+    await assert.doesNotReject(syncSidebarTitle(failing.stateDir, CONV, failing.options));
+    assert.equal(
+      readSidebarTitles(failing.stateDir).entries[CONV],
+      undefined,
+      "a failed LS write never records managed state",
+    );
+    assert.ok(
+      stderr.lines.some((line) => line.includes('"reason":"update_rejected"')),
+      "a rejected UpdateConversation is diagnosed",
+    );
+    assert.equal(
+      sidebarTitlesPath(failing.stateDir),
+      path.join(failing.stateDir, "sidebar_titles.json"),
+    );
+    assert.equal(sidebarTitleRuntimeStats().pending_retries, 0, "no retry timers leak");
+    cleanup(h.stateDir);
+    cleanup(failing.stateDir);
+  } finally {
+    stderr.restore();
+    resetSidebarTitleRuntime();
+  }
 });
 
 test("sidebar_title_status defaults on, honors the env override and persists", () => {
@@ -647,5 +757,261 @@ test("sidebar_title_status defaults on, honors the env override and persists", (
     );
   } finally {
     cleanup(stateDir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Reliability regressions: stuck ⚡ after transient failures / races / crashes.
+// ---------------------------------------------------------------------------
+
+test("transient GetConversation timeout during running -> idle logs, retries and strips ⚡", async () => {
+  const h = harness("", "Retry me");
+  seedJob(h.stateDir, { job_id: "job-retry", status: "running" });
+  await syncSidebarTitle(h.stateDir, CONV, h.options);
+  assert.equal(h.conversation.annotations.title, `${SIDEBAR_RUNNING_PREFIX}Retry me`);
+
+  rewriteJob(h.stateDir, "job-retry", {
+    status: "completed",
+    finished_at: NOW - 5,
+    exit_code: 0,
+  });
+
+  const stderr = captureStderr();
+  let failGet = true;
+  const options: SidebarTitleSyncOptions = {
+    ...h.options,
+    conversation: undefined,
+    retryDelaysMs: [5],
+    getConversation: async () => {
+      if (failGet) {
+        const error = new Error("The operation was aborted due to timeout");
+        error.name = "TimeoutError";
+        throw error;
+      }
+      return h.conversation;
+    },
+  };
+  try {
+    // The first pass fails after GetConversation. The write must not happen and
+    // the prefix must remain until the retry re-reads live state.
+    await syncSidebarTitle(h.stateDir, CONV, options);
+    assert.equal(
+      h.conversation.annotations.title,
+      `${SIDEBAR_RUNNING_PREFIX}Retry me`,
+      "a failed read leaves the title untouched",
+    );
+    assert.ok(
+      stderr.lines.some(
+        (line) =>
+          line.includes('"event":"sync_failed"') &&
+          line.includes('"phase":"get"') &&
+          line.includes('"reason":"timeout"') &&
+          line.includes(CONV),
+      ),
+      "a structured timeout diagnostic is written to stderr",
+    );
+    assert.equal(sidebarTitleRuntimeStats().pending_retries, 1);
+
+    failGet = false;
+    await waitFor(() => h.conversation.annotations.title === "");
+    assert.equal(h.updates.at(-1), "", "the retry settles to a clean title");
+    assert.equal(readSidebarTitles(h.stateDir).entries[CONV]?.prefix, "");
+    assert.equal(sidebarTitleRuntimeStats().pending_retries, 0, "the retry timer is cleared on success");
+  } finally {
+    stderr.restore();
+    resetSidebarTitleRuntime();
+    cleanup(h.stateDir);
+  }
+});
+
+test("a running -> idle trigger arriving mid-flight is coalesced into a trailing sync", async () => {
+  const h = harness("", "Coalesced");
+  seedJob(h.stateDir, { job_id: "job-coalesce", status: "running" });
+  h.options.conversation = undefined;
+  h.options.getConversation = async () => h.conversation;
+
+  let releaseFirstWrite!: () => void;
+  const firstWriteGate = new Promise<void>((resolve) => {
+    releaseFirstWrite = resolve;
+  });
+  let notifyFirstWriteStarted!: () => void;
+  const firstWriteStarted = new Promise<void>((resolve) => {
+    notifyFirstWriteStarted = resolve;
+  });
+  let writes = 0;
+  h.options.updateConversation = async (_id, next) => {
+    writes += 1;
+    if (writes === 1) {
+      notifyFirstWriteStarted();
+      await firstWriteGate;
+    }
+    h.updates.push(next);
+    h.conversation.annotations.title = next;
+    return true;
+  };
+
+  try {
+    // idle -> running is in flight (its UpdateConversation is gated).
+    const first = syncSidebarTitle(h.stateDir, CONV, h.options);
+    await firstWriteStarted;
+    assert.equal(writes, 1);
+
+    // The job finishes while the write is still in flight.
+    rewriteJob(h.stateDir, "job-coalesce", {
+      status: "completed",
+      finished_at: NOW - 5,
+      exit_code: 0,
+    });
+    const second = syncSidebarTitle(h.stateDir, CONV, h.options);
+    releaseFirstWrite();
+    await Promise.all([first, second]);
+
+    assert.deepEqual(
+      h.updates,
+      [`${SIDEBAR_RUNNING_PREFIX}Coalesced`, ""],
+      "the trailing pass strips the prefix that the in-flight pass just wrote",
+    );
+    assert.equal(h.conversation.annotations.title, "");
+    assert.equal(readSidebarTitles(h.stateDir).entries[CONV]?.prefix, "");
+    assert.equal(sidebarTitleRuntimeStats().pending_retries, 0);
+  } finally {
+    resetSidebarTitleRuntime();
+    cleanup(h.stateDir);
+  }
+});
+
+test("exhausted retries stay dirty until the idle sweep recovers a stuck ⚡", async () => {
+  const h = harness("", "Sweep me");
+  seedJob(h.stateDir, { job_id: "job-sweep", status: "running" });
+  await syncSidebarTitle(h.stateDir, CONV, h.options);
+  assert.equal(h.conversation.annotations.title, `${SIDEBAR_RUNNING_PREFIX}Sweep me`);
+
+  rewriteJob(h.stateDir, "job-sweep", {
+    status: "completed",
+    finished_at: NOW - 5,
+    exit_code: 0,
+  });
+
+  const stderr = captureStderr();
+  let getCalls = 0;
+  let serviceUp = false;
+  const options: SidebarTitleSyncOptions = {
+    ...h.options,
+    conversation: undefined,
+    retryDelaysMs: [1, 1],
+    getConversation: async () => {
+      getCalls += 1;
+      if (!serviceUp) throw new Error("connect ECONNREFUSED 127.0.0.1:1234");
+      return h.conversation;
+    },
+  };
+  try {
+    await syncSidebarTitle(h.stateDir, CONV, options);
+    await waitFor(() =>
+      stderr.lines.some((line) => line.includes('"event":"retry_exhausted"')),
+    );
+    assert.equal(
+      h.conversation.annotations.title,
+      `${SIDEBAR_RUNNING_PREFIX}Sweep me`,
+      "the prefix is still stuck while the service is down",
+    );
+    assert.equal(sidebarTitleRuntimeStats().dirty, 1);
+    assert.equal(sidebarTitleRuntimeStats().pending_retries, 0, "retries are bounded");
+
+    // Service recovers: the next idle sweep reconciles the dirty conversation.
+    serviceUp = true;
+    getCalls = 0;
+    const firstSweep = await reconcileSidebarTitles(h.stateDir, options);
+    assert.equal(firstSweep.candidates, 1);
+    assert.equal(h.conversation.annotations.title, "", "the sweep clears the stuck ⚡");
+    assert.equal(readSidebarTitles(h.stateDir).entries[CONV]?.prefix, "");
+    assert.equal(getCalls, 1, "recovery costs exactly one GetConversation");
+
+    // Nothing left to do: subsequent sweeps make ZERO HTTP calls.
+    const secondSweep = await reconcileSidebarTitles(h.stateDir, options);
+    assert.equal(secondSweep.candidates, 0);
+    assert.equal(getCalls, 1, "clean idle sweeps are zero-overhead");
+    assert.equal(sidebarTitleRuntimeStats().dirty, 0);
+    assert.equal(sidebarTitleRuntimeStats().tracked, 0);
+  } finally {
+    stderr.restore();
+    resetSidebarTitleRuntime();
+    cleanup(h.stateDir);
+  }
+});
+
+test("startup reconciliation strips a persisted stale ⚡ entry with zero running jobs", async () => {
+  const h = harness(`${SIDEBAR_RUNNING_PREFIX}Stale title`, "Stale title");
+  h.options.conversation = undefined;
+  let getCalls = 0;
+  h.options.getConversation = async () => {
+    getCalls += 1;
+    return h.conversation;
+  };
+  // Crash artifact: the running prefix was persisted, then the job finished
+  // and the process died before the settle sync could strip it.
+  fs.writeFileSync(
+    sidebarTitlesPath(h.stateDir),
+    JSON.stringify({
+      version: 1,
+      entries: {
+        [CONV]: {
+          prefix: SIDEBAR_RUNNING_PREFIX,
+          had_custom_title: false,
+          base_title: "Stale title",
+          updated_at: NOW,
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const reconciler = startSidebarTitleReconciler(h.stateDir, {
+    ...h.options,
+    reconcileIntervalMs: 0,
+  });
+  try {
+    await waitFor(() => h.conversation.annotations.title === "");
+    assert.equal(readSidebarTitles(h.stateDir).entries[CONV]?.prefix, "");
+    assert.equal(h.updates.at(-1), "");
+    assert.equal(getCalls, 1);
+
+    const after = await reconciler.sweep();
+    assert.equal(after.candidates, 0);
+    assert.equal(getCalls, 1, "post-recovery sweeps make zero HTTP calls");
+  } finally {
+    reconciler.stop();
+    resetSidebarTitleRuntime();
+    cleanup(h.stateDir);
+  }
+});
+
+test("idle sweep performs zero HTTP calls when nothing is dirty or prefixed", async () => {
+  const h = harness("Task", "");
+  let calls = 0;
+  h.options.conversation = undefined;
+  h.options.getConversation = async () => {
+    calls += 1;
+    return h.conversation;
+  };
+  h.options.updateConversation = async (_id, next) => {
+    calls += 1;
+    h.conversation.annotations.title = next;
+    return true;
+  };
+  try {
+    await syncSidebarTitle(h.stateDir, CONV, h.options);
+    assert.equal(
+      readSidebarTitles(h.stateDir).entries[CONV]?.prefix,
+      "",
+      "a stable custom title is tracked as clean",
+    );
+    calls = 0;
+    const sweep = await reconcileSidebarTitles(h.stateDir, h.options);
+    assert.equal(sweep.candidates, 0);
+    assert.equal(calls, 0, "a clean idle sweep performs zero HTTP calls");
+  } finally {
+    resetSidebarTitleRuntime();
+    cleanup(h.stateDir);
   }
 });

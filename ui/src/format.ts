@@ -5,6 +5,7 @@ import type {
   VerificationCheckStatus,
   VerificationInfo,
 } from "./contract";
+import { t } from "./i18n";
 
 export interface GateChip {
   key: string;
@@ -15,13 +16,9 @@ export interface GateChip {
 const GATE_ORDER = ["unit", "type", "build", "scope", "review"] as const;
 type GateKey = (typeof GATE_ORDER)[number];
 
-const GATE_LABELS: Record<GateKey, string> = {
-  unit: "单测",
-  type: "类型",
-  build: "构建",
-  scope: "范围",
-  review: "审查",
-};
+function gateKeyLabel(key: GateKey): string {
+  return t(`format.gate${key.charAt(0).toUpperCase()}${key.slice(1)}`);
+}
 
 const GATE_MATCHERS: Record<GateKey, RegExp> = {
   unit: /unit|test|pytest|vitest|jest|spec|单测|测试/i,
@@ -110,8 +107,13 @@ export function cacheTone(value: number | null | undefined): "good" | "warn" | "
 }
 
 export function telemetrySummary(telemetry: Telemetry | null): string {
-  if (!telemetry?.hasData) return "暂无遥测";
-  return `${formatTokens(telemetry.totalTokens)} · ${formatPercent(telemetry.cacheHitRate)} · ${formatCount(telemetry.turns)} 轮 · ${formatCount(telemetry.totalErrors)} 错`;
+  if (!telemetry?.hasData) return t("format.noTelemetry");
+  return t("format.telemetrySummary", {
+    tokens: formatTokens(telemetry.totalTokens),
+    cache: formatPercent(telemetry.cacheHitRate),
+    turns: formatCount(telemetry.turns),
+    errors: formatCount(telemetry.totalErrors),
+  });
 }
 
 export function gateSymbol(status: VerificationCheckStatus | GateStatus): string {
@@ -123,20 +125,20 @@ export function gateSymbol(status: VerificationCheckStatus | GateStatus): string
 }
 
 export function gateLabel(status: VerificationCheckStatus | GateStatus): string {
-  if (status === "passed") return "通过";
-  if (status === "failed") return "失败";
-  if (status === "warning") return "预警";
-  if (status === "skipped") return "跳过";
-  if (status === "pending") return "待验";
-  if (status === "unverified") return "未验证";
-  return "未知";
+  if (status === "passed") return t("format.gate.passed");
+  if (status === "failed") return t("format.gate.failed");
+  if (status === "warning") return t("format.gate.warning");
+  if (status === "skipped") return t("format.gate.skipped");
+  if (status === "pending") return t("format.gate.pending");
+  if (status === "unverified") return t("format.gate.unverified");
+  return t("format.gate.unknown");
 }
 
 export function reviewLabel(status: ReviewStatus): string {
-  if (status === "approved") return "通过";
-  if (status === "changes_requested") return "需修改";
-  if (status === "pending") return "待审查";
-  return "无需审查";
+  if (status === "approved") return t("format.review.approved");
+  if (status === "changes_requested") return t("format.review.changesRequested");
+  if (status === "pending") return t("format.review.pending");
+  return t("format.review.none");
 }
 
 function normalizedCheckStatus(value: string): VerificationCheckStatus {
@@ -160,14 +162,14 @@ export function verificationChips(verification: VerificationInfo | null, limit =
     if (byKey.has(key as GateKey)) continue;
     byKey.set(key as GateKey, {
       key,
-      label: match ? GATE_LABELS[match] : (check.label || check.name).slice(0, 6),
+      label: match ? gateKeyLabel(match) : (check.label || check.name).slice(0, 6),
       status: normalizedCheckStatus(check.status),
     });
   }
   if (!byKey.has("scope") && verification.diffScope) {
     byKey.set("scope", {
       key: "scope",
-      label: GATE_LABELS.scope,
+      label: gateKeyLabel("scope"),
       status: verification.diffScope.outsideAllowedPaths.length ? "warning" : "passed",
     });
   }
@@ -178,7 +180,7 @@ export function verificationChips(verification: VerificationInfo | null, limit =
         : verification.review.status === "changes_requested"
           ? "failed"
           : "warning";
-    byKey.set("review", { key: "review", label: GATE_LABELS.review, status });
+    byKey.set("review", { key: "review", label: gateKeyLabel("review"), status });
   }
   const ordered = [...byKey.values()].sort((left, right) => {
     const leftIndex = GATE_ORDER.indexOf(left.key as GateKey);

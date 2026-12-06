@@ -283,7 +283,7 @@ test("workbench live_local endpoint enforces loopback origin, size limits, and z
     for (const call of [
       { name: "app_job_action", arguments: { action: "cancel", job_id: "j1" } },
       { name: "app_job_action", arguments: { action: "set_granularity", granularity: "fine" } },
-      { name: "app_context_monitor_action", arguments: { action: "update_settings", settings: { compact_warn_tokens: 99_000 } } },
+      { name: "app_context_monitor_action", arguments: { action: "update_settings", settings: { ttl_warning_minutes: 9 } } },
       { name: "open_dashboard", arguments: { project_root: projectDir } },
     ]) {
       const blocked = await httpPost(port, "/api/live-tool", JSON.stringify(call), { Origin: sameOrigin });

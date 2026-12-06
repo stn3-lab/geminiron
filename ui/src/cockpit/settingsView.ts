@@ -10,6 +10,7 @@ import { t, setLanguage, storeLanguage, onLanguageChange, type UiLanguage } from
 import { escapeHtml } from "../format";
 import {
   clampContextThresholds,
+  normalizeSettingsPatch,
   type CockpitGranularity,
   type CockpitSettingsSaveResult,
   type CockpitState,
@@ -19,6 +20,7 @@ import {
 export const SETTINGS_SECTION_KEYS = [
   "appearance",
   "granularity",
+  "guards",
   "context",
   "ttl",
   "agents",
@@ -29,6 +31,8 @@ export const SETTINGS_SECTION_KEYS = [
 
 export interface SettingsViewHost {
   updateSettings?(patch: Record<string, unknown>): Promise<CockpitSettingsSaveResult | void>;
+  /** Restore every non-env-locked default; also refreshes the snapshot. */
+  resetSettings?(): Promise<CockpitSettingsSaveResult | void>;
   probeExecutors?(): Promise<CockpitState["executors"]>;
   notify?(message: string): void;
   onBack?(): void;
@@ -78,6 +82,37 @@ export function renderGranularitySection(settings: CockpitUiSettings): string {
     `<div class="gi-seg-control" role="radiogroup" data-env-locked="${escapeHtml(lockedBy ?? "")}">${options}</div>
      <p class="gi-settings-hint" data-gran-hint>${escapeHtml(hint)}</p>`,
   );
+}
+
+export function renderGuardsSection(settings: CockpitUiSettings): string {
+  const strictLocked = settings.envOverrides?.strictDelegate;
+  const pollLocked = settings.envOverrides?.pollGuardEnabled;
+  const row = (
+    key: string,
+    label: string,
+    enabled: boolean,
+    lockedBy: string | undefined,
+  ): string =>
+    `<div class="gi-settings-line gi-settings-guard" data-guard-row="${key}">
+      <span>${escapeHtml(label)}</span>
+      <button class="gi-switch${enabled ? " is-on" : ""}" type="button" role="switch" aria-checked="${enabled}" data-setting="${key}" aria-label="${escapeHtml(label)}"${lockedBy ? " disabled" : ""}><span></span></button>
+    </div>
+    ${lockedBy ? `<p class="gi-settings-hint">${escapeHtml(t("settings.env.locked", { env: lockedBy }))}</p>` : ""}`;
+  return sectionHeading(
+    t("settings.guards.title"),
+    `<div class="gi-settings-guards">
+      ${row("strict-delegate", t("settings.guards.strict"), settings.strictDelegate !== false, strictLocked)}
+      ${row("poll-guard", t("settings.guards.poll"), settings.pollGuardEnabled !== false, pollLocked)}
+    </div>
+    <p class="gi-settings-hint">${escapeHtml(t("settings.guards.hint"))}</p>`,
+  );
+}
+
+export function renderResetSection(): string {
+  return `<div class="gi-settings-reset" data-settings-reset>
+    <button class="gi-btn gi-settings-danger" type="button" data-reset-defaults>${escapeHtml(t("settings.reset.button"))}</button>
+    <p class="gi-settings-hint">${escapeHtml(t("settings.reset.hint"))}</p>
+  </div>`;
 }
 
 export function renderContextSection(settings: CockpitUiSettings): string {
@@ -178,6 +213,26 @@ export function renderDeveloperSection(settings: CockpitUiSettings): string {
   );
 }
 
+/**
+ * Resolve the interactive control for a delegated event.
+ *
+ * `closest()` walks ancestors, so a selector such as `[data-language]` can
+ * match a *container* attribute (the cockpit root used to set
+ * `data-language`), hijacking every click in the drawer. Every handler must
+ * therefore (a) use a control-specific selector and (b) reject any match that
+ * lives outside the rendered Settings markup.
+ */
+function ownControl<T extends HTMLElement = HTMLElement>(
+  root: Element,
+  target: EventTarget | null,
+  selector: string,
+): T | null {
+  if (!(target instanceof Element)) return null;
+  const match = target.closest<T>(selector);
+  if (!match || match === root) return null;
+  return root.contains(match) ? match : null;
+}
+
 export function renderLanguageSection(settings: CockpitUiSettings): string {
   const options: Array<{ value: UiLanguage; label: string }> = [
     { value: "auto", label: t("settings.language.auto") },
@@ -197,10 +252,15 @@ export function renderLanguageSection(settings: CockpitUiSettings): string {
   );
 }
 
-export function renderSettingsMarkup(state: CockpitState | null): string {
+export function renderSettingsMarkup(
+  state: CockpitState | null,
+  errorMessage = "",
+): string {
   const fallbackSettings: CockpitUiSettings = {
     delegationGranularity: "balanced",
     defaultExecutor: "dsh",
+    strictDelegate: true,
+    pollGuardEnabled: true,
     contextWarnPct: 60,
     contextCriticalPct: 80,
     ttlWarningEnabled: true,
@@ -224,6 +284,7 @@ export function renderSettingsMarkup(state: CockpitState | null): string {
         <span>${escapeHtml(t("settings.subtitle"))}</span>
       </div>
     </header>
+    ${errorMessage ? `<div class="gi-settings-error" role="alert" data-settings-error>${escapeHtml(errorMessage)}</div>` : ""}
     <div class="gi-settings-body">
       ${sectionHeading(
         t("settings.appearance.title"),
@@ -234,12 +295,14 @@ export function renderSettingsMarkup(state: CockpitState | null): string {
         <p class="gi-settings-hint">${escapeHtml(t("settings.appearance.hint"))}</p>`,
       )}
       ${renderGranularitySection(settings)}
+      ${renderGuardsSection(settings)}
       ${renderContextSection(settings)}
       ${renderTtlSection(settings)}
       ${renderAgentsSection(safeState)}
       ${renderLanguageSection(settings)}
       ${renderSidebarTitleSection(settings)}
       ${renderDeveloperSection(settings)}
+      ${renderResetSection()}
     </div>
   </div>`;
 }
@@ -251,6 +314,8 @@ export const SETTINGS_OPTIMISTIC_HOLD_MS = 4000;
 export const SETTINGS_PATCH_TO_FIELD: Record<string, keyof CockpitUiSettings> = {
   delegation_granularity: "delegationGranularity",
   default_executor: "defaultExecutor",
+  strict_delegate: "strictDelegate",
+  poll_guard_enabled: "pollGuardEnabled",
   developer_tools_enabled: "developerToolsEnabled",
   context_warn_pct: "contextWarnPct",
   context_critical_pct: "contextCriticalPct",
@@ -298,6 +363,10 @@ export class SettingsView {
   private warnPct = 60;
   private criticalPct = 80;
   private mutating = 0;
+  /** Last backend rejection, rendered as an inline alert inside the drawer. */
+  private errorMessage = "";
+  /** In-DOM reset confirmation timer; never relies on blocking dialogs. */
+  private resetTimer: ReturnType<typeof setTimeout> | undefined;
   /** Monotonic token shared by every mutation (and mirrored per owned field). */
   private mutationSequence = 0;
   private readonly fieldGeneration = new Map<
@@ -326,6 +395,7 @@ export class SettingsView {
 
   dispose(): void {
     this.unsubscribeLanguage();
+    this.disarmResetConfirmation();
   }
 
   get isOpen(): boolean {
@@ -342,6 +412,7 @@ export class SettingsView {
   hide(): void {
     this.open = false;
     this.host.hidden = true;
+    this.disarmResetConfirmation();
   }
 
   toggle(state: CockpitState | null): void {
@@ -382,10 +453,11 @@ export class SettingsView {
       settings: this.state?.settings ?? null,
       executors: this.state?.executors ?? null,
       theme: typeof document !== "undefined" ? document.documentElement.dataset.theme ?? "" : "",
+      error: this.errorMessage,
     });
     if (signature === this.signature) return;
     this.signature = signature;
-    this.host.innerHTML = renderSettingsMarkup(this.state);
+    this.host.innerHTML = renderSettingsMarkup(this.state, this.errorMessage);
   }
 
   /** Mark controls as locally authoritative before the host round-trip. */
@@ -429,7 +501,24 @@ export class SettingsView {
     if (output) output.textContent = range === "ttl-minutes" ? `${target.value}m` : `${target.value}%`;
   }
 
-  private async persist(patch: Record<string, unknown>, message = t("settings.saved")): Promise<void> {
+  /**
+   * Surface a failed save instead of silently reverting. The adapter throws the
+   * backend's structured message, so the drawer can show *why* it was rejected.
+   */
+  private reportFailure(error: unknown): void {
+    const detail =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+    this.errorMessage = detail;
+    this.options.notify?.(
+      detail ? t("settings.rejected", { error: detail }) : t("settings.failed"),
+    );
+  }
+
+  private async persist(patch: Record<string, unknown>, message?: string): Promise<void> {
     if (!this.options.updateSettings) {
       this.options.notify?.(t("settings.failed"));
       return;
@@ -445,6 +534,7 @@ export class SettingsView {
     const languageValue = normalizeUiLanguage(patch.language);
     const token = ++this.mutationSequence;
     for (const field of fields) this.fieldGeneration.set(field, token);
+    this.errorMessage = "";
     this.markOptimistic(patch);
     if (languageValue) setLanguage(languageValue);
     this.mutating += 1;
@@ -476,8 +566,11 @@ export class SettingsView {
           storeLanguage(finalLanguage);
         }
       }
-      this.options.notify?.(message);
-    } catch {
+      this.errorMessage = "";
+      // Resolve the toast *after* a language switch is applied so an English
+      // selection never leaves a Chinese "saved" message on screen.
+      this.options.notify?.(message ?? t("settings.saved"));
+    } catch (error) {
       const settings = this.state ? { ...this.state.settings } : null;
       let rollbackLanguage = false;
       for (const field of fields) {
@@ -491,12 +584,108 @@ export class SettingsView {
       }
       if (settings && this.state) this.state = { ...this.state, settings };
       if (rollbackLanguage) setLanguage(previousLanguage);
-      this.options.notify?.(t("settings.failed"));
+      this.reportFailure(error);
     } finally {
       this.mutating = Math.max(0, this.mutating - 1);
       this.signature = "";
       this.render();
     }
+  }
+
+  /**
+   * Restore every non-env-locked default through the backend, then repaint
+   * from the authoritative response. Language is re-applied because a reset
+   * commonly flips it back to `auto`.
+   */
+  private async resetToDefaults(): Promise<void> {
+    const reset = this.options.resetSettings;
+    if (!reset) {
+      this.options.notify?.(t("settings.failed"));
+      return;
+    }
+    const previousLanguage = settingsLanguage(this.state);
+    this.errorMessage = "";
+    this.mutating += 1;
+    try {
+      const result = await reset();
+      const state = result?.state ?? null;
+      const authoritative = state?.settings ?? null;
+      const patch = normalizeSettingsPatch(result?.settings);
+      const hasPatch = Object.keys(patch).length > 0;
+      if (authoritative === null && !hasPatch) {
+        // Nothing authoritative came back. Keeping stale values while saying
+        // "Defaults restored" would be a lie; surface a failure instead.
+        this.reportFailure(new Error(t("settings.resetNoResult")));
+        return;
+      }
+      if (this.state) {
+        const nextSettings: CockpitUiSettings =
+          authoritative !== null
+            ? { ...authoritative }
+            : { ...this.state.settings, ...patch };
+        this.state = state
+          ? { ...state, settings: nextSettings }
+          : { ...this.state, settings: nextSettings };
+        this.optimistic.clear();
+        const language = normalizeUiLanguage(nextSettings.language);
+        if (language) {
+          setLanguage(language);
+          storeLanguage(language);
+        }
+      }
+      this.errorMessage = "";
+      this.signature = "";
+      this.render();
+      this.options.notify?.(t("settings.reset.done"));
+    } catch (error) {
+      if (this.state) {
+        this.state = {
+          ...this.state,
+          settings: { ...this.state.settings, language: previousLanguage },
+        };
+        setLanguage(previousLanguage);
+      }
+      this.reportFailure(error);
+    } finally {
+      this.mutating = Math.max(0, this.mutating - 1);
+      this.signature = "";
+      this.render();
+    }
+  }
+
+  private disarmResetConfirmation(button?: Element | null): void {
+    if (this.resetTimer !== undefined) {
+      clearTimeout(this.resetTimer);
+      this.resetTimer = undefined;
+    }
+    const target =
+      button ??
+      this.host.querySelector<HTMLElement>(
+        'button[data-reset-defaults][data-confirming="true"]',
+      );
+    if (target) {
+      target.removeAttribute("data-confirming");
+      target.textContent = t("settings.reset.button");
+    }
+  }
+
+  private armResetConfirmation(button: Element): void {
+    this.disarmResetConfirmation(button);
+    button.setAttribute("data-confirming", "true");
+    button.textContent = t("settings.reset.confirm");
+    // Auto-cancel so an abandoned confirmation can never linger on screen.
+    this.resetTimer = setTimeout(() => this.disarmResetConfirmation(), 8000);
+    const cancelOnEscape = (event: Event): void => {
+      const key = (event as KeyboardEvent).key;
+      if (key === "Escape") {
+        event.stopPropagation();
+        this.disarmResetConfirmation(button);
+      }
+    };
+    button.addEventListener("keydown", cancelOnEscape, { once: true });
+    button.addEventListener("blur", () => this.disarmResetConfirmation(button), {
+      once: true,
+    });
   }
 
   private async onChange(event: Event): Promise<void> {
@@ -532,12 +721,20 @@ export class SettingsView {
   private async onClick(event: Event): Promise<void> {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
-    if (target.closest("[data-settings-back]")) {
+    // Pressing any other control cancels an armed reset confirmation.
+    if (!ownControl(this.host, target, "button[data-reset-defaults]")) {
+      const armed = this.host.querySelector<HTMLElement>(
+        'button[data-reset-defaults][data-confirming="true"]',
+      );
+      if (armed) this.disarmResetConfirmation(armed);
+    }
+    if (ownControl(this.host, target, "button[data-settings-back]")) {
       this.hide();
       this.options.onBack?.();
       return;
     }
-    const gran = target.closest<HTMLElement>("[data-gran-opt]");
+    const hostRoot = this.host;
+    const gran = ownControl(hostRoot, target, "button[data-gran-opt]");
     if (gran?.dataset.granOpt) {
       if (this.state?.settings.envOverrides?.delegationGranularity) return;
       const value = gran.dataset.granOpt as CockpitGranularity;
@@ -550,7 +747,7 @@ export class SettingsView {
       await this.persist({ delegation_granularity: value });
       return;
     }
-    const language = target.closest<HTMLElement>("[data-language]");
+    const language = ownControl(hostRoot, target, "button[data-language]");
     if (language?.dataset.language) {
       const value = language.dataset.language as UiLanguage;
       // The persist path applies the language only after the backend accepts
@@ -558,13 +755,17 @@ export class SettingsView {
       await this.persist({ language: value });
       return;
     }
-    const executor = target.closest<HTMLButtonElement>("[data-executor]");
+    const executor = ownControl<HTMLButtonElement>(
+      hostRoot,
+      target,
+      "button[data-executor]",
+    );
     if (executor?.dataset.executor && !executor.disabled) {
       if (this.state?.settings.envOverrides?.defaultExecutor) return;
       await this.persist({ default_executor: executor.dataset.executor });
       return;
     }
-    const probe = target.closest<HTMLElement>("[data-probe]");
+    const probe = ownControl(hostRoot, target, "button[data-probe]");
     if (probe) {
       probe.setAttribute("disabled", "");
       probe.textContent = t("settings.probing");
@@ -587,7 +788,7 @@ export class SettingsView {
       }
       return;
     }
-    const setting = target.closest<HTMLElement>("[data-setting]");
+    const setting = ownControl(hostRoot, target, "button[data-setting]");
     if (setting?.dataset.setting === "sidebar-title") {
       if (
         this.state?.settings.envOverrides?.sidebarTitleStatus ||
@@ -617,6 +818,36 @@ export class SettingsView {
       const range = this.host.querySelector<HTMLInputElement>('[data-range="ttl-minutes"]');
       if (range) range.disabled = !enabled;
       await this.persist({ ttl_warning_enabled: enabled });
+      return;
+    }
+    if (setting?.dataset.setting === "strict-delegate") {
+      if (this.state?.settings.envOverrides?.strictDelegate) return;
+      const enabled = setting.getAttribute("aria-checked") !== "true";
+      setting.setAttribute("aria-checked", String(enabled));
+      setting.classList.toggle("is-on", enabled);
+      await this.persist({ strict_delegate: enabled });
+      return;
+    }
+    if (setting?.dataset.setting === "poll-guard") {
+      if (this.state?.settings.envOverrides?.pollGuardEnabled) return;
+      const enabled = setting.getAttribute("aria-checked") !== "true";
+      setting.setAttribute("aria-checked", String(enabled));
+      setting.classList.toggle("is-on", enabled);
+      await this.persist({ poll_guard_enabled: enabled });
+      return;
+    }
+    const reset = ownControl(hostRoot, target, "button[data-reset-defaults]");
+    if (reset) {
+      // Pure in-DOM two-step confirmation. No `window.confirm`: sandboxed
+      // iframes/webviews may throw SecurityError or silently return false,
+      // which used to block Reset forever.
+      if (reset.getAttribute("data-confirming") !== "true") {
+        this.armResetConfirmation(reset);
+        return;
+      }
+      this.disarmResetConfirmation(reset);
+      await this.resetToDefaults();
+      return;
     }
   }
 }

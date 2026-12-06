@@ -73,9 +73,8 @@ const dashboard = await build({
 const javascript = dashboard.outputFiles.map((file) => file.text).join("\n");
 const stylesheet = await readFile(path.join(root, "src", "styles.css"), "utf8");
 const cockpitStylesheet = await readFile(path.join(root, "src", "cockpit", "cockpit.css"), "utf8");
-// `monitor.css` is shared by the unified Side Panel's embedded telemetry body
-// and the standalone Context & Usage widget; minify it once for both bundles.
-const monitorStylesheet = await readFile(path.join(root, "src", "monitor.css"), "utf8");
+// The orphaned Context & Usage monitor surface (and its stylesheet) is
+// retired: telemetry now lives on the Cockpit's Brain Orb.
 // The trajectory ledger and statistics table are only mounted inside the side
 // panel, but their styles ship in the same single-file dashboard.
 const trajectoryStylesheet = await readFile(path.join(root, "src", "trajectory.css"), "utf8");
@@ -94,7 +93,7 @@ async function minifyCss(text) {
 }
 
 const minifiedStyles = await minifyCss(
-  `${stylesheet}\n${cockpitStylesheet}\n${monitorStylesheet}\n${trajectoryStylesheet}`,
+  `${stylesheet}\n${cockpitStylesheet}\n${trajectoryStylesheet}`,
 );
 
 function inlineSafe(text) {

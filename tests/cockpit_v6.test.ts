@@ -463,6 +463,8 @@ test("settings guard blocks stale poll rollbacks during save and the hold window
   const base: CockpitUiSettings = {
     delegationGranularity: "balanced",
     defaultExecutor: "dsh",
+    strictDelegate: true,
+    pollGuardEnabled: true,
     contextWarnPct: 60,
     contextCriticalPct: 80,
     ttlWarningEnabled: true,
