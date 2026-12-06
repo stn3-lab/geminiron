@@ -85,7 +85,7 @@ fi
 # Only runtime payload: manifests, assets, rules, user-level skills, and dist/.
 # Source, UI sources, tests, scripts, and project-level `.agents/` never ship.
 PAYLOAD=()
-for entry in plugin.json mcp_config.json hooks.json assets rules skills dist; do
+for entry in plugin.json mcp_config.json hooks.json assets rules skills dist README.md DEVELOPMENT.md; do
   if [[ ! -e "${REPO_ROOT}/${entry}" ]]; then
     echo "[package-release] Missing required payload: ${entry}" >&2
     exit 1

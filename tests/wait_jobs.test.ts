@@ -357,7 +357,7 @@ test("explicit state dir resolves only that root at runtime", () => {
 // Bundle hygiene
 // ---------------------------------------------------------------------------
 
-test("wait-jobs bundle has zero npm runtime dependencies", () => {
+test("wait-jobs bundle is self-contained with no node_modules at runtime", () => {
   assert.ok(fs.existsSync(WAITER), "dist/wait-jobs.mjs must exist");
   const source = fs.readFileSync(WAITER, "utf8");
   const imports = Array.from(source.matchAll(/from\s+"([^"]+)"/g)).map((match) => match[1]);

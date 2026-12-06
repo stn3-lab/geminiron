@@ -494,6 +494,7 @@ test("publish script syncs lean runtime and node server works", () => {
     assert.deepEqual(
       files,
       [
+        "DEVELOPMENT.md",
         "README.md",
         "assets/geminiron-reveal.gif",
         "assets/geminiron-reveal.mp4",
@@ -749,6 +750,7 @@ test("no python runtime commands remain in shipped configuration", () => {
 
 test("docs and policy present dsh as the default subagent executor", () => {
   const readme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
+  const development = fs.readFileSync(path.join(PLUGIN_DIR, "DEVELOPMENT.md"), "utf8");
   const manifest = loadJson("plugin.json");
   const rules = fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8");
   const skills = [
@@ -757,10 +759,13 @@ test("docs and policy present dsh as the default subagent executor", () => {
   ];
 
   // The manifest description is positioning copy; the dsh-first contract lives
-  // in the README body, the rules, and every skill.
+  // in the README body, the developer spec, the rules, and every skill.
   assert.ok(manifest.suggestedPrompts.some((prompt: string) => /DeepSeek Harness/.test(prompt)));
   assert.match(readme, /DeepSeek Harness/);
+  assert.match(readme, /`dsh`/);
 
+  // The README is product-facing now: executor internals and env vars belong in
+  // DEVELOPMENT.md, which carries the full agent/developer specification.
   for (const variable of [
     "GEMINIRON_DEFAULT_EXECUTOR",
     "GEMINIRON_DSH_BIN",
@@ -768,11 +773,11 @@ test("docs and policy present dsh as the default subagent executor", () => {
     "GEMINIRON_DSH_PROFILE",
     "GEMINIRON_DSH_PATCH",
   ]) {
-    assert.ok(readme.includes(variable), `README must document ${variable}`);
+    assert.ok(development.includes(variable), `DEVELOPMENT.md must document ${variable}`);
   }
-  assert.match(readme, /defaults? (?:`?executor`? )?to `dsh`|default executor[^\n]*`dsh`/i);
+  assert.match(development, /defaults? (?:`?executor`? )?to `dsh`|default executor[^\n]*`dsh`/i);
 
-  assert.match(rules, /defaults to \*\*DeepSeek Harness\*\*|DeepSeek Harness[^\n]*default/i);
+  assert.match(rules, /DeepSeek Harness[^\n]*`dsh`|`dsh`[^\n]*DeepSeek Harness/i);
   assert.match(rules, /GEMINIRON_DEFAULT_EXECUTOR/);
   for (const skill of skills) {
     assert.match(skill, /DeepSeek Harness|`dsh`/i);
@@ -795,10 +800,16 @@ test("shipped docs and skills reference only the unified side panel", () => {
     assert.ok(!/Context & Usage (?:monitor|panel)(?: as a separate| entrypoint| side| aux)/i.test(text));
   }
   const readme = surfaces[0];
+  const development = fs.readFileSync(path.join(PLUGIN_DIR, "DEVELOPMENT.md"), "utf8");
   assert.match(readme, /open_side_panel/);
   assert.match(readme, /Context & Usage/);
+  // The README stays product-facing; the telemetry contract (usage windows and
+  // payload fields) is specified in DEVELOPMENT.md.
   for (const window of ["5h", "since_reset", "today", "7d", "all"]) {
-    assert.ok(readme.includes(`\`${window}\``), `README must document usage window ${window}`);
+    assert.ok(
+      development.includes(`\`${window}\``),
+      `DEVELOPMENT.md must document usage window ${window}`,
+    );
   }
 });
 
