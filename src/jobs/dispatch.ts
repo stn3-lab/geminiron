@@ -1,0 +1,404 @@
+// Task dispatch and resume orchestration.
+//
+// Validates inputs, prepares the workspace/worktree, writes the initial meta,
+// and starts the async runner. The actual process supervision lives in
+// `runner.ts`; capability probing and command construction live in the
+// executor adapters.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomBytes } from "node:crypto";
+
+import * as git_ops from "./git_ops";
+import { pruneStalePendingCompletions } from "../wake/pending_completions";
+import { autoConfirmPendingForJob } from "../wake/pending_completions";
+import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
+import { readWakeAnchor, type WakeAnchor } from "../wake/wake_anchor";
+import { safeRealpath } from "../shared/utils";
+import {
+  normalizeAllowedPaths,
+  normalizeMaxConsecutiveErrors,
+  normalizeMaxTurns,
+} from "../telemetry/limits";
+import {
+  EXECUTOR_SET,
+  PHASE_SET,
+  ROLE_PREAMBLES,
+  ROLE_SET,
+  VALID_EXECUTORS,
+  VALID_PHASES,
+  VALID_ROLES,
+  type Dict,
+  type DispatchTaskOptions,
+  type JobManagerHost,
+  type ResumeTaskOptions,
+  type WorkspaceBaseline,
+} from "./types";
+import {
+  expandUser,
+  inferMode,
+  isDict,
+  normalizeIdleTimeout,
+  normalizeTimeout,
+  resolveDefaultExecutor,
+  resolveProjectIdentity,
+  validateCwd,
+} from "./helpers";
+import { saveActiveContext } from "./store";
+import { createDoneEvent, spawnWorker } from "./runner";
+import { getExecutorAdapter, missingExecutorMessage } from "./executors/registry";
+
+/** Normalize both supported `dispatchTask` call shapes. */
+export function dispatchTaskWithArgs(
+  host: JobManagerHost,
+  arg: DispatchTaskOptions | string,
+  promptArg?: string,
+  cwdArg?: string,
+  optionsArg?: Partial<Omit<DispatchTaskOptions, "executor" | "prompt" | "cwd">>,
+): Dict {
+  const opts: DispatchTaskOptions =
+    typeof arg === "string"
+      ? { ...(optionsArg ?? {}), executor: arg, prompt: promptArg ?? "", cwd: cwdArg ?? "" }
+      : arg;
+  return dispatchTask(host, opts);
+}
+
+export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): Dict {
+  const requestedExecutor =
+    typeof opts.executor === "string" && opts.executor.trim()
+      ? opts.executor.trim().toLowerCase()
+      : undefined;
+  const executor =
+    requestedExecutor ?? resolveDefaultExecutor(host.pluginRoot, host.stateDir, host.env);
+  const prompt = opts.prompt;
+  const role = opts.role ?? "implementer";
+  if (!EXECUTOR_SET.has(executor)) {
+    throw new Error(`Invalid executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
+  }
+  if (!ROLE_SET.has(role)) {
+    throw new Error(`Invalid role '${role}'. Expected one of ${JSON.stringify(VALID_ROLES)}.`);
+  }
+  const phase = opts.phase ?? null;
+  if (phase !== null && !PHASE_SET.has(phase)) {
+    throw new Error(`Invalid phase '${phase}'. Expected one of ${JSON.stringify(VALID_PHASES)}.`);
+  }
+  const resolvedMode = inferMode(role, opts.mode);
+  const timeoutSec = normalizeTimeout(opts.timeoutSec ?? opts.timeout_sec);
+  const idleTimeoutSec = normalizeIdleTimeout(opts.idleTimeoutSec ?? opts.idle_timeout_sec);
+  const maxConsecutiveErrors = normalizeMaxConsecutiveErrors(
+    opts.maxConsecutiveErrors ?? opts.max_consecutive_errors,
+  );
+  const maxTurns = normalizeMaxTurns(opts.maxTurns ?? opts.max_turns);
+  const allowedPaths = normalizeAllowedPaths(opts.allowedPaths ?? opts.allowed_paths);
+  const originConversationId =
+    opts.originConversationId ?? opts.origin_conversation_id ?? null;
+  const normalizedDependsOn = (opts.dependsOn ?? opts.depends_on ?? []).map((item) => String(item));
+  const resumeSessionId = opts.resumeSessionId ?? opts.resume_session_id ?? null;
+  const useWorktree = Boolean(opts.useWorktree ?? opts.use_worktree);
+  const model = opts.model ?? null;
+  const parentJobId = opts.parentJobId ?? opts.parent_job_id ?? null;
+  const taskTitle = opts.taskTitle ?? opts.task_title ?? null;
+  const batchId = opts.batchId ?? opts.batch_id ?? null;
+  const assignmentReason = opts.assignmentReason ?? opts.assignment_reason ?? null;
+  const projectRoot = opts.projectRoot ?? opts.project_root ?? null;
+  const projectName = opts.projectName ?? opts.project_name ?? null;
+
+  const baseCwd = validateCwd(opts.cwd);
+  const adapter = getExecutorAdapter(executor);
+  if (
+    host.usesDefaultCliBuilder &&
+    !(adapter !== null && adapter.isAvailable(host.capabilities()))
+  ) {
+    throw new Error(missingExecutorMessage(executor));
+  }
+  const stamp = new Date(host.clock() * 1000);
+  const hhmmss =
+    String(stamp.getHours()).padStart(2, "0") +
+    String(stamp.getMinutes()).padStart(2, "0") +
+    String(stamp.getSeconds()).padStart(2, "0");
+  const jobId = `${executor}-${hhmmss}-${randomBytes(3).toString("hex")}`;
+  const jobDir = path.join(host.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  let worktreeInfo: Dict | null = null;
+  let effectiveCwd = baseCwd;
+  if (useWorktree && !resumeSessionId) {
+    const branchName = `geminiron/${jobId}`;
+    const wtRoot = path.join(host.worktreesDir, jobId);
+    worktreeInfo = git_ops.createWorktree(baseCwd, wtRoot, branchName) as Dict;
+    effectiveCwd = String(worktreeInfo.effective_cwd);
+  }
+
+  let resolvedRoot: string;
+  let resolvedName: string;
+  if (projectRoot) {
+    resolvedRoot = safeRealpath(expandUser(projectRoot));
+    resolvedName = projectName || path.basename(resolvedRoot) || resolvedRoot;
+  } else {
+    [resolvedRoot, resolvedName] = resolveProjectIdentity(baseCwd, worktreeInfo);
+  }
+  const isGit = git_ops.isGitRepo(effectiveCwd);
+  const fullPrompt = resumeSessionId ? prompt : `${ROLE_PREAMBLES[role]}\n\n${prompt}`;
+
+  const stdoutPath = path.join(jobDir, "stdout.log");
+  const stderrPath = path.join(jobDir, "stderr.log");
+  const lastMsgPath = path.join(jobDir, "last_message.md");
+  fs.writeFileSync(path.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
+
+  const [cmd, stdinText] = host.cliBuilder(
+    executor,
+    fullPrompt,
+    effectiveCwd,
+    resolvedMode,
+    lastMsgPath,
+    model,
+    resumeSessionId,
+    isGit,
+    worktreeInfo ? String(worktreeInfo.worktree_root) : null,
+    host.env,
+  );
+
+  // Capture the pre-task workspace exactly once. A resume inherits the chain
+  // root's baseline so the whole retry chain diffs against "before the first
+  // attempt", not against each attempt. Worktrees are isolated from HEAD and
+  // do not need (or want) a main-workspace snapshot.
+  let workspaceBaseline: WorkspaceBaseline | null =
+    opts.workspaceBaseline ?? opts.workspace_baseline ?? null;
+  if (!workspaceBaseline && !worktreeInfo) {
+    const tree = git_ops.captureWorkspaceTree(effectiveCwd);
+    if (tree) {
+      workspaceBaseline = { tree, captured_at: host.clock() };
+    }
+  }
+  const wakeAnchor: WakeAnchor | null = originConversationId
+    ? readWakeAnchor(originConversationId, {
+        nowSec: host.clock(),
+        appDataDir: host.appDataDir,
+      })
+    : null;
+
+  const meta: Dict = {
+    job_id: jobId,
+    parent_job_id: parentJobId,
+    task_title: taskTitle,
+    batch_id: batchId,
+    phase,
+    depends_on: normalizedDependsOn,
+    assignment_reason: assignmentReason,
+    executor,
+    role,
+    mode: resolvedMode,
+    project_root: resolvedRoot,
+    project_name: resolvedName,
+    original_cwd: baseCwd,
+    effective_cwd: effectiveCwd,
+    worktree: worktreeInfo,
+    worktree_status: worktreeInfo ? "isolated" : "none",
+    timeout_sec: timeoutSec,
+    idle_timeout_sec: idleTimeoutSec,
+    timeout_reason: null,
+    max_consecutive_errors: maxConsecutiveErrors,
+    max_turns: maxTurns,
+    allowed_paths: allowedPaths,
+    origin_conversation_id: originConversationId,
+    workspace_baseline: workspaceBaseline,
+    wake_anchor: wakeAnchor,
+    loop_health: "ok",
+    loop_warning_reason: null,
+    last_output_at: null,
+    model,
+    status: "running",
+    created_at: host.clock(),
+    finished_at: null,
+    exit_code: null,
+    session_id: resumeSessionId,
+    stdout_path: stdoutPath,
+    stderr_path: stderrPath,
+    last_msg_path: lastMsgPath,
+    command: cmd.slice(0, 4),
+  };
+
+  host._save_meta(meta);
+  // A newer batch in this conversation supersedes any older deferred
+  // completion; prune it before the title refresh below so 🔔 cannot linger.
+  try {
+    pruneStalePendingCompletions(host.stateDir, originConversationId);
+  } catch {
+    // Inbox hygiene must never block dispatch.
+  }
+  // Fire-and-forget: a title prefix must never delay dispatch.
+  scheduleSidebarTitleSync(host.stateDir, originConversationId, { env: host.env });
+  createDoneEvent(host, jobId);
+  saveActiveContext(host, resolvedRoot, resolvedName, batchId);
+
+  void spawnWorker(
+    host,
+    jobId,
+    executor,
+    cmd,
+    stdinText,
+    effectiveCwd,
+    stdoutPath,
+    stderrPath,
+    lastMsgPath,
+    timeoutSec,
+    idleTimeoutSec === 0 ? null : idleTimeoutSec,
+    maxConsecutiveErrors,
+    maxTurns,
+  );
+
+  const resp: Dict = {
+    job_id: jobId,
+    status: "running",
+    executor,
+    role,
+    mode: resolvedMode,
+    effective_cwd: effectiveCwd,
+    log_dir: jobDir,
+    end_your_turn: true,
+    next_step:
+      "End this turn now. GeminIron wakes this conversation automatically when " +
+      "the job reaches a terminal state; do not schedule, poll, or wait for progress.",
+  };
+  if (batchId) {
+    resp.batch_id = batchId;
+  }
+  if (taskTitle) {
+    resp.task_title = taskTitle;
+  }
+  if (worktreeInfo) {
+    resp.worktree_root = worktreeInfo.worktree_root;
+    resp.worktree_branch = worktreeInfo.branch;
+    if (worktreeInfo.source_had_uncommitted_changes) {
+      resp.warning =
+        "Source repo has uncommitted changes; worktree started from HEAD without those uncommitted edits.";
+    }
+  }
+  resp.worktree_status = meta.worktree_status;
+  return resp;
+}
+
+/** Normalize both supported `resumeTask` call shapes. */
+export function resumeTaskWithArgs(
+  host: JobManagerHost,
+  arg: ResumeTaskOptions | string,
+  promptArg?: string,
+  optionsArg?: Partial<Omit<ResumeTaskOptions, "jobId" | "prompt">>,
+): Dict {
+  const opts: ResumeTaskOptions =
+    typeof arg === "string"
+      ? { ...(optionsArg ?? {}), jobId: arg, prompt: promptArg ?? "" }
+      : arg;
+  return resumeTask(host, opts);
+}
+
+export function resumeTask(host: JobManagerHost, opts: ResumeTaskOptions): Dict {
+  const jobId = opts.jobId ?? opts.job_id ?? "";
+  const prev = host.loadMeta(jobId);
+  // Inspecting/resuming a deferred job acknowledges its inbox entry; the
+  // pending module notifies the sidebar-title lifecycle synchronously.
+  try {
+    autoConfirmPendingForJob(host.stateDir, jobId);
+  } catch {
+    // Best-effort inbox hygiene.
+  }
+  if (prev.status === "running") {
+    throw new Error(`Job ${jobId} is still running; wait for completion or cancel before resuming.`);
+  }
+  const sessionId = prev.session_id;
+  if (!sessionId) {
+    throw new Error(`Job ${jobId} has no recorded session_id; cannot resume.`);
+  }
+
+  const effCwd = String(prev.effective_cwd);
+  if (!fs.existsSync(effCwd)) {
+    throw new Error(`Job working directory no longer exists: ${effCwd}`);
+  }
+
+  const batchId =
+    (opts.batchId ?? opts.batch_id) != null
+      ? (opts.batchId ?? opts.batch_id)
+      : prev.batch_id ?? null;
+  const taskTitle =
+    (opts.taskTitle ?? opts.task_title) != null
+      ? (opts.taskTitle ?? opts.task_title)
+      : prev.task_title ?? null;
+  const phase =
+    (opts.phase ?? null) != null ? opts.phase : prev.phase ?? null;
+  const maxConsecutiveErrors =
+    (opts.maxConsecutiveErrors ?? opts.max_consecutive_errors) != null
+      ? (opts.maxConsecutiveErrors ?? opts.max_consecutive_errors)
+      : prev.max_consecutive_errors ?? null;
+  const maxTurns =
+    (opts.maxTurns ?? opts.max_turns) != null
+      ? (opts.maxTurns ?? opts.max_turns)
+      : prev.max_turns ?? null;
+  const allowedPaths =
+    (opts.allowedPaths ?? opts.allowed_paths) != null
+      ? (opts.allowedPaths ?? opts.allowed_paths)
+      : prev.allowed_paths ?? null;
+
+  // A retry chain measures the whole chain against the first attempt's
+  // pre-task snapshot, so earlier attempts' edits are not re-reported as new.
+  const inheritedBaseline = chainRootBaseline(host, prev);
+
+  return dispatchTask(host, {
+    executor: prev.executor,
+    prompt: opts.prompt,
+    cwd: effCwd,
+    role: prev.role,
+    mode: prev.mode,
+    useWorktree: false,
+    timeoutSec: opts.timeoutSec ?? opts.timeout_sec,
+    model: prev.model ?? null,
+    parentJobId: jobId,
+    resumeSessionId: sessionId,
+    batchId,
+    taskTitle,
+    phase,
+    idleTimeoutSec: opts.idleTimeoutSec ?? opts.idle_timeout_sec,
+    projectRoot: prev.project_root ?? null,
+    projectName: prev.project_name ?? null,
+    maxConsecutiveErrors,
+    maxTurns,
+    allowedPaths,
+    originConversationId:
+      opts.originConversationId ??
+      opts.origin_conversation_id ??
+      host.currentConversationId() ??
+      prev.origin_conversation_id ??
+      null,
+    workspaceBaseline: inheritedBaseline,
+  });
+}
+
+/** Walk `parent_job_id` to the chain root and return its workspace baseline. */
+export function chainRootBaseline(host: JobManagerHost, meta: Dict): WorkspaceBaseline | null {
+  const seen = new Set<string>();
+  let current: Dict | null = meta;
+  while (current) {
+    const jobId = typeof current.job_id === "string" ? current.job_id : "";
+    if (jobId) {
+      if (seen.has(jobId)) break;
+      seen.add(jobId);
+    }
+    const baseline = isDict(current.workspace_baseline)
+      ? current.workspace_baseline
+      : null;
+    if (typeof baseline?.tree === "string" && baseline.tree) {
+      return {
+        tree: baseline.tree,
+        captured_at: Number(baseline.captured_at) || host.clock(),
+      };
+    }
+    const parentId =
+      typeof current.parent_job_id === "string" ? current.parent_job_id : "";
+    if (!parentId) break;
+    try {
+      current = host.loadMeta(parentId);
+    } catch {
+      current = null;
+    }
+  }
+  return null;
+}

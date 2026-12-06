@@ -1,0 +1,118 @@
+// DeepSeek Harness (`dsh`) executor adapter.
+//
+// Reuses the discovery/overlay helpers in `src/jobs/dsh.ts`; that module keeps
+// its original exports for compatibility. Only command construction and the
+// result bridge live here.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import * as dsh from "../dsh";
+import type { EnvironmentCapabilities } from "../capabilities";
+import type {
+  ExecutorAdapter,
+  ExecutorCommandOptions,
+  ExecutorResult,
+} from "./types";
+
+function buildCommand(
+  options: ExecutorCommandOptions,
+  resumeSessionId: string | null,
+): [string[], string | null] {
+  const env = options.env ?? process.env;
+  const dshBin = dsh.resolveDshBin({ env });
+  if (!dshBin) {
+    throw new Error(dshAdapter.missingMessage());
+  }
+  const profile = dsh.resolveDshProfile({ env });
+  const cmd = [dshBin, "--profile", profile];
+
+  if (options.model) {
+    const patchPath = path.join(path.dirname(options.lastMsgPath), "dsh-model-patch.yml");
+    if (dsh.writeDshModelPatch(patchPath, options.model)) {
+      cmd.push("--patch", patchPath);
+    }
+  }
+  const extraPatch = dsh.resolveDshPatch({ env });
+  if (extraPatch) {
+    cmd.push("--patch", extraPatch);
+  }
+
+  cmd.push(
+    "--json",
+    "--permission-mode",
+    options.mode === "read_only" ? "read-only" : "workspace-write",
+    "--approval-policy",
+    "never",
+  );
+
+  if (resumeSessionId) {
+    cmd.push("--session-id", resumeSessionId);
+  }
+
+  if (options.mode === "workspace_write") {
+    const addDirs = new Set<string>();
+    const common = dsh.resolveGitCommonDir(options.effectiveCwd);
+    if (common) {
+      addDirs.add(common);
+    }
+    if (options.worktreePath && options.worktreePath !== options.effectiveCwd) {
+      try {
+        if (fs.existsSync(options.worktreePath)) {
+          addDirs.add(fs.realpathSync(options.worktreePath));
+        }
+      } catch {
+        // A missing/inaccessible worktree is left to the job's own error path.
+      }
+    }
+    for (const dir of addDirs) {
+      cmd.push("--add-dir", dir);
+    }
+  }
+
+  cmd.push("-");
+  return [cmd, options.prompt];
+}
+
+export const dshAdapter: ExecutorAdapter = {
+  name: "dsh",
+  label: "DeepSeek Harness",
+  cli: "dsh",
+  installHint: "install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN",
+
+  buildCommand(options: ExecutorCommandOptions): [string[], string | null] {
+    return buildCommand(options, null);
+  },
+
+  buildResumeCommand(
+    options: ExecutorCommandOptions,
+    resumeSessionId: string,
+  ): [string[], string | null] {
+    return buildCommand(options, resumeSessionId);
+  },
+
+  buildEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return base;
+  },
+
+  isAvailable(capabilities: EnvironmentCapabilities): boolean {
+    return Boolean(capabilities.dsh);
+  },
+
+  extractResult(stdoutPath: string, lastMsgPath: string): ExecutorResult {
+    const result = dsh.extractDshResultDetailed(stdoutPath, lastMsgPath);
+    return {
+      sessionId: result.sessionId,
+      failed: result.failed,
+      failureReason: result.failureReason,
+    };
+  },
+
+  missingMessage(): string {
+    return (
+      "Cannot start DeepSeek Harness jobs because the `dsh` CLI was not found on PATH. " +
+      "Install it (install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN), then restart Antigravity. " +
+      "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
+    );
+  },
+};

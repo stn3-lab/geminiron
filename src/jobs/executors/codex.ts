@@ -1,0 +1,96 @@
+// Codex executor adapter.
+
+import * as fs from "node:fs";
+
+import * as stream_parser from "../../telemetry/stream_parser";
+import type { EnvironmentCapabilities } from "../capabilities";
+import type {
+  ExecutorAdapter,
+  ExecutorCommandOptions,
+  ExecutorResult,
+} from "./types";
+
+function buildCommand(
+  options: ExecutorCommandOptions,
+  resumeSessionId: string | null,
+): [string[], string | null] {
+  const sandbox = options.mode === "read_only" ? "read-only" : "workspace-write";
+  let cmd: string[];
+  if (resumeSessionId) {
+    cmd = ["codex", "-a", "never", "exec", "resume", resumeSessionId, "--json", "-o", options.lastMsgPath];
+  } else {
+    cmd = [
+      "codex",
+      "-a",
+      "never",
+      "exec",
+      "-C",
+      options.effectiveCwd,
+      "-s",
+      sandbox,
+      "--json",
+      "-o",
+      options.lastMsgPath,
+    ];
+  }
+  if (options.isGit === false) {
+    cmd.push("--skip-git-repo-check");
+  }
+  if (options.model) {
+    cmd.push("-m", options.model);
+  }
+  cmd.push("-");
+  return [cmd, options.prompt];
+}
+
+/** Extract thread_id, last event label, and fallback text from Codex JSONL. */
+export function scanCodexJsonl(stdoutPath: string): [string | null, string | null, string] {
+  const snapshot = stream_parser.parseStdout(stdoutPath, "codex");
+  return [
+    snapshot.session_id ?? null,
+    snapshot.last_event ?? null,
+    snapshot.last_text ?? "",
+  ];
+}
+
+export const codexAdapter: ExecutorAdapter = {
+  name: "codex",
+  label: "Codex",
+  cli: "codex",
+  installHint: "npm install -g @openai/codex",
+
+  buildCommand(options: ExecutorCommandOptions): [string[], string | null] {
+    return buildCommand(options, null);
+  },
+
+  buildResumeCommand(
+    options: ExecutorCommandOptions,
+    resumeSessionId: string,
+  ): [string[], string | null] {
+    return buildCommand(options, resumeSessionId);
+  },
+
+  buildEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return base;
+  },
+
+  isAvailable(capabilities: EnvironmentCapabilities): boolean {
+    return Boolean(capabilities.codex);
+  },
+
+  extractResult(stdoutPath: string, lastMsgPath: string): ExecutorResult {
+    const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
+    if (!fs.existsSync(lastMsgPath) && fallback) {
+      fs.writeFileSync(lastMsgPath, fallback, "utf8");
+    }
+    return { sessionId };
+  },
+
+  missingMessage(): string {
+    return (
+      "Cannot start Codex jobs because the `codex` CLI was not found on PATH. " +
+      "Install it (npm install -g @openai/codex), then restart Antigravity. " +
+      "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
+    );
+  },
+};

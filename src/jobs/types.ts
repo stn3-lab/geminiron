@@ -1,0 +1,360 @@
+// Shared types and wire-contract constants for asynchronous job orchestration.
+//
+// Wire-visible field names stay snake_case so the existing dashboard, waiters,
+// and MCP tool schemas keep working unchanged. This module deliberately has no
+// runtime imports from the job implementation modules, which keeps the
+// dependency graph acyclic (`types` -> shared/capabilities only).
+
+import type { ChildProcess } from "node:child_process";
+
+import type {
+  CapabilityProbeOptions,
+  EnvironmentCapabilities,
+} from "./capabilities";
+import type { UnifiedSettings } from "../shared/settings";
+
+export type Dict = Record<string, any>;
+
+export const VALID_EXECUTORS = ["dsh", "claude", "codex"] as const;
+export const VALID_ROLES = ["explorer", "implementer", "reviewer", "tester"] as const;
+export const VALID_MODES = ["read_only", "workspace_write"] as const;
+export const VALID_PHASES = ["explore", "plan", "execute", "review", "verify", "other"] as const;
+export const VALID_DELEGATION_GRANULARITIES = ["coarse", "balanced", "fine"] as const;
+
+export const EXECUTOR_SET = new Set<string>(VALID_EXECUTORS);
+export const ROLE_SET = new Set<string>(VALID_ROLES);
+export const MODE_SET = new Set<string>(VALID_MODES);
+export const PHASE_SET = new Set<string>(VALID_PHASES);
+
+/**
+ * Terminal failure states the Main Brain may explicitly resolve.
+ *
+ * A running/completed job has nothing to resolve; refusing keeps a stray
+ * `manage_job(resolve)` from silently masking a live task.
+ */
+export const TERMINAL_RESOLVABLE_STATUSES = new Set([
+  "failed",
+  "timed_out",
+  "timeout",
+  "interrupted",
+  "canceled",
+  "cancelled",
+]);
+
+export const ALL_PROJECTS_ROOT = "__all__";
+export const ALL_PROJECTS_NAME = "全部项目";
+export const ALL_BATCHES = "__all__";
+
+export const ROLE_TITLES: Record<string, string> = {
+  explorer: "代码探索",
+  implementer: "实现任务",
+  reviewer: "代码审校",
+  tester: "验证任务",
+};
+
+export const IDLE_POLL_INTERVAL_SEC = 1.0;
+export const OUTPUT_HEARTBEAT_INTERVAL_SEC = 15.0;
+export const IDLE_STATE_WARN_SEC = 180;
+export const IDLE_STATE_STALL_SEC = 900;
+// A worker that just exited may still be flushing its last JSONL event. Wait
+// for stdout.log to settle before reading a verdict from it, otherwise a
+// finished job gets recorded as `interrupted` and the orchestrator redoes it.
+export const ORPHAN_LOG_SETTLE_SEC = 3;
+export const LOOP_CHECK_INTERVAL_SEC = 10.0;
+
+export const BLOCKED_ROOTS = ["/", "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/Library", "/Applications"];
+
+export const ROLE_PREAMBLES: Record<string, string> = {
+  explorer:
+    "[Role: Read-Only Codebase Explorer]\n" +
+    "Inspect the codebase and answer concisely. Cite exact file paths, symbol names, " +
+    "and line numbers where relevant. Keep your final summary under 400 words. Do not edit files.",
+  reviewer:
+    "[Role: Independent Code Reviewer]\n" +
+    "Review the specified code or changes critically for bugs, edge cases, security risks, " +
+    "and missing tests. Cite exact files/lines and prioritize findings by severity.",
+  tester:
+    "[Role: Test & Verification Engineer]\n" +
+    "Write or run tests and verification checks. Report exact commands executed and pass/fail counts concisely.",
+  implementer:
+    "[Role: Focused Implementer]\n" +
+    "Complete the requested implementation cleanly, run relevant verification tests, " +
+    "and end with a concise summary of changed files and test results.",
+};
+
+/**
+ * Signature of the injected CLI builder.
+ *
+ * Kept structurally identical to the historical `typeof buildCliCommand` so
+ * embedding hosts and tests that pass their own builder keep type-checking.
+ */
+export type CliCommandBuilder = (
+  executor: string,
+  prompt: string,
+  effectiveCwd: string,
+  mode: string,
+  lastMsgPath: string,
+  model?: string | null,
+  resumeSessionId?: string | null,
+  isGit?: boolean,
+  worktreePath?: string | null,
+  env?: Record<string, string | undefined>,
+) => [string[], string | null];
+
+export interface JobManagerOptions {
+  /** Epoch-seconds clock injectable for tests. */
+  now?: () => number;
+  pluginRoot?: string;
+  /** snake_case alias accepted for parity with Python kwargs. */
+  plugin_root?: string;
+  buildCliCommand?: CliCommandBuilder;
+  /** snake_case alias accepted for parity with Python kwargs. */
+  build_cli_command?: CliCommandBuilder;
+  /** Environment used for state/granularity resolution and merged into children. */
+  env?: Record<string, string | undefined>;
+  /** Injectable capability probe for tests or embedding hosts. */
+  probeCapabilities?: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
+  /** Disables all state directory / metadata writes (used by read-only workbenches). */
+  readOnly?: boolean;
+  /** Antigravity data root used to sample conversation wake anchors. */
+  appDataDir?: string;
+  app_data_dir?: string;
+}
+
+export interface DispatchTaskOptions {
+  executor?: string;
+  prompt: string;
+  cwd: string;
+  role?: string;
+  mode?: string | null;
+  useWorktree?: boolean;
+  use_worktree?: boolean;
+  timeoutSec?: number | null;
+  timeout_sec?: number | null;
+  model?: string | null;
+  parentJobId?: string | null;
+  parent_job_id?: string | null;
+  resumeSessionId?: string | null;
+  resume_session_id?: string | null;
+  taskTitle?: string | null;
+  task_title?: string | null;
+  batchId?: string | null;
+  batch_id?: string | null;
+  phase?: string | null;
+  dependsOn?: string[] | null;
+  depends_on?: string[] | null;
+  assignmentReason?: string | null;
+  assignment_reason?: string | null;
+  idleTimeoutSec?: number | null;
+  idle_timeout_sec?: number | null;
+  projectRoot?: string | null;
+  project_root?: string | null;
+  projectName?: string | null;
+  project_name?: string | null;
+  maxConsecutiveErrors?: number | null;
+  max_consecutive_errors?: number | null;
+  maxTurns?: number | null;
+  max_turns?: number | null;
+  allowedPaths?: string[] | null;
+  allowed_paths?: string[] | null;
+  originConversationId?: string | null;
+  origin_conversation_id?: string | null;
+  /**
+   * Internal: inherit a resume chain's baseline instead of capturing a fresh
+   * one. Public callers normally omit it.
+   */
+  workspaceBaseline?: WorkspaceBaseline | null;
+  workspace_baseline?: WorkspaceBaseline | null;
+}
+
+export interface WorkspaceBaseline {
+  tree: string;
+  captured_at: number;
+}
+
+export interface ResumeTaskOptions {
+  jobId: string;
+  job_id?: string;
+  prompt: string;
+  timeoutSec?: number | null;
+  timeout_sec?: number | null;
+  taskTitle?: string | null;
+  task_title?: string | null;
+  batchId?: string | null;
+  batch_id?: string | null;
+  phase?: string | null;
+  idleTimeoutSec?: number | null;
+  idle_timeout_sec?: number | null;
+  maxConsecutiveErrors?: number | null;
+  max_consecutive_errors?: number | null;
+  maxTurns?: number | null;
+  max_turns?: number | null;
+  allowedPaths?: string[] | null;
+  allowed_paths?: string[] | null;
+  originConversationId?: string | null;
+  origin_conversation_id?: string | null;
+}
+
+export interface DashboardOptions {
+  limit?: number;
+  selectedJobId?: string | null;
+  selected_job_id?: string | null;
+  batchId?: string | null;
+  batch_id?: string | null;
+  projectRoot?: string | null;
+  project_root?: string | null;
+  /** `session` scopes to every task from one conversation across batches. */
+  scope?: "session" | "project" | null;
+  conversationId?: string | null;
+  conversation_id?: string | null;
+  /** Conversation title resolved by the cockpit's context monitor. */
+  conversationTitle?: string | null;
+  conversation_title?: string | null;
+  /** Cross-project auto-follow: ignore the sticky project hint. */
+  autoFollow?: boolean;
+  auto_follow?: boolean;
+}
+
+export interface AppJobActionOptions {
+  action: string;
+  jobId?: string | null;
+  job_id?: string | null;
+  granularity?: string | null;
+  includeDiff?: boolean;
+  include_diff?: boolean;
+  cleanup?: boolean;
+  diffMaxLines?: number;
+  diff_max_lines?: number;
+  logTailLines?: number;
+  log_tail_lines?: number;
+  surface?: string;
+  projectRoot?: string | null;
+  project_root?: string | null;
+  batchId?: string | null;
+  batch_id?: string | null;
+  selectedJobId?: string | null;
+  selected_job_id?: string | null;
+  limit?: number;
+  window?: string | null;
+  conversationId?: string | null;
+  conversation_id?: string | null;
+  scope?: "session" | "project" | null;
+  settings?: Dict | null;
+  nodeId?: string | null;
+  node_id?: string | null;
+  forceRefresh?: boolean;
+  force_refresh?: boolean;
+  /** Cross-project auto-follow for refresh/state reads. */
+  autoFollow?: boolean;
+  auto_follow?: boolean;
+  /** A manual `+` open waits for the first hook/tool activity after this time. */
+  unboundSince?: number | null;
+  unbound_since?: number | null;
+}
+
+export interface TaskDetailsOptions {
+  includeDiff?: boolean;
+  include_diff?: boolean;
+  includeLogs?: boolean;
+  include_logs?: boolean;
+  diffMaxLines?: number;
+  diff_max_lines?: number;
+  logTailLines?: number;
+  log_tail_lines?: number;
+}
+
+export interface DoneEvent {
+  promise: Promise<void>;
+  resolve: () => void;
+  done: boolean;
+}
+
+export interface MetaCacheEntry {
+  size: number;
+  mtimeNs: bigint;
+  value: Dict;
+}
+
+/**
+ * Structural view of a `JobManager` used by the extracted implementation
+ * modules. The manager owns the mutable state; modules receive it explicitly
+ * so they stay free of import cycles and easy to unit test.
+ */
+export interface JobManagerHost {
+  readonly stateDir: string;
+  readonly jobsDir: string;
+  readonly worktreesDir: string;
+  readonly activeContextPath: string;
+  readonly conversationBindingPath: string;
+  readonly pluginRoot: string;
+  readonly appDataDir: string;
+
+  readonly clock: () => number;
+  readonly cliBuilder: CliCommandBuilder;
+  readonly usesDefaultCliBuilder: boolean;
+  readonly capabilityProbe: (options?: CapabilityProbeOptions) => EnvironmentCapabilities;
+  readonly env: Record<string, string | undefined>;
+  readonly readOnly: boolean;
+  readonly procs: Map<string, ChildProcess>;
+  readonly doneEvents: Map<string, DoneEvent>;
+  readonly finalizing: Set<string>;
+  readonly metaCache: Map<string, MetaCacheEntry>;
+  cockpitStateBuilder: ((options: Dict) => Dict) | null;
+
+  now(): number;
+  capabilities(): EnvironmentCapabilities;
+  currentConversationId(): string | null;
+  boundConversationBinding(): { conversationId: string; updatedAt: number } | null;
+  boundConversationId(): string | null;
+  resolveAutoFollowConversation(projectRoot?: string | null): string | null;
+
+  childEnv(): NodeJS.ProcessEnv;
+  metaPath(jobId: string): string;
+  readMetaFile(source: string): Dict | null;
+  metaSources(): string[];
+  _save_meta(meta: Dict): void;
+  saveMeta(meta: Dict): void;
+  loadMeta(jobId: string): Dict;
+  loadAllMetas(): Dict[];
+  ensureProjectIdentity(meta: Dict): Dict;
+
+  loadActiveContext(): Dict | null;
+  saveActiveContext(
+    projectRoot: string | null | undefined,
+    projectName?: string | null,
+    batchId?: string | null,
+  ): Dict | null;
+  environment(): Record<string, string | undefined>;
+  getSettings(): UnifiedSettings;
+  updateSettings(patch: Dict): UnifiedSettings;
+  setDelegationGranularity(granularity: string): string;
+  setDefaultExecutor(executor: string): (typeof VALID_EXECUTORS)[number];
+  getDefaultExecutor(): (typeof VALID_EXECUTORS)[number];
+  setCockpitStateBuilder(builder: ((options: Dict) => Dict) | null): void;
+  buildCockpitState(options: Dict): Dict;
+
+  reconcileLiveness(meta: Dict): Dict;
+  createDoneEvent(jobId: string): DoneEvent;
+  completeDone(jobId: string): void;
+  terminateProcessGroup(child: ChildProcess): Promise<void>;
+  persistOutputHeartbeat(jobId: string): void;
+
+  dispatchTask(options: DispatchTaskOptions): Dict;
+  waitOrPoll(jobIds: string[], waitSeconds?: number): Promise<Dict[]>;
+  getDashboardState(
+    options?: DashboardOptions | number,
+    selectedJobIdArg?: string | null,
+    batchIdArg?: string | null,
+    projectRootArg?: string | null,
+  ): Dict;
+  getTaskDetails(jobId: string, options?: TaskDetailsOptions): Dict;
+  appJobAction(options: AppJobActionOptions): Dict;
+  mergeWorktree(jobId: string, cleanup?: boolean): Dict;
+  manageJob(
+    action: string,
+    jobId?: string | null,
+    limit?: number,
+    options?: { reason?: string | null },
+  ): Dict;
+  listJobsForMonitor(): Dict[];
+}

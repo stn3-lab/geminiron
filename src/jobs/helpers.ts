@@ -1,0 +1,459 @@
+// Small, dependency-light helpers shared by the job orchestrator modules.
+//
+// Everything here is pure or filesystem-local: path/cwd validation, project
+// identity resolution, persisted-settings wrappers, timeout normalisation, and
+// the Python-parity timestamp/shell helpers. Keeping them out of `jobs.ts`
+// makes the facade and the stateful modules easier to follow.
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+
+import * as git_ops from "./git_ops";
+import * as stream_parser from "../telemetry/stream_parser";
+import {
+  PLUGIN_ROOT,
+  PACKAGE_ID,
+  canonicalDefaultStateDir,
+} from "../shared/constants";
+import {
+  normalizeGranularity as normalizeGranularitySetting,
+  resolveDefaultExecutor as resolveDefaultExecutorSetting,
+  resolveDefaultExecutorSafe as resolveDefaultExecutorSafeSetting,
+  resolveGranularity,
+  setDefaultExecutor as setDefaultExecutorSetting,
+  setDelegationGranularity as setDelegationGranularitySetting,
+} from "../shared/settings";
+import {
+  WALL_TIMEOUT_DEFAULT_SEC,
+  WALL_TIMEOUT_MIN_SEC,
+  WALL_TIMEOUT_MAX_SEC,
+  IDLE_TIMEOUT_DEFAULT_SEC,
+  IDLE_TIMEOUT_MIN_SEC,
+  IDLE_TIMEOUT_MAX_SEC,
+} from "../telemetry/limits";
+import { parseIsoTimestamp, safeRealpath } from "../shared/utils";
+import {
+  BLOCKED_ROOTS,
+  IDLE_STATE_STALL_SEC,
+  IDLE_STATE_WARN_SEC,
+  MODE_SET,
+  VALID_EXECUTORS,
+  VALID_MODES,
+  type Dict,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+export function isDict(value: unknown): value is Dict {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function expandUser(value: string): string {
+  if (value === "~") {
+    return os.homedir();
+  }
+  if (value.startsWith("~/")) {
+    return path.join(os.homedir(), value.slice(2));
+  }
+  return value;
+}
+
+/** Python `len(str)` counts Unicode code points; JS `.length` counts UTF-16 units. */
+export function cpLength(text: string): number {
+  return Array.from(text).length;
+}
+
+export function cpSlice(text: string, start: number, end?: number): string {
+  return Array.from(text).slice(start, end).join("");
+}
+
+const FLOAT_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** How long a hook-written conversation binding stays authoritative. */
+export const CONVERSATION_BINDING_TTL_SEC = 2 * 60 * 60;
+
+/** Python `float(value)` / `datetime.fromisoformat(value)` dual parse. */
+export function parseTimestamp(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === "boolean") {
+    return null;
+  }
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value !== "string" || !value.trim()) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (FLOAT_RE.test(trimmed)) {
+    return Number.parseFloat(trimmed);
+  }
+  return parseIsoTimestamp(trimmed);
+}
+
+/** Python `shlex.quote`. */
+export function shellQuote(value: string): string {
+  if (value === "") {
+    return "''";
+  }
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) {
+    return value;
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function isoNow(epochSeconds: number): string {
+  return new Date(Math.floor(epochSeconds * 1000)).toISOString().replace(/\.\d{3}Z$/, "+00:00");
+}
+
+const SIGNAL_NUMBERS: Record<string, number> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGKILL: 9,
+  SIGPIPE: 13,
+  SIGALRM: 14,
+  SIGUSR1: 10,
+  SIGUSR2: 12,
+  SIGTERM: 15,
+};
+
+export function signalNumber(signal: string | null | undefined): number | null {
+  if (!signal) {
+    return null;
+  }
+  return SIGNAL_NUMBERS[signal] ?? null;
+}
+
+export function toReturnCode(code: number | null | undefined, signal: string | null | undefined): number {
+  if (code !== null && code !== undefined) {
+    return code;
+  }
+  const number = signalNumber(signal);
+  return number === null ? -1 : -number;
+}
+
+/** Create the state dir and stamp its package id when it is writable. */
+export function ensureStateDir(stateDir: string): string {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const marker = path.join(stateDir, ".package-id");
+    let current: string | null = null;
+    try {
+      current = fs.readFileSync(marker, "utf8").trim();
+    } catch {
+      current = null;
+    }
+    if (current !== PACKAGE_ID) {
+      fs.writeFileSync(marker, `${PACKAGE_ID}\n`, "utf8");
+    }
+  } catch {
+    // Read-only state dirs (tests, shared mounts) must never abort startup.
+  }
+  return stateDir;
+}
+
+// ---------------------------------------------------------------------------
+// State directory / granularity resolution
+// ---------------------------------------------------------------------------
+
+/** Resolve the persisted state directory honouring `PLUGIN_DATA > GEMINIRON_STATE_DIR`. */
+export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
+    const value = env[key];
+    if (value && !value.includes("${")) {
+      return safeRealpath(expandUser(value));
+    }
+  }
+  return canonicalDefaultStateDir();
+}
+
+export function normalizeDelegationGranularity(value: unknown): string | null {
+  return normalizeGranularitySetting(value);
+}
+
+/** Resolve task-splitting granularity from env, plugin config, or state config. */
+export function getDelegationGranularity(
+  stateDir: string,
+  options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
+): string {
+  return resolveGranularity(stateDir, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? process.env,
+  });
+}
+
+/** Never-throwing variant for read-only dashboard/probe surfaces. */
+export function resolveDefaultExecutorSafe(
+  pluginRoot: string = PLUGIN_ROOT,
+  stateDir?: string,
+  env: Record<string, string | undefined> = process.env,
+): (typeof VALID_EXECUTORS)[number] {
+  return resolveDefaultExecutorSafeSetting(pluginRoot, stateDir, env);
+}
+
+/** Resolve the default executor from env, then config, then `dsh`. */
+export function resolveDefaultExecutor(
+  pluginRoot: string = PLUGIN_ROOT,
+  stateDir?: string,
+  env: Record<string, string | undefined> = process.env,
+): (typeof VALID_EXECUTORS)[number] {
+  return resolveDefaultExecutorSetting(pluginRoot, stateDir, env);
+}
+
+/** Persist the user's default executor choice into `<stateDir>/config.json`. */
+export function setDefaultExecutor(
+  stateDir: string,
+  executor: string,
+  options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
+): (typeof VALID_EXECUTORS)[number] {
+  return setDefaultExecutorSetting(stateDir, executor, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? {},
+  });
+}
+
+/** Persist the user's delegation granularity choice into `<stateDir>/config.json`. */
+export function setDelegationGranularity(
+  stateDir: string,
+  granularity: string,
+  options: { pluginRoot?: string; env?: Record<string, string | undefined> } = {},
+): string {
+  return setDelegationGranularitySetting(stateDir, granularity, {
+    pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
+    env: options.env ?? {},
+  });
+}
+
+// ---------------------------------------------------------------------------
+// cwd / project identity
+// ---------------------------------------------------------------------------
+
+/** Ensure the requested working directory exists and is not a sensitive root. */
+export function validateCwd(cwdStr: unknown): string {
+  if (!cwdStr || typeof cwdStr !== "string") {
+    throw new Error("cwd must be a non-empty directory path.");
+  }
+  const resolved = safeRealpath(expandUser(cwdStr));
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`cwd does not exist or is not a directory: ${resolved}`);
+  }
+  const blocked = new Set(BLOCKED_ROOTS.map((root) => safeRealpath(root)));
+  const home = safeRealpath(os.homedir());
+  if (blocked.has(resolved) || resolved === home) {
+    throw new Error(`Refusing to run executor directly in protected root directory: ${resolved}`);
+  }
+  return resolved;
+}
+
+/** Return the main repository root when `cwd` lives inside a linked Git worktree. */
+function gitCommonRepoRoot(cwd: string): string | null {
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  } catch {
+    return null;
+  }
+  if (result.status !== 0) {
+    return null;
+  }
+  const raw = String(result.stdout ?? "").trim();
+  if (!raw) {
+    return null;
+  }
+  let common = expandUser(raw);
+  if (!path.isAbsolute(common)) {
+    common = path.join(cwd, common);
+  }
+  try {
+    common = safeRealpath(common);
+  } catch {
+    return null;
+  }
+  if (path.basename(common) === ".git") {
+    try {
+      if (fs.statSync(common).isDirectory()) {
+        return path.dirname(common);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Resolve the stable project root/name used to isolate Agent Flow project views. */
+export function resolveProjectIdentity(
+  cwdPath: string | null | undefined,
+  worktreeInput?: Dict | null,
+): [string, string] {
+  const worktree = isDict(worktreeInput) ? worktreeInput : {};
+
+  for (const key of ["repo_root", "repository_root"]) {
+    const candidate = worktree[key];
+    if (typeof candidate === "string" && candidate.trim()) {
+      const root = safeRealpath(expandUser(candidate));
+      return [root, path.basename(root) || root];
+    }
+  }
+
+  const cwdText = cwdPath === null || cwdPath === undefined ? "" : String(cwdPath).trim();
+  const raw = cwdText ? expandUser(cwdText) : process.cwd();
+  if (cwdText && fs.existsSync(raw)) {
+    let top: string | null = null;
+    try {
+      top = git_ops.getRepoRoot(raw);
+    } catch {
+      top = null;
+    }
+    if (top !== null) {
+      const normalized = gitCommonRepoRoot(top);
+      const rootPath = normalized ?? top;
+      const root = safeRealpath(expandUser(rootPath));
+      return [root, path.basename(root) || root];
+    }
+  }
+
+  for (const key of ["repo_root", "repository_root", "original_cwd"]) {
+    const candidate = worktree[key];
+    if (typeof candidate === "string" && candidate.trim()) {
+      const root = safeRealpath(expandUser(candidate));
+      return [root, path.basename(root) || root];
+    }
+  }
+
+  const root = safeRealpath(raw);
+  return [root, path.basename(root) || root];
+}
+
+export function inferMode(role: string, mode?: string | null): string {
+  if (mode) {
+    if (!MODE_SET.has(mode)) {
+      throw new Error(`Invalid mode '${mode}'. Expected one of ${JSON.stringify(VALID_MODES)}.`);
+    }
+    return mode;
+  }
+  return role === "explorer" || role === "reviewer" ? "read_only" : "workspace_write";
+}
+
+// ---------------------------------------------------------------------------
+// Pure text / limit helpers
+// ---------------------------------------------------------------------------
+
+export function fileSize(filePath: string): number {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+export function normalizeTimeout(value?: number | null): number {
+  if (value === null || value === undefined) {
+    return WALL_TIMEOUT_DEFAULT_SEC;
+  }
+  const seconds = coerceInt(value, "timeout_sec must be an integer number of seconds.");
+  return Math.max(WALL_TIMEOUT_MIN_SEC, Math.min(seconds, WALL_TIMEOUT_MAX_SEC));
+}
+
+export function normalizeIdleTimeout(value?: number | null): number {
+  if (value === null || value === undefined) {
+    return IDLE_TIMEOUT_DEFAULT_SEC;
+  }
+  const seconds = coerceInt(value, "idle_timeout_sec must be an integer number of seconds.");
+  if (seconds < 0) {
+    throw new Error("idle_timeout_sec must be 0 or a positive number of seconds.");
+  }
+  if (seconds === 0) {
+    return 0;
+  }
+  return Math.max(IDLE_TIMEOUT_MIN_SEC, Math.min(seconds, IDLE_TIMEOUT_MAX_SEC));
+}
+
+function coerceInt(value: unknown, message: string): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  if (typeof value === "boolean") {
+    return value ? 1 : 0;
+  }
+  if (typeof value === "string" && /^[+-]?\d+$/.test(value.trim())) {
+    return Number.parseInt(value.trim(), 10);
+  }
+  throw new Error(message);
+}
+
+export function idleState(status: string, idleSec: number): string | null {
+  if (status !== "running") {
+    return null;
+  }
+  if (idleSec >= IDLE_STATE_STALL_SEC) {
+    return "stalled";
+  }
+  if (idleSec >= IDLE_STATE_WARN_SEC) {
+    return "warn";
+  }
+  return "active";
+}
+
+export function vendor(executor?: string | null): string {
+  return stream_parser.vendor(executor);
+}
+
+export function modelProvider(resolvedModel?: string | null, vendorName = "other"): string {
+  return stream_parser.modelProvider(resolvedModel, vendorName);
+}
+
+/** Python positional wrapper around `stream_parser.orbState`. */
+export function _orb_state(
+  status: string | null | undefined,
+  idle_state?: string | null,
+  stage?: string | null,
+  phase?: string | null,
+  role?: string | null,
+  loop_health?: string | null,
+): string {
+  return stream_parser.orbState(status, {
+    idleState: idle_state ?? null,
+    stage: stage ?? null,
+    phase: phase ?? null,
+    role: role ?? null,
+    loopHealth: loop_health ?? null,
+  });
+}
+
+/** Python positional wrapper around `stream_parser.orbStatusText`. */
+export function _orb_status_text(
+  orb_state: string,
+  status?: string | null,
+  idle_sec?: number | null,
+  stage?: string | null,
+  phase?: string | null,
+  loop_health?: string | null,
+): string {
+  return stream_parser.orbStatusText(orb_state, {
+    status: status ?? null,
+    idleSec: idle_sec ?? null,
+    stage: stage ?? null,
+    phase: phase ?? null,
+    loopHealth: loop_health ?? null,
+  });
+}
