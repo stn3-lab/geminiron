@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { resolveStateDir } from "./constants";
+import { resolveStateDir } from "../shared/constants";
 
 type Dict = Record<string, any>;
 

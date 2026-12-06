@@ -16,37 +16,37 @@ import {
   probeEnvironmentCapabilitiesAsync,
   type EnvironmentCapabilities,
   type ExecutorCapability,
-} from "./capabilities";
+} from "../jobs/capabilities";
 import { ContextMonitor, type SessionTokenUsage } from "./context_monitor";
 import {
   dismissAttention,
   findAttentionDismissal,
   readAttentionDismissed,
-} from "./attention";
-import { readUnifiedSettings, resetUnifiedSettings } from "./settings";
+} from "../wake/attention";
+import { readUnifiedSettings, resetUnifiedSettings } from "../shared/settings";
 import { syncAllSidebarTitles } from "./sidebar_title";
 import {
   detectBrainActivitySync,
   type BrainActivitySource,
   type BrainActivityResult,
 } from "./brain_state";
-import { PACKAGE_ID, PLUGIN_ROOT, SERVER_VERSION } from "./constants";
-import type { JobManager } from "./jobs";
+import { PACKAGE_ID, PLUGIN_ROOT, SERVER_VERSION } from "../shared/constants";
+import type { JobManager } from "../jobs/jobs";
 import {
   listPendingCompletions,
   pendingCompletionSummary,
   pruneStalePendingCompletions,
   type PendingCompletion,
-} from "./pending_completions";
-import { roundHalfEven, safeRealpath } from "./utils";
-import { normalizeConversationId } from "./conversation_id";
+} from "../wake/pending_completions";
+import { roundHalfEven, safeRealpath } from "../shared/utils";
+import { normalizeConversationId } from "../shared/conversation_id";
 import {
   readPanelActiveSessions,
   selectPanelActiveSession,
   panelActivitySince,
   userPromptPanelSessions,
   UNBOUND_CONVERSATION_SENTINEL,
-} from "./panel_session";
+} from "../shared/panel_session";
 
 type Dict = Record<string, any>;
 

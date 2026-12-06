@@ -20,17 +20,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 
-import { conversationIdlePath } from "./constants";
+import { conversationIdlePath } from "../shared/constants";
 import { readHub } from "./ls_hub";
-import { ORPHAN_LOG_SETTLE_SEC } from "./jobs";
-import { inferOutcomeFromLog, logQuietSec, readLogTail } from "./outcome";
+import { ORPHAN_LOG_SETTLE_SEC } from "../jobs/jobs";
+import { inferOutcomeFromLog, logQuietSec, readLogTail } from "../telemetry/outcome";
 import {
   addPendingCompletion,
   confirmPendingCompletions,
   listPendingCompletions,
   type PendingCompletion,
 } from "./pending_completions";
-import { syncSidebarTitleForConversation } from "./sidebar_title";
+import { syncSidebarTitleForConversation } from "../cockpit/sidebar_title";
 import {
   readWakeAnchor,
   wakeAnchorAdvanced,
@@ -39,7 +39,7 @@ import {
 import {
   beginWakeInflight,
   cancelWakeInflight,
-} from "./panel_session";
+} from "../shared/panel_session";
 
 type Dict = Record<string, any>;
 

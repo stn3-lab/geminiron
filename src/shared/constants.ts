@@ -3,6 +3,7 @@
 // Mirrors `server/__init__.py`, `server/server.py`, and `server/jobs.py` so the
 // Node runtime can share the same on-disk layout as the Python bridge.
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +16,34 @@ export const DISPLAY_NAME = "GeminIron";
 export const SERVER_NAME = "geminiron";
 export const SERVER_VERSION = "0.2.0";
 
-export const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+/**
+ * Resolve the plugin root without assuming a fixed directory depth.
+ *
+ * `constants.ts` sits at `src/shared/constants.ts` in the source tree, is inlined
+ * into the single-file `dist/*.mjs` bundles at the plugin root, and is also
+ * inlined into `.test-dist/**\/*.test.mjs` bundles nested arbitrarily deep. A
+ * fixed `..` walk is therefore wrong in at least one of those layouts, so walk
+ * up until the `plugin.json` manifest is found and fall back to the bundled
+ * layout (`dist/` -> root) when no manifest is reachable.
+ */
+function resolvePluginRoot(): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  let current = moduleDir;
+  for (;;) {
+    if (fs.existsSync(path.join(current, "plugin.json"))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  // Published bundles live in `<pluginRoot>/dist/`; source files are one level
+  // down in `src/<area>/`, so `dist/` detection keeps the runtime correct even
+  // when the manifest read is blocked by the filesystem sandbox.
+  return path.basename(moduleDir) === "dist" ? path.resolve(moduleDir, "..") : path.resolve(moduleDir, "..", "..");
+}
+
+export const PLUGIN_ROOT = resolvePluginRoot();
 
 /** Canonical state root used by the published default install. */
 export function canonicalDefaultStateDir(): string {

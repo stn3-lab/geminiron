@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { atomicWriteJson, withFileLock } from "./utils";
+import { atomicWriteJson, withFileLock } from "../shared/utils";
 
 type Dict = Record<string, unknown>;
 

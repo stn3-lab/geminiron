@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { JobManager } from "../src/jobs";
-import { MCPServer } from "../src/server";
+import { JobManager } from "../src/jobs/jobs";
+import { MCPServer } from "../src/mcp/server";
 import { normalizeCockpitState } from "../ui/src/cockpit/cockpitContract";
 import { normalizeContextMonitorPayload } from "../ui/src/monitorContract";
 import { normalizeTrajectoryPayload } from "../ui/src/trajectoryContract";

@@ -9,13 +9,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
-import { classifyDshEvents } from "../src/dsh";
-import * as git_ops from "../src/git_ops";
-import * as jobs from "../src/jobs";
-import * as pending from "../src/pending_completions";
-import * as notifier from "../src/notifier";
-import * as server from "../src/server";
-import * as wake from "../src/wake_anchor";
+import { classifyDshEvents } from "../src/jobs/dsh";
+import * as git_ops from "../src/jobs/git_ops";
+import * as jobs from "../src/jobs/jobs";
+import * as pending from "../src/wake/pending_completions";
+import * as notifier from "../src/wake/notifier";
+import * as server from "../src/mcp/server";
+import * as wake from "../src/wake/wake_anchor";
 
 type Dict = Record<string, any>;
 

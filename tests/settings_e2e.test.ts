@@ -12,16 +12,15 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
-import { JobManager } from "../src/jobs";
-import { ContextMonitor } from "../src/context_monitor";
-import { buildCockpitState, CockpitHttpBridge } from "../src/cockpit_bridge";
+import { JobManager } from "../src/jobs/jobs";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import { buildCockpitState, CockpitHttpBridge } from "../src/cockpit/cockpit_bridge";
 import {
   MCPServer,
   TOOL_DEFINITIONS,
   startManagedSidebarTitleReconciler,
-} from "../src/server";
+} from "../src/mcp/server";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   configPath,
@@ -30,8 +29,8 @@ import {
   resetUnifiedSettings,
   resolveDefaultExecutor,
   updateUnifiedSettings,
-} from "../src/settings";
-import { resetSidebarTitleRuntime } from "../src/sidebar_title";
+} from "../src/shared/settings";
+import { resetSidebarTitleRuntime } from "../src/cockpit/sidebar_title";
 import { normalizeCockpitState } from "../ui/src/cockpit/cockpitContract";
 import {
   EN,
@@ -49,11 +48,11 @@ import {
   applyStoredLanguageOnBoot,
   sanitizeCachedCockpit,
 } from "../ui/src/cockpit/firstPaint";
+import { PLUGIN_ROOT } from "./helpers/pluginRoot";
 
 type Dict = Record<string, any>;
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, "..");
+const ROOT = PLUGIN_ROOT;
 const GUARD = path.join(ROOT, "dist", "hook-guard.mjs");
 const PROJECT = "/srv/work/example-project";
 const CONV = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";

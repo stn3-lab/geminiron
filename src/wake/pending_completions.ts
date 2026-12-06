@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 
-import { DEFAULT_STATE_DIR, pendingCompletionsPath } from "./constants";
+import { DEFAULT_STATE_DIR, pendingCompletionsPath } from "../shared/constants";
 
 export interface PendingCompletion {
   /** Stable inbox id (the job id, so one job can never be queued twice). */

@@ -10,17 +10,17 @@ import {
   clearCapabilityCache,
   findExecutable,
   probeEnvironmentCapabilities,
-} from "../src/capabilities";
+} from "../src/jobs/capabilities";
 import {
   JobManager,
   missingExecutorMessage,
   resolveDefaultExecutor,
-} from "../src/jobs";
+} from "../src/jobs/jobs";
 import {
   dshBundleCandidates,
   resolveDshBin,
   resolveDshProfile,
-} from "../src/dsh";
+} from "../src/jobs/dsh";
 
 function tmp(prefix = "geminiron-capabilities-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

@@ -7,8 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import * as git_ops from "../src/git_ops";
-import * as jobs from "../src/jobs";
+import * as git_ops from "../src/jobs/git_ops";
+import * as jobs from "../src/jobs/jobs";
 
 type Dict = Record<string, any>;
 

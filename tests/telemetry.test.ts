@@ -10,15 +10,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import * as telemetry from "../src/telemetry";
-import { orbState, orbStatusText } from "../src/stream_parser";
+import * as telemetry from "../src/telemetry/telemetry";
+import { orbState, orbStatusText } from "../src/telemetry/stream_parser";
 import {
   normalizeAllowedPaths,
   normalizeMaxConsecutiveErrors,
   normalizeMaxTurns,
-} from "../src/limits";
-import * as jobs from "../src/jobs";
-import * as server from "../src/server";
+} from "../src/telemetry/limits";
+import * as jobs from "../src/jobs/jobs";
+import * as server from "../src/mcp/server";
 
 type Dict = Record<string, any>;
 

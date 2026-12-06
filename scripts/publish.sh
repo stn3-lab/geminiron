@@ -118,6 +118,33 @@ fi
 find "${TARGET_DIR}" -name '*.py' -type f -delete
 find "${TARGET_DIR}" -name '__pycache__' -type d -prune -exec rm -rf {} +
 
+# Tests are co-located with the source now (`src/**/*.test.ts`), so a stray
+# compile artifact would otherwise be shippable. Runtime payload never includes
+# tests; scrub any that appear and fail loudly instead of publishing them.
+test_artifacts="$(
+  find "${TARGET_DIR}" -type f \( -name '*.test.ts' -o -name '*.test.mjs' -o -name '*.test.js' -o -name '*.test.jsx' -o -name '*.test.tsx' \) -print
+)"
+if [[ -n "${test_artifacts}" ]]; then
+  echo "[publish] Removing test artifacts from the published payload..." >&2
+  while IFS= read -r artifact; do
+    [[ -z "${artifact}" ]] && continue
+    echo "[publish]   ${artifact}" >&2
+    rm -f "${artifact}"
+  done <<< "${test_artifacts}"
+fi
+
+# Verification must not depend on a pipeline whose earlier stage may receive
+# SIGPIPE (which `set -o pipefail` would turn into a false pass). Collect first,
+# then test the collected list.
+remaining_test_artifacts="$(
+  find "${TARGET_DIR}" -type f \( -name '*.test.ts' -o -name '*.test.mjs' -o -name '*.test.js' -o -name '*.test.jsx' -o -name '*.test.tsx' \) -print
+)"
+if [[ -n "${remaining_test_artifacts}" ]]; then
+  echo "[publish] ERROR: test files remain in ${TARGET_DIR}; refusing to ship them." >&2
+  printf '%s\n' "${remaining_test_artifacts}" | sed 's/^/[publish]   /' >&2
+  exit 1
+fi
+
 echo "[publish] Sync complete."
 
 # --- State directory --------------------------------------------------------

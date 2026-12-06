@@ -12,13 +12,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
-import { TOOL_DEFINITIONS } from "../src/server";
+import { TOOL_DEFINITIONS } from "../src/mcp/server";
+import { PLUGIN_ROOT } from "./helpers/pluginRoot";
 
 type Dict = Record<string, any>;
 
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_DIR = PLUGIN_ROOT;
 const RULES_PATH = path.join(PLUGIN_DIR, "rules", "AGENTS.md");
 const SKILL_PATH = path.join(PLUGIN_DIR, "skills", "delegate-and-review", "SKILL.md");
 const SELF_IMPROVE_PATH = path.join(PLUGIN_DIR, ".agents", "skills", "self-improve", "SKILL.md");

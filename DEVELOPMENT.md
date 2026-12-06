@@ -40,9 +40,13 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
 ## Architecture
 
 - `src/` + `dist/`: self-contained TypeScript/Node.js (>= 18) stdio MCP server
-  (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only).
+  (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only). `src/` is layered by
+  domain — `mcp/` (JSON-RPC server), `jobs/` (dispatch, executors, git), `telemetry/` (usage, stream
+  parsing), `wake/` (completion notifier, waiter, attention), `guard/` (hook guard), `cockpit/`
+  (dashboard aggregation, sidebar title), and `shared/` (constants, settings, utils) — with tests
+  co-located next to the module they cover (`src/**/*.test.ts`).
   - Async background job execution (`dispatch_task`) plus a zero-token completion notifier
-    (`src/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch
+    (`src/wake/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch
     when the work finishes.
   - `hooks.json` + `dist/hook-guard.mjs`: a PreToolUse guard (`geminiron-agy-guard`) against raw-log
     reads, poll loops, and direct edits, plus a `Stop` hook that records AGY's own `fullyIdle` verdict
@@ -58,7 +62,7 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
   - Native session continuation (`resume_task`) and isolated Git worktrees (`use_worktree`, branches
     under `geminiron/<job_id>`, `merge_worktree`).
   - On-demand bounded diff/log inspection (`get_task_details`).
-  - `src/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity
+  - `src/cockpit/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity
     transcripts and dispatched jobs.
 - `dist/ui/dashboard.html`: single-file MCP App bundle shared by both surfaces (inline and side
   panel), built from `ui/` by esbuild. `dist/ui/cockpit-widget.js` is the standalone
@@ -171,7 +175,7 @@ is to wake it **as rarely as possible**, and only when there is something new to
 1. `dispatch_task` / `resume_task` returns immediately with a `job_id`.
 2. AGY tells the user what it dispatched and **ends its turn**. No waiter, no `schedule`, no
    `wait_or_poll`, no `get_task_details` polling.
-3. The GeminIron MCP server runs a zero-token notifier (`src/notifier.ts`, every 2s, filesystem reads
+3. The GeminIron MCP server runs a zero-token notifier (`src/wake/notifier.ts`, every 2s, filesystem reads
    only). When every job from a batch reaches a terminal state it injects **one** short message into
    the originating conversation via `agentapi send-message`, which resumes the conversation exactly
    like the user typing.
@@ -398,7 +402,7 @@ Two layers keep the resident prompt consistent with the code and the intended be
    asserts the core behavioral invariants are present in `rules/AGENTS.md` and
    `skills/delegate-and-review/SKILL.md`, rejects retired terminology (`swarm-offload`, `gate_status`,
    `zero runtime npm dependencies`), and cross-checks every tool name and key argument the prompts
-   reference against `TOOL_DEFINITIONS` exported from `src/server.ts`.
+   reference against `TOOL_DEFINITIONS` exported from `src/mcp/server.ts`.
 2. **Offline behavior eval scaffold** (`scripts/prompt-eval/`): eight golden cases with expected and
    forbidden tool-call behavior. `node scripts/prompt-eval/run.mjs --dry-run` validates the case
    schema, tool-name legality, and assembles the real system prompt from `rules/AGENTS.md` +
@@ -422,12 +426,21 @@ npm test                                   # run the complete node:test suite
 `~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`. It ships only the user-level
 `skills/` and never copies the project-level `.agents/` tree; it also heals a dirty target by removing
 stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`, and `dist/ui/side-panel.html`
-artifacts.
+artifacts. Any `*.test.*` file that reaches the payload is scrubbed, and the publish fails if one
+survives.
+
+`npm test` bundles every `*.test.ts` under `src/` **and** `tests/` into `.test-dist/`, preserving each
+file's directory relative to the repository root (so `src/cockpit/agy_timing.test.ts` compiles to
+`.test-dist/src/cockpit/agy_timing.test.mjs` and can never collide with a same-named file in
+`tests/`). `scripts/run-tests.mjs` then enumerates every `.test-dist/**/*.test.mjs` and passes the
+explicit list to `node --test`, so discovery works identically on Node >= 18 and under bash/zsh (no
+shell globstar required). New unit tests belong next to the module they cover
+(`src/<area>/<module>.test.ts`); integration suites stay in `tests/`.
 
 `package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from
 `package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`,
 `assets/`, `rules/`, `skills/`, `dist/`) into `release/geminiron-v<version>.tar.gz`. It refuses to pack
-a missing or empty runtime file, or the retired `dist/ui/side-panel.html` duplicate.
+a missing or empty runtime file, the retired `dist/ui/side-panel.html` duplicate, or any test file.
 
 `dist/` and `release/` are build outputs and stay untracked by Git; run `npm run build:all` (or
 `./scripts/publish.sh`) to regenerate them.

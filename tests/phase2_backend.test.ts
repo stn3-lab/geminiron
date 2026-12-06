@@ -10,20 +10,20 @@ import * as path from "node:path";
 import {
   probeEnvironmentCapabilities,
   probeEnvironmentCapabilitiesAsync,
-} from "../src/capabilities";
-import { attentionForJobs, buildCockpitState, lifecycleFor } from "../src/cockpit_bridge";
-import { ContextMonitor, sessionUsageFromSteps } from "../src/context_monitor";
-import { dismissAttention } from "../src/attention";
-import { JobManager } from "../src/jobs";
-import { MCPServer } from "../src/server";
+} from "../src/jobs/capabilities";
+import { attentionForJobs, buildCockpitState, lifecycleFor } from "../src/cockpit/cockpit_bridge";
+import { ContextMonitor, sessionUsageFromSteps } from "../src/cockpit/context_monitor";
+import { dismissAttention } from "../src/wake/attention";
+import { JobManager } from "../src/jobs/jobs";
+import { MCPServer } from "../src/mcp/server";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   readConfig,
   readUnifiedSettings,
   setDefaultExecutor,
   updateUnifiedSettings,
-} from "../src/settings";
-import { atomicWriteJson, withFileLock } from "../src/utils";
+} from "../src/shared/settings";
+import { atomicWriteJson, withFileLock } from "../src/shared/utils";
 
 type Dict = Record<string, any>;
 

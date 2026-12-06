@@ -8,11 +8,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { buildCockpitState } from "../src/cockpit_bridge";
-import { ContextMonitor } from "../src/context_monitor";
-import * as jobs from "../src/jobs";
-import { recordPanelActiveSession, selectPanelActiveSession } from "../src/panel_session";
-import { normalizeConversationId } from "../src/conversation_id";
+import { buildCockpitState } from "../src/cockpit/cockpit_bridge";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import * as jobs from "../src/jobs/jobs";
+import { recordPanelActiveSession, selectPanelActiveSession } from "../src/shared/panel_session";
+import { normalizeConversationId } from "../src/shared/conversation_id";
 import {
   assignGraphLanes,
   bezierPath,
@@ -782,7 +782,7 @@ test("session switcher UI, host context and stale-cache guards are wired in the 
 });
 
 test("MCP host metadata pins the panel conversation through open_side_panel", async () => {
-  const { MCPServer } = await import("../src/server");
+  const { MCPServer } = await import("../src/mcp/server");
   const fixture = setup();
   try {
     const manager = new jobs.JobManager(fixture.state, {
@@ -968,7 +968,7 @@ test("B2 a 0-message Project B conversation cannot hijack Project A's side panel
  * ------------------------------------------------------------------ */
 
 test("B3 dashboard refresh resolves the fresher 0-message panel tracker, not the wake binding", async () => {
-  const { MCPServer } = await import("../src/server");
+  const { MCPServer } = await import("../src/mcp/server");
   const fixture = setup();
   try {
     seedJob(fixture, {
@@ -1034,7 +1034,7 @@ test("B3 dashboard refresh resolves the fresher 0-message panel tracker, not the
  * ------------------------------------------------------------------ */
 
 test("M4 malformed/traversal conversation ids are rejected across args and _meta", async () => {
-  const { MCPServer } = await import("../src/server");
+  const { MCPServer } = await import("../src/mcp/server");
   const fixture = setup();
   try {
     // Valid ids stay valid; traversal/separator/garbage ids never do.

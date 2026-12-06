@@ -12,14 +12,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
 
-import * as jobs from "../src/jobs";
-import * as dsh from "../src/dsh";
-import * as git_ops from "../src/git_ops";
-import * as stream_parser from "../src/stream_parser";
-import * as server from "../src/server";
-import { ContextMonitor } from "../src/context_monitor";
-import * as pending from "../src/pending_completions";
-import { safeRealpath } from "../src/utils";
+import * as jobs from "../src/jobs/jobs";
+import * as dsh from "../src/jobs/dsh";
+import * as git_ops from "../src/jobs/git_ops";
+import * as stream_parser from "../src/telemetry/stream_parser";
+import * as server from "../src/mcp/server";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import * as pending from "../src/wake/pending_completions";
+import { safeRealpath } from "../src/shared/utils";
 
 type Dict = Record<string, any>;
 

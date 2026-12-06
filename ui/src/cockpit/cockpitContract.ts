@@ -1061,7 +1061,7 @@ function reviewRejected(job: JobView): boolean {
  * Human-readable review evidence, used instead of a stall tip.
  *
  * The backend emits `changes_requested` (see `computeReview()` in
- * `src/telemetry.ts`); `rejected` is the normalized frontend alias. Both must
+ * `src/telemetry/telemetry.ts`); `rejected` is the normalized frontend alias. Both must
  * surface the reviewer's own summary first — that is the objective evidence.
  */
 function reviewDetailText(job: JobView): string {

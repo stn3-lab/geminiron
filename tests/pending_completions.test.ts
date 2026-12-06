@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { JobManager } from "../src/jobs";
+import { JobManager } from "../src/jobs/jobs";
 import {
   addPendingCompletion,
   autoConfirmPendingForJob,
@@ -18,7 +18,7 @@ import {
   readPendingCompletions,
   writePendingCompletions,
   type PendingCompletion,
-} from "../src/pending_completions";
+} from "../src/wake/pending_completions";
 
 const CONV = "cccccccc-3333-4333-8333-cccccccccccc";
 const NOW = 1_700_000_000;
@@ -303,7 +303,7 @@ test("resume_task auto-confirms the pending entry even when resume then rejects"
 test("adding a pending completion notifies the sidebar-title lifecycle", async () => {
   const stateDir = tmp();
   try {
-    const sidebar = await import("../src/sidebar_title");
+    const sidebar = await import("../src/cockpit/sidebar_title");
     addPendingCompletion(stateDir, item({ batch_id: "batch-1" }));
     // No running/attention jobs on disk, so the resolver's third state applies.
     assert.equal(

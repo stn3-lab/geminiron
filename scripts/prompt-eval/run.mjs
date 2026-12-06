@@ -22,7 +22,7 @@ const CASES_PATH = path.join(HERE, "cases.json");
 const RULES_PATH = path.join(PLUGIN_ROOT, "rules", "AGENTS.md");
 const SKILL_PATH = path.join(PLUGIN_ROOT, "skills", "delegate-and-review", "SKILL.md");
 const SERVER_BUNDLE = path.join(PLUGIN_ROOT, "dist", "server.mjs");
-const SERVER_SOURCE = path.join(PLUGIN_ROOT, "src", "server.ts");
+const SERVER_SOURCE = path.join(PLUGIN_ROOT, "src", "mcp", "server.ts");
 
 // Job payload fields that prompts legitimately name but that are not tool
 // arguments. Kept explicit so the schema check stays strict for everything else.
@@ -125,7 +125,7 @@ function loadToolSchema() {
   const source = read(SERVER_SOURCE);
   const names = [...source.matchAll(/^ {4}name: "([a-z][a-z0-9_]*)"$/gm)].map((m) => m[1]);
   if (names.length === 0) {
-    fail("could not load TOOL_DEFINITIONS from dist/server.mjs or src/server.ts");
+    fail("could not load TOOL_DEFINITIONS from dist/server.mjs or src/mcp/server.ts");
   }
   const properties = new Set(
     [...source.matchAll(/^ {2,8}([a-z][a-z0-9_]*): \{/gm)].map((m) => m[1]),
@@ -137,7 +137,7 @@ function loadToolSchema() {
         properties: Object.fromEntries([...properties].map((prop) => [prop, {}])),
       },
     })),
-    origin: "src/server.ts (source scan)",
+    origin: "src/mcp/server.ts (source scan)",
   };
 }
 

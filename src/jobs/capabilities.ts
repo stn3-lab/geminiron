@@ -14,13 +14,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { resolveStateDir } from "./constants";
+import { resolveStateDir } from "../shared/constants";
 import { resolveDshBin } from "./dsh";
 import {
   EXECUTOR_NAMES,
   resolveDefaultExecutorSafe,
   type ExecutorName,
-} from "./settings";
+} from "../shared/settings";
 
 export interface ExecutorCapability {
   name: ExecutorName;

@@ -8,7 +8,7 @@ import * as path from "node:path";
 import {
   decodeStepMetadata,
   readAgyTiming,
-} from "../src/agy_timing";
+} from "./agy_timing";
 
 const require = createRequire(import.meta.url);
 

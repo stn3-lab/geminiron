@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { parseIsoTimestamp } from "./utils";
+import { parseIsoTimestamp } from "../shared/utils";
 
 export interface WakeAnchor {
   user_turns: number;

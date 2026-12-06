@@ -11,7 +11,7 @@
 // `input_tokens` to the *total* prompt input (cached + cache-write + uncached).
 
 import * as fs from "node:fs";
-import { fileStatSig, pyString, roundHalfEven } from "./utils";
+import { fileStatSig, pyString, roundHalfEven } from "../shared/utils";
 
 type Dict = Record<string, any>;
 

@@ -23,7 +23,7 @@ The dry run validates, without any network access:
 - every golden case has the required shape (`id`, `title`, `category`, `user_message`, `expected`,
   `forbidden`, `rationale`);
 - every tool named in `expected.tool_calls` / `forbidden.tools` exists in the real MCP schema loaded
-  from `dist/server.mjs` (falling back to a scan of `src/server.ts` before the first build);
+  from `dist/server.mjs` (falling back to a scan of `src/mcp/server.ts` before the first build);
 - every argument named in `required_args` / `args` is a real property of that tool's `inputSchema`;
 - no case both expects and forbids the same tool;
 - the system prompt actually assembles from `rules/AGENTS.md` + the body of

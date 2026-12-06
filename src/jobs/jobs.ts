@@ -17,15 +17,15 @@ import {
   type CapabilityProbeOptions,
   type EnvironmentCapabilities,
 } from "./capabilities";
-import { inferOutcomeFromLog, logQuietSec } from "./outcome";
-import * as stream_parser from "./stream_parser";
-import * as telemetry from "./telemetry";
+import { inferOutcomeFromLog, logQuietSec } from "../telemetry/outcome";
+import * as stream_parser from "../telemetry/stream_parser";
+import * as telemetry from "../telemetry/telemetry";
 import {
   PLUGIN_ROOT,
   PACKAGE_ID,
   canonicalDefaultStateDir,
   conversationBindingPath,
-} from "./constants";
+} from "../shared/constants";
 import {
   normalizeExecutor as normalizeExecutorSetting,
   normalizeGranularity as normalizeGranularitySetting,
@@ -38,17 +38,17 @@ import {
   setDelegationGranularity as setDelegationGranularitySetting,
   updateUnifiedSettings,
   type UnifiedSettings,
-} from "./settings";
-import { dismissAttention } from "./attention";
+} from "../shared/settings";
+import { dismissAttention } from "../wake/attention";
 import {
   scheduleSidebarTitleSync,
   syncAllSidebarTitles,
-} from "./sidebar_title";
+} from "../cockpit/sidebar_title";
 import {
   readPanelActiveSessions,
   selectPanelActiveSession,
   userPromptPanelSessions,
-} from "./panel_session";
+} from "../shared/panel_session";
 import {
   WALL_TIMEOUT_DEFAULT_SEC,
   WALL_TIMEOUT_MIN_SEC,
@@ -61,7 +61,7 @@ import {
   normalizeAllowedPaths,
   normalizeMaxConsecutiveErrors,
   normalizeMaxTurns,
-} from "./limits";
+} from "../telemetry/limits";
 import {
   fileStatSig,
   isPidAlive,
@@ -70,16 +70,16 @@ import {
   roundHalfEven,
   safeRealpath,
   terminateProcessGroup as terminatePidGroup,
-} from "./utils";
+} from "../shared/utils";
 import {
   autoConfirmPendingForJob,
   pruneStalePendingCompletions,
-} from "./pending_completions";
+} from "../wake/pending_completions";
 import {
   antigravityDataDir,
   readWakeAnchor,
   type WakeAnchor,
-} from "./wake_anchor";
+} from "../wake/wake_anchor";
 
 type Dict = Record<string, any>;
 

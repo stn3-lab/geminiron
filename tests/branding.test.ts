@@ -10,11 +10,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import * as context_monitor from "../src/context_monitor";
-import * as jobs from "../src/jobs";
-import * as server from "../src/server";
-import { evaluateHook } from "../src/hook_guard";
-import { PACKAGE_ID } from "../src/constants";
+import * as context_monitor from "../src/cockpit/context_monitor";
+import * as jobs from "../src/jobs/jobs";
+import * as server from "../src/mcp/server";
+import { evaluateHook } from "../src/guard/hook_guard";
+import { PACKAGE_ID } from "../src/shared/constants";
 
 type Dict = Record<string, any>;
 
@@ -307,7 +307,7 @@ test("dashboard html honours GEMINIRON_DASHBOARD_HTML", () => {
 });
 
 test("worktree branch prefix", () => {
-  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "jobs.ts"), "utf8");
+  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "jobs", "jobs.ts"), "utf8");
   assert.match(source, /`geminiron\/\$\{jobId\}`/);
   assert.ok(!source.includes("local-exec/${jobId}"));
 });
@@ -814,7 +814,7 @@ test("shipped docs and skills reference only the unified side panel", () => {
 });
 
 test("hook guard denial references node waiter and keeps python whitelist", () => {
-  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "hook_guard.ts"), "utf8");
+  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "guard", "hook_guard.ts"), "utf8");
   assert.ok(source.includes("dist/wait-jobs.mjs"));
   assert.ok(source.includes("wait_jobs.py"));
   const denied = evaluateHook({

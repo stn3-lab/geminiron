@@ -14,25 +14,25 @@ import * as path from "node:path";
 import {
   buildCockpitState,
   computeBrainState,
-} from "../src/cockpit_bridge";
+} from "../src/cockpit/cockpit_bridge";
 import {
   CLAUDE_CONTEXT_WINDOW,
   ContextMonitor,
   DEFAULT_CONTEXT_WINDOW,
   reconcileContextBuckets,
   windowLimitFor,
-} from "../src/context_monitor";
-import { JobManager } from "../src/jobs";
-import { runNotifierTick } from "../src/notifier";
-import { readPendingCompletions } from "../src/pending_completions";
-import { MCPServer } from "../src/server";
+} from "../src/cockpit/context_monitor";
+import { JobManager } from "../src/jobs/jobs";
+import { runNotifierTick } from "../src/wake/notifier";
+import { readPendingCompletions } from "../src/wake/pending_completions";
+import { MCPServer } from "../src/mcp/server";
 import {
   readConfig,
   readUnifiedSettings,
   resolveDefaultExecutor,
   resolveGranularity,
   updateUnifiedSettings,
-} from "../src/settings";
+} from "../src/shared/settings";
 
 type Dict = Record<string, any>;
 

@@ -10,13 +10,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { MCPServer } from "../src/server";
-import { ContextMonitor } from "../src/context_monitor";
-import { JobManager } from "../src/jobs";
+import { MCPServer } from "../src/mcp/server";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import { JobManager } from "../src/jobs/jobs";
 import {
   readPanelActiveSessions,
   recordPanelActiveSession,
-} from "../src/panel_session";
+} from "../src/shared/panel_session";
 
 type Dict = Record<string, any>;
 

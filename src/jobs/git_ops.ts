@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { safeRealpath } from "./utils";
+import { safeRealpath } from "../shared/utils";
 
 export interface GitResult {
   returncode: number;

@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { classifyDshEvents } from "./dsh";
+import { classifyDshEvents } from "../jobs/dsh";
 
 type Dict = Record<string, any>;
 

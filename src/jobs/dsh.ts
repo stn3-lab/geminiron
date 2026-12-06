@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { safeRealpath } from "./utils";
+import { safeRealpath } from "../shared/utils";
 
 type Dict = Record<string, any>;
 

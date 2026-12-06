@@ -8,20 +8,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { shlexSplit } from "./utils";
-import { CONVERSATION_UUID_RE } from "./conversation_id";
-import { conversationBindingPath, conversationIdlePath, resolveStateDir } from "./constants";
+import { shlexSplit } from "../shared/utils";
+import { CONVERSATION_UUID_RE } from "../shared/conversation_id";
+import { conversationBindingPath, conversationIdlePath, resolveStateDir } from "../shared/constants";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   normalizeBooleanSetting,
   readConfig,
-} from "./settings";
-import { recordBrainIdle, recordBrainRunning } from "./brain_state";
+} from "../shared/settings";
+import { recordBrainIdle, recordBrainRunning } from "../cockpit/brain_state";
 import {
   consumeWakeInflight,
   recordPanelActiveSession,
   recordPanelOpenIntent,
-} from "./panel_session";
+} from "../shared/panel_session";
 
 type Dict = Record<string, any>;
 

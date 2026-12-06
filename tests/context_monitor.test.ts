@@ -10,9 +10,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import * as monitorModule from "../src/context_monitor";
-import { ContextMonitor, DEFAULT_SETTINGS, VALID_WINDOWS, estimateTokens, windowLimitFor } from "../src/context_monitor";
-import { formatLocalIso } from "../src/utils";
+import * as monitorModule from "../src/cockpit/context_monitor";
+import { ContextMonitor, DEFAULT_SETTINGS, VALID_WINDOWS, estimateTokens, windowLimitFor } from "../src/cockpit/context_monitor";
+import { formatLocalIso } from "../src/shared/utils";
 
 type Dict = Record<string, any>;
 

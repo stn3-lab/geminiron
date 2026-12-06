@@ -7,8 +7,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import * as notifier from "../src/notifier";
-import * as pending from "../src/pending_completions";
+import * as notifier from "../src/wake/notifier";
+import * as pending from "../src/wake/pending_completions";
 
 function tmpRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-notify-"));

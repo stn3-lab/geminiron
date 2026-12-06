@@ -26,14 +26,14 @@ import {
   conversationServiceUrl,
   resolveLsConnection,
   type LsConnection,
-} from "./ls_hub";
+} from "../wake/ls_hub";
 import {
   listPendingCompletions,
   onPendingCompletionsChanged,
   pruneStalePendingCompletions,
-} from "./pending_completions";
-import { resolveSidebarTitleStatus } from "./settings";
-import { atomicWriteJson, withFileLock } from "./utils";
+} from "../wake/pending_completions";
+import { resolveSidebarTitleStatus } from "../shared/settings";
+import { atomicWriteJson, withFileLock } from "../shared/utils";
 
 type Dict = Record<string, any>;
 type TimerHandle = ReturnType<typeof setTimeout>;

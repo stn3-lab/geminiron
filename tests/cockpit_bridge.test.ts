@@ -11,12 +11,12 @@ import {
   buildCockpitState,
   CockpitHttpBridge,
   resolveCockpitApiConfig,
-} from "../src/cockpit_bridge";
-import { dismissAttention } from "../src/attention";
-import { ContextMonitor } from "../src/context_monitor";
-import * as jobs from "../src/jobs";
-import { addPendingCompletion } from "../src/pending_completions";
-import { safeRealpath } from "../src/utils";
+} from "../src/cockpit/cockpit_bridge";
+import { dismissAttention } from "../src/wake/attention";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import * as jobs from "../src/jobs/jobs";
+import { addPendingCompletion } from "../src/wake/pending_completions";
+import { safeRealpath } from "../src/shared/utils";
 
 type Dict = Record<string, any>;
 

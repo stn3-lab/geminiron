@@ -6,7 +6,7 @@
 // presentation concerns and jobs.ts does not exist yet in Wave 1.
 
 import * as fs from "node:fs";
-import { fileStatSig, parseIsoTimestamp, pyString, pyStringify } from "./utils";
+import { fileStatSig, parseIsoTimestamp, pyString, pyStringify } from "../shared/utils";
 
 type Dict = Record<string, any>;
 

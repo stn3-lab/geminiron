@@ -14,7 +14,7 @@ import {
   buildCockpitState,
   computeBrainState,
   lifecycleFor,
-} from "../src/cockpit_bridge";
+} from "../src/cockpit/cockpit_bridge";
 import {
   BRAIN_HOOK_FRESH_SEC,
   clearBrainRpcCache,
@@ -22,17 +22,17 @@ import {
   readBrainHookState,
   recordBrainIdle,
   recordBrainRunning,
-} from "../src/brain_state";
-import { ContextMonitor } from "../src/context_monitor";
-import { JobManager } from "../src/jobs";
-import { MCPServer } from "../src/server";
+} from "../src/cockpit/brain_state";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import { JobManager } from "../src/jobs/jobs";
+import { MCPServer } from "../src/mcp/server";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   readConfig,
   readUnifiedSettings,
   updateUnifiedSettings,
-} from "../src/settings";
-import { writePendingCompletions } from "../src/pending_completions";
+} from "../src/shared/settings";
+import { writePendingCompletions } from "../src/wake/pending_completions";
 
 type Dict = Record<string, any>;
 

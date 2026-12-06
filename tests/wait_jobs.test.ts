@@ -9,11 +9,11 @@ import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
-import * as waiter from "../src/wait_jobs";
+import * as waiter from "../src/wake/wait_jobs";
+import { PLUGIN_ROOT } from "./helpers/pluginRoot";
 
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_DIR = PLUGIN_ROOT;
 const WAITER = path.join(PLUGIN_DIR, "dist", "wait-jobs.mjs");
 
 before(() => {

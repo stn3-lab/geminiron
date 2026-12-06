@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { analyzeStdout } from "./telemetry";
+import { analyzeStdout } from "../telemetry/telemetry";
 import {
   readAgyTiming,
   timingSignature,
@@ -26,13 +26,13 @@ import {
   pyStringify,
   roundHalfEven,
   safeRealpath,
-} from "./utils";
+} from "../shared/utils";
 import type {
   ContextMonitorPayload,
   ModelTier,
   MonitorSettings,
   UsageWindow,
-} from "../ui/src/monitorContract";
+} from "../../ui/src/monitorContract";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   pickUnifiedSettingsPatch,
@@ -40,7 +40,7 @@ import {
   resetUnifiedSettings,
   updateUnifiedSettings,
   type SettingsReadOptions,
-} from "./settings";
+} from "../shared/settings";
 import type {
   TrajectoryConversationRef,
   TrajectoryExecutor,
@@ -56,7 +56,7 @@ import type {
   TrajectoryTurn,
   TrajectoryTurnStat,
   TrajectoryUsage,
-} from "../ui/src/trajectoryContract";
+} from "../../ui/src/trajectoryContract";
 
 type TrajectoryExecutorRef = TrajectoryExecutor;
 

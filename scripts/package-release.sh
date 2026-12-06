@@ -104,3 +104,14 @@ if tar -tzf "${ARCHIVE_PATH}" | grep -qx 'dist/ui/side-panel.html'; then
   echo "[package-release] Archive unexpectedly contains dist/ui/side-panel.html" >&2
   exit 1
 fi
+
+# Tests live beside the source (`src/**/*.test.ts`) now and must never reach the
+# tarball. Only runtime payload is packed above, so an entry here means a build
+# artifact leaked into `dist/` or a payload path was widened incorrectly.
+# Collect first so a SIGPIPE from `grep -q` can never mask a leak under pipefail.
+ARCHIVE_TEST_ENTRIES="$(tar -tzf "${ARCHIVE_PATH}" | grep -E '(^|/)\.test-dist/|\.test\.(ts|tsx|js|jsx|mjs)$' || true)"
+if [[ -n "${ARCHIVE_TEST_ENTRIES}" ]]; then
+  echo "[package-release] Archive unexpectedly contains test files:" >&2
+  printf '%s\n' "${ARCHIVE_TEST_ENTRIES}" | sed 's/^/  /' >&2
+  exit 1
+fi

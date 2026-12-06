@@ -10,10 +10,15 @@ const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptsDir, "..");
 
 const ENTRYPOINTS = [
-  ["src/server.ts", "dist/server.mjs"],
-  ["src/wait_jobs.ts", "dist/wait-jobs.mjs"],
-  ["src/hook_guard.ts", "dist/hook-guard.mjs"],
+  ["src/mcp/server.ts", "dist/server.mjs"],
+  ["src/wake/wait_jobs.ts", "dist/wait-jobs.mjs"],
+  ["src/guard/hook_guard.ts", "dist/hook-guard.mjs"],
 ];
+
+// Test roots are scanned recursively. Both keep their path relative to the root
+// they were found in, so `src/**` and `tests/**` files sharing a basename cannot
+// collide inside `.test-dist/`.
+const TEST_ROOTS = ["src", "tests"];
 
 function chmodExecutable(filePath) {
   try {
@@ -54,31 +59,47 @@ async function buildEntrypoints() {
   }
 }
 
+/** Recursively collect `*.test.ts` files under `dir` (sorted for stable builds). */
+function collectTestFiles(dir) {
+  if (!existsSync(dir)) return [];
+  const found = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".test-dist") continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.endsWith(".test.ts")) {
+        found.push(full);
+      }
+    }
+  }
+  return found.sort();
+}
+
 async function buildTests() {
-  const testsDir = path.join(rootDir, "tests");
   const outDir = path.join(rootDir, ".test-dist");
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
 
-  if (!existsSync(testsDir)) {
-    console.log("No tests directory; nothing to bundle.");
-    return;
-  }
-
-  const testFiles = readdirSync(testsDir)
-    .filter((name) => name.endsWith(".test.ts"))
-    .sort();
+  const testFiles = TEST_ROOTS.flatMap((root) => collectTestFiles(path.join(rootDir, root)));
 
   if (testFiles.length === 0) {
     console.log("No *.test.ts files found; nothing to bundle.");
     return;
   }
 
-  for (const name of testFiles) {
-    const outName = name.replace(/\.ts$/, ".mjs");
+  for (const sourcePath of testFiles) {
+    // Keep the source root (`src/` or `tests/`) out of the output path but
+    // preserve the nested directory structure beneath it.
+    const relative = path.relative(rootDir, sourcePath).replace(/\.ts$/, ".mjs");
+    const outfile = path.join(outDir, relative);
+    mkdirSync(path.dirname(outfile), { recursive: true });
     await build({
-      entryPoints: [path.join(testsDir, name)],
-      outfile: path.join(outDir, outName),
+      entryPoints: [sourcePath],
+      outfile,
       bundle: true,
       platform: "node",
       format: "esm",
@@ -87,7 +108,7 @@ async function buildTests() {
       legalComments: "none",
       logLevel: "warning",
     });
-    console.log(`Bundled tests/${name} -> .test-dist/${outName}`);
+    console.log(`Bundled ${path.relative(rootDir, sourcePath)} -> ${path.relative(rootDir, outfile)}`);
   }
 }
 

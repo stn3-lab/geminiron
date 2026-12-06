@@ -14,12 +14,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { MCPServer } from "../src/server";
-import { buildCockpitState } from "../src/cockpit_bridge";
-import { ContextMonitor } from "../src/context_monitor";
-import { decide, isWakePromptPayload } from "../src/hook_guard";
-import * as jobs from "../src/jobs";
-import * as notifier from "../src/notifier";
+import { MCPServer } from "../src/mcp/server";
+import { buildCockpitState } from "../src/cockpit/cockpit_bridge";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import { decide, isWakePromptPayload } from "../src/guard/hook_guard";
+import * as jobs from "../src/jobs/jobs";
+import * as notifier from "../src/wake/notifier";
 import {
   WAKE_INFLIGHT_TTL_SEC,
   beginWakeInflight,
@@ -32,7 +32,7 @@ import {
   recordPanelOpenIntent,
   selectPanelActiveSession,
   wakeInflightPath,
-} from "../src/panel_session";
+} from "../src/shared/panel_session";
 import {
   advanceUnboundSince,
   canPollUnboundAutoBind,

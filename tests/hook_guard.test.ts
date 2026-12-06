@@ -10,9 +10,10 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import { PLUGIN_ROOT } from "./helpers/pluginRoot";
+
+const PLUGIN_DIR = PLUGIN_ROOT;
 const GUARD = path.join(PLUGIN_DIR, "dist", "hook-guard.mjs");
 const PROJECT_ROOT = "/srv/work/example-project";
 const JOBS_LOG =
@@ -190,7 +191,7 @@ test("edit emergency env bypasses strict edit guard", () => {
 });
 
 test("hook guard source contains no personal paths or stale-cwd repair", () => {
-  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "hook_guard.ts"), "utf8");
+  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "guard", "hook_guard.ts"), "utf8");
   assert.ok(!/\/Users\/[A-Za-z0-9._-]+/.test(source));
   for (const marker of [
     "GEMINIRON_REPO_ROOT",

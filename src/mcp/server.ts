@@ -8,45 +8,45 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as readline from "node:readline";
 
-import { ContextMonitor } from "./context_monitor";
+import { ContextMonitor } from "../cockpit/context_monitor";
 import {
   buildCockpitState,
   CockpitHttpBridge,
   resolveAutoFollowTarget,
-} from "./cockpit_bridge";
-import { normalizeConversationId } from "./conversation_id";
-import { probeEnvironmentCapabilitiesAsync } from "./capabilities";
-import { dismissAttention } from "./attention";
-import { normalizeBooleanSetting, resetUnifiedSettings } from "./settings";
+} from "../cockpit/cockpit_bridge";
+import { normalizeConversationId } from "../shared/conversation_id";
+import { probeEnvironmentCapabilitiesAsync } from "../jobs/capabilities";
+import { dismissAttention } from "../wake/attention";
+import { normalizeBooleanSetting, resetUnifiedSettings } from "../shared/settings";
 import {
   startSidebarTitleReconciler,
   syncAllSidebarTitles,
   syncSidebarTitleForConversation,
   type SidebarTitleReconcilerHandle,
-} from "./sidebar_title";
+} from "../cockpit/sidebar_title";
 import {
   reportPendingCompletions,
   startNotifier,
   type NotifierHandle,
-} from "./notifier";
+} from "../wake/notifier";
 import {
   confirmPendingCompletions,
   listPendingCompletions,
   pendingCompletionSummary,
   pruneStalePendingCompletions,
-} from "./pending_completions";
+} from "../wake/pending_completions";
 import {
   ALL_PROJECTS_ROOT,
   JobManager,
   ensureStateDir,
   resolveStateDir as resolveJobStateDir,
-} from "./jobs";
-import { PLUGIN_ROOT, SERVER_NAME, SERVER_VERSION } from "./constants";
+} from "../jobs/jobs";
+import { PLUGIN_ROOT, SERVER_NAME, SERVER_VERSION } from "../shared/constants";
 import {
   freshPanelOpenIntent,
   panelActivitySince,
   UNBOUND_CONVERSATION_SENTINEL,
-} from "./panel_session";
+} from "../shared/panel_session";
 
 type Dict = Record<string, any>;
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };

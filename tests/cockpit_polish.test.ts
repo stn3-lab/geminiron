@@ -16,9 +16,9 @@ import {
 } from "../ui/src/cockpit/cockpitContract";
 import { CONTEXT_DRAWER_DEFAULT_OPEN, contextTone } from "../ui/src/cockpit/cockpitView";
 import { formatElapsed, isLiveNode } from "../ui/src/cockpit/miniTopo";
-import { getDiffSummary } from "../src/git_ops";
-import { JobManager } from "../src/jobs";
-import { TOOL_DEFINITIONS } from "../src/server";
+import { getDiffSummary } from "../src/jobs/git_ops";
+import { JobManager } from "../src/jobs/jobs";
+import { TOOL_DEFINITIONS } from "../src/mcp/server";
 
 function tmp(prefix = "geminiron-polish-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

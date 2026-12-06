@@ -302,7 +302,7 @@ test("verification payload is objective evidence only, with no gate state machin
 });
 
 test("changes_requested review surfaces the reviewer summary, not a scope hint", () => {
-  // `src/telemetry.ts` emits `changes_requested`; `rejected` is only the
+  // `src/telemetry/telemetry.ts` emits `changes_requested`; `rejected` is only the
   // frontend alias. Both must carry the reviewer's own words.
   for (const status of ["changes_requested", "rejected"]) {
     const state = normalizeCockpitState({

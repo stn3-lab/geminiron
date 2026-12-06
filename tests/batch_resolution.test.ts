@@ -8,10 +8,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { buildCockpitState, attentionForJobs } from "../src/cockpit_bridge";
-import { ContextMonitor } from "../src/context_monitor";
-import { MCPServer } from "../src/server";
-import * as jobs from "../src/jobs";
+import { buildCockpitState, attentionForJobs } from "../src/cockpit/cockpit_bridge";
+import { ContextMonitor } from "../src/cockpit/context_monitor";
+import { MCPServer } from "../src/mcp/server";
+import * as jobs from "../src/jobs/jobs";
 
 type Dict = Record<string, any>;
 

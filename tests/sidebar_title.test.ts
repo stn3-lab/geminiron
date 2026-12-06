@@ -15,7 +15,7 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   readUnifiedSettings,
   updateUnifiedSettings,
-} from "../src/settings";
+} from "../src/shared/settings";
 import {
   computeDesiredSidebarPrefix,
   readSidebarTitles,
@@ -30,13 +30,13 @@ import {
   stripManagedPrefix,
   syncSidebarTitle,
   type SidebarTitleSyncOptions,
-} from "../src/sidebar_title";
+} from "../src/cockpit/sidebar_title";
 import {
   confirmPendingCompletions,
   readPendingCompletions,
   writePendingCompletions,
   type PendingCompletion,
-} from "../src/pending_completions";
+} from "../src/wake/pending_completions";
 
 type Dict = Record<string, any>;
 

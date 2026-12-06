@@ -20,16 +20,16 @@ import {
   roundHalfEven,
   safeRealpath,
   shlexSplit,
-} from "../src/utils";
+} from "../src/shared/utils";
 import {
   applyWorktreeToRepo,
   createWorktree,
   getDiffSummary,
   invalidateDiffCache,
   removeWorktree,
-} from "../src/git_ops";
-import { classifyDshEvents, scanDshResult } from "../src/dsh";
-import { inferOutcomeFromLog } from "../src/outcome";
+} from "../src/jobs/git_ops";
+import { classifyDshEvents, scanDshResult } from "../src/jobs/dsh";
+import { inferOutcomeFromLog } from "../src/telemetry/outcome";
 import {
   MODEL_SCAN_BYTES,
   extractModel,
@@ -42,7 +42,7 @@ import {
   summarizeActivity,
   unwrapCommand,
   vendor,
-} from "../src/stream_parser";
+} from "../src/telemetry/stream_parser";
 
 type Dict = Record<string, any>;
 
