@@ -162,6 +162,9 @@ const widget = await build({
   write: false,
   legalComments: "none",
   absWorkingDir: root,
+  // Requested so the validation below can prove no `*.test.ts` module was
+  // pulled into the shipped widget bundle.
+  metafile: true,
   plugins: [zodLocales, inlineCss],
 });
 
@@ -277,6 +280,17 @@ function analyzeDashboardBundle() {
  * ------------------------------------------------------------------ */
 
 const problems = [];
+
+// Unit tests live next to the modules they cover (`src/**/*.test.ts`). They are
+// never imported by an entrypoint, but fail the build loudly if a future import
+// graph ever drags one into a shipped single-file bundle.
+const testInputs = [
+  ...Object.values(dashboard.metafile?.outputs ?? {}),
+  ...Object.values(widget.metafile?.outputs ?? {}),
+].flatMap((output) => Object.keys(output.inputs ?? {})).filter((input) => /\.test\.tsx?$/.test(input));
+if (testInputs.length) {
+  problems.push(`test modules leaked into the production bundles: ${[...new Set(testInputs)].join(", ")}`);
+}
 const warnings = [];
 const externalScript = /<script\b[^>]*\bsrc\s*=\s*["']?https?:\/\//i;
 const externalStyle = /<link\b[^>]*\bhref\s*=\s*["']?https?:\/\//i;

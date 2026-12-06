@@ -1,3 +1,14 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { handleRuntimeFailure, installLifecycleListeners, installRuntimeGuards, logStartupFailure, main, runtimeGuardsInstalled } from "./bootstrap";
+import * as server from "./server";
+
+
 // Co-located unit tests for the stdio MCP process bootstrap.
 //
 // Two behaviours matter here and both are easy to regress:
@@ -7,22 +18,7 @@
 //   2. startup failures are loud - `main()` rejects, the entrypoint exits
 //      non-zero, and nothing pretends the process is healthy.
 
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 
-import {
-  handleRuntimeFailure,
-  installLifecycleListeners,
-  installRuntimeGuards,
-  logStartupFailure,
-  main,
-  runtimeGuardsInstalled,
-} from "./bootstrap";
 
 function captureStderr<T>(fn: () => T): { result: T; output: string } {
   const chunks: string[] = [];

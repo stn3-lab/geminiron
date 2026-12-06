@@ -1,0 +1,786 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  execFile,
+  spawn,
+  spawnSync,
+} from "node:child_process";
+import * as jobs from "./jobs";
+import * as dsh from "./dsh";
+import * as git_ops from "./git_ops";
+import * as stream_parser from "../telemetry/stream_parser";
+import * as server from "../mcp/server";
+import { MCPServer } from "../mcp/server";
+import { ContextMonitor } from "../cockpit/context_monitor";
+import * as pending from "../wake/pending_completions";
+import { safeRealpath } from "../shared/utils";
+import {
+  tmp,
+  cleanup,
+  real,
+  response,
+  structured,
+  content,
+  callTool,
+  writeJob,
+  waitFor,
+  initRepo,
+  runEntrypoint,
+} from "../../tests/helpers/serverHarness";
+import {
+  jsonl,
+  sleepCommand,
+  writeFile,
+  fakeCommand,
+  writeDshBinary,
+} from "../../tests/helpers/fakeCli";
+/// <reference lib="dom" />
+
+// ---------------------------------------------------------------------------
+// server.test.ts
+// ---------------------------------------------------------------------------
+(() => {
+type Dict = Record<string, any>;
+
+function jsonl(...events: Dict[]): string {
+  return events.map((event) => JSON.stringify(event)).join("\n");
+}
+
+function tmp(prefix = "geminiron-srv-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/** macOS `/var` is a symlink to `/private/var`; compare canonical paths. */
+function real(target: string, ...segments: string[]): string {
+  return fs.realpathSync(path.resolve(target, ...segments));
+}
+
+function writeFile(filePath: string, text: string): string {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, text, "utf8");
+  return filePath;
+}
+
+/** Python `sys.executable -c <code>` equivalent that writes literal stdout. */
+function fakeCommand(payload: string): [string[], string | null] {
+  return [[process.execPath, "-e", `process.stdout.write(${JSON.stringify(payload)})`], null];
+}
+
+function sleepCommand(seconds = 0.05): [string[], string | null] {
+  return [[process.execPath, "-e", `setTimeout(() => {}, ${Math.round(seconds * 1000)})`], null];
+}
+
+function withEnv<T>(values: Record<string, string | undefined>, fn: () => T): T {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(values)) {
+    saved[key] = process.env[key];
+    if (values[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = values[key];
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+async function withEnvAsync<T>(values: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(values)) {
+    saved[key] = process.env[key];
+    if (values[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = values[key];
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+/** Build a fake `dsh` executable that replays a fixed NDJSON payload, exit 0. */
+function writeDshBinary(binDir: string, payload: string): string {
+  const bin = path.join(binDir, "dsh");
+  writeFile(path.join(binDir, "payload.ndjson"), payload);
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "dsh 0.2.2-rc.5"; exit 0; fi',
+    "cat >/dev/null",
+    'cat "$(dirname "$0")/payload.ndjson"',
+    "exit 0",
+  ].join("\n");
+  fs.writeFileSync(bin, `${script}\n`, { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  return bin;
+}
+
+function response(result: Dict | null): Dict {
+  assert.ok(result !== null, "expected a JSON-RPC response");
+  return result;
+}
+
+function structured(result: Dict | null): Dict {
+  const resp = response(result);
+  assert.equal(resp.result.isError, false, JSON.stringify(resp.result));
+  return resp.result.structuredContent;
+}
+
+function content(result: Dict | null): Dict {
+  return JSON.parse(response(result).result.content[0].text);
+}
+
+async function callTool(srv: server.MCPServer, name: string, args: Dict = {}): Promise<Dict> {
+  return response(
+    await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  );
+}
+
+function writeJob(mgr: jobs.JobManager, meta: Dict, stdout = "", summary = ""): void {
+  const jobId = String(meta.job_id);
+  const jobDir = path.join(mgr.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const stdoutPath = path.join(jobDir, "stdout.log");
+  fs.writeFileSync(stdoutPath, stdout, "utf8");
+  const lastMsgPath = path.join(jobDir, "last_message.md");
+  fs.writeFileSync(lastMsgPath, summary, "utf8");
+  const now = Date.now() / 1000;
+  meta.executor ??= "codex";
+  meta.role ??= "implementer";
+  meta.mode ??= "workspace_write";
+  meta.status ??= "completed";
+  meta.created_at ??= now;
+  meta.finished_at ??= now;
+  meta.exit_code ??= 0;
+  meta.session_id ??= null;
+  meta.effective_cwd ??= mgr.stateDir;
+  meta.stdout_path ??= stdoutPath;
+  meta.stderr_path ??= path.join(jobDir, "stderr.log");
+  meta.last_msg_path ??= lastMsgPath;
+  mgr._save_meta(meta);
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(predicate(), "timed out waiting for condition");
+}
+
+function initRepo(root: string, name = "repo"): string {
+  const repo = path.join(root, name);
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) =>
+    spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  assert.equal(git("init").status, 0);
+  assert.equal(git("config", "user.email", "test@example.com").status, 0);
+  assert.equal(git("config", "user.name", "Tester").status, 0);
+  fs.writeFileSync(path.join(repo, "app.txt"), "v1\n", "utf8");
+  assert.equal(git("add", "app.txt").status, 0);
+  assert.equal(git("commit", "-m", "init").status, 0);
+  return repo;
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** Run a bundled entrypoint with all stdio captured and hard-cleaned up. */
+async function runEntrypoint(
+  args: string[],
+  stdin: string,
+  env: Record<string, string | undefined> = {},
+  timeoutMs = 20000,
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(env)) {
+    saved[key] = process.env[key];
+    if (env[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = env[key];
+    }
+  }
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = execFile(
+        process.execPath,
+        args,
+        {
+          timeout: timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+          env: process.env,
+          encoding: "utf8",
+        },
+        (error, stdout, stderr) => {
+          if (error && (error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+            reject(new Error(`entrypoint timed out: ${args.join(" ")}`));
+            return;
+          }
+          resolve({ stdout, stderr, code: error ? (error.code as number) ?? null : 0 });
+        },
+      );
+      child.stdin?.on("error", () => {
+        // EPIPE is expected when the child exits before consuming stdin.
+      });
+      child.stdin?.end(stdin);
+    });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+test("dashboard activity idle and last activity", () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const now = Date.now() / 1000;
+    const jobId = "codex-activity";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const stdoutPath = path.join(jobDir, "stdout.log");
+    writeFile(
+      stdoutPath,
+      jsonl(
+        { type: "system", subtype: "init", session_id: "activity-1", timestamp: now - 30 },
+        {
+          type: "assistant",
+          timestamp: now - 8,
+          message: { content: [{ type: "thinking", thinking: "planning" }] },
+        },
+      ),
+    );
+    manager._save_meta({
+      job_id: jobId,
+      executor: "claude",
+      role: "explorer",
+      mode: "read_only",
+      status: "running",
+      created_at: now - 100,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      effective_cwd: stateDir,
+      stdout_path: stdoutPath,
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+    });
+    const dashboardJob = manager._dashboard_job(manager.load_meta(jobId));
+    assert.equal(dashboardJob.stage, "thinking");
+    assert.equal(dashboardJob.activity_label, "梳理方案与代码…");
+    assert.equal(dashboardJob.last_activity_at, now - 8);
+    assert.equal(dashboardJob.idle_sec, 8.0);
+    assert.equal(dashboardJob.idle_state, "active");
+
+    const fileJobId = "codex-file-activity";
+    const fileJobDir = path.join(manager.jobsDir, fileJobId);
+    fs.mkdirSync(fileJobDir, { recursive: true });
+    const fileStdout = path.join(fileJobDir, "stdout.log");
+    writeFile(fileStdout, "plain log without stream events");
+    fs.utimesSync(fileStdout, now - 5, now - 5);
+    manager._save_meta({
+      job_id: fileJobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "read_only",
+      status: "running",
+      created_at: now - 100,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      effective_cwd: stateDir,
+      stdout_path: fileStdout,
+      stderr_path: path.join(fileJobDir, "stderr.log"),
+      last_msg_path: path.join(fileJobDir, "last_message.md"),
+    });
+    const fileJob = manager._dashboard_job(manager.load_meta(fileJobId));
+    assert.ok(Math.abs(fileJob.last_activity_at - (now - 5)) < 0.1);
+    assert.equal(fileJob.idle_sec, 5.0);
+    assert.equal(fileJob.idle_state, "active");
+    assert.equal(fileJob.stage, "preparing");
+
+    const doneJob = manager._dashboard_job({ ...manager.load_meta(jobId), status: "completed" });
+    assert.equal(doneJob.idle_sec, 0.0);
+    assert.equal(doneJob.idle_state, null);
+    assert.equal(doneJob.stage, "done");
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("dashboard idle state warn and stalled from heartbeat", () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const now = Date.now() / 1000;
+    for (const [jobId, idleSec, expected] of [
+      ["running-active", 30, "active"],
+      ["running-warn", 300, "warn"],
+      ["running-stalled", 1000, "stalled"],
+    ] as Array<[string, number, string]>) {
+      const jobDir = path.join(manager.jobsDir, jobId);
+      fs.mkdirSync(jobDir, { recursive: true });
+      const heartbeat = new Date((now - idleSec) * 1000).toISOString();
+      manager._save_meta({
+        job_id: jobId,
+        executor: "codex",
+        role: "implementer",
+        mode: "workspace_write",
+        status: "running",
+        created_at: now - idleSec - 100,
+        finished_at: null,
+        last_output_at: heartbeat,
+        heartbeat_at: heartbeat,
+        exit_code: null,
+        session_id: null,
+        effective_cwd: stateDir,
+        stdout_path: path.join(jobDir, "stdout.log"),
+        stderr_path: path.join(jobDir, "stderr.log"),
+        last_msg_path: path.join(jobDir, "last_message.md"),
+      });
+      const dashboardJob = manager._dashboard_job(manager.load_meta(jobId));
+      assert.ok(Math.abs(dashboardJob.idle_sec - idleSec) < 0.5);
+      assert.equal(dashboardJob.idle_state, expected);
+    }
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("resume chain aggregates root and attempts", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const first = manager.dispatchTask({
+      executor: "codex",
+      prompt: "plan",
+      cwd: projectDir,
+      role: "explorer",
+      taskTitle: "规划任务",
+      batchId: "batch-chain",
+      phase: "explore",
+    });
+    await manager.waitOrPoll([first.job_id], 5);
+    const firstMeta = manager.loadMeta(first.job_id);
+    firstMeta.session_id = "thread-chain";
+    manager._save_meta(firstMeta);
+    const second = manager.resumeTask(first.job_id, "continue");
+    await manager.waitOrPoll([second.job_id], 5);
+    const secondMeta = manager.loadMeta(second.job_id);
+    secondMeta.session_id = "thread-chain";
+    manager._save_meta(secondMeta);
+    const third = manager.resumeTask(second.job_id, "continue again");
+    await manager.waitOrPoll([third.job_id], 5);
+
+    const state = manager.getDashboardState({ batchId: "__all__" });
+    const jobsById = Object.fromEntries(state.jobs.map((job: Dict) => [job.job_id, job]));
+    for (const [jobId, index] of [
+      [first.job_id, 0],
+      [second.job_id, 1],
+      [third.job_id, 2],
+    ] as Array<[string, number]>) {
+      const job = jobsById[jobId];
+      assert.equal(job.root_job_id, first.job_id);
+      assert.equal(job.attempt_index, index);
+      assert.equal(job.attempt_count, 3);
+    }
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
+test("orphaned running job is reconciled as interrupted", async () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const dead = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    await new Promise<void>((resolve) => dead.once("exit", () => resolve()));
+    const deadPid = dead.pid!;
+    const jobId = "codex-orphan";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "read_only",
+      status: "running",
+      pid: deadPid,
+      created_at: Date.now() / 1000 - 10,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      effective_cwd: stateDir,
+      stdout_path: path.join(jobDir, "stdout.log"),
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+    });
+    await waitFor(() => {
+      try {
+        process.kill(deadPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const state = manager.getDashboardState({ batchId: "__all__" });
+    const job = state.jobs.find((item: Dict) => item.job_id === jobId);
+    assert.equal(job.status, "interrupted");
+    assert.equal(job.stage, "blocked");
+    assert.equal(job.activity_label, "已中断");
+    assert.notEqual(job.finished_at, null);
+    const persisted = manager.loadMeta(jobId);
+    assert.equal(persisted.status, "interrupted");
+    assert.notEqual(persisted.finished_at, null);
+    const listed = manager.manageJob("list").jobs[0];
+    assert.equal(listed.status, "interrupted");
+    assert.equal((await manager.waitOrPoll([jobId], 0))[0].status, "interrupted");
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("liveness reads a finished turn from the log instead of guessing interrupted", async () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const dead = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    await new Promise<void>((resolve) => dead.once("exit", () => resolve()));
+    const deadPid = dead.pid!;
+    const jobId = "codex-finished";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    // A worker that exits cleanly can be observed by the manager a beat before
+    // `finalize` stamps meta.json. The log already says the turn completed.
+    fs.writeFileSync(
+      path.join(jobDir, "stdout.log"),
+      `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done" } })}\n` +
+        `${JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10 } })}\n`,
+    );
+    const settled = Date.now() / 1000 - 60;
+    fs.utimesSync(path.join(jobDir, "stdout.log"), settled, settled);
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "read_only",
+      status: "running",
+      pid: deadPid,
+      created_at: Date.now() / 1000 - 120,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      effective_cwd: stateDir,
+      stdout_path: path.join(jobDir, "stdout.log"),
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+    });
+    await waitFor(() => {
+      try {
+        process.kill(deadPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const job = manager.getDashboardState({ batchId: "__all__" }).jobs.find(
+      (item: Dict) => item.job_id === jobId,
+    );
+    assert.equal(job.status, "completed");
+    assert.equal(job.exit_code, 0);
+    assert.equal(manager.loadMeta(jobId).status, "completed");
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("liveness ignores jobs without pid and live pids", async () => {
+  const stateDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    for (const [jobId, pid] of [
+      ["codex-no-pid", null],
+      ["codex-live-pid", process.pid],
+    ] as Array<[string, number | null]>) {
+      const jobDir = path.join(manager.jobsDir, jobId);
+      fs.mkdirSync(jobDir, { recursive: true });
+      const meta: Dict = {
+        job_id: jobId,
+        executor: "codex",
+        role: "implementer",
+        mode: "read_only",
+        status: "running",
+        created_at: Date.now() / 1000,
+        finished_at: null,
+        exit_code: null,
+        session_id: null,
+        effective_cwd: stateDir,
+        stdout_path: path.join(jobDir, "stdout.log"),
+        stderr_path: path.join(jobDir, "stderr.log"),
+        last_msg_path: path.join(jobDir, "last_message.md"),
+      };
+      if (pid !== null) {
+        meta.pid = pid;
+      }
+      manager._save_meta(meta);
+      const state = manager.getDashboardState({ batchId: "__all__" });
+      const job = state.jobs.find((item: Dict) => item.job_id === jobId);
+      assert.equal(job.status, "running");
+    }
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Timeouts
+// ---------------------------------------------------------------------------
+
+test("timeout defaults clamps and zero idle disable", async () => {
+  assert.equal(jobs.normalizeTimeout(null), 14400);
+  assert.equal(jobs.normalizeTimeout(5), 30);
+  assert.equal(jobs.normalizeTimeout(999999), 86400);
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0) });
+    const defaultJob = manager.dispatchTask({ executor: "codex", prompt: "default", cwd: projectDir });
+    const disabledJob = manager.dispatchTask({
+      executor: "codex",
+      prompt: "no idle kill",
+      cwd: projectDir,
+      idleTimeoutSec: 0,
+    });
+    const defaultMeta = manager.loadMeta(defaultJob.job_id);
+    assert.equal(defaultMeta.timeout_sec, 14400);
+    assert.equal(defaultMeta.idle_timeout_sec, 1080);
+    assert.ok(fs.statSync(defaultJob.log_dir).isDirectory());
+    assert.equal(defaultJob.wait_command, undefined);
+    assert.equal(defaultJob.end_your_turn, true);
+    assert.equal(manager.loadMeta(disabledJob.job_id).idle_timeout_sec, 0);
+    await manager.waitOrPoll([defaultJob.job_id, disabledJob.job_id], 5);
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
+test("idle timeout marks reason idle", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    assert.equal(jobs.normalizeIdleTimeout(null), 1080);
+    assert.equal(jobs.normalizeIdleTimeout(5), 60);
+    assert.equal(jobs.normalizeIdleTimeout(5000), 5000);
+    assert.equal(jobs.normalizeIdleTimeout(0), 0);
+    assert.equal(jobs.normalizeIdleTimeout(99999), 7200);
+    // The normalizer clamps below 60; accelerate the injected clock so the
+    // dispatcher observes a genuinely idle 60-second window in milliseconds.
+    // Step by 30s/poll so idle (60s) trips before wall clock (120s).
+    let fakeNow = Date.now() / 1000;
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => [[process.execPath, "-e", "setTimeout(() => {}, 30000)"], null],
+      now: () => {
+        const value = fakeNow;
+        fakeNow += 30;
+        return value;
+      },
+    });
+    const job = manager.dispatchTask({
+      executor: "codex",
+      prompt: "stay silent",
+      cwd: projectDir,
+      idleTimeoutSec: 60,
+      timeoutSec: 120,
+    });
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && manager.loadMeta(job.job_id).status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.idle_timeout_sec, 60);
+    assert.equal(meta.status, "timed_out");
+    assert.equal(meta.timeout_reason, "idle");
+    const dashboardJob = manager._dashboard_job(meta);
+    assert.equal(dashboardJob.timeout_reason, "idle");
+    assert.equal(dashboardJob.stage, "blocked");
+    assert.equal(dashboardJob.activity_label, "执行超时");
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Git worktrees
+// ---------------------------------------------------------------------------
+
+test("cancel while spawn waits for lock is not lost", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const jobId = "codex-race";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const stdoutPath = path.join(jobDir, "stdout.log");
+    const stderrPath = path.join(jobDir, "stderr.log");
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "workspace_write",
+      status: "running",
+      created_at: Date.now() / 1000,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      original_cwd: projectDir,
+      effective_cwd: projectDir,
+      worktree: null,
+      worktree_status: "none",
+      stdout_path: stdoutPath,
+      stderr_path: stderrPath,
+      last_msg_path: path.join(jobDir, "last_message.md"),
+    });
+
+    // Cancel immediately after spawn is requested; the worker must observe the
+    // canceled status before it finishes attaching.
+    manager.manageJob("cancel", jobId);
+    await (manager as any).spawnWorker(
+      jobId,
+      "codex",
+      [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+      null,
+      projectDir,
+      stdoutPath,
+      stderrPath,
+      path.join(jobDir, "last_message.md"),
+      30,
+      0,
+      0,
+      0,
+    );
+    const meta = manager.loadMeta(jobId);
+    assert.equal(meta.status, "canceled");
+    assert.notEqual(meta.exit_code, null);
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
+test("cancel after a server restart kills the detached worker pid", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    const jobId = "codex-detached";
+    const jobDir = path.join(manager.jobsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    manager._save_meta({
+      job_id: jobId,
+      executor: "codex",
+      role: "implementer",
+      mode: "workspace_write",
+      status: "running",
+      created_at: Date.now() / 1000,
+      finished_at: null,
+      exit_code: null,
+      session_id: null,
+      original_cwd: projectDir,
+      effective_cwd: projectDir,
+      worktree: null,
+      worktree_status: "none",
+      stdout_path: path.join(jobDir, "stdout.log"),
+      stderr_path: path.join(jobDir, "stderr.log"),
+      last_msg_path: path.join(jobDir, "last_message.md"),
+      pid: child.pid,
+    });
+
+    assert.notEqual(child.pid, undefined);
+    const result = manager.manageJob("cancel", jobId);
+    assert.equal(result.status, "canceled");
+
+    const deadline = Date.now() + 5000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(child.pid as number, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, "detached worker should be gone after cancel");
+  } finally {
+    try {
+      if (child.pid) process.kill(child.pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+    cleanup(stateDir, projectDir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Project isolation
+// ---------------------------------------------------------------------------
+
+async function dispatchAndWait(manager: jobs.JobManager, project: string, options: Dict = {}): Promise<Dict> {
+  const job = manager.dispatchTask({
+    executor: "codex",
+    prompt: "x",
+    cwd: project,
+    role: "explorer",
+    ...options,
+  });
+  await manager.waitOrPoll([job.job_id], 5);
+  return job;
+}
+})();

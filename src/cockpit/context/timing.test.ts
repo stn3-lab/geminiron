@@ -1,3 +1,15 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { performance } from "node:perf_hooks";
+import { ContextMonitor } from "../context_monitor";
+import {
+  beginTiming,
+  finishTiming,
+  measureTiming,
+} from "./timing";
 // Co-located unit tests for the Context Monitor timing diagnostics.
 //
 // Covers the three properties the instrumentation must keep:
@@ -7,15 +19,7 @@
 //   3. sqlite signature stats are labelled `stat_sqlite_signature` while
 //      `read_sqlite` stays reserved for the real SQLite read.
 
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { performance } from "node:perf_hooks";
 
-import { ContextMonitor } from "../context_monitor";
-import { beginTiming, finishTiming, measureTiming } from "./timing";
 
 const PROFILE_ENV = "GEMINIRON_PROFILE_TIMING";
 

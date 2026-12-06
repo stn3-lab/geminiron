@@ -1,0 +1,413 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  probeEnvironmentCapabilities,
+  probeEnvironmentCapabilitiesAsync,
+} from "../jobs/capabilities";
+import {
+  attentionForJobs,
+  buildCockpitState,
+  lifecycleFor,
+  computeBrainState,
+} from "./cockpit_bridge";
+import {
+  ContextMonitor,
+  sessionUsageFromSteps,
+} from "./context_monitor";
+import { dismissAttention } from "../wake/attention";
+import { JobManager } from "../jobs/jobs";
+import { MCPServer } from "../mcp/server";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  readConfig,
+  readUnifiedSettings,
+  setDefaultExecutor,
+  updateUnifiedSettings,
+} from "../shared/settings";
+import {
+  atomicWriteJson,
+  withFileLock,
+} from "../shared/utils";
+import * as http from "node:http";
+import {
+  BRAIN_HOOK_FRESH_SEC,
+  clearBrainRpcCache,
+  detectBrainActivity,
+  readBrainHookState,
+  recordBrainIdle,
+  recordBrainRunning,
+} from "./brain_state";
+import { writePendingCompletions } from "../wake/pending_completions";
+
+// ---------------------------------------------------------------------------
+// phase2_backend.test.ts
+// ---------------------------------------------------------------------------
+(() => {
+type Dict = Record<string, any>;
+
+const NOW_MS = new Date(2026, 4, 1, 12, 0, 0).getTime();
+const NOW_SEC = NOW_MS / 1000;
+
+function tmp(prefix = "geminiron-phase2-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface Fixture {
+  base: string;
+  antigravity: string;
+  plugins: string;
+  state: string;
+  project: string;
+  manager: JobManager;
+  monitor: ContextMonitor;
+}
+
+function setup(env: Record<string, string | undefined> = {}): Fixture {
+  const base = tmp();
+  const antigravity = path.join(base, "antigravity");
+  const plugins = path.join(base, "plugins");
+  const state = path.join(base, "state");
+  const project = path.join(base, "project");
+  for (const dir of [
+    path.join(antigravity, "brain"),
+    path.join(antigravity, "mcp"),
+    path.join(antigravity, "builtin", "skills"),
+    plugins,
+    path.join(state, "jobs"),
+    project,
+  ]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const manager = new JobManager(state, {
+    pluginRoot: plugins,
+    now: () => NOW_SEC,
+    env,
+  });
+  const monitor = new ContextMonitor({
+    antigravityDir: antigravity,
+    pluginsDir: plugins,
+    stateDir: state,
+    clock: () => new Date(NOW_MS),
+  });
+  return { base, antigravity, plugins, state, project, manager, monitor };
+}
+
+function writeTranscript(fixture: Fixture, conversationId: string, steps: Dict[]): void {
+  const target = path.join(
+    fixture.antigravity,
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`, "utf8");
+}
+
+function plannerStep(
+  index: number,
+  createdMs: number,
+  input: number,
+  cached: number,
+  output: number,
+): Dict {
+  return {
+    step_index: index,
+    source: "MODEL",
+    type: "PLANNER_RESPONSE",
+    created_at: new Date(createdMs).toISOString(),
+    model: "gemini-4-hydrogen-tiered-high",
+    input_tokens: input,
+    cache_read_tokens: cached,
+    output_tokens: output,
+    content: "Worked.",
+  };
+}
+
+function seedJob(fixture: Fixture, meta: Dict): Dict {
+  const jobId = String(meta.job_id);
+  const jobDir = path.join(fixture.manager.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const stdoutPath = path.join(jobDir, "stdout.log");
+  const stderrPath = path.join(jobDir, "stderr.log");
+  const lastMsgPath = path.join(jobDir, "last_message.md");
+  fs.writeFileSync(stdoutPath, "", "utf8");
+  fs.writeFileSync(stderrPath, "", "utf8");
+  fs.writeFileSync(lastMsgPath, String(meta.summary ?? ""), "utf8");
+  const full: Dict = {
+    executor: "codex",
+    role: "implementer",
+    mode: "workspace_write",
+    status: "completed",
+    created_at: NOW_SEC - 30,
+    finished_at: NOW_SEC - 5,
+    exit_code: 0,
+    effective_cwd: fixture.project,
+    project_root: fixture.project,
+    project_name: path.basename(fixture.project),
+    batch_id: "batch-phase2",
+    stdout_path: stdoutPath,
+    stderr_path: stderrPath,
+    last_msg_path: lastMsgPath,
+    ...meta,
+  };
+  fixture.manager._save_meta(full);
+  return full;
+}
+
+function makeExecutable(target: string, version = "1.2.3"): void {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `#!/bin/sh\necho "${version}"\n`, { mode: 0o755 });
+  fs.chmodSync(target, 0o755);
+}
+
+// ---------------------------------------------------------------------------
+// Unified settings
+// ---------------------------------------------------------------------------
+
+test("cockpit nodes expose effective_cwd and context exposes project/settings fields", () => {
+  const fixture = setup();
+  try {
+    seedJob(fixture, {
+      job_id: "cwd-node",
+      status: "completed",
+      batch_id: "batch-cwd",
+    });
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: fixture.project,
+      batchId: "batch-cwd",
+    });
+    const realProject = fs.realpathSync(fixture.project);
+    const node = state.topology.nodes.find((item) => item.id === "cwd-node");
+    assert.equal(node?.effective_cwd, fixture.project);
+    assert.equal(node?.project_root, fixture.project);
+    assert.equal(state.context.active_project_root, realProject);
+    for (const key of [
+      "ttl_warning_enabled",
+      "ttl_window_sec",
+      "ttl_remaining_sec",
+      "ttl_risk",
+      "warn_pct",
+      "critical_pct",
+    ]) {
+      assert.ok(key in state.context, `missing context.${key}`);
+    }
+    assert.deepEqual(Object.keys(state.settings).sort(), [
+      "context_critical_pct",
+      "context_warn_pct",
+      "default_executor",
+      "delegation_granularity",
+      "developer_tools_enabled",
+      "env_overrides",
+      "language",
+      "poll_guard_enabled",
+      "sidebar_title_status",
+      "strict_delegate",
+      "ttl_warning_enabled",
+      "ttl_warning_minutes",
+    ]);
+    assert.equal(state.settings.default_executor, "dsh");
+    assert.equal(state.executors.length, 3);
+    assert.ok(state.executors.some((item) => item.is_default));
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+})();
+
+// ---------------------------------------------------------------------------
+// v5_backend.test.ts
+// ---------------------------------------------------------------------------
+(() => {
+type Dict = Record<string, any>;
+
+const NOW_MS = new Date(2026, 4, 1, 12, 0, 0).getTime();
+const NOW_SEC = NOW_MS / 1000;
+
+function tmp(prefix = "geminiron-v5-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface Fixture {
+  base: string;
+  antigravity: string;
+  plugins: string;
+  state: string;
+  project: string;
+  manager: JobManager;
+  monitor: ContextMonitor;
+}
+
+function setup(env: Record<string, string | undefined> = {}): Fixture {
+  const base = tmp();
+  const antigravity = path.join(base, "antigravity");
+  const plugins = path.join(base, "plugins");
+  const state = path.join(base, "state");
+  const project = path.join(base, "project");
+  for (const dir of [
+    path.join(antigravity, "brain"),
+    path.join(antigravity, "mcp"),
+    path.join(antigravity, "builtin", "skills"),
+    plugins,
+    path.join(state, "jobs"),
+    project,
+  ]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const manager = new JobManager(state, {
+    pluginRoot: plugins,
+    now: () => NOW_SEC,
+    env,
+  });
+  const monitor = new ContextMonitor({
+    antigravityDir: antigravity,
+    pluginsDir: plugins,
+    stateDir: state,
+    clock: () => new Date(NOW_MS),
+  });
+  return { base, antigravity, plugins, state, project, manager, monitor };
+}
+
+function transcriptPath(fixture: Fixture, conversationId: string): string {
+  return path.join(
+    fixture.antigravity,
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
+}
+
+function writeTranscript(
+  fixture: Fixture,
+  conversationId: string,
+  steps: Dict[],
+  mtimeSec = NOW_SEC,
+): string {
+  const target = transcriptPath(fixture, conversationId);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(
+    target,
+    `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
+    "utf8",
+  );
+  fs.utimesSync(target, mtimeSec, mtimeSec);
+  return target;
+}
+
+function seedJob(fixture: Fixture, meta: Dict): Dict {
+  const jobId = String(meta.job_id);
+  const jobDir = path.join(fixture.manager.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const stdoutPath = path.join(jobDir, "stdout.log");
+  const stderrPath = path.join(jobDir, "stderr.log");
+  const lastMsgPath = path.join(jobDir, "last_message.md");
+  fs.writeFileSync(stdoutPath, "", "utf8");
+  fs.writeFileSync(stderrPath, "", "utf8");
+  fs.writeFileSync(lastMsgPath, String(meta.summary ?? ""), "utf8");
+  const full: Dict = {
+    job_id: jobId,
+    executor: "codex",
+    role: "implementer",
+    mode: "workspace_write",
+    status: "completed",
+    created_at: NOW_SEC - 30,
+    updated_at: NOW_SEC - 10,
+    finished_at: NOW_SEC - 5,
+    exit_code: 0,
+    effective_cwd: fixture.project,
+    project_root: fixture.project,
+    project_name: path.basename(fixture.project),
+    batch_id: "batch-v5",
+    root_job_id: jobId,
+    stdout_path: stdoutPath,
+    stderr_path: stderrPath,
+    last_msg_path: lastMsgPath,
+    ...meta,
+  };
+  fixture.manager._save_meta(full);
+  return full;
+}
+
+function cockpit(fixture: Fixture, options: Dict = {}): Dict {
+  return buildCockpitState(fixture.manager, fixture.monitor, {
+    projectRoot: fixture.project,
+    limit: 40,
+    ...options,
+  }) as Dict;
+}
+
+// ---------------------------------------------------------------------------
+// Brain state
+// ---------------------------------------------------------------------------
+
+test("every topology node exposes dependency, chronology, batch and attention metadata", () => {
+  const fixture = setup();
+  try {
+    seedJob(fixture, {
+      job_id: "root-job",
+      status: "completed",
+      batch_id: "batch-meta",
+      created_at: NOW_SEC - 50,
+      started_at: NOW_SEC - 49,
+      finished_at: NOW_SEC - 40,
+    });
+    seedJob(fixture, {
+      job_id: "child-job",
+      status: "completed",
+      batch_id: "batch-meta",
+      depends_on: ["root-job"],
+      created_at: NOW_SEC - 30,
+      started_at: NOW_SEC - 29,
+      finished_at: NOW_SEC - 20,
+    });
+    const state = cockpit(fixture, { batchId: "batch-meta" });
+    for (const node of state.topology.nodes as Dict[]) {
+      assert.ok(Array.isArray(node.depends_on), `${node.id} depends_on`);
+      assert.ok("created_at" in node, `${node.id} created_at`);
+      assert.ok("started_at" in node, `${node.id} started_at`);
+      assert.ok("ended_at" in node, `${node.id} ended_at`);
+      assert.ok("batch_id" in node, `${node.id} batch_id`);
+      assert.ok(node.attention && typeof node.attention === "object", `${node.id} attention`);
+    }
+    const root = state.topology.nodes.find((node: Dict) => node.id === "root-job");
+    const child = state.topology.nodes.find((node: Dict) => node.id === "child-job");
+    assert.deepEqual(child?.depends_on, ["root-job"]);
+    assert.equal(root?.batch_id, "batch-meta");
+    assert.equal(child?.created_at, NOW_SEC - 30);
+    assert.equal(child?.started_at, NOW_SEC - 29);
+    assert.equal(child?.ended_at, NOW_SEC - 20);
+    const edge = state.topology.edges.find(
+      (item: Dict) => item.from === "root-job" && item.to === "child-job",
+    );
+    assert.ok(edge, "dependency edge exists");
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+})();

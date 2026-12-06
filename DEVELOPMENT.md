@@ -44,7 +44,7 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
   domain — `mcp/` (JSON-RPC server), `jobs/` (dispatch, executors, git), `telemetry/` (usage, stream
   parsing), `wake/` (completion notifier, waiter, attention), `guard/` (hook guard), `cockpit/`
   (dashboard aggregation, sidebar title), and `shared/` (constants, settings, utils) — with tests
-  co-located next to the module they cover (`src/**/*.test.ts`).
+  co-located next to the module they cover (`src/**/*.test.ts`, `ui/src/**/*.test.ts`).
   - Async background job execution (`dispatch_task`) plus a zero-token completion notifier
     (`src/wake/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch
     when the work finishes.
@@ -398,7 +398,7 @@ Valid phases are `explore`, `plan`, `execute`, `review`, `verify`, and `other`. 
 
 Two layers keep the resident prompt consistent with the code and the intended behavior:
 
-1. **Static contract test** (`tests/prompt_contract.test.ts`, zero cost): caps `rules/AGENTS.md` size,
+1. **Static contract test** (`tests/e2e/prompt_contract.test.ts`, zero cost): caps `rules/AGENTS.md` size,
    asserts the core behavioral invariants are present in `rules/AGENTS.md` and
    `skills/delegate-and-review/SKILL.md`, rejects retired terminology (`swarm-offload`, `gate_status`,
    `zero runtime npm dependencies`), and cross-checks every tool name and key argument the prompts
@@ -446,13 +446,34 @@ stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`, and `dist/
 artifacts. Any `*.test.*` file that reaches the payload is scrubbed, and the publish fails if one
 survives.
 
-`npm test` bundles every `*.test.ts` under `src/` **and** `tests/` into `.test-dist/`, preserving each
-file's directory relative to the repository root (so `src/cockpit/agy_timing.test.ts` compiles to
-`.test-dist/src/cockpit/agy_timing.test.mjs` and can never collide with a same-named file in
-`tests/`). `scripts/run-tests.mjs` then enumerates every `.test-dist/**/*.test.mjs` and passes the
-explicit list to `node --test`, so discovery works identically on Node >= 18 and under bash/zsh (no
-shell globstar required). New unit tests belong next to the module they cover
-(`src/<area>/<module>.test.ts`); integration suites stay in `tests/`.
+### Test layout
+
+`npm test` bundles every `*.test.ts` under `src/`, `ui/src/`, and `tests/` into `.test-dist/`,
+preserving each file's directory relative to the repository root (so
+`src/cockpit/agy_timing.test.ts` compiles to `.test-dist/src/cockpit/agy_timing.test.mjs` and can
+never collide with a same-named file elsewhere). `scripts/run-tests.mjs` then enumerates every
+`.test-dist/**/*.test.mjs` and passes the explicit list to `node --test`, so discovery works
+identically on Node >= 18 and under bash/zsh (no shell globstar required).
+
+Tests are organised by *module*, not by development phase or version:
+
+| Location | What lives there |
+| --- | --- |
+| `src/**/<module>.test.ts` | Backend unit tests, co-located with the module they cover: `src/jobs/`, `src/telemetry/`, `src/wake/`, `src/guard/`, `src/cockpit/`, `src/mcp/`, `src/shared/`. |
+| `ui/src/**/<module>.test.ts` | Frontend unit tests next to their module: `ui/src/cockpit/cockpitContract.test.ts`, `topology.test.ts`, `gitGraph.test.ts`, `gitGraphMerge.test.ts`, `cockpitView.test.ts`, `ui/src/trajectoryTimeline.test.ts`, … |
+| `tests/e2e/` | End-to-end and cross-subsystem contracts: the real stdio MCP session, settings persistence across the host boundary, plugin packaging/publish, prompt contract, UI workbench. |
+| `tests/helpers/` | Shared, non-test fixtures (`serverHarness.ts`, `fakeCli.ts`, `pluginRoot.ts`, `miniDom.ts`). |
+
+The root of `tests/` intentionally contains only `e2e/` and `helpers/`; no `*.test.ts` may sit
+directly under `tests/`. Historical names such as `phase2_backend.test.ts`, `v5_backend.test.ts`,
+`cockpit_phase3.test.ts`, or `review_regressions.test.ts` are gone: their assertions now live with
+the module they exercise, and bug-specific cases are grouped under `regression:` headings in those
+module suites.
+
+`ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard or the
+standalone cockpit widget, and `ui/tsconfig.json` excludes test files from the app program while
+`ui/tsconfig.test.json` typechecks them separately (with Node globals available for the imported
+backend modules).
 
 `package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from
 `package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`,

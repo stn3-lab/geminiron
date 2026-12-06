@@ -1,0 +1,204 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  atomicWriteJson,
+  fileStatSig,
+  formatCommaInt,
+  formatLocalIso,
+  isPidAlive,
+  parseIsoTimestamp,
+  roundHalfEven,
+  safeRealpath,
+  shlexSplit,
+} from "../shared/utils";
+import * as git_ops from "./git_ops";
+import {
+  applyWorktreeToRepo,
+  createWorktree,
+  getDiffSummary,
+  invalidateDiffCache,
+  removeWorktree,
+} from "./git_ops";
+import {
+  classifyDshEvents,
+  scanDshResult,
+} from "./dsh";
+import { inferOutcomeFromLog } from "../telemetry/outcome";
+import * as stream_parser from "../telemetry/stream_parser";
+import {
+  MODEL_SCAN_BYTES,
+  extractModel,
+  modelProvider,
+  normalizeModelName,
+  orbState,
+  orbStatusText,
+  parseStdout,
+  parseText,
+  summarizeActivity,
+  unwrapCommand,
+  vendor,
+} from "../telemetry/stream_parser";
+import {
+  cleanup,
+  initRepo,
+} from "../../tests/helpers/serverHarness";
+import { jsonl } from "../../tests/helpers/fakeCli";
+
+// ---------------------------------------------------------------------------
+// utils_and_parser.test.ts
+// ---------------------------------------------------------------------------
+(() => {
+type Dict = Record<string, any>;
+
+function jsonl(...events: Dict[]): string {
+  return events.map((event) => JSON.stringify(event)).join("\n");
+}
+
+function tmpDir(prefix = "geminiron-util-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function git(cwd: string, args: string[]): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
+  return (result.stdout ?? "").trim();
+}
+
+function initRepo(): string {
+  const repo = tmpDir("geminiron-git-");
+  git(repo, ["init", "-q"]);
+  git(repo, ["config", "user.email", "tests@geminiron.local"]);
+  git(repo, ["config", "user.name", "GeminIron Tests"]);
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n", "utf8");
+  fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "sub", "inner.txt"), "inner\n", "utf8");
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-q", "-m", "init"]);
+  return repo;
+}
+
+test("git_ops creates a worktree with subdirectory offset and cleans it up", () => {
+  const repo = initRepo();
+  const worktreeParent = tmpDir("geminiron-wt-");
+  const worktreePath = path.join(worktreeParent, "wt");
+  const branch = `geminiron/test-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  let repoRoot: string | null = null;
+  try {
+    const created = createWorktree(path.join(repo, "sub"), worktreePath, branch);
+    repoRoot = created.repo_root;
+    assert.equal(created.branch, branch);
+    assert.equal(created.repo_root, safeRealpath(repo));
+    assert.equal(created.effective_cwd, safeRealpath(path.join(worktreePath, "sub")));
+    assert.equal(created.source_had_uncommitted_changes, false);
+    assert.ok(fs.existsSync(path.join(worktreePath, "sub", "inner.txt")));
+
+    const removed = removeWorktree(created.repo_root, created.worktree_root, branch);
+    assert.equal(removed.cleaned, true);
+    assert.equal(fs.existsSync(worktreePath), false);
+  } finally {
+    if (repoRoot) {
+      spawnSync("git", ["worktree", "prune"], { cwd: repoRoot });
+    }
+    cleanup(repo, worktreeParent);
+  }
+});
+
+test("git_ops applies worktree changes (including untracked) back to the repo", () => {
+  const repo = initRepo();
+  const worktreeParent = tmpDir("geminiron-wt-");
+  const worktreePath = path.join(worktreeParent, "wt");
+  const branch = `geminiron/test-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  let created: ReturnType<typeof createWorktree> | null = null;
+  try {
+    created = createWorktree(repo, worktreePath, branch);
+    fs.appendFileSync(path.join(worktreePath, "a.txt"), "two\n");
+    fs.writeFileSync(path.join(worktreePath, "new.txt"), "brand new\n", "utf8");
+
+    const summary = getDiffSummary(worktreePath, true);
+    assert.equal(summary.is_git_repo, true);
+    assert.equal(summary.changed_files_total, 2);
+    assert.equal(summary.diff_truncated, false);
+    assert.ok(summary.diff?.includes("+two"));
+
+    const applied = applyWorktreeToRepo(worktreePath, repo);
+    assert.equal(applied.applied, true);
+    assert.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), "one\ntwo\n");
+    assert.equal(fs.readFileSync(path.join(repo, "new.txt"), "utf8"), "brand new\n");
+    assert.ok(applied.changed_files?.some((line) => line.includes("a.txt")));
+    assert.ok(applied.changed_files?.some((line) => line.includes("new.txt")));
+  } finally {
+    if (created) {
+      removeWorktree(created.repo_root, created.worktree_root, branch);
+    }
+    cleanup(repo, worktreeParent);
+  }
+});
+
+test("getDiffSummary reports non-repos", () => {
+  const dir = tmpDir();
+  try {
+    assert.deepEqual(getDiffSummary(dir), { is_git_repo: false, changed_files: [], diff_stat: "" });
+  } finally {
+    cleanup(dir);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// stream_parser
+// ---------------------------------------------------------------------------
+
+test("invalidateDiffCache refreshes a diff cached while a job was running", () => {
+  const repo = initRepo();
+  try {
+    const primed = getDiffSummary(repo, false, 250, 60_000);
+    assert.deepEqual(primed.changed_file_stats ?? [], []);
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\ntwo\n", "utf8");
+    const stale = getDiffSummary(repo, false, 250, 60_000);
+    assert.deepEqual(stale.changed_file_stats ?? [], []);
+
+    invalidateDiffCache(repo);
+    const fresh = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(fresh.changed_file_stats?.[0]?.path, "a.txt");
+    assert.equal(fresh.changed_file_stats?.[0]?.additions, 1);
+  } finally {
+    cleanup(repo);
+  }
+});
+
+test("getDiffSummary honours its cache TTL", () => {
+  const dir = tmpDir();
+  try {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "t@example.com"]);
+    git(repo, ["config", "user.name", "t"]);
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-qm", "init"]);
+
+    const cached = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(cached.changed_files_total, 0);
+
+    fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+    const stillCached = getDiffSummary(repo, false, 250, 60_000);
+    assert.equal(stillCached.changed_files_total, 0);
+
+    const fresh = getDiffSummary(repo, false, 250, 0);
+    assert.equal(fresh.changed_files_total, 1);
+    assert.ok(fresh.changed_files[0].includes("a.txt"));
+  } finally {
+    cleanup(dir);
+  }
+});
+})();

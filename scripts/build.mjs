@@ -15,10 +15,12 @@ const ENTRYPOINTS = [
   ["src/guard/hook_guard.ts", "dist/hook-guard.mjs"],
 ];
 
-// Test roots are scanned recursively. Both keep their path relative to the root
-// they were found in, so `src/**` and `tests/**` files sharing a basename cannot
-// collide inside `.test-dist/`.
-const TEST_ROOTS = ["src", "tests"];
+// Test roots are scanned recursively. `src/**` and `ui/src/**` hold unit tests
+// co-located with the module they cover; `tests/**` holds only end-to-end,
+// cross-subsystem suites plus shared helpers. Each file keeps its path relative
+// to the repository root, so same-named files in different roots cannot collide
+// inside `.test-dist/` (e.g. `.test-dist/src/jobs/jobs.test.mjs`).
+const TEST_ROOTS = ["src", "ui/src", "tests"];
 
 function chmodExecutable(filePath) {
   try {

@@ -1,0 +1,717 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as notifier from "./notifier";
+import * as pending from "./pending_completions";
+import * as jobs from "../jobs/jobs";
+import * as dsh from "../jobs/dsh";
+import * as wake from "./wake_anchor";
+import * as server from "../mcp/server";
+import { spawn } from "node:child_process";
+
+
+/// <reference lib="dom" />
+function tmpRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-notify-"));
+}
+
+interface JobOpts {
+  jobId: string;
+  status?: string;
+  conversation?: string | null;
+  batchId?: string | null;
+  exitCode?: number | null;
+  title?: string | null;
+  summary?: string;
+  notifiedAt?: number | null;
+  wakeAnchor?: Record<string, any> | null;
+}
+
+function writeJob(stateDir: string, opts: JobOpts): string {
+  const jobDir = path.join(stateDir, "jobs", opts.jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const meta = {
+    job_id: opts.jobId,
+    status: opts.status ?? "completed",
+    task_title: opts.title ?? null,
+    batch_id: opts.batchId ?? null,
+    exit_code: opts.exitCode ?? 0,
+    origin_conversation_id:
+      opts.conversation === undefined ? "6819f072-f163-4ab9-bdf7-cf18edf3ec6b" : opts.conversation,
+    worktree: { branch: `geminiron/${opts.jobId}` },
+    notified_at: opts.notifiedAt ?? null,
+    finished_at: Date.now() / 1000,
+    wake_anchor: opts.wakeAnchor ?? null,
+  };
+  fs.writeFileSync(path.join(jobDir, "meta.json"), JSON.stringify(meta, null, 2));
+  if (opts.summary) {
+    fs.writeFileSync(path.join(jobDir, "last_message.md"), opts.summary);
+  }
+  return jobDir;
+}
+
+function readMeta(jobDir: string): Record<string, any> {
+  return JSON.parse(fs.readFileSync(path.join(jobDir, "meta.json"), "utf8"));
+}
+
+function writeConversationTranscript(
+  appDataDir: string,
+  conversation: string,
+  userTimestamps: number[],
+): string {
+  const target = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const rows: Array<Record<string, any>> = [];
+  for (const stamp of userTimestamps) {
+    rows.push({
+      step_index: rows.length,
+      type: "USER_INPUT",
+      created_at: stamp,
+      content: "user message",
+    });
+  }
+  fs.writeFileSync(target, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+  const old = Math.floor(Date.now() / 1000) - 120;
+  fs.utimesSync(target, old, old);
+  return target;
+}
+
+test("notifies a finished job once and stamps meta", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const jobDir = writeJob(stateDir, { jobId: "codex-010203-abcd", summary: "Implemented the panel." });
+  const sends: Array<{ to: string; message: string }> = [];
+
+  const first = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async (to, message) => {
+      sends.push({ to, message });
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(first.sent.length, 1);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].message, /codex-010203-abcd/);
+  assert.match(sends[0].message, /Implemented the panel\./);
+  assert.ok(typeof readMeta(jobDir).notified_at === "number");
+
+  const second = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async (to, message) => {
+      sends.push({ to, message });
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(second.sent.length, 0);
+  assert.equal(sends.length, 1, "a job must never be announced twice");
+});
+
+test("unchanged wake anchor keeps the normal automatic wake-up", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "6c1c2b47-1111-4222-8333-444455556666";
+  writeConversationTranscript(appDataDir, conversation, [1000]);
+  writeJob(stateDir, {
+    jobId: "codex-anchor-same",
+    conversation,
+    wakeAnchor: { user_turns: 1, last_user_ts: 1000, step_count: 1, captured_at: 1000 },
+  });
+  const sends: string[] = [];
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async (_to, message) => {
+      sends.push(message);
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 1);
+  assert.equal(sends.length, 1);
+  assert.equal(pending.readPendingCompletions(stateDir).length, 0);
+});
+
+test("advanced wake anchor suppresses sendWake and defers to the inbox", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "7d2d3c58-2222-4333-9444-555566667777";
+  // The user sent a second message after dispatch.
+  writeConversationTranscript(appDataDir, conversation, [1000, 2000]);
+  const jobDir = writeJob(stateDir, {
+    jobId: "codex-anchor-moved",
+    conversation,
+    summary: "Implemented the parser.",
+    wakeAnchor: { user_turns: 1, last_user_ts: 1000, step_count: 2, captured_at: 1000 },
+  });
+  let sends = 0;
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+
+  assert.equal(sends, 0, "must not inject a wake-up into the new topic");
+  assert.equal(result.sent.length, 0);
+  assert.ok(result.skipped.some((item) => /user_moved_on/.test(item.reason)));
+
+  const meta = readMeta(jobDir);
+  assert.equal(meta.wake_deferred_reason, "user_moved_on");
+  assert.ok(typeof meta.wake_deferred_at === "number");
+  assert.ok(typeof meta.notified_at === "number");
+  const inbox = pending.readPendingCompletions(stateDir);
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].job_id, "codex-anchor-moved");
+  assert.equal(inbox[0].conversation_id, conversation);
+  assert.equal(inbox[0].wake_deferred_reason, "user_moved_on");
+  assert.match(inbox[0].message, /Implemented the parser/);
+
+  // A second tick must not duplicate the inbox entry or send a wake.
+  await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(sends, 0);
+  assert.equal(pending.readPendingCompletions(stateDir).length, 1);
+
+  // Explicit reporting wakes once and confirms the entry.
+  const reported: string[] = [];
+  const outcome = await notifier.reportPendingCompletions({
+    stateDir,
+    conversationId: conversation,
+    deliver: async (_to, message) => {
+      reported.push(message);
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.reported.length, 1);
+  assert.equal(reported.length, 1);
+  assert.equal(pending.listPendingCompletions(stateDir, conversation).length, 0);
+  assert.equal(pending.readPendingCompletions(stateDir).length, 0);
+});
+
+test("dismiss_pending clears the inbox without sending a wake", async () => {
+  const stateDir = tmpRoot();
+  const conversation = "8e3e4d69-3333-4444-a555-666677778888";
+  pending.addPendingCompletion(stateDir, {
+    id: "codex-dismiss",
+    job_id: "codex-dismiss",
+    conversation_id: conversation,
+    batch_id: null,
+    task_title: "dismiss me",
+    status: "completed",
+    summary: "done",
+    message: "[GeminIron] done",
+    created_at: 1000,
+    wake_deferred_at: 1000,
+    wake_deferred_reason: "user_moved_on",
+    confirmed_at: null,
+    confirmed_by: null,
+  });
+  const dismissed = pending.confirmPendingCompletions(stateDir, {
+    conversationId: conversation,
+    confirmedBy: "dismissed",
+    nowSec: 2000,
+  });
+  assert.equal(dismissed.length, 1);
+  assert.equal(dismissed[0].confirmed_by, "dismissed");
+  assert.equal(pending.listPendingCompletions(stateDir, conversation).length, 0);
+  assert.equal(pending.readPendingCompletions(stateDir).length, 0);
+});
+
+test("running and origin-less jobs are never announced", async () => {
+  const stateDir = tmpRoot();
+  writeJob(stateDir, { jobId: "codex-010204-beef", status: "running" });
+  writeJob(stateDir, { jobId: "codex-010205-cafe", conversation: null });
+  const sends: string[] = [];
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir: tmpRoot(),
+    deliver: async (to) => {
+      sends.push(to);
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 0);
+  assert.equal(sends.length, 0);
+});
+
+test("parallel jobs in one conversation collapse into a single wake-up", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const batchId = "wave-2";
+  writeJob(stateDir, { jobId: "codex-010206-aaaa", batchId, title: "收敛入口" });
+  writeJob(stateDir, { jobId: "claude-010207-bbbb", batchId, title: "单页驾驶舱" });
+  const sends: string[] = [];
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async (_to, message) => {
+      sends.push(message);
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 1);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(result.sent[0].job_ids.sort(), ["claude-010207-bbbb", "codex-010206-aaaa"]);
+  assert.match(sends[0], /2 个子任务已结束/);
+});
+
+test("does not interrupt a conversation that is still writing", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "d79b531f-be8f-47c2-a059-3f963d045bff";
+  writeJob(stateDir, { jobId: "codex-010208-dddd", conversation });
+  const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, "{}\n");
+
+  let sends = 0;
+  const busy = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    idleGraceSec: 600,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(busy.sent.length, 0);
+  assert.equal(sends, 0);
+
+  const idle = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    idleGraceSec: 0,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(idle.sent.length, 1);
+  assert.equal(sends, 1);
+});
+
+test("a Stop hook verdict overrides transcript quiet-time guessing", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "0a1b2c3d-1111-4222-8333-444455556666";
+  writeJob(stateDir, { jobId: "codex-010210-idle", conversation });
+  const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  // Freshly written transcript: the old heuristic would call this busy.
+  fs.writeFileSync(transcript, "{}\n");
+
+  const statePath = path.join(stateDir, "conversation_state", `${conversation}.json`);
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({ conversation_id: conversation, fully_idle: true, at: Date.now() / 1000 }),
+  );
+
+  let sends = 0;
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    idleGraceSec: 600,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 1);
+  assert.equal(sends, 1);
+});
+
+test("a Stop hook saying still-busy suppresses the wake-up", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "0a1b2c3d-2222-4222-8333-444455556666";
+  writeJob(stateDir, { jobId: "codex-010211-busy", conversation });
+  const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, "{}\n");
+  fs.utimesSync(transcript, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+
+  const statePath = path.join(stateDir, "conversation_state", `${conversation}.json`);
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({ conversation_id: conversation, fully_idle: false, at: Date.now() / 1000 }),
+  );
+
+  let sends = 0;
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    idleGraceSec: 8,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 0);
+  assert.equal(sends, 0);
+});
+
+test("a bare job id in the transcript is not treated as an acknowledgement", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "abf1e048-edf9-4d41-b69a-2f0567078944";
+  const jobDir = writeJob(stateDir, { jobId: "codex-010209-eeee", conversation });
+  const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  // This is what dispatch_task itself returns, long before the job finishes.
+  fs.writeFileSync(transcript, `{"content":"dispatched codex-010209-eeee","status":"running"}\n`);
+
+  let sends = 0;
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    idleGraceSec: 0,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 1);
+  assert.equal(sends, 1);
+  assert.ok(typeof readMeta(jobDir).notified_at === "number");
+});
+
+test("skips jobs whose wake-up line is already in the transcript", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const conversation = "abf1e048-edf9-4d41-b69a-2f0567078944";
+  const jobDir = writeJob(stateDir, { jobId: "codex-010209-eeee", conversation });
+  const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(
+    transcript,
+    `{"content":"[GeminIron] codex-010209-eeee 已完成（codex-010209-eeee，exit 0）"}\n`,
+  );
+
+  let sends = 0;
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(result.sent.length, 0);
+  assert.equal(sends, 0);
+  assert.ok(typeof readMeta(jobDir).notified_at === "number");
+});
+
+test("a delivery failure leaves the job pending for the next tick", async () => {
+  const stateDir = tmpRoot();
+  const jobDir = writeJob(stateDir, { jobId: "codex-010210-ffff" });
+  const failed = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir: tmpRoot(),
+    deliver: async () => ({ ok: false, detail: "hub down" }),
+  });
+  assert.equal(failed.sent.length, 0);
+  assert.equal(readMeta(jobDir).notified_at, null);
+
+  const retried = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir: tmpRoot(),
+    deliver: async () => ({ ok: true, detail: "" }),
+  });
+  assert.equal(retried.sent.length, 1);
+});
+
+test("notification stays compact so the wake-up is cheap", () => {
+  const jobs: notifier.JobSnapshot[] = [
+    {
+      job_id: "codex-010211-0001",
+      status: "failed",
+      task_title: "一个很长的任务标题".repeat(20),
+      exit_code: 2,
+      summary: "x".repeat(5000),
+      worktree_branch: "geminiron/codex-010211-0001",
+      batch_id: "b",
+      origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+      notified_at: null,
+    },
+  ];
+  const message = notifier.buildNotification(jobs, { maxChars: 1200 });
+  assert.ok(message.length <= 1200, `message was ${message.length} chars`);
+  assert.match(message, /失败/);
+});
+
+test("logTail keeps only the last meaningful lines", () => {
+  const tail = notifier.logTail("a\n\n b \n\nc\n");
+  assert.equal(tail, "a\nb\nc");
+});
+
+test("recovers a job orphaned by a server restart", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const jobDir = path.join(stateDir, "jobs", "codex-010212-9999");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "meta.json"),
+    JSON.stringify({
+      job_id: "codex-010212-9999",
+      status: "running",
+      pid: 999999,
+      created_at: Date.now() / 1000 - 600,
+      origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+    }),
+  );
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async () => ({ ok: true, detail: "" }),
+  });
+  assert.equal(readMeta(jobDir).status, "interrupted");
+  assert.equal(result.sent.length, 1, "an interrupted orphan must still wake the conversation");
+});
+
+test("leaves a healthy running job alone", async () => {
+  const stateDir = tmpRoot();
+  const jobDir = path.join(stateDir, "jobs", "codex-010213-8888");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "meta.json"),
+    JSON.stringify({
+      job_id: "codex-010213-8888",
+      status: "running",
+      pid: process.pid,
+      created_at: Date.now() / 1000 - 600,
+      origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+    }),
+  );
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir: tmpRoot(),
+    deliver: async () => ({ ok: true, detail: "" }),
+  });
+  assert.equal(readMeta(jobDir).status, "running");
+  assert.equal(result.sent.length, 0);
+});
+
+test("an orphaned job whose log completed is reported as completed", async () => {
+  const stateDir = tmpRoot();
+  const appDataDir = tmpRoot();
+  const jobDir = path.join(stateDir, "jobs", "codex-010214-7777");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "meta.json"),
+    JSON.stringify({
+      job_id: "codex-010214-7777",
+      status: "running",
+      pid: 999999,
+      executor: "codex",
+      created_at: Date.now() / 1000 - 600,
+      origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(jobDir, "stdout.log"),
+    [
+      '{"type":"thread.started","thread_id":"t"}',
+      '{"type":"turn.started"}',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}',
+      '{"type":"turn.completed","usage":{}}',
+    ].join("\n"),
+  );
+  // A server restart is observed long after the worker wrote its last event;
+  // the reconciliation intentionally waits for the log to settle first.
+  const settledAt = Date.now() / 1000 - 60;
+  fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
+  const messages: string[] = [];
+  await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async (_to, message) => {
+      messages.push(message);
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(readMeta(jobDir).status, "completed");
+  assert.equal(readMeta(jobDir).exit_code, 0);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /完成/);
+});
+
+test("an orphaned dsh job is recovered from final or turn_end", async () => {
+  for (const [jobId, terminal] of [
+    [
+      "dsh-010214-d001",
+      '{"type":"final","sessionId":"s","reason":{"kind":"completed"},"text":"DSH done."}',
+    ],
+    [
+      "dsh-010214-d002",
+      '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}',
+    ],
+  ] as const) {
+    const stateDir = tmpRoot();
+    const jobDir = path.join(stateDir, "jobs", jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobDir, "meta.json"),
+      JSON.stringify({
+        job_id: jobId,
+        status: "running",
+        pid: 999999,
+        executor: "dsh",
+        created_at: Date.now() / 1000 - 600,
+        origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+      }),
+    );
+    fs.writeFileSync(
+      path.join(jobDir, "stdout.log"),
+      [
+        '{"type":"session","sessionId":"s","cwd":"/tmp"}',
+        '{"type":"status","phase":"turn_start","turn":1}',
+        terminal,
+      ].join("\n"),
+    );
+    const settledAt = Date.now() / 1000 - 60;
+    fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
+    await notifier.runNotifierTick({
+      stateDir,
+      appDataDir: tmpRoot(),
+      deliver: async () => ({ ok: true, detail: "" }),
+    });
+    assert.equal(readMeta(jobDir).status, "completed");
+    assert.equal(readMeta(jobDir).exit_code, 0);
+  }
+});
+
+test("a mid-turn kill is never mistaken for a completed run", async () => {
+  const stateDir = tmpRoot();
+  const jobDir = path.join(stateDir, "jobs", "codex-010215-6666");
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(jobDir, "meta.json"),
+    JSON.stringify({
+      job_id: "codex-010215-6666",
+      status: "running",
+      pid: 999999,
+      executor: "codex",
+      created_at: Date.now() / 1000 - 600,
+      origin_conversation_id: "6819f072-f163-4ab9-bdf7-cf18edf3ec6b",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(jobDir, "stdout.log"),
+    [
+      '{"type":"turn.completed","usage":{}}',
+      '{"type":"turn.started"}',
+      '{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}',
+    ].join("\n"),
+  );
+  const settledAt = Date.now() / 1000 - 60;
+  fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
+  await notifier.runNotifierTick({
+    stateDir,
+    appDataDir: tmpRoot(),
+    deliver: async () => ({ ok: true, detail: "" }),
+  });
+  assert.equal(readMeta(jobDir).status, "interrupted");
+});
+
+test("staggered completions share one wake-up window", async () => {
+  const stateDir = tmpRoot();
+  const conversation = "6819f072-f163-4ab9-bdf7-cf18edf3ec6b";
+  const appDataDir = tmpRoot();
+  writeJob(stateDir, { jobId: "codex-010216-aaaa", conversation });
+  let sends = 0;
+  await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(sends, 1);
+
+  // A job finishing 10s later must not trigger a second full-context replay.
+  const later = writeJob(stateDir, { jobId: "claude-010217-bbbb", conversation });
+  const result = await notifier.runNotifierTick({
+    stateDir,
+    appDataDir,
+    wakeCoalesceSec: 45,
+    deliver: async () => {
+      sends += 1;
+      return { ok: true, detail: "" };
+    },
+  });
+  assert.equal(sends, 1, "the burst is held for the next tick");
+  assert.equal(readMeta(later).notified_at, null);
+  assert.ok(result.skipped.some((item) => item.reason.includes("coalescing")));
+});
+
+test("a restarted server keeps a detached running job supervised", async () => {
+  const { spawn } = await import("node:child_process");
+  const stateDir = tmpRoot();
+  const conversation = "6819f072-f163-4ab9-bdf7-cf18edf3ec6b";
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  try {
+    const jobDir = writeJob(stateDir, {
+      jobId: "codex-010218-cccc",
+      status: "running",
+      conversation,
+    });
+    const meta = readMeta(jobDir);
+    const nowSec = Date.now() / 1000;
+    fs.writeFileSync(
+      path.join(jobDir, "meta.json"),
+      JSON.stringify(
+        {
+          ...meta,
+          pid: child.pid,
+          created_at: nowSec - 120,
+          finished_at: null,
+          heartbeat_at: "2026-01-01T00:00:00Z",
+          idle_timeout_sec: 1080,
+          timeout_sec: 14400,
+          status: "running",
+        },
+        null,
+        2,
+      ),
+    );
+    fs.writeFileSync(path.join(jobDir, "stdout.log"), "working\n");
+
+    assert.equal(notifier.superviseRunningJob(jobDir, nowSec), "ok");
+    const refreshed = readMeta(jobDir);
+    assert.notEqual(refreshed.heartbeat_at, "2026-01-01T00:00:00Z");
+    assert.equal(refreshed.status, "running");
+
+    // Now make the output look stale enough to trip the idle budget.
+    const old = nowSec - 5000;
+    fs.utimesSync(path.join(jobDir, "stdout.log"), new Date(old * 1000), new Date(old * 1000));
+    assert.equal(notifier.superviseRunningJob(jobDir, nowSec), "timed_out");
+    const timedOut = readMeta(jobDir);
+    assert.equal(timedOut.status, "timed_out");
+    assert.equal(timedOut.timeout_reason, "idle");
+  } finally {
+    try {
+      if (child.pid) process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+});
