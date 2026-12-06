@@ -2,9 +2,9 @@
   <img src="assets/geminiron-reveal.gif" alt="GeminIron armor suit-up reveal" width="480">
 </p>
 
-<h1 align="center">GeminIron <code>com.stn3.geminiron</code></h1>
+<h1 align="center">GeminIron</h1>
 
-<p align="center">Iron-clad local DeepSeek Harness, Claude Code &amp; Codex CLI execution, Git worktrees, Agent Flow orchestration, and real-time Context &amp; Usage telemetry for Antigravity.</p>
+<p align="center">An orchestration layer for Antigravity that delegates execution to the local coding agents you already have, powered by any LLM.</p>
 
 GeminIron is the product-facing control room for an Antigravity plugin that delegates local coding work to **DeepSeek Harness** (`dsh --profile headless`, the default executor), **Claude Code** (`claude -p`), and **Codex CLI** (`codex exec`). `dsh` is wired to DeepSeek Flash v4.1 by default, while Claude and Codex remain available for explicit dispatch and cross-engine independent review.
 
