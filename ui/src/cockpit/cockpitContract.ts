@@ -1,21 +1,23 @@
 /**
  * GeminIron Cockpit contract — thin public facade.
  *
- * Implementation lives in `./contract/`:
+ * Implementation lives in `./contract/` (one real module per file):
  *
  *   types.ts      wire-contract interfaces/types (pure declarations)
- *   labels.ts     takeover + segment labels (reads i18n)
  *   schemas.ts    defensive readers and shared scalar normalizers
  *   jobs.ts       job-view normalization, diff stats, resume-chain folding
  *   lifecycle.ts  tripped/warn/run/done predicates, review/attention rules
  *   topology.ts   node/attempt/edge contract transformation
- *   context.ts    context segments, turns, buckets and comparisons
+ *   context.ts    context segments, turns, buckets, ledger and usage windows
  *   settings.ts   unified settings, env overrides, brain priority, executors
- *   usage.ts      ledger and usage windows
  *   pulse.ts      brain pulse, hotspot and progress copy
- *   session.ts    session scope and deferred completions
- *   scorecard.ts  session scorecard normalization/derivation
- *   state.ts      top-level `CockpitState` normalization
+ *   session.ts    session scope, deferred completions and the scorecard
+ *   state.ts      top-level `CockpitState` normalization + takeover copy
+ *
+ * Shared labels live outside this directory in `../labels.ts`; the standalone
+ * scorecard renderer lives in `../scorecard.ts`. Neither is part of the
+ * contract facade, so there are no `contract/labels.ts`, `contract/usage.ts` or
+ * `contract/scorecard.ts` modules.
  *
  * The cockpit accepts two payload shapes defensively:
  *

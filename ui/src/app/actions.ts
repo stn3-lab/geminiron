@@ -152,7 +152,11 @@ export async function requestCrossReview(job: Job): Promise<void> {
   }
 }
 
-root.addEventListener("click", (event) => {
+/**
+ * Route one delegated root click. This is the *only* root click router in the
+ * app; `boot.ts` installs it exactly once via `installRootEventHandlers()`.
+ */
+function handleRootClick(event: MouseEvent): void {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-refresh-now]")) {
@@ -210,9 +214,13 @@ root.addEventListener("click", (event) => {
   if (card?.dataset.jobId && !target.closest("[data-drawer-layer]")) {
     openDrawer(card.dataset.jobId);
   }
-});
+}
 
-root.addEventListener("keydown", (event) => {
+/**
+ * Route one delegated root keydown. Owned by the same single installation as
+ * `handleRootClick`.
+ */
+function handleRootKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape" && state.surface === "side_panel" && state.sideDetailOpen) {
     event.preventDefault();
     state.sideDetailOpen = false;
@@ -233,7 +241,23 @@ root.addEventListener("keydown", (event) => {
     event.preventDefault();
     openDrawer(card.dataset.jobId);
   }
-});
+}
+
+let rootHandlersInstalled = false;
+
+/**
+ * Install the single delegated root `click`/`keydown` router.
+ *
+ * Idempotent on purpose: a second call (double boot, hot reload, a defensive
+ * caller) must never bind a duplicate pair, because every duplicate click
+ * would arm *and* confirm a destructive action in one gesture.
+ */
+export function installRootEventHandlers(): void {
+  if (rootHandlersInstalled) return;
+  rootHandlersInstalled = true;
+  root.addEventListener("click", handleRootClick);
+  root.addEventListener("keydown", handleRootKeydown);
+}
 
 export function adoptOpenResultSession(
   value: unknown,

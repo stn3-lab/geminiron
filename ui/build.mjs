@@ -114,9 +114,15 @@ async function minifyCss(text) {
   return result.outputFiles.map((file) => file.text).join("\n");
 }
 
-const minifiedInlineStyles = await minifyCss(`${stylesheet}\n${cockpitStylesheet}`);
-const minifiedTrajectoryStyles = await minifyCss(trajectoryStylesheet);
-const minifiedStyles = `${minifiedInlineStyles}\n${minifiedTrajectoryStyles}`;
+// Minify every inlined sheet separately so `--analyze` can report the real
+// per-file byte cost, then concatenate exactly what the document ships.
+const inlineCssSheets = await Promise.all([
+  ["styles.css", stylesheet],
+  ["cockpit/cockpit.css", cockpitStylesheet],
+  ["trajectory.css", trajectoryStylesheet],
+].map(async ([name, source]) => ({ name, minified: await minifyCss(source) })));
+
+const minifiedStyles = inlineCssSheets.map((sheet) => sheet.minified).join("\n");
 
 function inlineSafe(text) {
   return text.replace(/<\/(script|style)/gi, "<\\/$1");
@@ -170,15 +176,15 @@ const padding = (text, width) => String(text).padStart(width);
 
 /**
  * Classify every esbuild input into the buckets a reviewer cares about:
- * third-party dependency, our own `src/` tree (by directory) or inline CSS.
+ * third-party dependency or our own `src/` tree (by directory).
+ *
+ * CSS never appears here: the sheets are read from disk and minified
+ * separately (below), so the dashboard metafile only contains JS inputs.
  */
 function classifyInput(inputPath) {
   if (inputPath.includes("node_modules/")) {
     const match = inputPath.match(/node_modules\/(@[^/]+\/[^/]+|[^/]+)/);
     return { group: `dependency: ${match ? match[1] : inputPath}`, kind: "dependency" };
-  }
-  if (inputPath.includes("(inline)" ) || /\.css$/.test(inputPath)) {
-    return { group: "inline CSS", kind: "css" };
   }
   const parts = inputPath.split("/");
   if (parts[0] === "src") {
@@ -203,43 +209,67 @@ function analyzeDashboardBundle() {
 
   const jsBytes = Buffer.byteLength(javascript, "utf8");
   const cssBytes = Buffer.byteLength(minifiedStyles, "utf8");
-  const scriptTagBytes =
-    Buffer.byteLength(inlineSafe(javascript), "utf8") - jsBytes;
+  const totalBytes = Buffer.byteLength(html, "utf8");
+  const scriptTagBytes = Buffer.byteLength(inlineSafe(javascript), "utf8") - jsBytes;
   const cssTagBytes = Buffer.byteLength(inlineSafe(minifiedStyles), "utf8") - cssBytes;
-  const shellBytes = Math.max(0, Buffer.byteLength(html, "utf8") - jsBytes - cssBytes - scriptTagBytes - cssTagBytes);
+  const shellBytes = Math.max(0, totalBytes - jsBytes - cssBytes - scriptTagBytes - cssTagBytes);
+
+  // The exact sheets concatenated into `<style>` above: byte totals here are the
+  // shipped minified sizes (not raw source), so the report matches the artifact.
+  const cssSheets = inlineCssSheets.map((sheet) => ({
+    name: sheet.name,
+    bytes: Buffer.byteLength(sheet.minified, "utf8"),
+  }));
+  const cssSheetSeparators = "\n".repeat(Math.max(0, cssSheets.length - 1));
+  const cssSheetTotal =
+    cssSheets.reduce((sum, sheet) => sum + sheet.bytes, 0) +
+    Buffer.byteLength(cssSheetSeparators, "utf8");
+  if (cssSheetTotal !== cssBytes) {
+    throw new Error(
+      `CSS analysis mismatch: sheets total ${cssSheetTotal} bytes, inline style ${cssBytes} bytes`,
+    );
+  }
 
   const bucketTotals = new Map();
   for (const row of rows) {
     bucketTotals.set(row.group, (bucketTotals.get(row.group) ?? 0) + row.bytes);
   }
 
+  const share = (bytes) => `${((bytes / totalBytes) * 100).toFixed(1)}%`;
   const line = "─".repeat(72);
   console.log(`\n${line}`);
   console.log(`dashboard.html bundle composition — ${path.relative(root, dashboardPath)}`);
+  console.log(`${totalBytes} bytes (${kib(totalBytes)}) total`);
   console.log(line);
   console.log(`${padding("bytes", 10)}  ${padding("KiB", 9)}  ${padding("share", 7)}  module`);
   console.log(`${padding("─".repeat(10), 10)}  ${padding("─".repeat(9), 9)}  ${padding("─".repeat(7), 7)}  ${"─".repeat(36)}`);
-  console.log(`${padding(jsBytes, 10)}  ${padding(kib(jsBytes), 9)}  ${padding("js", 7)}  inline <script> (esbuild output)`);
-  console.log(`${padding(cssBytes, 10)}  ${padding(kib(cssBytes), 9)}  ${padding("css", 7)}  inline <style> (minified)`);
+  console.log(`${padding(jsBytes, 10)}  ${padding(kib(jsBytes), 9)}  ${padding(share(jsBytes), 7)}  inline <script> (esbuild output)`);
+  console.log(`${padding(cssBytes, 10)}  ${padding(kib(cssBytes), 9)}  ${padding(share(cssBytes), 7)}  inline <style> (all minified sheets)`);
   if (shellBytes > 0) {
-    console.log(`${padding(shellBytes, 10)}  ${padding(kib(shellBytes), 9)}  ${padding("html", 7)}  document shell + escaping`);
+    console.log(`${padding(shellBytes, 10)}  ${padding(kib(shellBytes), 9)}  ${padding(share(shellBytes), 7)}  document shell + inline escaping`);
   }
+
+  console.log(`\nInline CSS sheets (minified, as shipped):`);
+  for (const sheet of cssSheets) {
+    console.log(`${padding(sheet.bytes, 10)}  ${padding(kib(sheet.bytes), 9)}  ${padding(share(sheet.bytes), 7)}  src/${sheet.name}`);
+  }
+  console.log(`${padding(cssSheetTotal, 10)}  ${padding(kib(cssSheetTotal), 9)}  ${padding(share(cssSheetTotal), 7)}  CSS total`);
 
   if (rows.length > 0) {
     console.log(`\nTop bundled modules (bytes attributed by esbuild):`);
     for (const row of rows.slice(0, 15)) {
-      const share = ((row.bytes / jsBytes) * 100).toFixed(1);
-      console.log(`${padding(row.bytes, 10)}  ${padding(kib(row.bytes), 9)}  ${padding(`${share}%`, 7)}  ${row.inputPath}`);
+      const jsShare = ((row.bytes / jsBytes) * 100).toFixed(1);
+      console.log(`${padding(row.bytes, 10)}  ${padding(kib(row.bytes), 9)}  ${padding(`${jsShare}%`, 7)}  ${row.inputPath}`);
     }
 
     console.log(`\nTotals by group (JS only):`);
     for (const [group, bytes] of [...bucketTotals.entries()].sort((left, right) => right[1] - left[1])) {
-      const share = ((bytes / jsBytes) * 100).toFixed(1);
-      console.log(`${padding(bytes, 10)}  ${padding(kib(bytes), 9)}  ${padding(`${share}%`, 7)}  ${group}`);
+      const jsShare = ((bytes / jsBytes) * 100).toFixed(1);
+      console.log(`${padding(bytes, 10)}  ${padding(kib(bytes), 9)}  ${padding(`${jsShare}%`, 7)}  ${group}`);
     }
   }
   console.log(line);
-  return { jsBytes, cssBytes, shellBytes, rows, bucketTotals };
+  return { jsBytes, cssBytes, shellBytes, totalBytes, cssSheets, rows, bucketTotals };
 }
 
 /* ------------------------------------------------------------------ *

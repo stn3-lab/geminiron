@@ -1,8 +1,10 @@
 /**
  * Top-level render/refresh, the detail drawer and transient banner copy.
  *
- * Registers the repaint channel once so lower layers can invalidate the view
- * instead of importing the renderer (which would create a cycle).
+ * `boot.ts` explicitly calls `registerPainter()` once during initialization so
+ * lower layers can invalidate the view through `requestFullRender()` /
+ * `requestRefresh()` without importing the renderer (which would create a
+ * cycle). Registration is idempotent and no longer a module-load side effect.
  */
 
 import { actionMarkup, changedFileCount, crossReviewMarkup, drawerFactsMarkup, drawerMarkup, retryMarkup } from "./markup";
@@ -157,12 +159,21 @@ export function syncDrawerClass(): void {
   root.classList.toggle("drawer-open", state.drawerOpen && Boolean(selectedJob()));
 }
 
+let painterRegistered = false;
 
-
-// Register the invalidation channel exactly once: `requestFullRender()` and
-// `requestRefresh()` from lower layers now reach these identical
-// implementations, so state/transport/session never import the renderer.
-setPainter((mode) => {
-  if (mode === "full") render();
-  else refreshView();
-});
+/**
+ * Register the render invalidation channel exactly once.
+ *
+ * `requestFullRender()` and `requestRefresh()` from lower layers reach these
+ * identical implementations, so state/transport/session never import the
+ * renderer. `boot.ts` calls this explicitly during startup; the guard keeps a
+ * defensive second call from swapping in a duplicate closure.
+ */
+export function registerPainter(): void {
+  if (painterRegistered) return;
+  painterRegistered = true;
+  setPainter((mode) => {
+    if (mode === "full") render();
+    else refreshView();
+  });
+}

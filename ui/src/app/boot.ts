@@ -2,10 +2,10 @@
  * Host theme/palette application, root event routing and the boot sequence.
  */
 
-import { adoptOpenResultSession, closeDrawer, openDrawer, requestCrossReview, requestJobAction, runRetry } from "./actions";
-import { fetchCockpitState, installUnboundVisibilityGuard, readCachedCockpit, refreshTelemetryAndDashboard, scheduleCockpitPolling } from "./session";
+import { adoptOpenResultSession, installRootEventHandlers } from "./actions";
+import { registerPainter } from "./render";
+import { fetchCockpitState, installUnboundVisibilityGuard, readCachedCockpit, scheduleCockpitPolling } from "./session";
 import { app, asString, nodeElapsed, parseToolResult, requestFullRender, requestRefresh, root } from "./shell";
-import type { ActionName } from "./shell";
 import { graph, resetTransientPanelUi, state } from "./state";
 import { commitDashboard, fetchDashboard, looksLikeDashboard, schedulePolling } from "./transport";
 import { applyStoredLanguageOnBoot } from "../cockpit/firstPaint";
@@ -42,89 +42,6 @@ export function applyHostAppearance(context?: ReturnType<App["getHostContext"]>)
   if (typeof current?.locale === "string") i18n.setHostLocale(current.locale);
 }
 
-root.addEventListener("click", (event) => {
-  const target = event.target;
-  if (!(target instanceof HTMLElement)) return;
-  if (target.closest("[data-refresh-now]")) {
-    void refreshTelemetryAndDashboard();
-    return;
-  }
-  if (target.closest("[data-close-drawer]")) {
-    closeDrawer();
-    return;
-  }
-  if (target.closest("[data-back-overview]")) {
-    state.sideDetailOpen = false;
-    state.sideTab = "overview";
-    requestRefresh();
-    return;
-  }
-  if (target.closest("[data-toggle-topology]")) {
-    state.topologyCollapsed = !state.topologyCollapsed;
-    requestRefresh();
-    return;
-  }
-  const inspectorTab = target.closest<HTMLButtonElement>("[data-inspector-tab]");
-  if (inspectorTab?.dataset.inspectorTab) {
-    const tab = inspectorTab.dataset.inspectorTab;
-    if (tab === "overview" || tab === "files" || tab === "logs") {
-      state.sideTab = tab;
-      requestRefresh();
-    }
-    return;
-  }
-  const action = target.closest<HTMLButtonElement>("[data-action]");
-  if (action?.dataset.action && action.dataset.jobId) {
-    const job = state.dashboard?.jobs.find((candidate) => candidate.id === action.dataset.jobId);
-    if (job) requestJobAction(action.dataset.action as ActionName, job);
-    return;
-  }
-  const review = target.closest<HTMLButtonElement>("[data-request-review]");
-  if (review?.dataset.requestReview) {
-    const job = state.dashboard?.jobs.find((candidate) => candidate.id === review.dataset.requestReview);
-    if (job) void requestCrossReview(job);
-    return;
-  }
-  const retry = target.closest<HTMLButtonElement>("[data-retry-job]");
-  if (retry?.dataset.retryJob) {
-    const job = state.dashboard?.jobs.find((candidate) => candidate.id === retry.dataset.retryJob);
-    if (job) void runRetry(job);
-    return;
-  }
-  const selectJobTarget = target.closest<HTMLElement>("[data-select-job]");
-  if (selectJobTarget?.dataset.selectJob) {
-    openDrawer(selectJobTarget.dataset.selectJob);
-    return;
-  }
-  const card = target.closest<HTMLElement>("[data-job-id]");
-  if (card?.dataset.jobId && !target.closest("[data-drawer-layer]")) {
-    openDrawer(card.dataset.jobId);
-  }
-});
-
-root.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && state.surface === "side_panel" && state.sideDetailOpen) {
-    event.preventDefault();
-    state.sideDetailOpen = false;
-    state.sideTab = "overview";
-    requestRefresh();
-    return;
-  }
-  if (event.key === "Escape" && state.drawerOpen) {
-    event.preventDefault();
-    closeDrawer();
-    return;
-  }
-  if (event.key !== "Enter" && event.key !== " ") return;
-  const target = event.target as HTMLElement;
-  if (target.matches("button, input, select, textarea, summary, a")) return;
-  const card = target.closest<HTMLElement>("[data-job-id]");
-  if (card?.dataset.jobId) {
-    event.preventDefault();
-    openDrawer(card.dataset.jobId);
-  }
-});
-
 export function tick(): void {
   if (document.hidden) return;
   for (const node of graph().nodes) {
@@ -134,6 +51,11 @@ export function tick(): void {
 }
 
 export async function boot(): Promise<void> {
+  // Wire the repaint channel and the single delegated root click/keydown router
+  // before the first paint. Both installs are idempotent, so a defensive second
+  // boot (hot reload) cannot duplicate listeners or destructive-action routing.
+  registerPainter();
+  installRootEventHandlers();
   // First paint must use the stored language immediately: waiting for the
   // host/tool snapshot would flash the default locale (and a `zh` <-> `en`
   // repaint) on every open. The backend snapshot then re-applies the
