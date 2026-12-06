@@ -560,13 +560,15 @@ test("toggle-aux-pane file URIs join cwd and encode every segment", () => {
  * ------------------------------------------------------------------ */
 
 test("host theme helpers run after connect and on host-context changes", () => {
-  const main = read("ui/src/main.ts");
-  assert.match(main, /applyDocumentTheme/);
-  assert.match(main, /applyHostStyleVariables/);
-  assert.match(main, /app\.onhostcontextchanged = \(context\) => applyHostAppearance\(context\)/);
-  assert.match(main, /await app\.connect\(\)/);
-  assert.match(main, /applyHostAppearance\(\)/);
-  assert.match(main, /documentElement\.dataset\.theme = theme/);
+  // The boot sequence lives in `ui/src/app/boot.ts`; asserting the `main.ts`
+  // facade only ever matched its header prose.
+  const boot = read("ui/src/app/boot.ts");
+  assert.match(boot, /applyDocumentTheme/);
+  assert.match(boot, /applyHostStyleVariables/);
+  assert.match(boot, /app\.onhostcontextchanged = \(context\) => applyHostAppearance\(context\)/);
+  assert.match(boot, /await app\.connect\(\)/);
+  assert.match(boot, /applyHostAppearance\(\)/);
+  assert.match(boot, /documentElement\.dataset\.theme = theme/);
   const side = read("ui/src/sidePanel.ts");
   assert.doesNotMatch(side, /side-view-toggle|data-cockpit-view=|data-side-live/);
   assert.match(side, /data-side-tabs/);

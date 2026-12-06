@@ -478,23 +478,36 @@ test("session switcher UI, host context and stale-cache guards are wired in the 
   const read = (relative: string): string =>
     fs.readFileSync(path.join(process.cwd(), relative), "utf8");
 
-  const main = read("ui/src/main.ts");
-  assert.match(main, /applySessionResponse/);
-  assert.match(main, /conversationRequestId\(state\.pinnedConversationId\)/);
-  assert.match(main, /hostConversationIdFromContext/);
-  assert.match(main, /shouldHydrateCachedSession/);
+  // Assert the modules that actually implement the behaviour (never the
+  // `main.ts` facade, whose header is prose rather than wiring).
+  const session = read("ui/src/app/session.ts");
+  const boot = read("ui/src/app/boot.ts");
+  const transport = read("ui/src/app/transport.ts");
+
+  assert.match(session, /applySessionResponseWithTransient\(/);
+  assert.match(session, /conversationRequestId\(\s*selection\?\.pinnedConversationId \?\? state\.pinnedConversationId/);
+  assert.match(boot, /hostConversationIdFromContext\(/);
+  assert.match(boot, /shouldHydrateCachedSession\(/);
   assert.doesNotMatch(
-    main,
+    session,
     /state\.conversationId\s*=\s*next\.context\.conversationId/,
     "an inferred backend id must never become the polled conversation",
   );
-  assert.doesNotMatch(main, /state\.conversationId\s*=/);
+  assert.doesNotMatch(session, /state\.conversationId\s*=/);
+  assert.doesNotMatch(boot, /state\.conversationId\s*=/);
   // Auto-follow omits the id and the sticky project filter, and explicitly
   // asks the backend for the globally freshest conversation.
-  assert.match(main, /args\.auto_follow = true/);
-  assert.match(main, /if \(pin\) \{/);
+  assert.match(transport, /args\.auto_follow = true/);
+  assert.match(transport, /if \(pin\) \{/);
+  assert.match(session, /args\.auto_follow = true/);
+  assert.match(session, /if \(pin\) \{/);
   assert.doesNotMatch(
-    main,
+    transport,
+    /if \(state\.activeProject\.projectRoot\) args\.project_root = state\.activeProject\.projectRoot;\s*\n\s*const pin/,
+    "auto-follow must not send project_root before deciding the pin",
+  );
+  assert.doesNotMatch(
+    session,
     /if \(state\.activeProject\.projectRoot\) args\.project_root = state\.activeProject\.projectRoot;\s*\n\s*const pin/,
     "auto-follow must not send project_root before deciding the pin",
   );
@@ -1549,15 +1562,27 @@ test("buildCockpitState(unboundSince) never resolves another conversation", () =
 test("the UI wires unbound polls, the bind card and the owning-session adoption", () => {
   const read = (relative: string): string =>
     fs.readFileSync(path.join(process.cwd(), relative), "utf8");
-  const main = read("ui/src/main.ts");
-  assert.match(main, /args\.unbound_since = state\.unboundSince/);
+  // Real implementation files, not the `main.ts` facade.
+  const transport = read("ui/src/app/transport.ts");
+  const session = read("ui/src/app/session.ts");
+  const actions = read("ui/src/app/actions.ts");
+  const stateModule = read("ui/src/app/state.ts");
+  assert.match(transport, /args\.unbound_since = state\.unboundSince/);
+  assert.match(session, /args\.unbound_since = state\.unboundSince/);
   // Before the first open_side_panel result arrives, a fresh aux pane must not
   // auto-follow (it would flash another conversation's paint).
-  assert.match(main, /unboundPending: state_surface_is_side_panel\(\)/);
-  assert.match(main, /state\.unboundSince !== null \|\| state\.unboundPending/);
-  assert.match(main, /function adoptOpenResultSession/);
-  assert.match(main, /session\.pinned !== true/);
-  assert.match(main, /state\.unboundSince = null/);
+  assert.match(stateModule, /unboundPending: state_surface_is_side_panel\(\)/);
+  assert.match(transport, /state\.unboundSince !== null \|\| state\.unboundPending/);
+  assert.match(session, /state\.unboundSince !== null \|\| state\.unboundPending/);
+  assert.match(actions, /export function adoptOpenResultSession/);
+  assert.match(actions, /session\.pinned !== true/);
+  assert.match(actions, /state\.unboundSince = null/);
+  // The visibility guard lives in session.ts and must never gate on blur.
+  assert.match(session, /document\.addEventListener\("visibilitychange", onChange\)/);
+  assert.match(session, /handleUnboundVisibilityReturn\(/);
+  assert.match(session, /shouldDiscardUnboundResponse\(/);
+  assert.doesNotMatch(session, /addEventListener\(["']blur["']/);
+  assert.doesNotMatch(session, /window\.blur|onblur\s*=/);
 
   const view = read("ui/src/cockpit/cockpitView.ts");
   assert.match(view, /export function unboundMarkup/);

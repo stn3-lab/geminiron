@@ -1136,15 +1136,40 @@ test("MCP schemas expose every setting plus reset", () => {
   assert.ok(monitorTool.inputSchema.properties.reset);
 });
 
-test("built dashboard bundle stays strictly under 1 MiB", () => {
+test("built dashboard bundle stays strictly under the 10 MiB platform limit", () => {
   // Both UI URIs read this single artifact; a duplicate `side-panel.html` must
   // not exist anymore.
   const dashboard = path.join(ROOT, "dist", "ui", "dashboard.html");
   assert.ok(!fs.existsSync(path.join(ROOT, "dist", "ui", "side-panel.html")));
-  if (fs.existsSync(dashboard)) {
-    const size = fs.statSync(dashboard).size;
-    assert.ok(size < 1_048_576, `${dashboard} is ${size} bytes (must be < 1 MiB)`);
-  }
+  assert.ok(fs.existsSync(dashboard), `missing ${dashboard}; run npm run build:all`);
+
+  // Two different ceilings: 1 MiB is our soft performance budget (warn only),
+  // 10 MiB is the real Antigravity `ui://` resource hard limit (build fails).
+  // A legitimate 1-10 MiB bundle must never break `publish.sh`.
+  const MIB = 1024 * 1024;
+  const PLATFORM_HARD_LIMIT_BYTES = 10 * MIB;
+  const PERF_BUDGET_BYTES = 1 * MIB;
+  const size = fs.statSync(dashboard).size;
+  assert.ok(
+    size < PLATFORM_HARD_LIMIT_BYTES,
+    `${dashboard} is ${size} bytes (must be < ${PLATFORM_HARD_LIMIT_BYTES} bytes / 10 MiB)`,
+  );
+
+  // `ui/build.mjs` must keep applying the softer 1 MiB budget as a warning (not
+  // a hard failure) while failing the build only above the 10 MiB hard limit.
+  const build = fs.readFileSync(path.join(ROOT, "ui", "build.mjs"), "utf8");
+  assert.match(build, /const PERF_BUDGET_BYTES = 1 \* MIB;/);
+  assert.match(build, /const PLATFORM_HARD_LIMIT_BYTES = 10 \* MIB;/);
+  assert.match(
+    build,
+    /if \(dashboardBytes > PERF_BUDGET_BYTES\) \{\s*warnings\.push\(/,
+    "the 1 MiB performance budget must stay a soft warning",
+  );
+  assert.match(
+    build,
+    /if \(dashboardBytes > PLATFORM_HARD_LIMIT_BYTES\) \{\s*problems\.push\(/,
+    "only the 10 MiB platform limit may fail the build",
+  );
 });
 
 /* ------------------------------------------------------------------ *

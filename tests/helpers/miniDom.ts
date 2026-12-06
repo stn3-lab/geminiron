@@ -310,6 +310,11 @@ export class MiniElement {
     this.dispatchEvent(this.ownerDocument.createEvent("click", this));
   }
 
+  /** Number of listeners bound for `type` (regression tests assert delegation is not duplicated). */
+  listenerCount(type: string): number {
+    return this.listeners.get(type)?.length ?? 0;
+  }
+
   emit(type: string): void {
     this.dispatchEvent(this.ownerDocument.createEvent(type, this));
   }
@@ -347,6 +352,14 @@ export class MiniDocument {
     return tagName.toLowerCase() === "input"
       ? new MiniInputElement(tagName, this)
       : new MiniElement(tagName, this);
+  }
+
+  querySelector<T extends MiniElement = MiniElement>(selector: string): T | null {
+    return this.documentElement.querySelector<T>(selector);
+  }
+
+  querySelectorAll<T extends MiniElement = MiniElement>(selector: string): T[] {
+    return this.documentElement.querySelectorAll<T>(selector);
   }
 }
 

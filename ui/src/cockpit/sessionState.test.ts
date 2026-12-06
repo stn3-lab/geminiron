@@ -637,9 +637,11 @@ test("visibility return advances unboundSince AND sessionGeneration; hidden resp
   assert.equal(pinned.sessionGeneration, 9);
 });
 
-test("main.ts gates unbound auto-bind on visibility, not window blur", () => {
+test("session.ts gates unbound auto-bind on visibility, not window blur", () => {
+  // The guard is implemented in `ui/src/app/session.ts`; the `main.ts` facade
+  // only re-exports it, so asserting the facade guarded nothing but prose.
   const source = fs.readFileSync(
-    path.join(process.cwd(), "ui/src/main.ts"),
+    path.join(process.cwd(), "ui/src/app/session.ts"),
     "utf8",
   );
   assert.match(source, /handleUnboundVisibilityReturn\(/);

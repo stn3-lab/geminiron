@@ -314,9 +314,15 @@ test("dashboard html honours GEMINIRON_DASHBOARD_HTML", () => {
 });
 
 test("worktree branch prefix", () => {
-  const source = fs.readFileSync(path.join(PLUGIN_DIR, "src", "jobs", "jobs.ts"), "utf8");
-  assert.match(source, /`geminiron\/\$\{jobId\}`/);
-  assert.ok(!source.includes("local-exec/${jobId}"));
+  // The branch is named by the real dispatcher (not the `jobs.ts` re-export
+  // facade), so this assertion must read the implementation that creates it.
+  const dispatch = fs.readFileSync(path.join(PLUGIN_DIR, "src", "jobs", "dispatch.ts"), "utf8");
+  const gitOps = fs.readFileSync(path.join(PLUGIN_DIR, "src", "jobs", "git_ops.ts"), "utf8");
+  assert.match(dispatch, /`geminiron\/\$\{jobId\}`/);
+  assert.match(dispatch, /createWorktree\(\s*baseCwd,\s*wtRoot,\s*branchName/);
+  assert.match(gitOps, /export function createWorktree\(/);
+  assert.ok(!dispatch.includes("local-exec/${jobId}"));
+  assert.ok(!gitOps.includes("local-exec/${jobId}"));
 });
 
 test("dispatch advertises no wait command", async () => {

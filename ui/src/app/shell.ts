@@ -158,8 +158,8 @@ export function describeError(error: unknown): string {
  * `render.ts` owns the shell mount and in-place refresh. Lower layers (state,
  * transport, session) must be able to ask for a repaint without importing the
  * renderer, otherwise those modules and `render` would form an import cycle.
- * The renderer registers itself once at module init, so every request below is
- * serviced by the exact same implementation as before.
+ * `boot.ts` calls `render.ts`'s idempotent `registerPainter()` explicitly, so
+ * every request below is serviced by the live implementation.
  */
 
 /** Full remount (shell structure / surface change) vs in-place refresh. */
