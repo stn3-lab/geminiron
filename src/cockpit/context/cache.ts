@@ -68,7 +68,9 @@ export class ContextMonitorCache extends TranscriptMonitor {
       const conversationId = path.basename(path.dirname(path.dirname(path.dirname(target))));
       const annotationPath = path.join(this.antigravityDir, "annotations", `${conversationId}.pbtxt`);
       const annotationSig = statSignature(annotationPath);
-      const timingSig = measureTiming("read_sqlite", () => this._agyTimingSignature(conversationId));
+      const timingSig = measureTiming("stat_sqlite_signature", () =>
+        this._agyTimingSignature(conversationId),
+      );
       const cacheKey = `${transcriptSig.mtimeNs}:${transcriptSig.size}:${annotationSig?.mtimeNs ?? 0n}:${annotationSig?.size ?? 0}:${timingSig}:${rootsKey}`;
       const cachedConv = this._convCache.get(target);
       if (cachedConv && cachedConv.key === cacheKey) {

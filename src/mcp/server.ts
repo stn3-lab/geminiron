@@ -14,7 +14,7 @@
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { main } from "./bootstrap";
+import { logStartupFailure, main } from "./bootstrap";
 
 export { main };
 
@@ -35,8 +35,18 @@ export { TOOL_DEFINITIONS } from "./tools";
 export { metaConversationId } from "./payloads";
 export {
   ensureServerStateDir,
+  handleRuntimeFailure,
+  installLifecycleListeners,
+  installRuntimeGuards,
+  logStartupFailure,
   resolveStateDir,
+  runtimeGuardsInstalled,
   startManagedSidebarTitleReconciler,
+} from "./bootstrap";
+export type {
+  RuntimeFailureKind,
+  RuntimeGuardHandle,
+  RuntimeGuardHandlers,
 } from "./bootstrap";
 
 function isEntrypoint(): boolean {
@@ -47,5 +57,11 @@ function isEntrypoint(): boolean {
 }
 
 if (isEntrypoint()) {
-  void main();
+  // Startup failures must be loud: log the cause and exit non-zero instead of
+  // letting a rejected `main()` become an unhandled rejection that a runtime
+  // guard (or an absent one) could swallow.
+  main().catch((error: unknown) => {
+    logStartupFailure(error);
+    process.exitCode = 1;
+  });
 }

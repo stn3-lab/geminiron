@@ -389,15 +389,15 @@ export async function spawnWorker(
   host.finalizing.add(jobId);
 
   let parsedSessionId: string | null = null;
-  let dshFailed = false;
-  let dshFailureReason: string | null = null;
+  let adapterFailed = false;
+  let adapterFailureReason: string | null = null;
   try {
     if (fs.existsSync(stdoutPath)) {
       if (adapter !== null) {
         const result = adapter.extractResult(stdoutPath, lastMsgPath);
         parsedSessionId = result.sessionId;
-        dshFailed = result.failed === true;
-        dshFailureReason = result.failureReason ?? null;
+        adapterFailed = result.failed === true;
+        adapterFailureReason = result.failureReason ?? null;
       }
     }
   } catch {
@@ -435,16 +435,18 @@ export async function spawnWorker(
     } else if (exitCode === 0) {
       // An executor can exit 0 while its own stream reports a semantic failure
       // (failed/denied final). Trust the terminal event over the shell code.
-      if (dshFailed) {
+      if (adapterFailed) {
         meta.status = "failed";
-        meta.failure_reason = dshFailureReason ?? "dsh_semantic_failure";
+        // Generic wording: the adapter reported a semantic failure with no
+        // specific reason. `dsh` keeps its historical wire value.
+        meta.failure_reason = adapterFailureReason ?? `${executor}_semantic_failure`;
       } else {
         meta.status = "completed";
       }
     } else {
       meta.status = "failed";
-      if (dshFailureReason) {
-        meta.failure_reason = dshFailureReason;
+      if (adapterFailureReason) {
+        meta.failure_reason = adapterFailureReason;
       }
     }
   }

@@ -2,8 +2,20 @@
 //
 // The interface is intentionally small and data-oriented: command construction
 // (fresh + resume), child environment, capability probing, and the log/session
-// parsing bridge. Adding a new local agent is a matter of implementing this
-// interface and registering it, with no changes to dispatch or the runner.
+// parsing bridge. Dispatch and the runner stay executor-agnostic and go through
+// `registry.ts`, so a new agent never needs an `if (executor === ...)` branch.
+//
+// Adding an executor requires four synchronized edits:
+//   1. `src/jobs/executors/<name>.ts`    - implement `ExecutorAdapter`.
+//   2. `src/jobs/executors/registry.ts`  - add it to `ADAPTERS` (lookup,
+//      `buildCliCommand`, `missingExecutorMessage`, `extractExecutorResult`).
+//   3. `src/jobs/types.ts`               - extend `VALID_EXECUTORS` (the wire
+//      contract and the validation set used by dispatch/tools).
+//   4. `src/mcp/tool_schemas.ts`         - extend the `executor` /
+//      `default_executor` JSON-Schema enums so MCP clients can select it.
+//
+// Capability probing (`src/jobs/capabilities.ts`) and any dashboard counters
+// that name an executor are optional follow-ups, not part of the contract.
 
 import type { EnvironmentCapabilities } from "../capabilities";
 

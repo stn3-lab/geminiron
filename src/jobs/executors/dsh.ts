@@ -15,6 +15,15 @@ import type {
   ExecutorResult,
 } from "./types";
 
+/** Actionable, product-facing error when the `dsh` CLI cannot be found. */
+function missingDshMessage(): string {
+  return (
+    "Cannot start DeepSeek Harness jobs because the `dsh` CLI was not found on PATH. " +
+    "Install it (install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN), then restart Antigravity. " +
+    "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
+  );
+}
+
 function buildCommand(
   options: ExecutorCommandOptions,
   resumeSessionId: string | null,
@@ -22,7 +31,7 @@ function buildCommand(
   const env = options.env ?? process.env;
   const dshBin = dsh.resolveDshBin({ env });
   if (!dshBin) {
-    throw new Error(dshAdapter.missingMessage());
+    throw new Error(missingDshMessage());
   }
   const profile = dsh.resolveDshProfile({ env });
   const cmd = [dshBin, "--profile", profile];
@@ -109,10 +118,6 @@ export const dshAdapter: ExecutorAdapter = {
   },
 
   missingMessage(): string {
-    return (
-      "Cannot start DeepSeek Harness jobs because the `dsh` CLI was not found on PATH. " +
-      "Install it (install DeepSeek Harness, or set GEMINIRON_DSH_BIN / DSH_BIN), then restart Antigravity. " +
-      "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
-    );
+    return missingDshMessage();
   },
 };

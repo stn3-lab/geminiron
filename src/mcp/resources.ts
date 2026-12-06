@@ -61,14 +61,6 @@ function injectSurfaceMeta(html: string, surface: string): string {
  * injected `agent-flow-surface` meta tag. `GEMINIRON_DASHBOARD_HTML` overrides
  * the bundle path.
  */
-/**
- * Load the single-file MCP App bundle, with an inline fallback when absent.
- *
- * Both surfaces (inline and side panel) boot from the same
- * `dist/ui/dashboard.html` bundle; the surface is chosen at runtime from the
- * injected `agent-flow-surface` meta tag. `GEMINIRON_DASHBOARD_HTML` overrides
- * the bundle path.
- */
 export function loadDashboardHtml(surface: string = "inline"): string {
   const override = process.env.GEMINIRON_DASHBOARD_HTML;
   const htmlPath = override
