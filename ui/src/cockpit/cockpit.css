@@ -3907,7 +3907,6 @@ canvas.gi-orb-16 {
   line-height: 1.45;
 }
 
-.gi-graph-checks,
 .gi-graph-attempts {
   display: flex;
   flex-wrap: wrap;
@@ -3915,17 +3914,6 @@ canvas.gi-orb-16 {
   color: var(--gi-p3-muted);
   font-size: var(--gi-text-xs);
 }
-
-.gi-graph-check {
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--gi-p3-text) 6%, transparent);
-}
-
-.gi-graph-check.is-pass { color: var(--gi-emerald, #34d399); }
-.gi-graph-check.is-fail { color: #e07a7a; }
-.gi-graph-check.is-warn,
-.gi-graph-check.is-pending { color: #e0a84f; }
 
 .gi-graph-attempt {
   padding: 0 5px;

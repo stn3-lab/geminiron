@@ -79,7 +79,10 @@ test("plugin manifest", () => {
   assert.equal(manifest.displayName, "GeminIron");
   assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.logo, "assets/logo.svg");
-  assert.ok(manifest.description.includes(PACKAGE_ID));
+  // The user-facing description is positioning copy: it names the product and
+  // the host, and deliberately does not repeat the reverse-DNS package id.
+  assert.match(manifest.description, /orchestration layer for Antigravity/i);
+  assert.match(manifest.description, /local coding agents/i);
   assert.equal(manifest.suggestedPrompts.length, 3);
   assert.ok(manifest.suggestedPrompts.every((prompt: string) => prompt.includes("GeminIron")));
   assert.ok(manifest.suggestedPrompts.some((prompt: string) => prompt.includes("Agent Flow")));
@@ -189,6 +192,8 @@ test("resources list uses geminiron uris", async () => {
 test("built bundle has no legacy branding and no external imports", () => {
   const bundle = path.join(PLUGIN_DIR, "dist", "ui", "dashboard.html");
   assert.ok(fs.statSync(bundle).isFile());
+  // A single artifact backs both `ui://geminiron/*` URIs.
+  assert.equal(fs.existsSync(path.join(PLUGIN_DIR, "dist", "ui", "side-panel.html")), false);
   const text = fs.readFileSync(bundle, "utf8");
   assert.doesNotMatch(text, /local[ _-]?executors/i);
   assert.ok(text.includes("GeminIron"));
@@ -497,17 +502,18 @@ test("publish script syncs lean runtime and node server works", () => {
         "dist/server.mjs",
         "dist/ui/cockpit-widget.js",
         "dist/ui/dashboard.html",
-        "dist/ui/side-panel.html",
         "dist/wait-jobs.mjs",
         "hooks.json",
         "mcp_config.json",
         "plugin.json",
         "rules/AGENTS.md",
         "skills/delegate-and-review/SKILL.md",
-        "skills/self-improve/SKILL.md",
-        "skills/swarm-offload/SKILL.md",
       ].sort(),
     );
+    // Only user-level skills ship; `.agents/` is project-level and must never
+    // be distributed into the plugin install directory.
+    assert.deepEqual(fs.readdirSync(path.join(target, "skills")).sort(), ["delegate-and-review"]);
+    assert.equal(files.some((name) => name.startsWith(".agents/")), false);
     assert.equal(files.some((name) => name.endsWith(".py")), false);
     assert.equal(files.some((name) => name.startsWith("server/")), false);
     assert.equal(files.some((name) => name.startsWith("src/")), false);
@@ -600,6 +606,123 @@ test("publish creates a clean canonical state dir without importing old history"
   }
 });
 
+test("publish heals a dirty target dir (stale .agents/, release/, side-panel.html)", () => {
+  const dir = tmp();
+  const target = path.join(dir, "plugin");
+  const home = path.join(dir, "home");
+  try {
+    // Simulate an install left behind by an older publish / hand copy. rsync
+    // `--exclude` never touches pre-existing destination entries, so publish
+    // must delete these explicitly.
+    fs.mkdirSync(path.join(target, ".agents", "skills", "self-improve"), { recursive: true });
+    fs.writeFileSync(
+      path.join(target, ".agents", "skills", "self-improve", "SKILL.md"),
+      "name: self-improve\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(target, "release"), { recursive: true });
+    fs.writeFileSync(
+      path.join(target, "release", "geminiron-v0.1.0.tar.gz"),
+      "stale archive",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(target, "dist", "ui"), { recursive: true });
+    fs.writeFileSync(path.join(target, "dist", "ui", "side-panel.html"), "<html>stale</html>", "utf8");
+    fs.writeFileSync(path.join(target, "dist", "ui", "dashboard.html"), "<html>stale</html>", "utf8");
+
+    const result = spawnSync(
+      path.join(PLUGIN_DIR, "scripts", "publish.sh"),
+      ["--skip-tests", target],
+      {
+        cwd: PLUGIN_DIR,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GEMINIRON_PLUGIN_DIR: target,
+          HOME: home,
+          ANTIGRAVITY_CSRF_TOKEN: "",
+        },
+        timeout: 180000,
+      },
+    );
+    assert.equal(result.status, 0, `publish failed:\n${result.stdout}\n${result.stderr}`);
+
+    // Stale project-level / build-output trees are gone.
+    assert.equal(fs.existsSync(path.join(target, ".agents")), false, "target .agents/ must be removed");
+    assert.equal(fs.existsSync(path.join(target, "release")), false, "target release/ must be removed");
+    assert.equal(
+      fs.existsSync(path.join(target, "dist", "ui", "side-panel.html")),
+      false,
+      "target dist/ui/side-panel.html must be removed",
+    );
+
+    // …and the freshly built single artifact is what remains.
+    const dashboard = path.join(target, "dist", "ui", "dashboard.html");
+    assert.ok(fs.statSync(dashboard).size > 0);
+    assert.ok(fs.readFileSync(dashboard, "utf8").includes("GeminIron"));
+    assert.deepEqual(fs.readdirSync(path.join(target, "skills")).sort(), ["delegate-and-review"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish rebuilds the UI bundle instead of trusting an existing dashboard.html", () => {
+  const dir = tmp();
+  const target = path.join(dir, "plugin");
+  const home = path.join(dir, "home");
+  const sourceDashboard = path.join(PLUGIN_DIR, "dist", "ui", "dashboard.html");
+  const sourceSidePanel = path.join(PLUGIN_DIR, "dist", "ui", "side-panel.html");
+  const marker = "<!-- STALE-BUNDLE-MARKER -->";
+  let poisoned = false;
+  try {
+    // Poison the *source* bundle (a target-only fixture would be overwritten by
+    // rsync either way) and drop the retired duplicate beside it. Publishing
+    // must rebuild the UI instead of trusting the existing dashboard.html.
+    fs.writeFileSync(sourceDashboard, `${marker}stale dashboard`, "utf8");
+    fs.writeFileSync(sourceSidePanel, `${marker}stale panel`, "utf8");
+    poisoned = true;
+
+    const result = spawnSync(
+      path.join(PLUGIN_DIR, "scripts", "publish.sh"),
+      ["--skip-tests", target],
+      {
+        cwd: PLUGIN_DIR,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GEMINIRON_PLUGIN_DIR: target,
+          HOME: home,
+          ANTIGRAVITY_CSRF_TOKEN: "",
+        },
+        timeout: 180000,
+      },
+    );
+    assert.equal(result.status, 0, `publish failed:\n${result.stdout}\n${result.stderr}`);
+
+    const published = fs.readFileSync(path.join(target, "dist", "ui", "dashboard.html"), "utf8");
+    assert.doesNotMatch(published, /STALE-BUNDLE-MARKER/, "publish must rebuild a stale UI bundle");
+    assert.ok(published.includes("<style>"), "published dashboard must be a real single-file bundle");
+    assert.ok(published.includes("GeminIron"));
+    assert.ok(
+      fs.statSync(path.join(target, "dist", "ui", "cockpit-widget.js")).size > 0,
+      "publish must ship the cockpit widget",
+    );
+    assert.equal(fs.existsSync(path.join(target, "dist", "ui", "side-panel.html")), false);
+    // The repo-side duplicate is cleared too, so the next checkout stays clean.
+    assert.equal(fs.existsSync(sourceSidePanel), false, "stale repo dist/ui/side-panel.html must be removed");
+  } finally {
+    // Leave the repo's own bundle freshly built, never poisoned, for later tests.
+    if (poisoned) {
+      spawnSync("npm", ["run", "build:ui"], {
+        cwd: PLUGIN_DIR,
+        encoding: "utf8",
+        timeout: 180000,
+      });
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("no python runtime commands remain in shipped configuration", () => {
   const config = loadJson("mcp_config.json");
   const hooks = loadJson("hooks.json");
@@ -608,9 +731,8 @@ test("no python runtime commands remain in shipped configuration", () => {
     fs.readFileSync(path.join(PLUGIN_DIR, "hooks.json"), "utf8"),
     fs.readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"),
     fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8"),
-    ...["delegate-and-review", "self-improve", "swarm-offload"].map((name) =>
-      fs.readFileSync(path.join(PLUGIN_DIR, "skills", name, "SKILL.md"), "utf8"),
-    ),
+    fs.readFileSync(path.join(PLUGIN_DIR, "skills", "delegate-and-review", "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(PLUGIN_DIR, ".agents", "skills", "self-improve", "SKILL.md"), "utf8"),
   ];
   for (const text of surfaces) {
     assert.doesNotMatch(text, /python3?\s+[^\n]*\.py/);
@@ -629,13 +751,15 @@ test("docs and policy present dsh as the default subagent executor", () => {
   const readme = fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8");
   const manifest = loadJson("plugin.json");
   const rules = fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8");
-  const skills = ["delegate-and-review", "self-improve", "swarm-offload"].map((name) =>
-    fs.readFileSync(path.join(PLUGIN_DIR, "skills", name, "SKILL.md"), "utf8"),
-  );
+  const skills = [
+    fs.readFileSync(path.join(PLUGIN_DIR, "skills", "delegate-and-review", "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(PLUGIN_DIR, ".agents", "skills", "self-improve", "SKILL.md"), "utf8"),
+  ];
 
-  assert.match(manifest.description, /DeepSeek Harness/);
-  assert.match(manifest.description, new RegExp(PACKAGE_ID.replace(/\./g, "\\.")));
+  // The manifest description is positioning copy; the dsh-first contract lives
+  // in the README body, the rules, and every skill.
   assert.ok(manifest.suggestedPrompts.some((prompt: string) => /DeepSeek Harness/.test(prompt)));
+  assert.match(readme, /DeepSeek Harness/);
 
   for (const variable of [
     "GEMINIRON_DEFAULT_EXECUTOR",
@@ -662,9 +786,8 @@ test("shipped docs and skills reference only the unified side panel", () => {
     fs.readFileSync(path.join(PLUGIN_DIR, "README.md"), "utf8"),
     fs.readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"),
     fs.readFileSync(path.join(PLUGIN_DIR, "rules", "AGENTS.md"), "utf8"),
-    ...["delegate-and-review", "self-improve", "swarm-offload"].map((name) =>
-      fs.readFileSync(path.join(PLUGIN_DIR, "skills", name, "SKILL.md"), "utf8"),
-    ),
+    fs.readFileSync(path.join(PLUGIN_DIR, "skills", "delegate-and-review", "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(PLUGIN_DIR, ".agents", "skills", "self-improve", "SKILL.md"), "utf8"),
   ];
   for (const text of surfaces) {
     assert.ok(!text.includes("open_context_monitor"));

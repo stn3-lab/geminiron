@@ -1,8 +1,6 @@
 export type Surface = "inline" | "side_panel";
 export type Granularity = "balanced" | "coarse" | "fine";
 export type LoopHealth = "ok" | "warning" | "tripped";
-export type GateStatus = "passed" | "warning" | "failed" | "pending" | "unverified";
-export type VerificationCheckStatus = "passed" | "failed" | "warning" | "skipped" | "unknown";
 export type ReviewStatus = "not_required" | "pending" | "approved" | "changes_requested";
 
 export interface Telemetry {
@@ -21,13 +19,6 @@ export interface Telemetry {
   hasData: boolean;
 }
 
-export interface VerificationCheck {
-  name: string;
-  label: string;
-  status: VerificationCheckStatus;
-  detail: string;
-}
-
 export interface DiffScope {
   filesChanged: number;
   insertions: number;
@@ -43,11 +34,18 @@ export interface ReviewInfo {
   summary: string | null;
 }
 
+/**
+ * Objective verification evidence for one job.
+ *
+ * There is intentionally no `gateStatus` and no per-check pass/fail list: this
+ * is the diff the job produced plus optional cross-engine review linkage. The
+ * authoritative outcome stays `status` + `exitCode` + `summary`.
+ */
 export interface VerificationInfo {
-  gateStatus: GateStatus;
-  checks: VerificationCheck[];
   diffScope: DiffScope | null;
   review: ReviewInfo | null;
+  /** Paths outside the caller's `allowed_paths`; informational only. */
+  outsideAllowedPaths: string[];
 }
 
 export interface HealthSummary {
@@ -67,11 +65,6 @@ export interface HealthSummary {
   totalTurns: number;
   totalErrors: number;
   costUsd: number | null;
-  gatePassedJobs: number;
-  gateWarningJobs: number;
-  gateFailedJobs: number;
-  gateUnverifiedJobs: number;
-  gateVerifiedTotal: number;
   hotspotJobId: string | null;
   hotspotReason: string | null;
 }

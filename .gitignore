@@ -8,5 +8,7 @@ ui/.vite/
 ui/dist/
 .test-dist/
 *.tmp
+dist/
+release/
 
 .scratch-sketch/

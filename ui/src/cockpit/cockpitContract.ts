@@ -28,7 +28,6 @@ import {
 export type CockpitLifecycle = "tripped" | "warn" | "running" | "done" | "idle";
 export type CockpitGranularity = "coarse" | "balanced" | "fine";
 export type CockpitTone = "run" | "pass" | "warn" | "fail" | "queued" | "verify";
-export type CockpitGateStatus = "pass" | "fail" | "warn" | "pending" | "missing";
 export type CockpitReviewStatus = "none" | "pending" | "approved" | "rejected";
 export type CockpitUsageWindow = "5h" | "reset";
 /** Top-level live brain signal shared by the orb, graph and gating UI. */
@@ -72,14 +71,6 @@ export interface CockpitFailureDiagnostics {
   failure_duration_sec: number | null;
   failure_touched_files: boolean;
   failure_detail: string | null;
-}
-
-export interface CockpitGate {
-  key: string;
-  /** Backend check identifier (`tests`, `typecheck`, `build`, `lint`, `diff_scope`). */
-  name?: string;
-  label: string;
-  status: CockpitGateStatus;
 }
 
 export interface CockpitFile {
@@ -237,9 +228,7 @@ export interface CockpitAttempt extends CockpitFailureDiagnostics {
   finishedAt: number | null;
   activity: string;
   summary: string;
-  gateStatus: CockpitGateStatus;
   diffStat: string;
-  gates: CockpitGate[];
   review: CockpitReview | null;
   files: CockpitFile[];
   logTail: string[];
@@ -263,7 +252,6 @@ export interface CockpitNode extends CockpitFailureDiagnostics {
   row: number;
   jobId: string;
   status: string;
-  gateStatus: CockpitGateStatus;
   diffStat: string;
   elapsedSec: number;
   tokens: number;
@@ -274,7 +262,6 @@ export interface CockpitNode extends CockpitFailureDiagnostics {
   attempts: CockpitAttempt[];
   activity: string;
   note: string;
-  gates: CockpitGate[];
   review: CockpitReview | null;
   files: CockpitFile[];
   logTail: string[];
@@ -668,13 +655,6 @@ function formatCompact(seconds: number): string {
  * Job normalization (accepts normalized `Job` and raw snake_case records)
  * ------------------------------------------------------------------ */
 
-interface JobCheck {
-  name: string;
-  label: string;
-  status: string;
-  detail: string;
-}
-
 interface JobView {
   id: string;
   parentJobId: string;
@@ -698,8 +678,6 @@ interface JobView {
   activity: string;
   startedAt: number | null;
   finishedAt: number | null;
-  checks: JobCheck[];
-  gateStatus: string;
   diffStat: string;
   elapsedSec: number;
   exitCode: number | null;
@@ -724,22 +702,6 @@ interface JobView {
 }
 
 const RUNNING_STATUSES = /running|active|executing|working|in_progress|in-progress|started|queued|pending|dispatching/;
-
-function readChecks(value: unknown): JobCheck[] {
-  return arr(value)
-    .map((entry) => {
-      const check = rec(entry);
-      const label = firstText(pick(check, "label", "title", "name", "key", "id"));
-      if (!label) return null;
-      return {
-        name: firstText(pick(check, "name", "key", "id"), label),
-        label,
-        status: str(pick(check, "status", "state"), "unknown").toLowerCase(),
-        detail: firstText(pick(check, "detail", "message", "reason", "note")),
-      };
-    })
-    .filter((check): check is JobCheck => check !== null);
-}
 
 /** Git status prefixes such as ` M `, `?? `, `A  ` that `git status --porcelain` emits. */
 const GIT_STATUS_PREFIX = /^[\sMADRCU?!]{1,3}\s+/;
@@ -949,8 +911,6 @@ function readJob(value: unknown): JobView | null {
       (status === "unknown" ? t("cockpit.waitingDispatch") : ""),
     startedAt: stamp(pick(job, "started_at", "startedAt", "created_at", "createdAt")),
     finishedAt: stamp(pick(job, "finished_at", "finishedAt", "ended_at", "endedAt")),
-    checks: readChecks(verification.checks),
-    gateStatus: str(pick(verification, "gate_status", "gateStatus")).toLowerCase(),
     diffStat,
     elapsedSec: Math.max(0, num(pick(job, "elapsed_sec", "elapsedSec")) ?? 0),
     exitCode,
@@ -986,39 +946,6 @@ function readJob(value: unknown): JobView | null {
 /* ------------------------------------------------------------------ *
  * Gates / review
  * ------------------------------------------------------------------ */
-
-const GATE_DEFS = [
-  { key: "unit", name: "tests", labelKey: "cockpit.gate.unit", re: /unit|test|spec|vitest|jest|pytest|单测|测试/i },
-  { key: "type", name: "typecheck", labelKey: "cockpit.gate.type", re: /type|tsc|类型/i },
-  { key: "build", name: "build", labelKey: "cockpit.gate.build", re: /build|bundle|compile|构建/i },
-  { key: "scope", name: "diff_scope", labelKey: "cockpit.gate.scope", re: /scope|path|diff|range|范围/i },
-] as const;
-
-function gateStatus(value: string): CockpitGateStatus {
-  const raw = value.toLowerCase();
-  if (raw === "passed" || raw === "pass" || raw === "ok" || raw === "success") return "pass";
-  if (raw === "failed" || raw === "fail" || raw === "error") return "fail";
-  if (raw === "warning" || raw === "warn") return "warn";
-  if (raw === "pending" || raw === "unknown") return "pending";
-  return "missing";
-}
-
-function gatesFor(job: JobView): CockpitGate[] {
-  const gates: CockpitGate[] = GATE_DEFS.map((def) => {
-    const match = job.checks.find((check) => def.re.test(check.name) || def.re.test(check.label));
-    return {
-      key: def.key,
-      name: match?.name || def.name,
-      label: t(def.labelKey),
-      status: match ? gateStatus(match.status) : "missing",
-    };
-  });
-  const scope = gates.find((gate) => gate.key === "scope");
-  if (scope && scope.status === "missing" && job.diffScope) {
-    scope.status = job.diffScope.outside.length ? "warn" : "pass";
-  }
-  return gates;
-}
 
 function reviewFor(job: JobView): CockpitReview | null {
   if (!job.review) return null;
@@ -1121,31 +1048,35 @@ function isWarn(job: JobView): boolean {
   return isIdleStalled(job) || isLoopWarning(job);
 }
 
-function gateFailed(job: JobView): boolean {
-  if (job.gateStatus === "failed" || job.review?.status === "changes_requested" || job.review?.status === "rejected") return true;
-  return gatesFor(job).some((gate) => gate.status === "fail");
+/**
+ * A rejected cross-engine review is a real, objective signal: a different
+ * implementer/reviewer engine read the diff and asked for changes. There is no
+ * longer a synthetic verification "gate" to fail, so this is review-only.
+ */
+function reviewRejected(job: JobView): boolean {
+  return job.review?.status === "changes_requested" || job.review?.status === "rejected";
 }
 
-function gateWarn(job: JobView): boolean {
-  if (job.gateStatus === "warning") return true;
-  return gatesFor(job).some((gate) => gate.status === "warn");
-}
-
-/** Human-readable reason for a warning/failed gate, used instead of a stall tip. */
-function gateDetailText(job: JobView): string {
-  const check =
-    job.checks.find((entry) => entry.status === "warning") ??
-    job.checks.find((entry) => entry.status === "failed");
-  const isScope = Boolean(check && (/scope|diff|range/i.test(check.name) || /scope|diff|range/i.test(check.label)));
-  if (isScope) {
-    const outside = job.diffScope?.outside ?? [];
-    return outside.length
-      ? t("cockpit.scopeOutside", { paths: outside.slice(0, 3).join(", ") })
-      : t("cockpit.scopeConfirm");
+/**
+ * Human-readable review evidence, used instead of a stall tip.
+ *
+ * The backend emits `changes_requested` (see `computeReview()` in
+ * `src/telemetry.ts`); `rejected` is the normalized frontend alias. Both must
+ * surface the reviewer's own summary first — that is the objective evidence.
+ */
+function reviewDetailText(job: JobView): string {
+  const status = job.review?.status;
+  if (status === "changes_requested" || status === "rejected") {
+    // The sentence template already adds its own terminator; a reviewer summary
+    // that ends in one must not render as "……。。".
+    const summary = job.review?.summary?.trim().replace(/[。.!！?？]+$/u, "") ?? "";
+    return summary || t("cockpit.reviewRejected");
   }
-  if (check?.detail) return check.detail;
-  if (job.review?.status === "rejected") return t("cockpit.reviewRejected");
-  return t("cockpit.gateConfirm");
+  const outside = job.diffScope?.outside ?? [];
+  if (outside.length > 0) {
+    return t("cockpit.scopeOutside", { paths: outside.slice(0, 3).join(", ") });
+  }
+  return t("cockpit.reviewRejected");
 }
 
 /**
@@ -1158,8 +1089,8 @@ function latestHealthJobs(jobs: readonly JobView[]): JobView[] {
 
 function lifecycleFor(jobs: readonly JobView[]): CockpitLifecycle {
   const current = latestHealthJobs(jobs);
-  if (current.some((job) => job.loopHealth === "tripped" || isFailed(job) || gateFailed(job))) return "tripped";
-  if (current.some((job) => isWarn(job) || gateWarn(job))) return "warn";
+  if (current.some((job) => job.loopHealth === "tripped" || isFailed(job) || reviewRejected(job))) return "tripped";
+  if (current.some((job) => isWarn(job) || reviewRejected(job))) return "warn";
   if (current.some(isRunning)) return "running";
   if (current.length > 0 && current.every(isDone)) return "done";
   return "idle";
@@ -1172,8 +1103,8 @@ function lifecycleFor(jobs: readonly JobView[]): CockpitLifecycle {
 const ACTIVE_TONES = new Set<CockpitTone>(["run", "verify"]);
 
 function nodeTone(job: JobView): CockpitTone {
-  if (job.loopHealth === "tripped" || isFailed(job) || gateFailed(job)) return "fail";
-  if (isIdleStalled(job) || isLoopWarning(job) || gateWarn(job)) return "warn";
+  if (job.loopHealth === "tripped" || isFailed(job) || reviewRejected(job)) return "fail";
+  if (isIdleStalled(job) || isLoopWarning(job)) return "warn";
   if (isDone(job)) return "pass";
   if (job.orbState === "verifying" || job.stage === "verify") return "verify";
   if (isRunning(job)) return "run";
@@ -1182,7 +1113,7 @@ function nodeTone(job: JobView): CockpitTone {
 
 function nodeOrbState(job: JobView): OrbState {
   if (job.orbState) return job.orbState;
-  if (job.loopHealth === "tripped" || isFailed(job) || gateFailed(job)) return "failed";
+  if (job.loopHealth === "tripped" || isFailed(job) || reviewRejected(job)) return "failed";
   if (isIdleStalled(job)) return "stalled";
   if (isLoopWarning(job)) return "slow_warn";
   if (isDone(job)) return "completed";
@@ -1222,10 +1153,9 @@ function brainPillFor(lifecycle: CockpitLifecycle): string {
 function nodePill(job: JobView): string {
   if (job.loopHealth === "tripped") return t("cockpit.nodePill.tripped");
   if (isFailed(job)) return t("cockpit.nodePill.failed");
-  if (gateFailed(job)) return t("cockpit.nodePill.gateFailed");
+  if (reviewRejected(job)) return t("cockpit.nodePill.reviewRejected");
   if (isIdleStalled(job)) return t("cockpit.nodePill.stalled");
   if (isLoopWarning(job)) return t("cockpit.nodePill.loopWarn");
-  if (gateWarn(job)) return t("cockpit.nodePill.gateWarn");
   if (isDone(job)) return t("cockpit.nodePill.passed");
   if (job.orbState === "verifying" || job.stage === "verify") {
     return t("cockpit.nodePill.verifying");
@@ -1241,11 +1171,8 @@ function nodeActivity(job: JobView): string {
     return t("cockpit.nodeActivity.stalled", { idle: formatCompact(job.idleSec) });
   }
   if (isLoopWarning(job)) return t("cockpit.nodeActivity.loopWarn");
-  if (gateFailed(job)) {
-    return t("cockpit.nodeActivity.gateFailed", { detail: gateDetailText(job) });
-  }
-  if (gateWarn(job)) {
-    return t("cockpit.nodeActivity.gateWarn", { detail: gateDetailText(job) });
+  if (reviewRejected(job)) {
+    return t("cockpit.nodeActivity.reviewRejected", { detail: reviewDetailText(job) });
   }
   if (isDone(job)) return t("cockpit.nodeActivity.done");
   if (isRunning(job)) return t("cockpit.nodeActivity.running");
@@ -1336,9 +1263,7 @@ function attemptFromJob(job: JobView, fallbackIndex: number): CockpitAttempt {
     finishedAt: job.finishedAt,
     activity: nodeActivity(job),
     summary: job.summary,
-    gateStatus: gateStatus(job.gateStatus),
     diffStat: job.diffStat,
-    gates: gatesFor(job),
     review: reviewFor(job),
     files: job.files,
     logTail: job.logTail.slice(-8),
@@ -1400,7 +1325,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       row: 0,
       jobId: "",
       status: lifecycle,
-      gateStatus: "missing",
       diffStat: "",
       elapsedSec: 0,
       tokens: 0,
@@ -1409,7 +1333,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       attempts: [],
       activity: "",
       note: t(`cockpit.brainDetail.${lifecycle}`),
-      gates: [],
       review: null,
       files: [],
       logTail: [],
@@ -1446,7 +1369,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       row: index,
       jobId: job.id,
       status: job.status,
-      gateStatus: gateStatus(job.gateStatus),
       diffStat: job.diffStat,
       elapsedSec: job.elapsedSec,
       tokens: job.tokens,
@@ -1455,7 +1377,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       attempts,
       activity: nodeActivity(job),
       note: "",
-      gates: gatesFor(job),
       review: reviewFor(job),
       files: job.files,
       logTail: job.logTail.length ? job.logTail.slice(-8) : [],
@@ -1517,7 +1438,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       row: 0,
       jobId: "",
       status: "review",
-      gateStatus: "missing",
       diffStat: "",
       elapsedSec: 0,
       tokens: 0,
@@ -1527,7 +1447,6 @@ function buildNodes(jobs: readonly JobView[], lifecycle: CockpitLifecycle): { no
       activity: "",
       note:
         reviews.find((review) => review?.summary)?.summary || t("cockpit.review.note"),
-      gates: [],
       review: null,
       files: [],
       logTail: [],
@@ -1690,9 +1609,7 @@ function readTopologyAttempt(
     finishedAt: stamp(pick(entry, "finished_at", "finishedAt", "ended_at", "endedAt")) ?? source?.finishedAt ?? null,
     activity: firstText(pick(entry, "activity"), source?.activity),
     summary: firstText(pick(entry, "summary", "summary_excerpt", "summaryExcerpt"), source?.summary),
-    gateStatus: gateStatus(firstText(pick(entry, "gate_status", "gateStatus"), source?.gateStatus)),
     diffStat,
-    gates: source ? gatesFor(source) : [],
     review: source ? reviewFor(source) : null,
     files,
     logTail: (() => {
@@ -1798,9 +1715,6 @@ function readTopologyNodes(value: unknown, jobs: readonly JobView[], lifecycle: 
         row: num(pick(node, "row")) ?? 0,
         jobId,
         status: firstText(pick(node, "status"), source?.status),
-        gateStatus: gateStatus(
-          firstText(pick(node, "gate_status", "gateStatus"), source?.gateStatus),
-        ),
         diffStat: firstText(pick(node, "diff_stat", "diffStat"), source?.diffStat),
         elapsedSec: Math.max(
           0,
@@ -1814,7 +1728,6 @@ function readTopologyNodes(value: unknown, jobs: readonly JobView[], lifecycle: 
           ? t("cockpit.brainActivity.working")
           : firstText(pick(node, "activity"), source?.activity),
         note: firstText(pick(node, "note", "detail"), ""),
-        gates: source ? gatesFor(source) : [],
         review: source ? reviewFor(source) : null,
         files: nodeFiles,
         summary: firstText(
@@ -2093,7 +2006,7 @@ export function readAttention(value: unknown): CockpitAttention {
 
 function attentionFromJob(job: JobView | undefined): CockpitAttention {
   if (!job) return neutralAttention();
-  const failed = isFailed(job) || gateFailed(job);
+  const failed = isFailed(job);
   return {
     active: failed && !isDone(job),
     code: failed ? job.loopHealth === "tripped" ? "loop" : "failed" : "",
@@ -2604,10 +2517,10 @@ function normalizeUsage(source: Json, contextRaw: Json, jobs: readonly JobView[]
 
 function pulseFor(lifecycle: CockpitLifecycle, jobs: readonly JobView[], nodes: readonly CockpitNode[]): { text: string; tip: string } {
   const workers = nodes.filter((node) => node.col === 1);
-  const first = jobs.find((job) => job.loopHealth === "tripped") ?? jobs.find(isFailed) ?? jobs.find(isIdleStalled) ?? jobs.find(isLoopWarning) ?? jobs.find(gateWarn) ?? jobs[0];
+  const first = jobs.find((job) => job.loopHealth === "tripped") ?? jobs.find(isFailed) ?? jobs.find(isIdleStalled) ?? jobs.find(isLoopWarning) ?? jobs.find(reviewRejected) ?? jobs[0];
   const name = first ? `${vendorLabel(first.vendor)} · ${first.title}` : "";
   if (lifecycle === "tripped") {
-    const count = Math.max(1, jobs.filter((job) => job.loopHealth === "tripped" || isFailed(job) || gateFailed(job)).length);
+    const count = Math.max(1, jobs.filter((job) => job.loopHealth === "tripped" || isFailed(job) || reviewRejected(job)).length);
     return {
       text: t("cockpit.pulse.failureText", {
         n: count,
@@ -2648,17 +2561,17 @@ function pulseFor(lifecycle: CockpitLifecycle, jobs: readonly JobView[], nodes: 
         }),
       };
     }
-    const gateJobs = jobs.filter(gateWarn);
-    const count = Math.max(1, gateJobs.length);
-    const target = gateJobs[0] ?? first;
+    const reviewJobs = jobs.filter(reviewRejected);
+    const count = Math.max(1, reviewJobs.length);
+    const target = reviewJobs[0] ?? first;
     return {
-      text: t("cockpit.pulse.gateText", {
+      text: t("cockpit.pulse.reviewText", {
         n: count,
         target: target ? ` · ${target.title}` : "",
       }),
       tip: target
-        ? t("cockpit.pulse.gateTip", { detail: gateDetailText(target) })
-        : t("cockpit.pulse.gateTipNone"),
+        ? t("cockpit.pulse.reviewTip", { detail: reviewDetailText(target) })
+        : t("cockpit.pulse.reviewTipNone"),
     };
   }
   if (lifecycle === "running") {
@@ -2693,13 +2606,13 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
   const failed =
     candidates.find((job) => job.loopHealth === "tripped") ??
     candidates.find(isFailed) ??
-    candidates.find(gateFailed);
+    candidates.find(reviewRejected);
   if (failed) {
     const reason =
       failed.loopHealth === "tripped"
         ? t("cockpit.failureReason.tripped")
-        : gateFailed(failed)
-          ? t("cockpit.failureReason.gate", { detail: gateDetailText(failed) })
+        : reviewRejected(failed)
+          ? t("cockpit.failureReason.review", { detail: reviewDetailText(failed) })
           : t("cockpit.failureReason.failed");
     return {
       jobId: failed.id,
@@ -2737,16 +2650,16 @@ function hotspotFor(jobs: readonly JobView[], nodes?: readonly CockpitNode[]): C
       }),
     };
   }
-  const gateJob = candidates.find(gateWarn);
-  if (gateJob) {
+  const rejectedJob = candidates.find(reviewRejected);
+  if (rejectedJob) {
     return {
-      jobId: gateJob.id,
+      jobId: rejectedJob.id,
       danger: false,
-      title: gateJob.title,
-      text: t("cockpit.failureTip.gate", {
-        vendor: vendorLabel(gateJob.vendor),
-        title: gateJob.title,
-        detail: gateDetailText(gateJob),
+      title: rejectedJob.title,
+      text: t("cockpit.failureTip.review", {
+        vendor: vendorLabel(rejectedJob.vendor),
+        title: rejectedJob.title,
+        detail: reviewDetailText(rejectedJob),
       }),
     };
   }
@@ -2902,7 +2815,7 @@ function deriveScorecard(
   for (const job of jobs) {
     if (isDone(job)) completed += 1;
     else if (isRunning(job)) running += 1;
-    else if (isFailed(job) || gateFailed(job)) failed += 1;
+    else if (isFailed(job)) failed += 1;
     tokens += job.tokens;
     cached += job.cachedTokens;
     input += job.inputTokens;
@@ -3178,7 +3091,3 @@ export const COCKPIT_SEGMENT_LABELS: Record<CockpitSegmentKey, string> = {
   rules: t("cockpit.rules"),
   history: t("cockpit.history"),
 };
-export const GATE_LABELS = GATE_DEFS.map((def) => ({
-  key: def.key,
-  label: t(def.labelKey),
-}));

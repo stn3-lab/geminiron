@@ -168,11 +168,13 @@ test("job final_diff_summary freezes only the task's incremental changes", async
     assert.deepEqual(row.changed_files, ["task-output.txt"]);
     assert.equal(row.changed_files_count, 1);
     assert.match(row.diff_stat, /1 file changed/);
-    const diffCheck = row.verification.checks.find(
-      (check: Dict) => check.name === "diff_scope",
-    );
-    assert.equal(diffCheck.status, "passed");
-    assert.deepEqual(row.verification.diff_scope.outside_allowed_paths, []);
+    assert.deepEqual(row.verification.diff_scope, {
+      files_changed: 1,
+      insertions: 2,
+      deletions: 0,
+      outside_allowed_paths: [],
+    });
+    assert.equal("checks" in row.verification, false);
   } finally {
     cleanup(stateDir, root);
   }

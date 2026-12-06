@@ -802,7 +802,15 @@ function makeV5HistoricalJobs() {
               ? "首次执行失败后通过重试恢复并完成交付。"
               : `完成历史批次 ${batch} 的第 ${n} 个改动并归档。`,
       telemetry: { input_tokens: 24_000 + n * 800, cached_input_tokens: 18_000 + n * 500, output_tokens: 2_400, total_tokens: 30_000 + n * 900, cache_hit_rate: 0.72, turns: 3, tool_calls: 8, total_errors: failed ? 1 : 0, cost_usd: 0.12 },
-      verification: { gate_status: cancelled ? "missing" : "passed", checks: [] },
+      verification: {
+        diff_scope: {
+          files_changed: failed ? 0 : 1,
+          insertions: failed ? 0 : 6 + n,
+          deletions: failed ? 0 : 1,
+          outside_allowed_paths: [],
+        },
+        review: null,
+      },
       attention: superseded
         ? { active: false, code: "superseded", source_job_id: id, resolved: true, resolved_by: "superseded", resolved_by_job_id: `v5-hist-${String(n).padStart(2, "0")}`, resolved_at: BASE_NOW.getTime() / 1000 - older * 60 }
         : dismissed
@@ -852,7 +860,10 @@ function makeJobs(scenario) {
         changed_files: [{ path: "docs/refund-ledger-map.md", additions: 96, deletions: 0 }],
         summary: "梳理了退款申请、账本记账、日终对账三条链路，标出 3 处跨服务事务边界。",
         telemetry: { input_tokens: 62_000, cached_input_tokens: 48_000, cache_creation_tokens: 4_200, output_tokens: 8_400, total_tokens: 70_400, cache_hit_rate: 0.774, turns: 7, tool_calls: 18, total_errors: 0, cost_usd: 0.31 },
-        verification: { gate_status: "passed", checks: [{ name: "diff_scope", label: "范围", status: "passed" }] },
+        verification: {
+          diff_scope: { files_changed: 1, insertions: 96, deletions: 0, outside_allowed_paths: [] },
+          review: null,
+        },
         logs: { stdout_tail: ["Mapped refund -> ledger -> settlement", "Found 3 cross-service boundaries"], stderr_tail: [] },
       },
       {
@@ -883,12 +894,8 @@ function makeJobs(scenario) {
         summary: "以退款单号做幂等键，新增冲正分录并补齐重复投递与并发入账测试。",
         telemetry: { input_tokens: 148_000, cached_input_tokens: 112_000, cache_creation_tokens: 9_800, output_tokens: 19_600, total_tokens: 167_600, cache_hit_rate: 0.757, turns: 14, tool_calls: 31, total_errors: 1, cost_usd: 0.74 },
         verification: {
-          gate_status: "passed",
-          checks: [
-            { name: "tests", label: "单测", status: "passed", summary: "36/36 passed" },
-            { name: "typecheck", label: "类型", status: "passed" },
-          ],
-          review: { status: "approved", reviewer_executor: "codex" },
+          diff_scope: { files_changed: 2, insertions: 378, deletions: 22, outside_allowed_paths: [] },
+          review: { status: "approved", reviewer_executor: "codex", cross_reviewed: true },
         },
         logs: { stdout_tail: ["PASS tests/refund-ledger.test.ts (36 cases)", "tsc --noEmit: clean"], stderr_tail: [] },
       },
@@ -917,11 +924,8 @@ function makeJobs(scenario) {
         summary: "完成退款账本与支付网关的日终差异聚合，并为金额不一致生成可追踪告警。",
         telemetry: { input_tokens: 86_000, cached_input_tokens: 61_000, cache_creation_tokens: 5_400, output_tokens: 7_200, total_tokens: 93_200, cache_hit_rate: 0.709, turns: 8, tool_calls: 19, total_errors: 0, cost_usd: 0.39 },
         verification: {
-          gate_status: "passed",
-          checks: [
-            { name: "tests", label: "单测", status: "passed", summary: "18/18 passed" },
-            { name: "typecheck", label: "类型", status: "passed" },
-          ],
+          diff_scope: { files_changed: 1, insertions: 74, deletions: 6, outside_allowed_paths: [] },
+          review: null,
         },
         logs: { stdout_tail: ["PASS tests/reconcile.test.ts (18 cases)", "Reconcile diff alert verified"], stderr_tail: [] },
       },
@@ -951,7 +955,10 @@ function makeJobs(scenario) {
         changed_files: [],
         summary: "端到端夹具已启动，等待隔离数据库恢复到目标快照后执行退款回归。",
         telemetry: { input_tokens: 58_000, cached_input_tokens: 39_000, cache_creation_tokens: 0, output_tokens: 2_600, total_tokens: 60_600, cache_hit_rate: 0.672, turns: 5, tool_calls: 12, total_errors: 2, cost_usd: 0.26 },
-        verification: { gate_status: "warning", checks: [{ name: "tests", label: "端到端", status: "warning" }] },
+        verification: {
+          diff_scope: { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
+          review: null,
+        },
         logs: { stdout_tail: ["Waiting for database snapshot: refund-ledger-v3"], stderr_tail: ["snapshot restore taking longer than expected"] },
       },
       {
@@ -977,7 +984,10 @@ function makeJobs(scenario) {
         changed_files: [],
         summary: "正在核对金额舍入、冲正顺序与跨服务事务边界，等待端到端结果补齐。",
         telemetry: { input_tokens: 42_000, cached_input_tokens: 31_000, cache_creation_tokens: 2_100, output_tokens: 1_800, total_tokens: 43_800, cache_hit_rate: 0.738, turns: 4, tool_calls: 7, total_errors: 0, cost_usd: 0.18 },
-        verification: { gate_status: "pending", checks: [] },
+        verification: {
+          diff_scope: { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
+          review: null,
+        },
         logs: { stdout_tail: ["Reviewing refund-ledger-v3 diff", "Checking rounding and reversal ordering"], stderr_tail: [] },
       },
     ];
@@ -1024,11 +1034,7 @@ function makeJobs(scenario) {
           cost_usd: 0.24,
         },
         verification: {
-          gate_status: "passed",
-          checks: [
-            { name: "tests", label: "单测", status: "passed", summary: "42/42 passed" },
-            { name: "typecheck", label: "类型检查", status: "passed" },
-          ],
+          diff_scope: { files_changed: 3, insertions: 190, deletions: 40, outside_allowed_paths: [] },
           review: { status: "approved", reviewer_executor: "claude" },
         },
         logs: { stdout_tail: ["[test] 42 passed, 0 failed", "[build] dashboard.html ready"], stderr_tail: [] },
@@ -1076,12 +1082,7 @@ function makeJobs(scenario) {
         cost_usd: 0.68,
       },
       verification: {
-        gate_status: "passed",
-        checks: [
-          { name: "tests", label: "单测", status: "passed", summary: "18/18" },
-          { name: "typecheck", label: "类型", status: "passed" },
-          { name: "diff_scope", label: "范围", status: "passed" },
-        ],
+        diff_scope: { files_changed: 2, insertions: 88, deletions: 12, outside_allowed_paths: [] },
         review: { status: "approved", reviewer_executor: "claude" },
       },
       logs: { stdout_tail: ["PASS tests/verify.test.ts (18 cases)"], stderr_tail: [] },
@@ -1123,8 +1124,7 @@ function makeJobs(scenario) {
         cost_usd: 0.54,
       },
       verification: {
-        gate_status: "pending",
-        checks: [],
+        diff_scope: { files_changed: 1, insertions: 34, deletions: 2, outside_allowed_paths: [] },
         review: { status: "pending", reviewer_executor: "codex" },
       },
       logs: { stdout_tail: ["Adding replay-window cases...", "deepseek harness streaming"], stderr_tail: [] },
@@ -1165,7 +1165,10 @@ function makeJobs(scenario) {
         total_errors: 0,
         cost_usd: 0.41,
       },
-      verification: { gate_status: "pending", checks: [] },
+      verification: {
+        diff_scope: { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
+        review: null,
+      },
       logs: { stdout_tail: ["Reading src/webhook/verify.ts...", "Checking constant-time compare..."], stderr_tail: [] },
     },
     ...(scenario === "heavy_alerts"
@@ -1209,7 +1212,10 @@ function makeJobs(scenario) {
               total_errors: 5,
               cost_usd: 0.29,
             },
-            verification: { gate_status: "warning", checks: [{ name: "tests", label: "压测", status: "warning" }] },
+            verification: {
+              diff_scope: { files_changed: 2, insertions: 26, deletions: 9, outside_allowed_paths: ["docs/bench.md"] },
+              review: null,
+            },
             logs: { stdout_tail: ["Retrying bind :54321..."], stderr_tail: ["EADDRINUSE: port busy"] },
           },
         ]
@@ -1490,8 +1496,7 @@ function buildCockpitSnapshot(scenario, windowKey, convId, surface, runtimeState
     status: j.status,
     orb_state: j.orb_state,
     activity: j.activity_label,
-    gate_status: j.verification?.gate_status ?? "pending",
-    checks: j.verification?.checks ?? [],
+    diff_scope: j.verification?.diff_scope ?? { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
     review: j.verification?.review ?? null,
     changed_files: (j.changed_files ?? []).map((f) => f.path),
     changed_file_stats: (j.changed_files ?? []).map((f) => ({ path: f.path, additions: f.additions ?? 0, deletions: f.deletions ?? 0 })),
@@ -1553,8 +1558,7 @@ function buildCockpitSnapshot(scenario, windowKey, convId, surface, runtimeState
             ? "completed"
             : "queued",
     activity: priority === "warn" ? "处理卡点并调度后续任务" : priority === "running" ? "调度中" : "规划与汇总",
-    gate_status: "unverified",
-    checks: [],
+    diff_scope: { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
     review: null,
     changed_files: [],
     diff_stat: "",

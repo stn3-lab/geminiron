@@ -143,10 +143,10 @@ test("#1 benign CLI stderr noise is folded only for successful jobs", () => {
 });
 
 /* ------------------------------------------------------------------ *
- * #3 stall vs gate warnings
+ * #3 stall vs out-of-scope evidence
  * ------------------------------------------------------------------ */
 
-test("#3 completed + gate warning shows an accurate gate message, never a 0s stall", () => {
+test("#3 out-of-scope diff stays informational evidence, never a gate badge", () => {
   const state = normalizeCockpitState({
     dashboard: {
       jobs: [
@@ -160,10 +160,6 @@ test("#3 completed + gate warning shows an accurate gate message, never a 0s sta
           orb_state: "completed",
           task_title: "改动范围越界",
           verification: {
-            gate_status: "warning",
-            checks: [
-              { name: "diff_scope", label: "改动范围", status: "warning", detail: "outside scope: docs/x.md" },
-            ],
             diff_scope: {
               files_changed: 1,
               insertions: 4,
@@ -175,15 +171,20 @@ test("#3 completed + gate warning shows an accurate gate message, never a 0s sta
       ],
     },
   });
-  assert.equal(state.lifecycle, "warn");
-  assert.match(state.pulseText, /门禁提醒/);
-  assert.doesNotMatch(state.pulseText, /卡顿/);
+  // A completed, exit-0 job is `done`. Paths outside `allowed_paths` are
+  // reported as evidence only; they never manufacture a warning badge or a
+  // gate-pill state machine.
+  assert.equal(state.lifecycle, "done");
+  assert.doesNotMatch(state.pulseText, /门禁提醒|验收未通过/);
   assert.doesNotMatch(state.pulseTip, /0 秒|没有新的输出/);
-  assert.match(state.pulseTip, /改动范围超出预期目录/);
 
   const node = state.nodes.find((candidate) => candidate.jobId === "scope-warn");
-  assert.equal(node?.pill, "门禁提醒");
-  assert.match(node?.activity ?? "", /门禁提醒/);
+  assert.equal(node?.tone, "pass");
+  assert.equal(node?.pill, "✓ 已通过");
+  // No residual gate fields survive on the normalized payload.
+  assert.equal("gateStatus" in (node as any), false);
+  assert.equal("gates" in (node as any), false);
+  assert.doesNotMatch(node?.activity ?? "", /门禁提醒|验收未通过/);
   assert.doesNotMatch(node?.activity ?? "", /没有新的输出/);
 });
 

@@ -51,10 +51,9 @@ Invalid values fall back to `balanced`. The resolved mode is exposed as `delegat
   - `src/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity transcripts and dispatched jobs.
 - `dist/ui/dashboard.html`: single-file MCP App bundle shared by both surfaces (inline and side panel), built from `ui/`.
 - `rules/AGENTS.md`: Product-first chat and delegation-fit rules.
-- `skills/`:
+- `skills/`: User-level skills shipped with the plugin.
   - `delegate-and-review`: Product direction -> Explore -> Dispatch (default `dsh`) -> Review -> Merge workflow.
-  - `swarm-offload`: Offloading pattern when running `/swarm`.
-  - `self-improve`: Safely evolving this plugin in isolated worktrees.
+- `.agents/skills/self-improve`: Project-level contributor skill for safely evolving this plugin in isolated worktrees. It is never published to the plugin install directory.
 
 ## State and Data
 
@@ -71,7 +70,7 @@ Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}
 ```
 
-Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project`, `capabilities` (`dsh`, `claude`, `codex`, `agentapi`), `default_executor`, and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint). If the bundled `dist/ui/dashboard.html` is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` to override the HTML path during development.
+Opening a brand-new project with zero jobs returns an empty `jobs`/`batches` list plus `active_project`, so the UI shows a serene empty state instead of another project's history. The dashboard payload also includes top-level `active_project`, `capabilities` (`dsh`, `claude`, `codex`, `agentapi`), `default_executor`, and `projects` (`project_root`, `project_name`, `running`, `total`, `updated_at`), and each job carries `project_root`/`project_name`. Older `meta.json` files without `project_root` are backfilled from `worktree.repo_root`/`original_cwd`. Exactly two UI resources are served: `ui://geminiron/dashboard.html` (inline) and `ui://geminiron/side-panel.html` (the single **Agent Flow** `aux_pane` entrypoint); both read the same `dist/ui/dashboard.html` bundle and only the injected surface meta differs. If that bundle is absent, the server serves a placeholder. Set `GEMINIRON_DASHBOARD_HTML` to override the HTML path during development.
 
 ### Standalone Mode
 
@@ -79,7 +78,7 @@ The MCP server, Agent Flow dashboard, and Context & Usage monitor run without De
 
 ### Cockpit Mode
 
-The upgraded **Agent Flow** surface defaults to Cockpit mode: an Orb topology (AGY brain → workers → cross-engine review), a priority pulse with hotspot drill-down, verification-gate and changed-file cards, plus a **Context / Token Savings** tab with the live context meter, cache TTL countdown, and a brain-vs-local savings ledger. The unified side panel embeds the same component without duplicating the footer row, and its cockpit payload carries the full Context & Usage contract so the existing history, conversation switching, detailed component lists, alerts, cache list, and saved monitor settings remain available in the single surface.
+The upgraded **Agent Flow** surface defaults to Cockpit mode: an Orb topology (AGY brain → workers → cross-engine review), a priority pulse with hotspot drill-down, objective diff/review evidence and changed-file cards, plus a **Context / Token Savings** tab with the live context meter, cache TTL countdown, and a brain-vs-local savings ledger. The unified side panel embeds the same component without duplicating the footer row, and its cockpit payload carries the full Context & Usage contract so the existing history, conversation switching, detailed component lists, alerts, cache list, and saved monitor settings remain available in the single surface.
 
 Each orb uses one visual grammar across harnesses: a static 3D silhouette identifies the harness, the core logo identifies the model, dust-shell motion identifies the lifecycle, and colour plus clock identify health. `dsh` uses DeepSeek's cobalt/indigo family (`#4D6BFE`) so its harness and default DeepSeek model stay visually aligned without conflating a DeepSeek model running under another harness. The motion presets come from the MIT-licensed `thinking-orbs` engine; the static silhouettes, core logos, and shared executor identity live in `ui/src/orbFamily.ts` and `ui/src/executorRegistry.ts`.
 
@@ -207,9 +206,14 @@ npm run build:all                          # build dist/*.mjs and dist/ui/dashbo
 npm test                                   # run the complete node:test suite
 ./scripts/publish.sh                       # build, test, and sync to ~/.gemini/config/plugins/geminiron
 ./scripts/publish.sh --build-ui            # rebuild the ui/ bundle, run tests, sync
+./scripts/package-release.sh               # verify, then pack release/geminiron-v<version>.tar.gz
 ```
 
-`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`.
+`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`. It ships only the user-level `skills/` and never copies the project-level `.agents/` tree.
+
+`package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from `package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`, `assets/`, `rules/`, `skills/`, `dist/`) into `release/geminiron-v<version>.tar.gz`.
+
+`dist/` and `release/` are build outputs and stay untracked by Git; run `npm run build:all` (or `./scripts/publish.sh`) to regenerate them.
 
 Node.js **>= 18** is required. If `node` is not on `PATH`, use Antigravity's built-in Node; `dist/*.mjs` has zero runtime npm dependencies.
 

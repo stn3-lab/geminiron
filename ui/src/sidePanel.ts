@@ -1,4 +1,4 @@
-import type { GateStatus, Granularity, VerificationCheckStatus } from "./contract";
+import type { Granularity } from "./contract";
 import {
   escapeHtml,
   formatCost,
@@ -6,8 +6,6 @@ import {
   formatElapsedCompact,
   formatPercent,
   formatTokens,
-  gateLabel,
-  gateSymbol,
   reviewLabel,
 } from "./format";
 import {
@@ -186,85 +184,65 @@ function telemetryValues(job: Job): Record<string, string> {
   };
 }
 
-function checkLabel(check: { name: string; label: string }): string {
-  const label = (check.label || check.name).trim();
-  if (/[一-鿿]/.test(label)) return label;
-  const name = check.name.toLowerCase();
-  if (/test|unit|spec|pytest|vitest|jest/.test(name)) return t("side.detail.unit");
-  if (/type|tsc|mypy|pyright/.test(name)) return t("side.detail.typeCheck");
-  if (/build|bundle|compile/.test(name)) return t("side.detail.build");
-  if (/lint|format/.test(name)) return t("side.detail.lint");
-  if (/scope|diff|path/.test(name)) return t("side.detail.scope");
-  if (/review|cross/.test(name)) return t("side.detail.review");
-  return t("side.detail.checks");
+/**
+ * Objective verification evidence for the detail view.
+ *
+ * There is no verification checklist and no gate badge anymore: the backend no
+ * longer guesses `tests`/`typecheck`/`build` results from stdout. What a
+ * reviewer actually needs is the diff the job produced and, when dispatched,
+ * who reviewed it.
+ */
+function checksMarkup(job: Job): string {
+  const verification = job.verification;
+  if (!verification) return `<div class="detail-empty">${escapeHtml(t("side.detail.noVerification"))}</div>`;
+  const rows: string[] = [];
+  const scope = verification.diffScope;
+  if (scope) {
+    const outside = scope.outsideAllowedPaths;
+    const value = `${t("side.detail.filesCount", { n: formatCount(scope.filesChanged) })} · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`;
+    rows.push(
+      factRow(
+        t("side.detail.scope"),
+        value,
+        outside.length ? t("side.detail.outside", { paths: outside.join(", ") }) : "",
+        outside.length > 0,
+      ),
+    );
+  }
+  const review = verification.review;
+  if (review && review.status !== "not_required") {
+    const reviewer = review.reviewerExecutor || "AGY";
+    rows.push(
+      factRow(
+        t("side.detail.crossReview"),
+        `${reviewer} · ${reviewLabel(review.status)}`,
+        review.summary || "",
+      ),
+    );
+  } else {
+    rows.push(factRow(t("side.detail.crossReview"), t("side.detail.notCrossReviewed")));
+  }
+  if (!rows.length) return `<div class="detail-empty">${escapeHtml(t("side.detail.noChecks"))}</div>`;
+  return rows.join("");
 }
 
-function checkRow(
-  label: string,
-  status: VerificationCheckStatus | GateStatus,
-  value: string,
-  detail = "",
-): string {
+/** One neutral, factual row: no ✓/✕ verdict, only real evidence. */
+function factRow(label: string, value: string, detail = "", attention = false): string {
   const detailMark = detail
     ? `<span class="detail-check-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}</span>`
     : "";
   return `
-    <div class="detail-check" data-status="${status}">
-      <span class="detail-check-icon" aria-hidden="true">${gateSymbol(status)}</span>
+    <div class="detail-check" data-status="${attention ? "attention" : "fact"}">
+      <span class="detail-check-icon" aria-hidden="true">·</span>
       <span class="detail-check-label">${escapeHtml(label)}</span>
       <span class="detail-check-state">${escapeHtml(value)}</span>
       ${detailMark}
     </div>`;
 }
 
-function checksMarkup(job: Job): string {
-  const verification = job.verification;
-  if (!verification) return `<div class="detail-empty">${escapeHtml(t("side.detail.noVerification"))}</div>`;
-  const rows: string[] = [];
-  for (const check of verification.checks) {
-    if (check.status === "unknown") continue;
-    if (/scope|diff/i.test(check.name)) continue; // rendered structurally below
-    rows.push(checkRow(checkLabel(check), check.status, gateLabel(check.status), check.detail));
-  }
-  const scope = verification.diffScope;
-  if (scope) {
-    const outside = scope.outsideAllowedPaths;
-    const status = outside.length ? "warning" : "passed";
-    const value = `${t("side.detail.filesCount", { n: formatCount(scope.filesChanged) })} · +${formatCount(scope.insertions)} / -${formatCount(scope.deletions)}`;
-    rows.push(
-      checkRow(
-        t("side.detail.scope"),
-        status,
-        value,
-        outside.length ? t("side.detail.outside", { paths: outside.join(", ") }) : "",
-      ),
-    );
-  }
-  const review = verification.review;
-  if (review && review.status !== "not_required") {
-    const status =
-      review.status === "approved" ? "passed" : review.status === "changes_requested" ? "failed" : "warning";
-    const reviewer = review.reviewerExecutor || "AGY";
-    rows.push(
-      checkRow(
-        t("side.detail.crossReview"),
-        status,
-        `${reviewer} · ${reviewLabel(review.status)}`,
-        review.summary || "",
-      ),
-    );
-  } else {
-    rows.push(checkRow(t("side.detail.crossReview"), "unknown", t("side.detail.notCrossReviewed")));
-  }
-  if (!rows.length) return `<div class="detail-empty">${escapeHtml(t("side.detail.noChecks"))}</div>`;
-  return rows.join("");
-}
-
 function checksSignature(job: Job): string {
   const verification = job.verification;
   return JSON.stringify({
-    gate: verification?.gateStatus ?? null,
-    checks: verification?.checks ?? null,
     diff: verification?.diffScope ?? null,
     review: verification?.review ?? null,
   });
@@ -404,7 +382,7 @@ function overviewPanelMarkup(job: Job): string {
       </div>
     </section>
     <section class="detail-section">
-      <div class="detail-section-title">${escapeHtml(t("side.detail.verification"))}</div>
+      <div class="detail-section-title">${escapeHtml(t("side.detail.factsTitle"))}</div>
       <div class="detail-checks" data-detail-checks>${checksMarkup(job)}</div>
     </section>
     <section class="detail-section">

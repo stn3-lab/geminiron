@@ -110,6 +110,38 @@ export interface CockpitFailureDiagnostics {
   failure_detail: string | null;
 }
 
+/**
+ * Objective diff evidence for a job: how much changed and whether any path fell
+ * outside the caller's `allowed_paths`. Purely informational — it never gates a
+ * job or forces a verification state.
+ */
+export interface CockpitDiffScope {
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  outside_allowed_paths: string[];
+}
+
+function diffScopeFor(job: Dict): CockpitDiffScope {
+  const verification = isDict(job.verification) ? job.verification : {};
+  const scope = isDict(job.diff_scope)
+    ? job.diff_scope
+    : isDict(verification.diff_scope)
+      ? verification.diff_scope
+      : {};
+  return {
+    files_changed: asInt(scope.files_changed),
+    insertions: asInt(scope.insertions),
+    deletions: asInt(scope.deletions),
+    outside_allowed_paths: (Array.isArray(scope.outside_allowed_paths)
+      ? scope.outside_allowed_paths
+      : []
+    )
+      .map(String)
+      .filter(Boolean),
+  };
+}
+
 export interface CockpitTopologyAttempt {
   job_id: string;
   attempt_index: number;
@@ -119,7 +151,8 @@ export interface CockpitTopologyAttempt {
   model: string;
   orb_state: string;
   activity: string;
-  gate_status: string;
+  /** Objective diff facts; never a pass/fail verdict. */
+  diff_scope: CockpitDiffScope;
   diff_stat: string;
   summary_excerpt: string;
   elapsed_sec: number;
@@ -133,7 +166,7 @@ export interface CockpitTopologyAttempt {
   failure_detail: string | null;
 }
 
-export type CockpitAttentionCode = "failed" | "changes_requested" | "gate_failed" | null;
+export type CockpitAttentionCode = "failed" | "changes_requested" | null;
 export type CockpitAttentionResolvedBy =
   | "retry"
   | "downstream"
@@ -176,8 +209,8 @@ export interface CockpitTopologyNode {
   status: string;
   orb_state: string;
   activity: string;
-  gate_status: string;
-  checks: Dict[];
+  /** Objective diff facts; never a pass/fail verdict. */
+  diff_scope: CockpitDiffScope;
   review: Dict | null;
   changed_files: string[];
   changed_file_stats: Array<{ path: string; additions: number; deletions: number }>;
@@ -501,8 +534,6 @@ function jobWarning(
   }
   const idleState = statusText(job.idle_state);
   const status = statusText(job.status);
-  const verification = isDict(job.verification) ? job.verification : {};
-  const gateStatus = statusText(verification.gate_status ?? job.gate_status);
   const reviewStatus = reviewStatusFor(job);
   if (loopHealth === "warning") {
     return {
@@ -521,9 +552,6 @@ function jobWarning(
   }
   if (reviewStatus === "changes_requested" || reviewStatus === "rejected") {
     return { severity: "warning", message: "评审要求修改，需要处理反馈。" };
-  }
-  if (gateStatus === "failed" || gateStatus === "warning") {
-    return { severity: "warning", message: "验收项存在未通过或预警。" };
   }
   return null;
 }
@@ -810,7 +838,6 @@ function failureDiagnosticsFor(job: Dict): CockpitFailureDiagnostics {
 }
 
 function attemptFromJob(job: Dict, fallbackIndex: number): CockpitTopologyAttempt {
-  const verification = isDict(job.verification) ? job.verification : {};
   const attemptIndex = asNumber(job.attempt_index, Number.NaN);
   return {
     job_id: asString(job.job_id),
@@ -821,7 +848,7 @@ function attemptFromJob(job: Dict, fallbackIndex: number): CockpitTopologyAttemp
     model: asString(job.resolved_model),
     orb_state: asString(job.orb_state, "queued"),
     activity: asString(job.activity_label) || asString(job.stage),
-    gate_status: asString(verification.gate_status, "unverified"),
+    diff_scope: diffScopeFor(job),
     diff_stat: asString(job.diff_stat),
     summary_excerpt: asString(job.summary_preview),
     elapsed_sec: asNumber(job.elapsed_sec),
@@ -849,7 +876,6 @@ function nodeFromJob(
   } = {},
 ): CockpitTopologyNode {
   const role = statusText(job.role);
-  const verification = isDict(job.verification) ? job.verification : {};
   return {
     id: overrides.id || asString(job.job_id),
     kind: role === "reviewer" ? "reviewer" : "worker",
@@ -873,8 +899,7 @@ function nodeFromJob(
     status: statusText(job.status) || "unknown",
     orb_state: asString(job.orb_state, "queued"),
     activity: asString(job.activity_label) || asString(job.stage),
-    gate_status: asString(verification.gate_status, "unverified"),
-    checks: Array.isArray(verification.checks) ? verification.checks : [],
+    diff_scope: diffScopeFor(job),
     review: reviewInfo(job),
     changed_files: Array.isArray(job.changed_files) ? job.changed_files.map(String) : [],
     changed_file_stats: changedFileStats(job),
@@ -939,8 +964,7 @@ function brainNode(
     status,
     orb_state: orbState,
     activity,
-    gate_status: "unverified",
-    checks: [],
+    diff_scope: { files_changed: 0, insertions: 0, deletions: 0, outside_allowed_paths: [] },
     review: null,
     changed_files: [],
     changed_file_stats: [],
@@ -1012,12 +1036,13 @@ function reviewStatusFor(job: Dict): string {
   return statusText(review.status);
 }
 
-function gateStatusFor(job: Dict): string {
-  const verification = isDict(job.verification) ? job.verification : {};
-  return statusText(verification.gate_status ?? job.gate_status);
-}
-
-/** Attention code for a job that failed / requested changes / failed its gate. */
+/**
+ * Attention code for a job that failed or whose review requested changes.
+ *
+ * There is deliberately no `gate_failed` code: verification is evidence, not a
+ * mandatory pass/fail gate, so a job is never escalated purely because a
+ * heuristic check flipped.
+ */
 function failureCodeFor(job: Dict): CockpitAttentionCode {
   if (FAILED_ATTENTION_STATUSES.has(statusText(job.status))) {
     return "failed";
@@ -1026,13 +1051,10 @@ function failureCodeFor(job: Dict): CockpitAttentionCode {
   if (review === "changes_requested" || review === "rejected") {
     return "changes_requested";
   }
-  if (gateStatusFor(job) === "failed") {
-    return "gate_failed";
-  }
   return null;
 }
 
-/** A completed attempt whose review/gate did not block. */
+/** A completed attempt whose exit code and review did not block. */
 function isCleanTerminal(job: Dict): boolean {
   if (statusText(job.status) !== "completed") {
     return false;
@@ -1045,7 +1067,7 @@ function isCleanTerminal(job: Dict): boolean {
   if (review === "changes_requested" || review === "rejected") {
     return false;
   }
-  return gateStatusFor(job) !== "failed";
+  return true;
 }
 
 function attentionTimestamp(job: Dict, fallback: number): number {

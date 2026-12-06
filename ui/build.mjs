@@ -1,13 +1,15 @@
 import { build } from "esbuild";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const distUi = path.resolve(root, "..", "dist", "ui");
 const dashboardPath = path.join(distUi, "dashboard.html");
-const sidePanelPath = path.join(distUi, "side-panel.html");
 const widgetPath = path.join(distUi, "cockpit-widget.js");
+// Retired duplicate artifact: both UI URIs read dashboard.html now. Remove any
+// leftover from an older checkout so publish never ships it again.
+const legacySidePanelPath = path.join(distUi, "side-panel.html");
 const MIB = 1024 * 1024;
 
 const inlineCss = {
@@ -146,32 +148,27 @@ if (/https?:\/\/[^"')\s]+\.(css|js)(\?|["')]|$)/i.test(widgetCode)) {
 }
 
 await mkdir(distUi, { recursive: true });
+await rm(legacySidePanelPath, { force: true });
+// Both `ui://geminiron/dashboard.html` and `ui://geminiron/side-panel.html` are
+// served from this single artifact; the surface is chosen at runtime from the
+// injected `agent-flow-surface` meta tag, so no duplicate HTML is written.
 await writeFile(dashboardPath, html, "utf8");
-// The host maps `ui://geminiron/side-panel.html`; keeping an identical artifact
-// makes the published dist self-describing and lets size checks cover both URIs.
-await writeFile(sidePanelPath, html, "utf8");
 await writeFile(widgetPath, `${widgetCode}\n`, "utf8");
 
 const dashboardBytes = (await stat(dashboardPath)).size;
-const sidePanelBytes = (await stat(sidePanelPath)).size;
 const widgetBytes = (await stat(widgetPath)).size;
 
 console.log(`Built dist/ui/dashboard.html: ${dashboardBytes} bytes (${(dashboardBytes / 1024).toFixed(1)} KiB).`);
-console.log(`Built dist/ui/side-panel.html: ${sidePanelBytes} bytes (${(sidePanelBytes / 1024).toFixed(1)} KiB).`);
 console.log(`Built dist/ui/cockpit-widget.js: ${widgetBytes} bytes (${(widgetBytes / 1024).toFixed(1)} KiB).`);
 
 if (dashboardBytes >= MIB) {
   problems.push(`dist/ui/dashboard.html is ${dashboardBytes} bytes (must be strictly below 1 MiB / ${MIB})`);
-}
-if (sidePanelBytes >= MIB) {
-  problems.push(`dist/ui/side-panel.html is ${sidePanelBytes} bytes (must be strictly below 1 MiB / ${MIB})`);
 }
 
 if (problems.length) {
   for (const problem of problems) console.error(`VALIDATION ERROR: ${problem}`);
   process.exitCode = 1;
 } else {
-  console.log("Both bundles have no external scripts/styles.");
+  console.log("Dashboard bundle has no external scripts/styles.");
   console.log(`dashboard.html is ${MIB - dashboardBytes} bytes under the 1 MiB ceiling.`);
-  console.log(`side-panel.html is ${MIB - sidePanelBytes} bytes under the 1 MiB ceiling.`);
 }

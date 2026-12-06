@@ -8,15 +8,12 @@ import {
 import { AGY_ROOT_ID, buildFlowGraph, mountFlowRouter } from "./flow";
 import type { FlowEdge, FlowNode, FlowRouter } from "./flow";
 import type {
-  GateStatus,
   Granularity,
   HealthSummary,
   LoopHealth,
   ReviewInfo,
   Surface,
   Telemetry,
-  VerificationCheck,
-  VerificationCheckStatus,
   VerificationInfo,
 } from "./contract";
 import {
@@ -24,12 +21,11 @@ import {
   escapeHtml,
   formatCount,
   formatElapsed,
+  diffScopeSummary,
   formatPercent,
   formatTokens,
-  gateLabel,
-  gateSymbol,
   normalizeRate,
-  verificationChips,
+  reviewSummary,
 } from "./format";
 import {
   jobElapsed,
@@ -107,7 +103,6 @@ interface MountedNode {
   orb: HTMLCanvasElement | null;
   statusEl: HTMLElement | null;
   metaEl: HTMLElement | null;
-  gateEl: HTMLElement | null;
   loopEl: HTMLElement | null;
 }
 
@@ -356,56 +351,9 @@ function normalizeTelemetry(value: unknown): Telemetry | null {
   };
 }
 
-function normalizeCheckStatus(value: unknown): VerificationCheckStatus {
-  const status = asString(value).trim().toLowerCase();
-  if (status === "passed" || status === "failed" || status === "warning" || status === "skipped") {
-    return status;
-  }
-  if (status === "pass" || status === "ok" || status === "success") return "passed";
-  if (status === "fail" || status === "error") return "failed";
-  if (status === "warn") return "warning";
-  return "unknown";
-}
-
-function normalizeGateStatus(value: unknown, checks: readonly VerificationCheck[]): GateStatus {
-  const status = asString(value).trim().toLowerCase();
-  if (
-    status === "passed" ||
-    status === "warning" ||
-    status === "failed" ||
-    status === "pending" ||
-    status === "unverified"
-  ) {
-    return status;
-  }
-  if (checks.some((check) => check.status === "failed")) return "failed";
-  if (checks.some((check) => check.status === "warning")) return "warning";
-  if (checks.length && checks.every((check) => check.status === "passed" || check.status === "skipped")) {
-    return "passed";
-  }
-  // A completed job whose checklist never ran is "unverified", not a scary
-  // "pending" gate. The Side Panel renders this as a calm neutral state.
-  if (checks.length && checks.every((check) => check.status === "unknown")) return "unverified";
-  return "pending";
-}
-
 function normalizeVerification(value: unknown): VerificationInfo | null {
   const verification = asRecord(value);
   if (Object.keys(verification).length === 0) return null;
-  const checks = asArray(verification.checks)
-    .map((entry): VerificationCheck | null => {
-      const check = asRecord(entry);
-      const name = asString(first(check.name, check.key, check.id));
-      const label = asString(first(check.label, check.title), name);
-      if (!name && !label) return null;
-      return {
-        name: name || label,
-        label: label || name,
-        status: normalizeCheckStatus(first(check.status, check.state)),
-        detail: asString(first(check.detail, check.message, check.description)),
-      };
-    })
-    .filter((check): check is VerificationCheck => check !== null);
   const diff = asRecord(verification.diff_scope ?? verification.diffScope);
   const diffScope = Object.keys(diff).length
     ? {
@@ -438,10 +386,9 @@ function normalizeVerification(value: unknown): VerificationInfo | null {
       }
     : null;
   return {
-    gateStatus: normalizeGateStatus(first(verification.gate_status, verification.gateStatus), checks),
-    checks,
     diffScope,
     review: normalizedReview,
+    outsideAllowedPaths: diffScope?.outsideAllowedPaths ?? [],
   };
 }
 
@@ -468,16 +415,6 @@ function normalizeHealthSummary(value: unknown): HealthSummary | null {
     totalTurns: asNumber(first(health.total_turns, health.totalTurns)) ?? 0,
     totalErrors: asNumber(first(health.total_errors, health.totalErrors)) ?? 0,
     costUsd: asNumber(first(health.cost_usd, health.costUsd)),
-    gatePassedJobs: asNumber(first(health.gate_passed_jobs, health.gatePassedJobs)) ?? 0,
-    gateWarningJobs: asNumber(first(health.gate_warning_jobs, health.gateWarningJobs)) ?? 0,
-    gateFailedJobs: asNumber(first(health.gate_failed_jobs, health.gateFailedJobs)) ?? 0,
-    gateUnverifiedJobs:
-      asNumber(first(health.gate_unverified_jobs, health.gateUnverifiedJobs)) ?? 0,
-    gateVerifiedTotal:
-      asNumber(first(health.gate_verified_total, health.gateVerifiedTotal)) ??
-      (asNumber(first(health.gate_passed_jobs, health.gatePassedJobs)) ?? 0) +
-        (asNumber(first(health.gate_warning_jobs, health.gateWarningJobs)) ?? 0) +
-        (asNumber(first(health.gate_failed_jobs, health.gateFailedJobs)) ?? 0),
     hotspotJobId: asString(first(health.hotspot_job_id, health.hotspotJobId)) || null,
     hotspotReason: asString(first(health.hotspot_reason, health.hotspotReason)) || null,
   };
@@ -499,10 +436,6 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
   let costUsd: number | null = null;
   let warningJobs = 0;
   let loopTrippedJobs = 0;
-  let gatePassedJobs = 0;
-  let gateWarningJobs = 0;
-  let gateFailedJobs = 0;
-  let gateUnverifiedJobs = 0;
   let hotspotJobId: string | null = null;
   let hotspotReason: string | null = null;
   for (const job of jobs) {
@@ -525,10 +458,6 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
         job.loopWarningReason ||
         (job.loopHealth === "tripped" ? t("main.loopTripped") : t("main.loopWarning"));
     }
-    if (job.verification?.gateStatus === "passed") gatePassedJobs += 1;
-    if (job.verification?.gateStatus === "warning") gateWarningJobs += 1;
-    if (job.verification?.gateStatus === "failed") gateFailedJobs += 1;
-    if (job.verification?.gateStatus === "unverified") gateUnverifiedJobs += 1;
   }
   const cacheDenominator = cachedInputTokens + netNewInputTokens;
   return {
@@ -548,11 +477,6 @@ function deriveHealthSummary(jobs: readonly Job[]): HealthSummary | null {
     totalTurns,
     totalErrors,
     costUsd,
-    gatePassedJobs,
-    gateWarningJobs,
-    gateFailedJobs,
-    gateUnverifiedJobs,
-    gateVerifiedTotal: gatePassedJobs + gateWarningJobs + gateFailedJobs,
     hotspotJobId,
     hotspotReason,
   };
@@ -1225,21 +1149,12 @@ function originMarkup(nodes: readonly FlowNode<Job>[]): string {
     </div>`;
 }
 
-function inlineGateState(job: Job): GateStatus | null {
-  if (statusKind(job.status) !== "done" || !job.verification) return null;
-  return job.verification.gateStatus;
-}
-
 function workerCardMarkup(node: FlowNode<Job>): string {
   const job = node.latest;
   const kind = statusKind(job.status);
   const idleState = job.idleState ?? deriveIdleState(job.status, node.idleSec, null);
   const title = jobTitle(job);
   const stateClass = job.orbState.replaceAll("_", "-");
-  const gate = inlineGateState(job);
-  const gateMarkup = gate
-    ? `<span class="pill-gate is-${gate}" data-pill-gate title="${escapeHtml(t("main.verificationTitle", { status: gateLabel(gate) }))}">${gateSymbol(gate)}</span>`
-    : `<span class="pill-gate" data-pill-gate hidden></span>`;
   const loopMarkup =
     job.loopHealth === "ok"
       ? `<span class="pill-loop" data-pill-loop hidden></span>`
@@ -1253,7 +1168,7 @@ function workerCardMarkup(node: FlowNode<Job>): string {
         <span class="pill-status mono"><i class="status-dot" aria-hidden="true"></i><span data-pill-status-text>${escapeHtml(orbStatusLabel(job))}</span></span>
         <span class="pill-meta mono"><span data-pill-vendor>${escapeHtml(vendorLabel(job.vendor))}</span><span class="pill-sep" aria-hidden="true"> · </span><span data-live-elapsed="node:${escapeHtml(node.id)}">${escapeHtml(formatElapsed(nodeElapsed(node)))}</span></span>
       </div>
-      <span class="pill-flags">${gateMarkup}${loopMarkup}</span>
+      <span class="pill-flags">${loopMarkup}</span>
     </article>`;
 }
 
@@ -1322,27 +1237,24 @@ function crossReviewMarkup(job: Job): string {
   return `<button class="drawer-action" type="button" data-request-review="${escapeHtml(job.id)}" ${busy ? "disabled" : ""}>${busy ? t("main.drawer.requesting") : t("main.drawer.crossReview")}</button>`;
 }
 
-function drawerGateChipsMarkup(job: Job): string {
-  return (
-    verificationChips(job.verification)
-      .map(
-        (chip) =>
-          `<span class="gate-chip is-${chip.status}" title="${escapeHtml(chip.label)} · ${escapeHtml(gateLabel(chip.status))}"><i aria-hidden="true">${gateSymbol(chip.status)}</i>${escapeHtml(chip.label)}</span>`,
-      )
-      .join("") ||
-    `<span class="gate-chip is-muted"><i aria-hidden="true">–</i>${escapeHtml(t("main.drawer.noGate"))}</span>`
-  );
+/** Objective diff facts + optional review linkage — never a pass/fail badge. */
+function drawerFactsMarkup(job: Job): string {
+  const scope = diffScopeSummary(job.verification);
+  const review = reviewSummary(job.verification);
+  const facts = [
+    scope ? `<span class="drawer-fact" data-drawer-scope>${escapeHtml(scope)}</span>` : "",
+    review ? `<span class="drawer-fact" data-drawer-review>${escapeHtml(review)}</span>` : "",
+  ].filter(Boolean);
+  return facts.join("");
 }
 
 function drawerHealthMarkup(job: Job): string {
   const telemetry = job.telemetry;
-  const gate = job.verification?.gateStatus;
-  const chips = drawerGateChipsMarkup(job);
+  const facts = drawerFactsMarkup(job);
   return `
     <section class="drawer-section drawer-health" data-drawer-health>
       <div class="drawer-health-head">
-        <span class="section-label">Health &amp; Verification</span>
-        <span class="gate-status${gate ? ` is-${gate}` : ""}" data-drawer-gate${gate ? "" : " hidden"}>${gate ? `${gateSymbol(gate)} ${escapeHtml(gateLabel(gate))}` : ""}</span>
+        <span class="section-label">Health &amp; Evidence</span>
       </div>
       <div class="drawer-health-grid mono">
         <div><span>Tokens</span><strong data-drawer-tel="tokens">${telemetry?.hasData ? formatTokens(telemetry.totalTokens) : "—"}</strong></div>
@@ -1350,7 +1262,7 @@ function drawerHealthMarkup(job: Job): string {
         <div><span>Turns</span><strong data-drawer-tel="turns">${telemetry?.hasData ? formatCount(telemetry.turns) : "—"}</strong></div>
         <div><span>Errors</span><strong data-drawer-tel="errors">${telemetry?.hasData ? formatCount(telemetry.totalErrors) : "—"}</strong></div>
       </div>
-      <div class="drawer-gatechips" data-drawer-gatechips>${chips}</div>
+      <div class="drawer-facts" data-drawer-facts>${facts}</div>
       <div class="drawer-loop ${job.loopHealth === "tripped" ? "is-tripped" : "is-warning"}" data-drawer-loop ${job.loopHealth === "ok" ? "hidden" : ""}>${escapeHtml(job.loopWarningReason || (job.loopHealth === "tripped" ? t("main.loopTripped") : t("main.loopWarning")))}</div>
     </section>`;
 }
@@ -1594,18 +1506,6 @@ function applyNodeState(node: FlowNode<Job>): void {
   setText(mounted.statusEl, orbStatusLabel(job));
   if (mounted.metaEl) setText(mounted.metaEl, vendorLabel(job.vendor));
   setText(element.querySelector<HTMLElement>("[data-live-elapsed]"), formatElapsed(nodeElapsed(node)));
-  const gate = inlineGateState(job);
-  if (mounted.gateEl) {
-    mounted.gateEl.hidden = !gate;
-    mounted.gateEl.className = gate ? `pill-gate is-${gate}` : "pill-gate";
-    mounted.gateEl.textContent = gate ? gateSymbol(gate) : "";
-    if (gate) {
-      mounted.gateEl.setAttribute(
-        "title",
-        t("main.verificationTitle", { status: gateLabel(gate) }),
-      );
-    }
-  }
   if (mounted.loopEl) {
     mounted.loopEl.hidden = job.loopHealth === "ok";
     mounted.loopEl.className =
@@ -1649,7 +1549,6 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       orb: origin.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
       statusEl: null,
       metaEl: null,
-      gateEl: null,
       loopEl: null,
     });
   }
@@ -1662,7 +1561,6 @@ function rebuildStage(stage: HTMLElement, nodes: readonly FlowNode<Job>[]): void
       orb: card.querySelector<HTMLCanvasElement>("canvas[data-orb]"),
       statusEl: card.querySelector<HTMLElement>("[data-pill-status-text]"),
       metaEl: card.querySelector<HTMLElement>("[data-pill-vendor]"),
-      gateEl: card.querySelector<HTMLElement>("[data-pill-gate]"),
       loopEl: card.querySelector<HTMLElement>("[data-pill-loop]"),
     });
   }
@@ -1745,16 +1643,9 @@ function renderDrawer(): void {
       drawer.querySelector('[data-drawer-tel="errors"]'),
       telemetry?.hasData ? formatCount(telemetry.totalErrors) : "—",
     );
-    const gate = job.verification?.gateStatus;
-    const gateEl = drawer.querySelector<HTMLElement>("[data-drawer-gate]");
-    if (gateEl) {
-      gateEl.hidden = !gate;
-      gateEl.className = gate ? `gate-status is-${gate}` : "gate-status";
-      setText(gateEl, gate ? `${gateSymbol(gate)} ${gateLabel(gate)}` : "");
-    }
-    const chipsHtml = drawerGateChipsMarkup(job);
-    const chipsEl = drawer.querySelector<HTMLElement>("[data-drawer-gatechips]");
-    if (chipsEl && chipsEl.innerHTML !== chipsHtml) chipsEl.innerHTML = chipsHtml;
+    const factsHtml = drawerFactsMarkup(job);
+    const chipsEl = drawer.querySelector<HTMLElement>("[data-drawer-facts]");
+    if (chipsEl && chipsEl.innerHTML !== factsHtml) chipsEl.innerHTML = factsHtml;
     const loopEl = drawer.querySelector<HTMLElement>("[data-drawer-loop]");
     if (loopEl) {
       loopEl.hidden = job.loopHealth === "ok";

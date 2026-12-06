@@ -229,7 +229,6 @@ test("review.cross_reviewed is the only source of the cross-review label", () =>
           exit_code: 0,
           task_title: "同引擎复核",
           verification: {
-            gate_status: "passed",
             review: { status: "approved", reviewer_executor: "claude", cross_reviewed: false },
           },
         },
@@ -252,7 +251,6 @@ test("review.cross_reviewed is the only source of the cross-review label", () =>
           exit_code: 0,
           task_title: "跨引擎复核",
           verification: {
-            gate_status: "passed",
             review: { status: "approved", reviewer_executor: "codex", cross_reviewed: true },
           },
         },
@@ -262,6 +260,88 @@ test("review.cross_reviewed is the only source of the cross-review label", () =>
   const crossNode = crossEngine.nodes.find((node) => node.jobId === "cross-engine");
   assert.equal(crossNode?.review?.crossReviewed, true);
   assert.equal(crossEngine.nodes.find((node) => node.id === "review")?.title, "跨引擎审查");
+});
+
+test("verification payload is objective evidence only, with no gate state machine", () => {
+  const state = normalizeCockpitState({
+    priority_state: "done",
+    dashboard: {
+      jobs: [
+        {
+          job_id: "evidence",
+          executor: "codex",
+          status: "completed",
+          exit_code: 0,
+          task_title: "客观证据",
+          verification: {
+            // Even if a legacy sender still emits gate fields, the normalizer
+            // must not resurface them as badges.
+            gate_status: "warning",
+            checks: [{ name: "tests", label: "单测", status: "warning" }],
+            diff_scope: {
+              files_changed: 2,
+              insertions: 9,
+              deletions: 3,
+              outside_allowed_paths: ["docs/x.md"],
+            },
+          },
+        },
+      ],
+    },
+  });
+  const node = state.nodes.find((candidate) => candidate.jobId === "evidence");
+  assert.ok(node);
+  assert.equal("gateStatus" in (node as object), false);
+  assert.equal("gates" in (node as object), false);
+  for (const attempt of node?.attempts ?? []) {
+    assert.equal("gateStatus" in (attempt as object), false);
+    assert.equal("gates" in (attempt as object), false);
+  }
+  assert.equal(state.lifecycle, "done");
+  assert.doesNotMatch(state.pulseText, /门禁提醒/);
+});
+
+test("changes_requested review surfaces the reviewer summary, not a scope hint", () => {
+  // `src/telemetry.ts` emits `changes_requested`; `rejected` is only the
+  // frontend alias. Both must carry the reviewer's own words.
+  for (const status of ["changes_requested", "rejected"]) {
+    const state = normalizeCockpitState({
+      priority_state: "done",
+      dashboard: {
+        jobs: [
+          {
+            job_id: `impl-${status}`,
+            executor: "dsh",
+            status: "completed",
+            exit_code: 0,
+            task_title: "退款冲正",
+            verification: {
+              diff_scope: {
+                files_changed: 1,
+                insertions: 4,
+                deletions: 2,
+                outside_allowed_paths: [],
+              },
+              review: {
+                status,
+                reviewer_executor: "codex",
+                cross_reviewed: true,
+                summary: "冲正顺序反了，负数退款会重复入账。",
+              },
+            },
+          },
+        ],
+      },
+    });
+    const node = state.nodes.find((candidate) => candidate.jobId === `impl-${status}`);
+    assert.ok(node, `missing node for ${status}`);
+    assert.equal(node?.review?.status, "rejected");
+    // `reviewDetailText()` feeds the node activity: the reviewer's own summary
+    // wins over any synthetic scope hint.
+    assert.match(node?.activity ?? "", /冲正顺序反了/);
+    assert.doesNotMatch(node?.activity ?? "", /改动范围超出预期目录/);
+    assert.equal(node?.activity, "审查打回：冲正顺序反了，负数退款会重复入账。");
+  }
 });
 
 test("changed_file_stats alone still yields real per-file additions/deletions", () => {
@@ -329,7 +409,7 @@ test("B2 frontend fallback folds retried loop-guard chains", () => {
           created_at: 3,
           finished_at: 4,
           task_title: "loop retry",
-          verification: { gate_status: "passed", review: { status: "approved" } },
+          verification: { review: { status: "approved" } },
         },
       ],
     },

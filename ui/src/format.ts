@@ -1,32 +1,5 @@
-import type {
-  GateStatus,
-  ReviewStatus,
-  Telemetry,
-  VerificationCheckStatus,
-  VerificationInfo,
-} from "./contract";
+import type { ReviewStatus, Telemetry, VerificationInfo } from "./contract";
 import { t } from "./i18n";
-
-export interface GateChip {
-  key: string;
-  label: string;
-  status: VerificationCheckStatus | GateStatus;
-}
-
-const GATE_ORDER = ["unit", "type", "build", "scope", "review"] as const;
-type GateKey = (typeof GATE_ORDER)[number];
-
-function gateKeyLabel(key: GateKey): string {
-  return t(`format.gate${key.charAt(0).toUpperCase()}${key.slice(1)}`);
-}
-
-const GATE_MATCHERS: Record<GateKey, RegExp> = {
-  unit: /unit|test|pytest|vitest|jest|spec|单测|测试/i,
-  type: /type|tsc|mypy|pyright|类型/i,
-  build: /build|bundle|compile|构建/i,
-  scope: /scope|path|diff|range|范围/i,
-  review: /review|cross|审查|评审/i,
-};
 
 export function escapeHtml(value: string): string {
   return value
@@ -116,24 +89,6 @@ export function telemetrySummary(telemetry: Telemetry | null): string {
   });
 }
 
-export function gateSymbol(status: VerificationCheckStatus | GateStatus): string {
-  if (status === "passed") return "✓";
-  if (status === "failed") return "✕";
-  if (status === "warning") return "!";
-  if (status === "pending") return "·";
-  return "–";
-}
-
-export function gateLabel(status: VerificationCheckStatus | GateStatus): string {
-  if (status === "passed") return t("format.gate.passed");
-  if (status === "failed") return t("format.gate.failed");
-  if (status === "warning") return t("format.gate.warning");
-  if (status === "skipped") return t("format.gate.skipped");
-  if (status === "pending") return t("format.gate.pending");
-  if (status === "unverified") return t("format.gate.unverified");
-  return t("format.gate.unknown");
-}
-
 export function reviewLabel(status: ReviewStatus): string {
   if (status === "approved") return t("format.review.approved");
   if (status === "changes_requested") return t("format.review.changesRequested");
@@ -141,51 +96,30 @@ export function reviewLabel(status: ReviewStatus): string {
   return t("format.review.none");
 }
 
-function normalizedCheckStatus(value: string): VerificationCheckStatus {
-  if (value === "passed" || value === "failed" || value === "warning" || value === "skipped") return value;
-  return "unknown";
+/**
+ * One-line, factual diff summary for a job: how many files changed, how many
+ * lines were added/removed, and whether anything landed outside the caller's
+ * allowed paths. Never a pass/fail verdict.
+ */
+export function diffScopeSummary(verification: VerificationInfo | null): string {
+  const scope = verification?.diffScope;
+  if (!scope) return "";
+  const files = formatCount(scope.filesChanged);
+  const outside = scope.outsideAllowedPaths.length
+    ? t("format.outsideScope", { paths: scope.outsideAllowedPaths.slice(0, 3).join(", ") })
+    : "";
+  return t("format.diffScope", {
+    files,
+    insertions: formatCount(scope.insertions),
+    deletions: formatCount(scope.deletions),
+    outside,
+  });
 }
 
-/**
- * Collapse a verification payload into the five gate chips used by the compact
- * task rows. Known checks win; scope/review are synthesized when the backend
- * only supplied structured diff/review data.
- */
-export function verificationChips(verification: VerificationInfo | null, limit = 5): GateChip[] {
-  if (!verification) return [];
-  const byKey = new Map<GateKey, GateChip>();
-  for (const check of verification.checks) {
-    const match = GATE_ORDER.find(
-      (key) => GATE_MATCHERS[key].test(check.name) || GATE_MATCHERS[key].test(check.label),
-    );
-    const key = match ?? `check:${check.name || check.label}`;
-    if (byKey.has(key as GateKey)) continue;
-    byKey.set(key as GateKey, {
-      key,
-      label: match ? gateKeyLabel(match) : (check.label || check.name).slice(0, 6),
-      status: normalizedCheckStatus(check.status),
-    });
-  }
-  if (!byKey.has("scope") && verification.diffScope) {
-    byKey.set("scope", {
-      key: "scope",
-      label: gateKeyLabel("scope"),
-      status: verification.diffScope.outsideAllowedPaths.length ? "warning" : "passed",
-    });
-  }
-  if (!byKey.has("review") && verification.review && verification.review.status !== "not_required") {
-    const status =
-      verification.review.status === "approved"
-        ? "passed"
-        : verification.review.status === "changes_requested"
-          ? "failed"
-          : "warning";
-    byKey.set("review", { key: "review", label: gateKeyLabel("review"), status });
-  }
-  const ordered = [...byKey.values()].sort((left, right) => {
-    const leftIndex = GATE_ORDER.indexOf(left.key as GateKey);
-    const rightIndex = GATE_ORDER.indexOf(right.key as GateKey);
-    return (leftIndex === -1 ? 99 : leftIndex) - (rightIndex === -1 ? 99 : rightIndex);
-  });
-  return ordered.slice(0, limit);
+/** Reviewer engine + verdict, or "" when no review was linked. */
+export function reviewSummary(verification: VerificationInfo | null): string {
+  const review = verification?.review;
+  if (!review || review.status === "not_required") return "";
+  const reviewer = review.reviewerExecutor || "AGY";
+  return `${reviewer} · ${reviewLabel(review.status)}`;
 }

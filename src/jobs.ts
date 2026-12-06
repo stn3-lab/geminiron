@@ -1031,6 +1031,73 @@ function safeDiffSummary(cwd: string, includeDiff = false, maxLines = 250, cache
   return git_ops.getDiffSummary(cwd, includeDiff, maxLines, cacheTtlMs) as Dict;
 }
 
+/**
+ * Fall back to the diff evidence persisted by an older install.
+ *
+ * Newer builds recompute the diff from Git, but a `meta.json` written before
+ * that change may still be the only surviving record (workspace deleted,
+ * worktree cleaned). A live Git diff always wins; this only fills in when Git
+ * produced nothing, so a real finished diff is never reported as zero bytes.
+ */
+function withPersistedDiffEvidence(diffScope: telemetry.DiffScope, meta: Dict): telemetry.DiffScope {
+  if (diffScope.files_changed > 0 || diffScope.insertions > 0 || diffScope.deletions > 0) {
+    return diffScope;
+  }
+  const verification = isDict(meta.verification) ? meta.verification : {};
+  const raw = isDict(verification.diff_scope)
+    ? verification.diff_scope
+    : isDict(meta.diff_scope)
+      ? meta.diff_scope
+      : null;
+  if (raw === null) {
+    return diffScope;
+  }
+  const filesChanged = Math.max(0, Math.trunc(Number(raw.files_changed) || 0));
+  const insertions = Math.max(0, Math.trunc(Number(raw.insertions) || 0));
+  const deletions = Math.max(0, Math.trunc(Number(raw.deletions) || 0));
+  const outside = (Array.isArray(raw.outside_allowed_paths) ? raw.outside_allowed_paths : [])
+    .map(String)
+    .filter(Boolean);
+  if (filesChanged === 0 && insertions === 0 && deletions === 0 && outside.length === 0) {
+    return diffScope;
+  }
+  return {
+    files_changed: filesChanged,
+    insertions,
+    deletions,
+    outside_allowed_paths: outside,
+  };
+}
+
+/**
+ * Fall back to the cross-engine review linkage persisted by an older install.
+ *
+ * `computeReview()` is authoritative while the reviewer job still exists; this
+ * only echoes a legacy `verification.review` block when no live candidate is
+ * found, so "who reviewed whom" is never silently erased for archived jobs.
+ */
+function withPersistedReview(review: Dict, meta: Dict): Dict {
+  if (review.status !== "not_required") {
+    return review;
+  }
+  const verification = isDict(meta.verification) ? meta.verification : {};
+  const persisted = isDict(verification.review) ? verification.review : null;
+  if (persisted === null) {
+    return review;
+  }
+  const status = typeof persisted.status === "string" ? persisted.status : "";
+  if (!status || status === "not_required" || status === "none") {
+    return review;
+  }
+  return {
+    status,
+    cross_reviewed: persisted.cross_reviewed === true,
+    reviewer_job_id: persisted.reviewer_job_id ?? null,
+    reviewer_executor: persisted.reviewer_executor ?? null,
+    summary: typeof persisted.summary === "string" ? persisted.summary : null,
+  };
+}
+
 function resolvedTelemetry(meta: Dict, stdoutPath: string): Dict {
   const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
   if (analysis.telemetry.has_data === true || !isDict(meta.telemetry)) {
@@ -2948,7 +3015,6 @@ export class JobManager {
     const stdoutPath = String(meta.stdout_path);
     const stderrPath = String(meta.stderr_path);
     const lastMsgPath = String(meta.last_msg_path);
-    const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
     const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealthRaw, loopWarningRaw] = telemetry.evaluateLoopHealth(tele, {
       status: meta.status ?? null,
@@ -3076,17 +3142,17 @@ export class JobManager {
           conciseFailureDetail(stderrTail) ??
           null;
 
-    const diffScope = telemetry.buildDiffScope(changedFiles, changedFilesCount, diffStat, meta.allowed_paths ?? null);
-    const checks = telemetry.buildChecks(analysis.checks, summaryPreview);
-    const review = telemetry.computeReview(meta, options.peers ?? []);
+    const diffScope = withPersistedDiffEvidence(
+      telemetry.buildDiffScope(changedFiles, changedFilesCount, diffStat, meta.allowed_paths ?? null),
+      meta,
+    );
+    const review = withPersistedReview(
+      telemetry.computeReview(meta, options.peers ?? []),
+      meta,
+    );
     const verification = telemetry.buildVerification({
-      checks,
       diffScope,
       review,
-      status: meta.status ?? null,
-      role: meta.role ?? null,
-      mode: meta.mode ?? null,
-      loopHealth,
     });
 
     return {
@@ -3920,7 +3986,6 @@ export class JobManager {
     const [truncatedMsg, msgTruncated] = truncateText(fullMsg, 6000);
     fullMsg = truncatedMsg;
 
-    const analysis = telemetry.analyzeStdout(stdoutPath, meta.executor ?? null);
     const tele = resolvedTelemetry(meta, stdoutPath);
     const [loopHealth, loopWarningBase] = telemetry.evaluateLoopHealth(tele, {
       status: meta.status ?? null,
@@ -3945,13 +4010,8 @@ export class JobManager {
       }
     }
     const verification = telemetry.buildVerification({
-      checks: telemetry.buildChecks(analysis.checks, fullMsg),
-      diffScope,
-      review: telemetry.computeReview(meta, this.loadAllMetas()),
-      status: meta.status ?? null,
-      role: meta.role ?? null,
-      mode: meta.mode ?? null,
-      loopHealth,
+      diffScope: withPersistedDiffEvidence(diffScope, meta),
+      review: withPersistedReview(telemetry.computeReview(meta, this.loadAllMetas()), meta),
     });
 
     const details: Dict = {

@@ -14,7 +14,6 @@ import type {
   CockpitAdapter,
   CockpitAttempt,
   CockpitBrainState,
-  CockpitGate,
   CockpitNode,
   CockpitState,
 } from "./cockpitContract";
@@ -56,37 +55,6 @@ const BRAIN_GRAPH_CLASSES: Record<CockpitBrainState, string> = {
   warning: " is-warn",
   error: " is-fail",
 };
-
-/** Stable backend check names → frontend dictionary keys. */
-const CHECK_LABEL_KEYS: Record<string, string> = {
-  tests: "graph.check.tests",
-  typecheck: "graph.check.typecheck",
-  build: "graph.check.build",
-  lint: "graph.check.lint",
-  diff_scope: "graph.check.diffScope",
-};
-
-/** `gatesFor()` keys predate the backend check names; bridge them for old payloads. */
-const GATE_KEY_NAMES: Record<string, string> = {
-  unit: "tests",
-  type: "typecheck",
-  build: "build",
-  scope: "diff_scope",
-};
-
-/**
- * Translate a verification check chip from its stable backend `name`.
- * Unknown/custom checks keep the backend label rather than showing a raw key.
- */
-export function graphCheckLabel(
-  check: Pick<CockpitGate, "key" | "label"> & { name?: string },
-): string {
-  const name = (check.name || GATE_KEY_NAMES[check.key] || check.key).trim().toLowerCase();
-  const key = CHECK_LABEL_KEYS[name];
-  if (!key) return check.label;
-  const translated = t(key);
-  return translated === key ? check.label : translated;
-}
 
 /** Keep the trunk badge in lockstep with the Brain Orb's top-level state. */
 export function brainGraphStatus(state: CockpitBrainState): { label: string; className: string } {
@@ -228,8 +196,6 @@ function attemptView(node: CockpitNode, attempts: Map<string, number>): { node: 
       model: attempt.model,
       elapsedSec: attempt.elapsedSec,
       activity: attempt.activity,
-      gateStatus: attempt.gateStatus,
-      gates: attempt.gates,
       review: attempt.review,
       files: attempt.files,
       diffStat: attempt.diffStat,
@@ -254,17 +220,6 @@ function filesMarkup(node: CockpitNode): string {
           <span class="diff-add">+${file.additions}</span>
           <span class="diff-del">-${file.deletions}</span>
         </button>`,
-    )
-    .join("")}</div>`;
-}
-
-function checksMarkup(node: CockpitNode): string {
-  const gates = node.gates.filter((gate) => gate.status !== "missing");
-  if (gates.length === 0) return `<div class="gi-graph-muted">${escapeHtml(t("graph.noChecks"))}</div>`;
-  return `<div class="gi-graph-checks">${gates
-    .map(
-      (gate) =>
-        `<span class="gi-graph-check is-${gate.status}">${gate.status === "pass" ? "✓" : gate.status === "fail" ? "✕" : "!"} ${escapeHtml(graphCheckLabel(gate))}</span>`,
     )
     .join("")}</div>`;
 }
@@ -305,7 +260,6 @@ function accordionMarkup(
   return `<div class="gi-graph-accordion" data-graph-accordion ${open ? "" : "hidden"}>
     ${failureBannerMarkup(node, "graph")}
     <p class="gi-graph-summary">${escapeHtml(node.summary || node.activity || t("popover.noSummary"))}</p>
-    ${checksMarkup(node)}
     ${attemptsMarkup(node, selectedAttempt)}
     <div class="gi-graph-section-title">${escapeHtml(t("graph.files"))} <span class="mono">+${add.add} -${add.del}</span></div>
     ${filesToggleMarkup(node, filesOpen)}

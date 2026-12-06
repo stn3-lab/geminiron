@@ -1,6 +1,5 @@
 import type { FlowJobLike } from "./flow";
 import type {
-  GateStatus,
   Granularity,
   HealthSummary,
   LoopHealth,
@@ -138,11 +137,3 @@ export interface DashboardState {
   selectedJobDetail: Job | null;
   selectedJobId: string;
 }
-
-export const GATE_PRIORITY: Record<GateStatus, number> = {
-  failed: 0,
-  warning: 1,
-  pending: 2,
-  unverified: 3,
-  passed: 4,
-};

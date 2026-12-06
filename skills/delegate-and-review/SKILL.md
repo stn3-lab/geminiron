@@ -54,8 +54,8 @@ Also:
 - Use `use_worktree: true` for concurrent writes in the same Git repo.
 - Set `timeout_sec=14400` (4 hours) by default, up to `86400` (24 hours) for long builds. Leave `idle_timeout_sec` at its `1080` default: the two-tier heartbeat shows an amber warning after 3–5 silent minutes and wakes or terminates after 15–20.
 - Keep the loop guards on: `max_consecutive_errors=12` (default) hard-stops thrashing executors with `timeout_reason="loop_guard"`; `max_turns=0` means no turn cap. The dashboard surfaces `loop_health` (`ok`/`warning`/`tripped`) and a Chinese `loop_warning_reason`; warnings (5 consecutive errors, 60 turns, or 15M tokens) never kill the job.
-- Pass `allowed_paths=["server", "tests"]` when the task must stay inside a file domain; out-of-scope changes turn the `diff_scope` check and the verification gate to `warning`.
-- Every job payload includes `telemetry` (tokens, cache hit rate, turns, errors, cost) and `verification` (`gate_status`, `tests`/`typecheck`/`build`/`lint`/`diff_scope`, `diff_scope`, `review`). The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
+- Pass `allowed_paths=["server", "tests"]` when the task must stay inside a file domain; out-of-scope changes are reported in `verification.diff_scope.outside_allowed_paths` as information.
+- Every job payload includes objective evidence: `telemetry` (tokens, cache hit rate, turns, errors, cost), `loop_health`/`loop_warning_reason`, `status`/`exit_code`/`last_message`, and `verification` (`diff_scope`, optional cross-engine `review`). There is no `gate_status` and no synthesized pass/fail checklist. The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
 - Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when the batch starts and whenever state changes, so the always-visible side panel never shows another project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit user request for an in-chat snapshot.
 - The `hooks.json` PreToolUse guard always denies raw executor log reads. Direct edits to code/config files are **denied by default** (strict delegation) outside `~/.gemini/antigravity/brain/`; opt out with `GEMINIRON_STRICT_DELEGATE=0` (`false`/`off`/`no`), and `GEMINIRON_DIRECT_EDIT_EMERGENCY=1` (alias `AGY_DIRECT_EDIT_EMERGENCY=1`) is the emergency bypass.
 
@@ -68,7 +68,7 @@ Also:
 
 ## Phase 4: Review and Iterate
 
-1. Inspect the structured `verification` block on the completed job: `gate_status` must be `passed`; look at the `tests`/`typecheck`/`build` checks, `diff_scope` (especially `outside_allowed_paths`), and `health_summary` at the batch level.
+1. Read the objective evidence on the completed job: `status` + `exit_code`, the executor's own test/build report in `last_message`, `telemetry`, `loop_health`, and `verification.diff_scope` (especially `outside_allowed_paths`); check `health_summary` at the batch level.
 2. If a fix or more verification is needed, use `resume_task(job_id=..., prompt="...")`; it inherits `batch_id`, `task_title`, `phase`, and the loop/budget limits. Override `phase="verify"` or `"review"` when the follow-up changes stage.
 3. Optionally dispatch an independent read-only review to a **different engine** than the implementer (`dsh` ↔ `codex`/`claude`):
    - `dispatch_task(executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent cross-engine review")`

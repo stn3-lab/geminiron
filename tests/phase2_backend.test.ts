@@ -523,7 +523,7 @@ test("attentionForJobs classifies unresolved, retry, downstream and dismissed st
     created_at: 12,
     finished_at: 13,
     depends_on: [],
-    verification: { gate_status: "passed", review: { status: "approved" } },
+    verification: { review: { status: "approved" } },
   };
   const retried = attentionForJobs([failed, retry]);
   assert.equal(retried.get("failed")?.active, false);
@@ -537,22 +537,24 @@ test("attentionForJobs classifies unresolved, retry, downstream and dismissed st
       job_id: "changes",
       status: "completed",
       created_at: 20,
-      verification: { gate_status: "unverified", review: { status: "changes_requested" } },
+      verification: { review: { status: "changes_requested" } },
     },
   ]);
   assert.equal(changes.get("changes")?.active, true);
   assert.equal(changes.get("changes")?.code, "changes_requested");
 
-  const gate = attentionForJobs([
+  // A completed job is NOT escalated just because a heuristic "gate" flipped:
+  // the old `gate_failed` attention code is gone for good.
+  const clean = attentionForJobs([
     {
-      job_id: "gate",
+      job_id: "clean",
       status: "completed",
       created_at: 30,
-      verification: { gate_status: "failed", review: { status: "approved" } },
+      verification: { review: { status: "approved" } },
     },
   ]);
-  assert.equal(gate.get("gate")?.active, true);
-  assert.equal(gate.get("gate")?.code, "gate_failed");
+  assert.equal(clean.get("clean")?.active, false);
+  assert.equal(clean.get("clean")?.code, null);
 
   const fix = {
     job_id: "fix",
@@ -560,7 +562,7 @@ test("attentionForJobs classifies unresolved, retry, downstream and dismissed st
     created_at: 41,
     finished_at: 42,
     depends_on: ["failed"],
-    verification: { gate_status: "passed", review: { status: "approved" } },
+    verification: { review: { status: "approved" } },
   };
   const downstream = attentionForJobs([{ ...failed }, fix]);
   assert.equal(downstream.get("failed")?.active, false);

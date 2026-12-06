@@ -839,8 +839,7 @@ test("topology derives brain -> workers -> reviewer edges from depends_on", () =
         "status",
         "orb_state",
         "activity",
-        "gate_status",
-        "checks",
+        "diff_scope",
         "review",
         "changed_files",
         "diff_stat",
@@ -1473,7 +1472,12 @@ test("B2 retried or dismissed loop-guard trip clears lifecycle and hotspot", () 
       created_at: NOW_SEC - 30,
       finished_at: NOW_SEC - 10,
       verification: {
-        gate_status: "passed",
+        diff_scope: {
+          files_changed: 1,
+          insertions: 3,
+          deletions: 1,
+          outside_allowed_paths: [],
+        },
         review: { status: "approved", cross_reviewed: true },
       },
     });

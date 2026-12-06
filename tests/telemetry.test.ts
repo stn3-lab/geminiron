@@ -45,10 +45,6 @@ function readTele(text: string, executor = "claude"): Dict {
   return withTempFile(text, (stdoutPath) => telemetry.readTelemetry(stdoutPath, executor));
 }
 
-function readChecksFile(text: string, executor = "claude"): Dict {
-  return withTempFile(text, (stdoutPath) => telemetry.readChecks(stdoutPath, executor));
-}
-
 function writeJobWithMeta(manager: jobs.JobManager, meta: Dict, stdout = "", summary = ""): void {
   const jobId = String(meta.job_id);
   const jobDir = path.join(manager.jobsDir, jobId);
@@ -387,7 +383,7 @@ test("dsh turns and tool errors reset on successful tool result", () => {
   assert.equal(tele.consecutive_errors, 0);
 });
 
-test("dsh verification checks are matched by callId and classify commands", () => {
+test("dsh tool results are accounted objectively, never classified by command", () => {
   telemetry.clearCache();
   const text = jsonl(
     { type: "tool_call", callId: "t-tests", tool: "bash", input: { command: "npm test" } },
@@ -404,11 +400,13 @@ test("dsh verification checks are matched by callId and classify commands", () =
     { type: "tool_result", callId: "t-build", status: "completed", result: "[exit code: 1]\n" },
     { type: "tool_result", callId: "t-lint", status: "ok", result: "" },
   );
-  const detected = readChecksFile(text, "dsh");
-  assert.equal(detected.tests.status, "passed");
-  assert.equal(detected.typecheck.status, "passed");
-  assert.equal(detected.build.status, "failed");
-  assert.equal(detected.lint.status, "passed");
+  const analysis = withTempFile(text, (stdoutPath) => telemetry.analyzeStdout(stdoutPath, "dsh"));
+  // Objective counters only: no `tests`/`typecheck`/`build`/`lint` checklist is
+  // synthesized from command strings.
+  assert.deepEqual(Object.keys(analysis), ["telemetry"]);
+  assert.equal(analysis.telemetry.tool_calls, 4);
+  assert.equal(analysis.telemetry.total_errors, 1);
+  assert.equal(analysis.telemetry.consecutive_errors, 0);
 });
 
 test("dsh error events and failed turn reasons count", () => {
@@ -426,15 +424,16 @@ test("dsh error events and failed turn reasons count", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Verification gate
+// Verification evidence (objective facts, no forced gate)
 // ---------------------------------------------------------------------------
 
-test("checks detected from claude tool results", () => {
+test("stdout analysis exposes only objective telemetry", () => {
   telemetry.clearCache();
   const text = jsonl(
     {
       type: "assistant",
       message: {
+        usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 50 },
         content: [
           {
             type: "tool_use",
@@ -458,37 +457,44 @@ test("checks detected from claude tool results", () => {
       },
     },
   );
-  const detected = readChecksFile(text);
-  assert.equal(detected.tests.status, "passed");
-  assert.equal(detected.typecheck.status, "passed");
-  assert.equal(detected.build.status, "failed");
-  const checks: Dict = Object.fromEntries(telemetry.buildChecks(detected, "").map((c) => [c.name, c]));
-  assert.equal(checks.tests.detail, "80 tests passed");
-  assert.equal(checks.build.status, "failed");
+  const analysis = withTempFile(text, (stdoutPath) => telemetry.analyzeStdout(stdoutPath, "claude"));
+  // Shell commands that *look like* tests/typecheck/build are never classified.
+  assert.deepEqual(Object.keys(analysis), ["telemetry"]);
+  assert.equal(analysis.telemetry.tool_calls, 3);
+  assert.equal(analysis.telemetry.total_errors, 1);
+  assert.equal(analysis.telemetry.consecutive_errors, 1);
+  assert.equal(analysis.telemetry.total_tokens, 1000 + 50);
 });
 
-test("no detection stays unknown", () => {
+test("a VERIFICATION_JSON stdout hint is never parsed into a checklist", () => {
   telemetry.clearCache();
-  const checks: Dict = Object.fromEntries(telemetry.buildChecks({}, "").map((c) => [c.name, c]));
-  assert.equal(checks.tests.status, "unknown");
-  assert.equal(checks.typecheck.status, "unknown");
-  assert.equal(checks.build.status, "unknown");
-  assert.ok(!("lint" in checks));
+  const text = jsonl(
+    {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } }],
+      },
+    },
+    {
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content:
+              'Work complete.\nVERIFICATION_JSON: {"tests": "passed", "build": "skipped"}\n',
+          },
+        ],
+      },
+    },
+  );
+  const analysis = withTempFile(text, (stdoutPath) => telemetry.analyzeStdout(stdoutPath, "claude"));
+  assert.deepEqual(analysis.telemetry.total_errors, 0);
+  assert.deepEqual(Object.keys(analysis), ["telemetry"]);
 });
 
-test("verification json block overrides", () => {
-  const summary =
-    "Work complete.\n" +
-    'VERIFICATION_JSON: {"tests": "passed", "typecheck": {"status": "warning", "detail": "3 anys"}, ' +
-    '"build": "skipped"}\n';
-  const checks: Dict = Object.fromEntries(telemetry.buildChecks({}, summary).map((c) => [c.name, c]));
-  assert.equal(checks.tests.status, "passed");
-  assert.equal(checks.typecheck.status, "warning");
-  assert.equal(checks.typecheck.detail, "3 anys");
-  assert.equal(checks.build.status, "unknown");
-});
-
-test("diff scope outside allowed paths", () => {
+test("diff scope reports real counts and out-of-scope paths as information", () => {
   const scope = telemetry.buildDiffScope(
     [" M server/jobs.py", "?? ui/src/main.ts", " M README.md"],
     3,
@@ -499,96 +505,40 @@ test("diff scope outside allowed paths", () => {
   assert.equal(scope.insertions, 12);
   assert.equal(scope.deletions, 4);
   assert.deepEqual(scope.outside_allowed_paths, ["ui/src/main.ts", "README.md"]);
-  const verification = telemetry.buildVerification({
-    checks: [],
-    diffScope: scope,
-    review: null,
-    status: "completed",
-    role: "implementer",
-    mode: "workspace_write",
-  });
-  const check = verification.checks[verification.checks.length - 1];
-  assert.equal(check.name, "diff_scope");
-  assert.equal(check.status, "warning");
 });
 
-test("gate status flow", () => {
-  const diffOk = { files_changed: 1, insertions: 1, deletions: 0, outside_allowed_paths: [] };
-  const passedCheck = [{ name: "tests", label: "单测", status: "passed", detail: "1 tests passed" }];
-  const base = { checks: [] as any[], diffScope: diffOk, review: null, loopHealth: "ok", role: "implementer", mode: "workspace_write" };
-
-  assert.equal(telemetry.computeGateStatus({ ...base, status: "running" }), "pending");
-  assert.equal(
-    telemetry.computeGateStatus({ ...base, status: "completed", checks: passedCheck }),
-    "passed",
-  );
-  const failedCheck = [{ name: "tests", label: "单测", status: "failed", detail: "x" }];
-  assert.equal(
-    telemetry.computeGateStatus({ ...base, status: "completed", checks: failedCheck }),
-    "failed",
-  );
-  assert.equal(
-    telemetry.computeGateStatus({ ...base, status: "completed", checks: passedCheck, loopHealth: "warning" }),
-    "warning",
-  );
-  assert.equal(telemetry.computeGateStatus({ ...base, status: "completed" }), "unverified");
-  assert.equal(
-    telemetry.computeGateStatus({
-      ...base,
-      status: "completed",
-      role: "explorer",
-      mode: "read_only",
-    }),
-    "passed",
-  );
-  assert.equal(
-    telemetry.computeGateStatus({
-      ...base,
-      status: "completed",
-      checks: passedCheck,
-      review: { status: "changes_requested" },
-    }),
-    "failed",
-  );
+test("diff scope is empty when nothing changed", () => {
+  const scope = telemetry.buildDiffScope(null, 0, "", null);
+  assert.equal(scope.files_changed, 0);
+  assert.equal(scope.insertions, 0);
+  assert.equal(scope.deletions, 0);
+  assert.deepEqual(scope.outside_allowed_paths, []);
 });
 
-test("completed without detected checks is unverified", () => {
-  const diffOk = { files_changed: 1, insertions: 1, deletions: 0, outside_allowed_paths: [] };
-  const checks = [
-    { name: "tests", label: "单测", status: "unknown", detail: "" },
-    { name: "typecheck", label: "类型检查", status: "unknown", detail: "" },
-    { name: "build", label: "构建", status: "unknown", detail: "" },
-    { name: "diff_scope", label: "改动范围", status: "passed", detail: "1 files" },
-  ];
-  assert.equal(
-    telemetry.computeGateStatus({
-      status: "completed",
-      checks,
-      diffScope: diffOk,
-      review: null,
-      loopHealth: "ok",
-      role: "implementer",
-      mode: "workspace_write",
-    }),
-    "unverified",
+test("buildVerification keeps diff facts and review linkage, never a gate verdict", () => {
+  const diffScope = telemetry.buildDiffScope(
+    [" M server/jobs.py", "?? ui/src/main.ts"],
+    2,
+    " 2 files changed, 7 insertions(+), 1 deletion(-)",
+    ["server"],
   );
-});
+  const review = {
+    status: "approval? nope",
+    cross_reviewed: true,
+  };
+  const facts = telemetry.buildVerification({ diffScope, review: null });
+  assert.deepEqual(Object.keys(facts).sort(), ["diff_scope", "review"]);
+  assert.equal("gate_status" in facts, false);
+  assert.equal("checks" in facts, false);
+  assert.deepEqual(facts.diff_scope, diffScope);
+  assert.equal(facts.review.status, "not_required");
 
-test("warning check escalates gate to warning", () => {
-  const diffOk = { files_changed: 1, insertions: 1, deletions: 0, outside_allowed_paths: [] };
-  const checks = [{ name: "typecheck", label: "类型检查", status: "warning", detail: "3 anys" }];
-  assert.equal(
-    telemetry.computeGateStatus({
-      status: "completed",
-      checks,
-      diffScope: diffOk,
-      review: null,
-      loopHealth: "ok",
-      role: "implementer",
-      mode: "workspace_write",
-    }),
-    "warning",
-  );
+  const withReview = telemetry.buildVerification({ diffScope, review });
+  assert.deepEqual(withReview.review, review);
+
+  // Out-of-scope paths are reported verbatim and never recomputed into a status.
+  assert.deepEqual(withReview.diff_scope.outside_allowed_paths, ["ui/src/main.ts"]);
+  assert.equal("status" in withReview.diff_scope, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -697,7 +647,9 @@ test("circuit breaker terminates job", async () => {
     assert.equal(dashboardJob.loop_health, "tripped");
     assert.equal(dashboardJob.orb_state, "failed");
     assert.equal(dashboardJob.orb_status_text, "循环熔断");
-    assert.equal(dashboardJob.verification.gate_status, "failed");
+    // The circuit breaker is objective (status/timeout_reason/loop_health);
+    // verification only carries diff facts, never a synthetic gate verdict.
+    assert.equal("gate_status" in dashboardJob.verification, false);
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
     fs.rmSync(projectDir, { recursive: true, force: true });
@@ -930,14 +882,13 @@ test("rollup totals and hotspot", () => {
     "codex",
   );
   const jobs = [
-    { job_id: "j-ok", status: "completed", loop_health: "ok", verification: { gate_status: "passed" }, telemetry: okTele },
+    { job_id: "j-ok", status: "completed", loop_health: "ok", telemetry: okTele },
     {
       job_id: "j-bad",
       status: "failed",
       timeout_reason: "loop_guard",
       loop_health: "tripped",
       loop_warning_reason: "循环熔断",
-      verification: { gate_status: "failed" },
       telemetry: badTele,
     },
   ];
@@ -979,6 +930,82 @@ test("every job exposes telemetry loop and verification", () => {
   }
 });
 
+test("legacy meta.json with gate_status/checks loads without errors", () => {
+  // Old installs persisted a full verification block with a forced gate verdict
+  // and a per-check checklist. Those keys are retired, but reading such a
+  // meta.json must keep working (and must never crash the dashboard).
+  const stateDir = tmpDir();
+  const legacyShape = {
+    status: "passed",
+    checks: [
+      { name: "tests", label: "单测", status: "passed", detail: "36 tests passed" },
+      { name: "typecheck", label: "类型检查", status: "warning", detail: "3 anys" },
+      { name: "diff_scope", label: "改动范围", status: "warning", detail: "outside scope: docs/x.md" },
+    ],
+    diff_scope: {
+      files_changed: 2,
+      insertions: 9,
+      deletions: 3,
+      outside_allowed_paths: ["docs/x.md"],
+    },
+    review: {
+      status: "changes_requested",
+      cross_reviewed: true,
+      reviewer_job_id: "rev-legacy",
+      reviewer_executor: "codex",
+      summary: "Rounding order is wrong for negative reversals.",
+    },
+  };
+  try {
+    const manager = new jobs.JobManager(stateDir);
+    writeJobWithMeta(
+      manager,
+      {
+        job_id: "legacy-gate",
+        batch_id: "legacy",
+        verification: { ...legacyShape, gate_status: "warning" },
+        // Older writers also persisted these top-level mirror keys.
+        gate_status: "warning",
+        checks: legacyShape.checks,
+      },
+      "",
+      "Legacy job finished; see diff.",
+    );
+
+    // Reading the persisted meta back must preserve the legacy block verbatim.
+    const meta = manager.loadMeta("legacy-gate");
+    assert.equal(meta.verification.gate_status, "warning");
+    assert.equal(meta.verification.checks.length, 3);
+
+    const state = manager.getDashboardState({ batchId: "legacy", selectedJobId: "legacy-gate" });
+    const row = state.jobs.find((job: Dict) => job.job_id === "legacy-gate");
+    assert.ok(row, "legacy job must appear on the dashboard");
+    assert.equal(row.status, "completed");
+    assert.equal(row.exit_code, 0);
+    // The dashboard emits only the objective facts.
+    assert.deepEqual(row.verification.diff_scope, legacyShape.diff_scope);
+    assert.equal(row.verification.review.status, "changes_requested");
+    assert.equal("gate_status" in row.verification, false);
+    assert.equal("checks" in row.verification, false);
+    assert.ok(row.telemetry && typeof row.telemetry === "object");
+
+    const details = manager.getTaskDetails("legacy-gate");
+    assert.equal(details.job_id, "legacy-gate");
+    assert.equal(details.status, "completed");
+    assert.deepEqual(details.verification.diff_scope, legacyShape.diff_scope);
+    assert.equal(details.verification.review.summary, legacyShape.review.summary);
+    assert.equal(details.last_message, "Legacy job finished; see diff.");
+
+    // A legacy `review.status = changes_requested` must surface as objective
+    // review evidence on both surfaces, not be swallowed by the normalizer.
+    assert.equal(row.verification.review.status, "changes_requested");
+    assert.equal(row.verification.review.reviewer_executor, "codex");
+    assert.equal(details.verification.review.cross_reviewed, true);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("completed high turn job is not flagged", () => {
   telemetry.clearCache();
   const turns = Array.from({ length: 60 }, () => ({
@@ -992,49 +1019,44 @@ test("completed high turn job is not flagged", () => {
   assert.equal(loopHealth, "ok");
   assert.equal(loopWarningReason, null);
 
-  const checks = telemetry.buildChecks({}, "");
-  const diffScope = telemetry.buildDiffScope(null, 0, "", null);
-  const gate = telemetry.computeGateStatus({
-    status: "completed",
-    checks,
-    diffScope,
-    review: null,
-    loopHealth,
-    role: "implementer",
-    mode: "workspace_write",
-  });
-  assert.equal(gate, "unverified");
-
   const summary = telemetry.summarizeHealth([
     {
       job_id: "j-big",
       status: "completed",
       loop_health: loopHealth,
       loop_warning_reason: loopWarningReason,
-      verification: { gate_status: gate },
+      verification: { diff_scope: telemetry.buildDiffScope(null, 0, "", null), review: null },
       telemetry: tele,
     },
   ]);
   assert.equal(summary.warning_jobs, 0);
-  assert.equal(summary.gate_unverified_jobs, 1);
   assert.equal(summary.hotspot_job_id, null);
   assert.equal(summary.hotspot_reason, null);
 });
 
-test("summarize counts unverified and verified total", () => {
+test("summarize counts only objective job states, never a gate verdict", () => {
   const payload = [
-    { job_id: "u", status: "completed", loop_health: "ok", verification: { gate_status: "unverified" }, telemetry: {} },
-    { job_id: "p", status: "completed", loop_health: "ok", verification: { gate_status: "passed" }, telemetry: {} },
-    { job_id: "r", status: "running", loop_health: "ok", verification: { gate_status: "pending" }, telemetry: {} },
-    { job_id: "f", status: "failed", loop_health: "ok", verification: { gate_status: "failed" }, telemetry: {} },
-    { job_id: "w", status: "completed", loop_health: "ok", verification: { gate_status: "warning" }, telemetry: {} },
+    { job_id: "u", status: "completed", loop_health: "ok", telemetry: {} },
+    { job_id: "p", status: "completed", loop_health: "ok", telemetry: {} },
+    { job_id: "r", status: "running", loop_health: "ok", telemetry: {} },
+    { job_id: "f", status: "failed", loop_health: "ok", telemetry: {} },
+    { job_id: "w", status: "completed", loop_health: "warning", telemetry: {} },
   ];
   const summary = telemetry.summarizeHealth(payload);
-  assert.equal(summary.gate_unverified_jobs, 1);
-  assert.equal(summary.gate_passed_jobs, 1);
-  assert.equal(summary.gate_warning_jobs, 1);
-  assert.equal(summary.gate_failed_jobs, 1);
-  assert.equal(summary.gate_verified_total, 3);
+  assert.equal(summary.completed_jobs, 3);
+  assert.equal(summary.running_jobs, 1);
+  assert.equal(summary.failed_jobs, 1);
+  assert.equal(summary.warning_jobs, 1);
+  // The old coarse gate rollup is gone for good.
+  for (const key of [
+    "gate_passed_jobs",
+    "gate_warning_jobs",
+    "gate_failed_jobs",
+    "gate_unverified_jobs",
+    "gate_verified_total",
+  ]) {
+    assert.equal(key in summary, false, `summarizeHealth must not expose ${key}`);
+  }
 });
 
 test("clean completed job is not a hotspot", () => {
@@ -1044,7 +1066,6 @@ test("clean completed job is not a hotspot", () => {
       status: "completed",
       loop_health: "ok",
       idle_state: null,
-      verification: { gate_status: "unverified" },
       telemetry: { turns: 80, total_tokens: 16_000_000 },
     },
   ];
@@ -1132,6 +1153,12 @@ test("side panel resource injects surface meta", async () => {
     assert.deepEqual(
       uris,
       new Set([server.DASHBOARD_URI, server.SIDE_PANEL_URI]),
+    );
+    // Both URIs resolve to the same single-file bundle, differing only in the
+    // injected surface meta.
+    assert.equal(
+      sideText.replace('<meta name="agent-flow-surface" content="side_panel">', ""),
+      inlineText.replace('<meta name="agent-flow-surface" content="inline">', ""),
     );
   } finally {
     if (saved === undefined) {

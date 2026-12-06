@@ -961,53 +961,6 @@ body[data-surface="inline"] .app {
   margin-left: auto;
 }
 
-.pill-gate {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  font-size: var(--gi-text-xs);
-  font-weight: 700;
-  line-height: 1;
-}
-
-.pill-gate.is-passed,
-.gate-chip.is-passed,
-.gate-status.is-passed {
-  border-color: color-mix(in srgb, var(--emerald) 34%, transparent);
-  background: color-mix(in srgb, var(--emerald) 10%, transparent);
-  color: var(--emerald);
-}
-
-.pill-gate.is-warning,
-.gate-chip.is-warning,
-.gate-status.is-warning {
-  border-color: color-mix(in srgb, var(--amber) 38%, transparent);
-  background: color-mix(in srgb, var(--amber) 10%, transparent);
-  color: var(--amber);
-}
-
-.pill-gate.is-failed,
-.gate-chip.is-failed,
-.gate-status.is-failed {
-  border-color: color-mix(in srgb, var(--crimson) 38%, transparent);
-  background: color-mix(in srgb, var(--crimson) 10%, transparent);
-  color: var(--crimson);
-}
-
-.pill-gate.is-pending,
-.gate-chip.is-pending,
-.gate-status.is-pending,
-.gate-chip.is-unknown,
-.gate-chip.is-skipped,
-.gate-chip.is-muted {
-  border-color: var(--pill-border);
-  background: color-mix(in srgb, var(--ink) 3%, transparent);
-  color: var(--ink-faint);
-}
-
 .pill-loop {
   display: inline-flex;
   align-items: center;
@@ -1032,7 +985,7 @@ body[data-surface="inline"] .app {
   color: var(--crimson);
 }
 
-/* ---------- shared health / verification atoms ---------- */
+/* ---------- shared health atoms ---------- */
 
 .tone-good {
   color: var(--emerald);
@@ -1059,9 +1012,6 @@ body[data-surface="inline"] .app {
   animation: shimmer 1.8s linear infinite;
 }
 
-.gate-status,
-.gate-chip,
-.review-badge,
 .loop-badge,
 .status-pill {
   display: inline-flex;
@@ -1073,68 +1023,6 @@ body[data-surface="inline"] .app {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.gate-status {
-  height: 20px;
-  padding: 0 7px;
-  font-size: var(--gi-text-xs);
-}
-
-.gate-chip {
-  height: 17px;
-  padding: 0 5px;
-  font-size: var(--gi-text-xs);
-}
-
-.gate-chip i {
-  font-size: var(--gi-text-xs);
-  font-style: normal;
-  font-weight: 700;
-}
-
-.loop-badge {
-  height: 16px;
-  padding: 0 5px;
-  font-size: var(--gi-text-xs);
-}
-
-.status-pill {
-  height: 21px;
-  padding: 0 8px;
-  background: color-mix(in srgb, currentColor 7%, transparent);
-  font-size: var(--gi-text-xs);
-}
-
-.review-badge {
-  width: fit-content;
-  height: 21px;
-  padding: 0 8px;
-  background: color-mix(in srgb, currentColor 6%, transparent);
-  font-size: var(--gi-text-xs);
-}
-
-.gate-status.is-passed,
-.review-badge.is-passed {
-  border-color: color-mix(in srgb, var(--emerald) 32%, transparent);
-  color: var(--emerald);
-}
-
-.gate-status.is-warning,
-.review-badge.is-warning {
-  border-color: color-mix(in srgb, var(--amber) 34%, transparent);
-  color: var(--amber);
-}
-
-.gate-status.is-failed,
-.review-badge.is-failed {
-  border-color: color-mix(in srgb, var(--crimson) 34%, transparent);
-  color: var(--crimson);
-}
-
-.gate-status.is-pending,
-.review-badge.is-muted {
-  color: var(--ink-faint);
 }
 
 /* ---------- inline drawer health ---------- */
@@ -1181,10 +1069,20 @@ body[data-surface="inline"] .app {
   white-space: nowrap;
 }
 
-.drawer-gatechips {
+.drawer-facts {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.drawer-fact {
+  padding: 2px 7px;
+  border: 1px solid var(--pill-border);
+  border-radius: 999px;
+  color: var(--ink-dim);
+  font-family: var(--mono);
+  font-size: var(--gi-text-xs);
+  white-space: nowrap;
 }
 
 .drawer-loop {
@@ -1512,35 +1410,6 @@ body[data-surface="side_panel"] .app-shell {
 }
 
 .side-orb-pill.orb-failed .side-orb-status {
-  color: var(--crimson);
-}
-
-.side-gate-dot {
-  display: inline-flex;
-  width: 16px;
-  height: 16px;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  font-family: var(--mono);
-  font-size: var(--gi-text-xs);
-  font-weight: 700;
-  line-height: 1;
-}
-
-.side-gate-dot.is-passed {
-  background: color-mix(in srgb, var(--emerald) 12%, transparent);
-  color: var(--emerald);
-}
-
-.side-gate-dot.is-warning {
-  background: color-mix(in srgb, var(--amber) 13%, transparent);
-  color: var(--amber);
-}
-
-.side-gate-dot.is-failed {
-  background: color-mix(in srgb, var(--crimson) 13%, transparent);
   color: var(--crimson);
 }
 

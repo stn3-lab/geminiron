@@ -1,9 +1,14 @@
-// Bounded token/cost/health telemetry and verification gates for executor jobs.
+// Bounded, objective telemetry for executor jobs.
 //
-// 1:1 port of `server/telemetry.py`. The parse cache is keyed by the file path
-// plus `(size, mtime_ns)` so repeated dashboard polls stay a single `stat`.
-// Token accounting normalizes `input_tokens` to the *total* prompt input
-// (cached + cache-write + uncached).
+// This module reports evidence only: token usage (input/cached/cache-write/
+// output), cache hit rate, turns, tool calls, errors, and cost, plus loop-health
+// evaluation and cross-engine review linkage. It never regex-guesses whether a
+// `tests`/`typecheck`/`build`/`lint` step "passed" from command strings or
+// stdout text, and it does not compute a mandatory verification gate status.
+//
+// The parse cache is keyed by the file path plus `(size, mtime_ns)` so repeated
+// dashboard polls stay a single `stat`. Token accounting normalizes
+// `input_tokens` to the *total* prompt input (cached + cache-write + uncached).
 
 import * as fs from "node:fs";
 import { fileStatSig, pyString, roundHalfEven } from "./utils";
@@ -17,25 +22,6 @@ export const WARN_CONSECUTIVE_ERRORS = 5;
 export const WARN_TURNS = 60;
 export const WARN_TOTAL_TOKENS = 15_000_000;
 
-const CHECK_LABELS: Record<string, string> = {
-  tests: "单测",
-  typecheck: "类型检查",
-  build: "构建",
-  lint: "规范检查",
-  diff_scope: "改动范围",
-};
-const CHECK_ORDER = ["tests", "typecheck", "build", "lint"];
-const ALLOWED_CHECK_STATUSES = new Set(["passed", "failed", "warning", "unknown"]);
-
-const TESTS_RE =
-  /(?:^|[\s;&|])(?:python3?\s+-m\s+)?(?:unittest|pytest|py\.test)\b|\b(?:npx\s+)?(?:vitest|jest)\b|\bgo\s+test\b|\bcargo\s+test\b|\b(?:npm|yarn|pnpm)\s+(?:run\s+)?test\b/i;
-const TYPECHECK_RE = /\btsc\b|\bmypy\b|\bpyright\b/i;
-const BUILD_RE =
-  /\b(?:npm|yarn|pnpm)\s+run\s+build\b|\bvite\s+build\b|\bcargo\s+build\b|\bgo\s+build\b|\bmake\s+build\b/i;
-const LINT_RE = /\bruff\b|\beslint\b|\b(?:npm|yarn|pnpm)\s+run\s+lint\b/i;
-
-const SHELL_WRAPPER_RE = /^(?:\/usr)?\/bin\/(?:zsh|bash|sh)\s+-lc\s+([\s\S]*)$/;
-const VERIFICATION_MARKER_RE = /VERIFICATION_JSON\s*:\s*/i;
 const BLOCKING_REVIEW_RE =
   /(?:changes?\s+requested|request(?:ing)?\s+changes|blocking|rejected|cannot\s+approve|not\s+approved|不通过|需修改|无法通过|拒绝)/i;
 const NO_BLOCKING_RE = /\bno\s+(?:blocking|critical|major)\s+issues?\b|\bno\s+issues?\s+found\b/i;
@@ -47,7 +33,7 @@ const TERMINAL_STATUSES = new Set([...FAILED_STATUSES, "completed"]);
 interface CacheEntry {
   size: number;
   mtimeNs: bigint;
-  analysis: { telemetry: Dict; checks: Dict };
+  analysis: { telemetry: Dict };
 }
 const CACHE = new Map<string, CacheEntry>();
 
@@ -84,8 +70,8 @@ export function notRequiredReview(): Dict {
   };
 }
 
-function emptyAnalysis(): { telemetry: Dict; checks: Dict } {
-  return { telemetry: emptyTelemetry(), checks: {} };
+function emptyAnalysis(): { telemetry: Dict } {
+  return { telemetry: emptyTelemetry() };
 }
 
 /** Drop the stat-keyed parse cache (tests and long-lived state resets). */
@@ -128,8 +114,15 @@ function readBounded(filePath: string, maxBytes = MAX_SCAN_BYTES): string {
   }
 }
 
-/** Return cached `{telemetry, checks}` for a stdout log. */
-export function analyzeStdout(path: string, executor: string | null | undefined): { telemetry: Dict; checks: Dict } {
+/**
+ * Return cached objective telemetry for a stdout log.
+ *
+ * This is deliberately evidence-only: token usage, cache hit rate, turns, tool
+ * calls, errors, and cost. It never guesses pass/fail by regex-matching the
+ * executor's shell commands or output — exit codes and job status are the
+ * authoritative, objective outcome signals.
+ */
+export function analyzeStdout(path: string, executor: string | null | undefined): { telemetry: Dict } {
   const signature = fileStatSig(path);
   if (!signature) {
     return emptyAnalysis();
@@ -141,7 +134,7 @@ export function analyzeStdout(path: string, executor: string | null | undefined)
   }
 
   const text = readBounded(path);
-  let analysis: { telemetry: Dict; checks: Dict };
+  let analysis: { telemetry: Dict };
   if (executor === "claude") {
     analysis = parseClaude(text);
   } else if (executor === "dsh") {
@@ -159,15 +152,6 @@ export function readTelemetry(path: string, executor: string | null | undefined)
   return { ...analyzeStdout(path, executor).telemetry };
 }
 
-export function readChecks(path: string, executor: string | null | undefined): Dict {
-  const checks = analyzeStdout(path, executor).checks;
-  const copy: Dict = {};
-  for (const [name, value] of Object.entries(checks)) {
-    copy[name] = { ...(value as Dict) };
-  }
-  return copy;
-}
-
 // ---------------------------------------------------------------------------
 // Parsing helpers
 // ---------------------------------------------------------------------------
@@ -183,6 +167,15 @@ function isPyTruthy(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
   return true;
+}
+
+/** Flatten a multi-line summary into one bounded display line. */
+function oneLine(value: unknown, limit = 160): string {
+  const text = pyString(value).split(/\s+/).filter(Boolean).join(" ");
+  if (text.length <= limit) {
+    return text;
+  }
+  return `${text.slice(0, Math.max(0, limit - 3))}...`;
 }
 
 function firstTruthy(...values: unknown[]): unknown {
@@ -207,73 +200,8 @@ function toInt(value: unknown): number {
   return 0;
 }
 
-function oneLine(value: unknown, limit = 160): string {
-  const text = pyString(value).split(/\s+/).filter(Boolean).join(" ");
-  if (text.length <= limit) {
-    return text;
-  }
-  return `${text.slice(0, Math.max(0, limit - 3))}...`;
-}
-
-/** Display shell commands without Codex's `/bin/zsh -lc` wrapper. */
-export function unwrapCommand(command: unknown): string {
-  const text = pyString(command).trim();
-  const match = SHELL_WRAPPER_RE.exec(text);
-  if (!match) {
-    return text;
-  }
-  let payload = (match[1] ?? "").trim();
-  if (payload.length >= 2 && payload[0] === payload[payload.length - 1] && ["'", '"'].includes(payload[0])) {
-    payload = payload.slice(1, -1);
-  }
-  return payload.trim();
-}
-
-/** Map a shell command to a verification check name, or null. */
-export function classifyCommand(command: string): string | null {
-  if (!command) {
-    return null;
-  }
-  if (TESTS_RE.test(command)) return "tests";
-  if (TYPECHECK_RE.test(command)) return "typecheck";
-  if (BUILD_RE.test(command)) return "build";
-  if (LINT_RE.test(command)) return "lint";
-  return null;
-}
-
-function failureDetail(output: string, command: string): string {
-  for (const line of output.split(/\r?\n/)) {
-    if (/\b(failed|failure|error|traceback|not found|expected)\b/i.test(line)) {
-      return oneLine(line, 140);
-    }
-  }
-  return oneLine(command, 140) || "check failed";
-}
-
-function successDetail(name: string, output: string, command: string): string {
-  if (name === "tests") {
-    let match = /(\d+)\s+(?:tests?|specs?)\s+passed/i.exec(output);
-    if (!match) match = /Ran\s+(\d+)\s+tests?/i.exec(output);
-    if (!match) match = /(\d+)\s+passed/i.exec(output);
-    if (match) {
-      return `${match[1]} tests passed`;
-    }
-  }
-  return oneLine(command, 140);
-}
-
-function recordCheck(checks: Dict, command: string, success: boolean, output: string): void {
-  const name = classifyCommand(command);
-  if (name === null) {
-    return;
-  }
-  const detail = success ? successDetail(name, output, command) : failureDetail(output, command);
-  checks[name] = { status: success ? "passed" : "failed", detail };
-}
-
 class Accumulator {
   telemetry: Dict = emptyTelemetry();
-  checks: Dict = {};
   liveUncached = 0;
   liveCached = 0;
   liveCreation = 0;
@@ -381,9 +309,8 @@ function contentBlocks(message: unknown, fallback?: unknown): unknown[] {
   return [content];
 }
 
-function parseClaude(text: string): { telemetry: Dict; checks: Dict } {
+function parseClaude(text: string): { telemetry: Dict } {
   const acc = new Accumulator();
-  const toolCommands = new Map<string, string>();
 
   for (const event of iterEvents(text)) {
     const eventType = event.type;
@@ -402,15 +329,6 @@ function parseClaude(text: string): { telemetry: Dict; checks: Dict } {
           continue;
         }
         acc.telemetry.tool_calls += 1;
-        const toolInput = block.input;
-        let command = isDict(toolInput) ? toolInput.command : null;
-        command = command ? unwrapCommand(command) : "";
-        if (command) {
-          const toolId = String(firstTruthy(block.id, ""));
-          if (toolId) {
-            toolCommands.set(toolId, command);
-          }
-        }
       }
     } else if (eventType === "user") {
       const message = event.message;
@@ -420,12 +338,6 @@ function parseClaude(text: string): { telemetry: Dict; checks: Dict } {
         }
         acc.markData();
         const isError = Boolean(block.is_error);
-        const toolUseId = String(firstTruthy(block.tool_use_id, ""));
-        const output = pyString(block.content);
-        const command = toolCommands.get(toolUseId);
-        if (command) {
-          recordCheck(acc.checks, command, !isError, output);
-        }
         if (isError) {
           acc.telemetry.total_errors += 1;
           acc.telemetry.consecutive_errors += 1;
@@ -450,10 +362,10 @@ function parseClaude(text: string): { telemetry: Dict; checks: Dict } {
     }
   }
 
-  return { telemetry: acc.finalizeClaude(), checks: acc.checks };
+  return { telemetry: acc.finalizeClaude() };
 }
 
-function parseCodex(text: string): { telemetry: Dict; checks: Dict } {
+function parseCodex(text: string): { telemetry: Dict } {
   const acc = new Accumulator();
   let turnCompleted = 0;
   let turnStarted = 0;
@@ -503,13 +415,9 @@ function parseCodex(text: string): { telemetry: Dict; checks: Dict } {
     }
 
     if (itemType === "command_execution" && eventType === "item.completed") {
-      const command = unwrapCommand(item.command);
-      const output = pyString(firstTruthy(item.aggregated_output, item.output, item.text));
       const exitCode = item.exit_code;
       if (typeof exitCode === "number" && Number.isInteger(exitCode)) {
-        const success = exitCode === 0;
-        recordCheck(acc.checks, command, success, output);
-        if (success) {
+        if (exitCode === 0) {
           acc.telemetry.consecutive_errors = 0;
         } else {
           acc.telemetry.total_errors += 1;
@@ -528,7 +436,7 @@ function parseCodex(text: string): { telemetry: Dict; checks: Dict } {
   }
 
   const turns = turnCompleted ? turnCompleted : turnStarted;
-  return { telemetry: acc.finalizeCodex(turns), checks: acc.checks };
+  return { telemetry: acc.finalizeCodex(turns) };
 }
 
 function dshToolResultFailed(event: Dict): boolean {
@@ -541,9 +449,8 @@ function dshToolResultFailed(event: Dict): boolean {
   );
 }
 
-function parseDsh(text: string): { telemetry: Dict; checks: Dict } {
+function parseDsh(text: string): { telemetry: Dict } {
   const acc = new Accumulator();
-  const toolCommands = new Map<string, string>();
   let turnStarted = 0;
   let turnEnded = 0;
 
@@ -594,25 +501,12 @@ function parseDsh(text: string): { telemetry: Dict; checks: Dict } {
     if (eventType === "tool_call") {
       acc.markData();
       acc.telemetry.tool_calls += 1;
-      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
-      const tool = String(firstTruthy(event.tool, event.name, "")).trim().toLowerCase();
-      const input = event.input;
-      const command = isDict(input) ? input.command : null;
-      if (callId && command && ["bash", "shell", "pwsh"].includes(tool)) {
-        toolCommands.set(callId, unwrapCommand(command));
-      }
       continue;
     }
 
     if (eventType === "tool_result") {
       acc.markData();
-      const callId = String(firstTruthy(event.callId, event.call_id, event.id, ""));
-      const output = pyString(firstTruthy(event.result, event.output, event.text, ""));
       const failed = dshToolResultFailed(event);
-      const command = toolCommands.get(callId);
-      if (command) {
-        recordCheck(acc.checks, command, !failed, output);
-      }
       if (failed) {
         acc.telemetry.total_errors += 1;
         acc.telemetry.consecutive_errors += 1;
@@ -636,166 +530,11 @@ function parseDsh(text: string): { telemetry: Dict; checks: Dict } {
   tele.output_tokens = acc.liveOutput;
   tele.turns = turnEnded > 0 ? turnEnded : turnStarted;
   tele.cost_usd = null;
-  return { telemetry: finalizeTelemetry(tele), checks: acc.checks };
+  return { telemetry: finalizeTelemetry(tele) };
 }
 
-function parseGeneric(): { telemetry: Dict; checks: Dict } {
-  return { telemetry: emptyTelemetry(), checks: {} };
-}
-
-// ---------------------------------------------------------------------------
-// Verification extraction
-// ---------------------------------------------------------------------------
-
-function normalizeCheckStatus(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  let status = value.trim().toLowerCase();
-  const aliases: Record<string, string> = {
-    pass: "passed",
-    passing: "passed",
-    success: "passed",
-    ok: "passed",
-    green: "passed",
-    fail: "failed",
-    failing: "failed",
-    error: "failed",
-    red: "failed",
-    warn: "warning",
-    warnings: "warning",
-    skip: "unknown",
-    skipped: "unknown",
-    not_run: "unknown",
-  };
-  status = aliases[status] ?? status;
-  return ALLOWED_CHECK_STATUSES.has(status) ? status : null;
-}
-
-function rawDecode(text: string): unknown {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{" || ch === "[") {
-      depth += 1;
-    } else if (ch === "}" || ch === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        try {
-          return JSON.parse(text.slice(0, i + 1));
-        } catch {
-          return undefined;
-        }
-      }
-    }
-  }
-  return undefined;
-}
-
-function extractVerificationJson(summaryText: string): Dict {
-  if (!summaryText || !summaryText.toLowerCase().includes("verification_json")) {
-    return {};
-  }
-  const match = VERIFICATION_MARKER_RE.exec(summaryText);
-  if (!match || match.index === undefined) {
-    return {};
-  }
-  const tail = summaryText.slice(match.index + match[0].length);
-  const start = tail.indexOf("{");
-  if (start < 0) {
-    return {};
-  }
-  const payload = rawDecode(tail.slice(start));
-  if (!isDict(payload)) {
-    return {};
-  }
-  return flattenVerificationPayload(payload);
-}
-
-function flattenVerificationPayload(payload: Dict): Dict {
-  const result: Dict = {};
-
-  const absorb = (name: unknown, value: unknown): void => {
-    if (typeof name !== "string" || !(name in CHECK_LABELS)) {
-      return;
-    }
-    let status: string | null = null;
-    let detail = "";
-    if (typeof value === "string") {
-      status = normalizeCheckStatus(value);
-    } else if (isDict(value)) {
-      status = normalizeCheckStatus(value.status);
-      detail = oneLine(firstTruthy(value.detail, ""), 160);
-    }
-    if (status) {
-      result[name] = { status, detail };
-    }
-  };
-
-  const checks = payload.checks;
-  if (Array.isArray(checks)) {
-    for (const entry of checks) {
-      if (isDict(entry)) {
-        absorb(entry.name, entry);
-      }
-    }
-  }
-  for (const name of Object.keys(CHECK_LABELS)) {
-    if (name in payload) {
-      absorb(name, payload[name]);
-    }
-  }
-  return result;
-}
-
-interface CheckRow {
-  name: string;
-  label: string;
-  status: string;
-  detail: string;
-}
-
-/** Materialize the full test/typecheck/build/lint checklist (unknown is honest). */
-export function buildChecks(detected: Dict | null | undefined, summaryText = ""): CheckRow[] {
-  const merged: Dict = {};
-  for (const [name, value] of Object.entries(detected ?? {})) {
-    if (name in CHECK_LABELS && isDict(value)) {
-      const status = normalizeCheckStatus(value.status);
-      if (status) {
-        merged[name] = { status, detail: oneLine(firstTruthy(value.detail, ""), 160) };
-      }
-    }
-  }
-  Object.assign(merged, extractVerificationJson(summaryText));
-
-  const checks: CheckRow[] = [];
-  for (const name of CHECK_ORDER) {
-    if (name === "lint" && !(name in merged)) {
-      continue;
-    }
-    const entry = merged[name] ?? { status: "unknown", detail: "" };
-    checks.push({
-      name,
-      label: CHECK_LABELS[name],
-      status: entry.status,
-      detail: entry.detail,
-    });
-  }
-  return checks;
+function parseGeneric(): { telemetry: Dict } {
+  return { telemetry: emptyTelemetry() };
 }
 
 function normalizeChangedPath(line: string): string {
@@ -883,107 +622,31 @@ export function buildDiffScope(
   };
 }
 
-function diffCheck(diffScope: DiffScope): CheckRow {
-  const outside = diffScope.outside_allowed_paths || [];
-  const filesChanged = Number(diffScope.files_changed || 0);
-  let status: string;
-  let detail: string;
-  if (outside.length > 0) {
-    status = "warning";
-    detail = `outside scope: ${outside.slice(0, 3).join(", ")}`;
-  } else if (filesChanged > 0) {
-    status = "passed";
-    detail = `${filesChanged} files (+${diffScope.insertions || 0} / -${diffScope.deletions || 0})`;
-  } else {
-    status = "unknown";
-    detail = "";
-  }
-  return { name: "diff_scope", label: CHECK_LABELS.diff_scope, status, detail };
-}
-
-export interface GateStatusInput {
-  status: string | null | undefined;
-  checks: CheckRow[];
+export interface VerificationFactsInput {
   diffScope: DiffScope;
   review: Dict | null | undefined;
-  loopHealth: string;
-  role: string | null | undefined;
-  mode: string | null | undefined;
 }
 
-export function computeGateStatus(input: GateStatusInput): string {
-  const normalized = String(input.status ?? "").trim().toLowerCase().replace(/-/g, "_");
-  const review = input.review || notRequiredReview();
-  const checks = input.checks;
-  const diffScope = input.diffScope;
-
-  if (FAILED_STATUSES.has(normalized)) {
-    return "failed";
-  }
-  if (checks.some((check) => String(check.status) === "failed")) {
-    return "failed";
-  }
-  if (review.status === "changes_requested") {
-    return "failed";
-  }
-
-  if (input.loopHealth === "warning" || input.loopHealth === "tripped") {
-    return "warning";
-  }
-  if ((diffScope.outside_allowed_paths || []).length > 0) {
-    return "warning";
-  }
-
-  const realChecks = checks.filter((check) => check.name !== "diff_scope");
-  if (realChecks.some((check) => String(check.status) === "warning")) {
-    return "warning";
-  }
-  const hasPassedCheck = realChecks.some((check) => String(check.status) === "passed");
-
-  if (RUNNING_STATUSES.has(normalized) || review.status === "pending") {
-    return "pending";
-  }
-
-  if (normalized === "completed") {
-    if (hasPassedCheck) {
-      return "passed";
-    }
-    if (input.role === "explorer" || input.role === "reviewer") {
-      return "passed";
-    }
-    return "unverified";
-  }
-
-  return "pending";
-}
-
-export interface BuildVerificationInput {
-  checks: CheckRow[];
-  diffScope: DiffScope;
-  review: Dict | null | undefined;
-  status: string | null | undefined;
-  role: string | null | undefined;
-  mode: string | null | undefined;
-  loopHealth?: string;
-}
-
-export function buildVerification(input: BuildVerificationInput): Dict {
-  const finalChecks = input.checks.map((check) => ({ ...check }));
-  finalChecks.push(diffCheck(input.diffScope));
-  const reviewInfo = input.review || notRequiredReview();
+/**
+ * Materialize the objective verification facts for one job.
+ *
+ * This is intentionally NOT a gate: there is no `passed`/`warning`/`failed`
+ * verdict, no forced state machine, and no regex guess about whether tests,
+ * typecheck, or build "passed" inside an executor's stdout. What remains is
+ * evidence a reviewer can read directly:
+ *
+ * - `diff_scope`: files changed, insertions, deletions, and any paths outside
+ *   the caller's `allowed_paths` (informational, never a blocking gate),
+ * - `review`: cross-engine review linkage (who reviewed whom, if a reviewer was
+ *   dispatched) as optional context.
+ *
+ * The authoritative outcome lives in `status`, `exit_code`, and `last_message`,
+ * and health lives in `telemetry` / `loop_health`.
+ */
+export function buildVerification(input: VerificationFactsInput): Dict {
   return {
-    gate_status: computeGateStatus({
-      status: input.status,
-      checks: finalChecks,
-      diffScope: input.diffScope,
-      review: reviewInfo,
-      loopHealth: input.loopHealth ?? "ok",
-      role: input.role,
-      mode: input.mode,
-    }),
-    checks: finalChecks,
     diff_scope: input.diffScope,
-    review: reviewInfo,
+    review: input.review || notRequiredReview(),
   };
 }
 
@@ -1128,10 +791,6 @@ function telemetryOf(job: Dict): Dict {
   return isDict(job.telemetry) ? job.telemetry : emptyTelemetry();
 }
 
-function verificationOf(job: Dict): Dict {
-  return isDict(job.verification) ? job.verification : {};
-}
-
 function hotspot(jobs: Dict[]): [string | null, string | null] {
   let best: Dict | null = null;
   let bestScore = 0;
@@ -1176,7 +835,13 @@ function hotspot(jobs: Dict[]): [string | null, string | null] {
   return [best.job_id ?? null, bestReason];
 }
 
-/** Aggregate telemetry, loop, and verification gates across jobs. */
+/**
+ * Aggregate objective telemetry and loop health across jobs.
+ *
+ * No `gate_*` counters: the dashboard no longer reports a coarse verification
+ * verdict per job. Reviewers see real tokens, cache hit rate, errors, cost, and
+ * loop-health hotspots instead.
+ */
 export function summarizeHealth(jobs: Dict[]): Dict {
   const totals: Dict = {
     input_tokens: 0,
@@ -1195,10 +860,6 @@ export function summarizeHealth(jobs: Dict[]): Dict {
     failed_jobs: 0,
     warning_jobs: 0,
     loop_tripped_jobs: 0,
-    gate_passed_jobs: 0,
-    gate_warning_jobs: 0,
-    gate_failed_jobs: 0,
-    gate_unverified_jobs: 0,
   };
   for (const job of jobs) {
     const tele = telemetryOf(job);
@@ -1228,16 +889,6 @@ export function summarizeHealth(jobs: Dict[]): Dict {
       counts.loop_tripped_jobs += 1;
     }
 
-    const gate = String(verificationOf(job).gate_status ?? "");
-    if (gate === "passed") {
-      counts.gate_passed_jobs += 1;
-    } else if (gate === "warning") {
-      counts.gate_warning_jobs += 1;
-    } else if (gate === "failed") {
-      counts.gate_failed_jobs += 1;
-    } else if (gate === "unverified") {
-      counts.gate_unverified_jobs += 1;
-    }
   }
 
   const inputTokens = totals.input_tokens;
@@ -1245,8 +896,6 @@ export function summarizeHealth(jobs: Dict[]): Dict {
   return {
     total_jobs: jobs.length,
     ...counts,
-    gate_verified_total:
-      counts.gate_passed_jobs + counts.gate_warning_jobs + counts.gate_failed_jobs,
     ...totals,
     cache_hit_rate: inputTokens > 0 ? roundHalfEven(totals.cached_input_tokens / inputTokens, 4) : null,
     cost_usd: costs.length > 0 ? roundHalfEven(costs.reduce((sum, value) => sum + value, 0), 6) : null,

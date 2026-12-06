@@ -1158,15 +1158,14 @@ test("MCP schemas expose every setting plus reset", () => {
   assert.ok(monitorTool.inputSchema.properties.reset);
 });
 
-test("built side panel and dashboard bundles stay strictly under 1 MiB", () => {
-  const candidates = [
-    path.join(ROOT, "dist", "ui", "side-panel.html"),
-    path.join(ROOT, "dist", "ui", "dashboard.html"),
-  ];
-  for (const file of candidates) {
-    if (!fs.existsSync(file)) continue;
-    const size = fs.statSync(file).size;
-    assert.ok(size < 1_048_576, `${file} is ${size} bytes (must be < 1 MiB)`);
+test("built dashboard bundle stays strictly under 1 MiB", () => {
+  // Both UI URIs read this single artifact; a duplicate `side-panel.html` must
+  // not exist anymore.
+  const dashboard = path.join(ROOT, "dist", "ui", "dashboard.html");
+  assert.ok(!fs.existsSync(path.join(ROOT, "dist", "ui", "side-panel.html")));
+  if (fs.existsSync(dashboard)) {
+    const size = fs.statSync(dashboard).size;
+    assert.ok(size < 1_048_576, `${dashboard} is ${size} bytes (must be < 1 MiB)`);
   }
 });
 

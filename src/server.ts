@@ -299,8 +299,8 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "get_task_details",
     description:
-      "Inspect bounded structured details for a job: status, telemetry, verification gates, " +
-      "diff scope, and the last message. `include_logs` (default false) or an explicit " +
+      "Inspect bounded structured details for a job: status, exit code, telemetry, loop health, " +
+      "objective diff scope, and the last message. `include_logs` (default false) or an explicit " +
       "`log_tail_lines > 0` opts into capped log tails (600 chars/line, ~8KB stdout / ~4KB stderr).",
     inputSchema: {
       type: "object",
