@@ -18,13 +18,6 @@ leverage. Antigravity's planning context is expensive and compounds with every t
 its own cheap context on the file work and returns a bounded summary plus a diff, so you review the outcome
 instead of paying to re-read the transcript.
 
-Each delegation is an isolated background job, and independent work runs in parallel Git worktrees. The
-always-visible **Agent Flow** side panel opens with `open_side_panel` (never the throwaway inline card) and
-shows what is running, what changed, and a live **Context & Usage** ledger — cache, context window, and
-brain-vs-local savings — while you keep talking.
-
-## Install & Use
-
 ### One-Prompt Install
 
 Copy this prompt to the agent inside Antigravity (or any coding agent with shell access) and let it install
@@ -97,5 +90,3 @@ Quality is scored on the same acceptance checks per task (tests pass, review app
 ## Going deeper
 
 Architecture, environment variables, executor configuration, hook guard, telemetry contract, and build/release instructions live in [DEVELOPMENT.md](DEVELOPMENT.md) — the developer and agent specification.
-
-Contributors and contribution history: [github.com/stn3/geminiron/graphs/contributors](https://github.com/stn3/geminiron/graphs/contributors).
