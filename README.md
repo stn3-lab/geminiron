@@ -18,6 +18,10 @@ leverage. Antigravity's planning context is expensive and compounds with every t
 its own cheap context on the file work and returns a bounded summary plus a diff, so you review the outcome
 instead of paying to re-read the transcript.
 
+The always-visible **Agent Flow** side panel opens with `open_side_panel` (not a throwaway inline card) and
+shares one surface with the live **Context & Usage** view, so architecture decisions, delegated work, and
+context pressure stay in the same cockpit.
+
 ### One-Prompt Install
 
 Copy this prompt to the agent inside Antigravity (or any coding agent with shell access) and let it install

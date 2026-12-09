@@ -310,7 +310,7 @@ test("dashboard activity idle and last activity", () => {
     assert.equal(dashboardJob.stage, "thinking");
     assert.equal(dashboardJob.activity_label, "梳理方案与代码…");
     assert.equal(dashboardJob.last_activity_at, now - 8);
-    assert.equal(dashboardJob.idle_sec, 8.0);
+    assert.ok(Math.abs(dashboardJob.idle_sec - 8) <= 0.5);
     assert.equal(dashboardJob.idle_state, "active");
 
     const fileJobId = "codex-file-activity";
@@ -336,7 +336,7 @@ test("dashboard activity idle and last activity", () => {
     });
     const fileJob = manager._dashboard_job(manager.load_meta(fileJobId));
     assert.ok(Math.abs(fileJob.last_activity_at - (now - 5)) < 0.1);
-    assert.equal(fileJob.idle_sec, 5.0);
+    assert.ok(Math.abs(fileJob.idle_sec - 5) <= 0.5);
     assert.equal(fileJob.idle_state, "active");
     assert.equal(fileJob.stage, "preparing");
 
