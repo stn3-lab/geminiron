@@ -1,30 +1,35 @@
-// Job metadata / stdout telemetry scanning, split out of the monitor class.
+// Job metadata and stdout telemetry scanning collaborator.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Dict, Signature } from "./types";
-import { epoch, isDir, isFile, isRecord, sameSignature, sortedEntries, statSignature, text } from "./helpers";
+import { Dict } from "./types";
+import {
+  epoch,
+  isDir,
+  isFile,
+  isRecord,
+  sameSignature,
+  sortedEntries,
+  statSignature,
+  text,
+} from "./helpers";
 import { ContextMonitorState } from "./state";
 
-export class JobTelemetryMonitor extends ContextMonitorState {
-  protected readonly _jobMetaCache = new Map<
-    string,
-    { signature: Signature; data: Dict }
-  >();
-  protected readonly _stdoutCache = new Map<
-    string,
-    { signature: Signature; telemetry: Dict }
-  >();
+/**
+ * Reads job directories under `<stateDir>/jobs` with mtime/size invalidation.
+ * Depends only on shared state, so it can be constructed and exercised on its
+ * own.
+ */
+export class JobTelemetryMonitor {
+  constructor(readonly state: ContextMonitorState) {}
 
-  // -- job aggregation ---------------------------------------------------
-
-  protected _readJsonCached(target: string): Dict | null {
+  readJsonCached(target: string): Dict | null {
     const signature = statSignature(target);
     if (!signature) {
-      this._jobMetaCache.delete(target);
+      this.state._jobMetaCache.delete(target);
       return null;
     }
-    const cached = this._jobMetaCache.get(target);
+    const cached = this.state._jobMetaCache.get(target);
     if (cached && sameSignature(cached.signature, signature)) {
       return cached.data;
     }
@@ -37,11 +42,11 @@ export class JobTelemetryMonitor extends ContextMonitorState {
     if (!isRecord(data)) {
       return null;
     }
-    this._jobMetaCache.set(target, { signature, data });
+    this.state._jobMetaCache.set(target, { signature, data });
     return data;
   }
 
-  protected _jobTelemetry(jobDir: string, meta: Dict, executor: string): Dict {
+  jobTelemetry(jobDir: string, meta: Dict, executor: string): Dict {
     const tele = meta.telemetry;
     if (isRecord(tele)) {
       return tele;
@@ -52,22 +57,22 @@ export class JobTelemetryMonitor extends ContextMonitorState {
     if (!signature) {
       return {};
     }
-    const cached = this._stdoutCache.get(target);
+    const cached = this.state._stdoutCache.get(target);
     if (cached && sameSignature(cached.signature, signature)) {
       return cached.telemetry;
     }
     let telemetryData: Dict = {};
     try {
-      const analysis = this._analyzeStdout(target, executor || null);
+      const analysis = this.state._analyzeStdout(target, executor || null);
       telemetryData = analysis.telemetry || {};
     } catch {
       telemetryData = {};
     }
-    this._stdoutCache.set(target, { signature, telemetry: telemetryData });
+    this.state._stdoutCache.set(target, { signature, telemetry: telemetryData });
     return telemetryData;
   }
 
-  protected _scanJobsDir(jobsDir: string): Dict[] {
+  scanJobsDir(jobsDir: string): Dict[] {
     if (!isDir(jobsDir)) {
       return [];
     }
@@ -78,7 +83,7 @@ export class JobTelemetryMonitor extends ContextMonitorState {
       if (!isFile(metaPath)) {
         metaPath = path.join(jobDir, "job.json");
       }
-      const meta = this._readJsonCached(metaPath);
+      const meta = this.readJsonCached(metaPath);
       if (!meta || Object.keys(meta).length === 0) {
         continue;
       }
@@ -95,14 +100,13 @@ export class JobTelemetryMonitor extends ContextMonitorState {
         origin_conversation_id: text(meta.origin_conversation_id) || null,
         status: text(meta.status),
         start_epoch: startEpoch,
-        telemetry: this._jobTelemetry(jobDir, meta, executor),
+        telemetry: this.jobTelemetry(jobDir, meta, executor),
       });
     }
     return jobs;
   }
 
-  protected _scanJobs(): Dict[] {
-    return this._scanJobsDir(path.join(this.stateDir, "jobs"));
+  scanJobs(): Dict[] {
+    return this.scanJobsDir(path.join(this.state.stateDir, "jobs"));
   }
 }
-

@@ -1,11 +1,10 @@
 // Real-time context and usage aggregation for Antigravity conversations.
 //
-// Public facade for the Wave 3C split. The implementation lives in
+// Public facade for the context monitor. The implementation lives in
 // `src/cockpit/context/` (types, helpers, transcript/sqlite readers, caches,
 // trajectory projection, resources, context builder, usage windows and the
-// `ContextMonitor` orchestration class). Every symbol that this module exported
-// before the split is re-exported here unchanged, so callers and tests need no
-// updates.
+// `ContextMonitor` orchestration class). Every symbol exported here is stable,
+// so callers and tests need no updates.
 //
 // Optional cold-start diagnostics: set `GEMINIRON_PROFILE_TIMING=1` to emit one
 // structured JSON timing line per `snapshot` / `snapshotWithWindows` /

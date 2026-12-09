@@ -1,20 +1,19 @@
-// Constructor and shared state for the context monitor.
-//
-// The class chain (state -> jobs -> transcript -> cache -> trajectory ->
-// resources -> context builder -> usage -> monitor) keeps every former private
-// field and method reachable through `this`, so the refactor is a pure file
-// split: no call-site behaviour changes.
+// Shared configuration, resolved paths and mutable caches for the context
+// monitor collaborators.
 
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { TrajectoryStats, TrajectoryTurn } from "../../../ui/src/trajectoryContract";
 import { analyzeStdout } from "../../telemetry/telemetry";
 import { AgyTimingTable } from "../agy_timing";
+import { Dict, Signature } from "./types";
 import { expandUser, firstNonEmpty, nowLocal } from "./helpers";
 
 /**
- * Minimal manager surface used by Wave 3. The monitor itself never calls the
- * manager: it scans `state_dir/jobs` directly, matching Python's implementation.
+ * Minimal manager surface accepted by the monitor options. The monitor itself
+ * never calls the manager: it scans `state_dir/jobs` directly, matching
+ * Python's implementation.
  */
 export interface MonitorJobManagerLike {
   readonly stateDir: string | URL;
@@ -43,17 +42,76 @@ export interface SnapshotOptions {
   project_root?: string | null;
 }
 
+/** In-memory job metadata cache keyed by absolute JSON path. */
+export interface JobMetaCacheEntry {
+  signature: Signature;
+  data: Dict;
+}
+
+/** In-memory stdout telemetry cache keyed by absolute log path. */
+export interface StdoutCacheEntry {
+  signature: Signature;
+  telemetry: Dict;
+}
+
+/** Parsed transcript cache keyed by absolute transcript path. */
+export interface TranscriptCacheEntry {
+  signature: Signature;
+  steps: Dict[];
+}
+
+/** Built conversation cache keyed by absolute transcript path. */
+export interface ConversationCacheEntry {
+  key: string;
+  data: Dict;
+}
+
+/** On-disk trajectory projection mirror keyed by cache file path. */
+export interface TrajectoryDiskCacheEntry {
+  key: string;
+  turns: TrajectoryTurn[];
+  stats: TrajectoryStats;
+}
+
+/** MCP schema and skill catalogue staging state. */
+export interface ResourceCatalogState {
+  signature: string | null;
+  data: Dict[];
+}
+
+export interface FileTokenCacheEntry {
+  mtimeNs: bigint;
+  size: number;
+  tokens: number;
+}
+
+/**
+ * Single shared state object for every context collaborator. Holds the
+ * resolved directories, injectable seams and the mutable caches that must be
+ * shared across collaborators (the transcript cache feeds both transcript
+ * parsing and incremental conversation scanning).
+ */
 export class ContextMonitorState {
   readonly antigravityDir: string;
   readonly pluginsDir: string;
   readonly stateDir: string;
 
-  protected readonly _clock: () => Date;
-  protected readonly _analyzeStdout: typeof analyzeStdout;
-  protected readonly _agyTimingReader:
+  _clock: () => Date;
+  readonly _analyzeStdout: typeof analyzeStdout;
+  readonly _agyTimingReader:
     | ((conversationId: string) => AgyTimingTable)
     | null;
-  protected _trajectoryDiskCacheDir: string;
+  readonly _trajectoryDiskCacheDir: string;
+
+  readonly _jobMetaCache = new Map<string, JobMetaCacheEntry>();
+  readonly _stdoutCache = new Map<string, StdoutCacheEntry>();
+  readonly _transcriptCache = new Map<string, TranscriptCacheEntry>();
+  readonly _convCache = new Map<string, ConversationCacheEntry>();
+  readonly _trajectoryDiskCache = new Map<string, TrajectoryDiskCacheEntry>();
+  readonly _fileTokenCache = new Map<string, FileTokenCacheEntry>();
+
+  _mcp: ResourceCatalogState = { signature: null, data: [] };
+  _skills: ResourceCatalogState = { signature: null, data: [] };
 
   constructor(
     options?: ContextMonitorOptions | string | null,
@@ -121,4 +179,3 @@ export class ContextMonitorState {
     this._trajectoryDiskCacheDir = path.join(this.stateDir, "trajectory-cache");
   }
 }
-

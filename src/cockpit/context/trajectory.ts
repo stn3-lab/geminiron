@@ -8,6 +8,9 @@ import { asInt, epoch, isDir, isFile, isRecord, iso, projectMatches, pyJsonDumps
 import { trajectoryCallId, trajectoryCallParts, trajectoryResultText } from "./trajectory_rows";
 import { emptyUsage, trajectoryStats } from "./trajectory_stats";
 import { ContextMonitorCache } from "./cache";
+import { JobTelemetryMonitor } from "./jobs_reader";
+import { TranscriptMonitor } from "./transcript_reader";
+import { ContextMonitorState } from "./state";
 import { selectActive } from "./conversation_select";
 import { beginTiming, finishTiming, measureTiming } from "./timing";
 
@@ -124,15 +127,21 @@ export function clipTrajectoryDetail(
   return { text: value.slice(0, Math.max(0, limit)), truncated: true };
 }
 
-export class TrajectoryMonitor extends ContextMonitorCache {
+export class TrajectoryMonitor {
+  constructor(
+    readonly state: ContextMonitorState,
+    readonly jobs: JobTelemetryMonitor,
+    readonly transcript: TranscriptMonitor,
+    readonly cache: ContextMonitorCache,
+  ) {}
 
   /**
    * Local executor jobs are the second half of the loop: the AGY transcript
    * says what the product agent decided, job stdout/stderr says what the
    * worker actually did. Keep the list shallow; full logs load on demand.
    */
-  protected _trajectoryExecutors(projectRoot: string | null): TrajectoryExecutorRef[] {
-    const jobsDir = path.join(this.stateDir, "jobs");
+  trajectoryExecutors(projectRoot: string | null): TrajectoryExecutorRef[] {
+    const jobsDir = path.join(this.state.stateDir, "jobs");
     if (!isDir(jobsDir)) {
       return [];
     }
@@ -143,7 +152,7 @@ export class TrajectoryMonitor extends ContextMonitorCache {
       const jobDir = path.join(jobsDir, name);
       let metaPath = path.join(jobDir, "meta.json");
       if (!isFile(metaPath)) metaPath = path.join(jobDir, "job.json");
-      const meta = this._readJsonCached(metaPath);
+      const meta = this.jobs.readJsonCached(metaPath);
       if (!meta || Object.keys(meta).length === 0) continue;
       const jobRoot = text(meta.project_root) || null;
       if (
@@ -153,7 +162,7 @@ export class TrajectoryMonitor extends ContextMonitorCache {
       ) {
         continue;
       }
-      const telemetry = this._jobTelemetry(jobDir, meta, text(meta.executor));
+      const telemetry = this.jobs.jobTelemetry(jobDir, meta, text(meta.executor));
       const stdoutPath = text(meta.stdout_path) || path.join(jobDir, "stdout.log");
       const stderrPath = text(meta.stderr_path) || path.join(jobDir, "stderr.log");
       const stdout = readLogTail(stdoutPath, 4_000);
@@ -204,12 +213,12 @@ export class TrajectoryMonitor extends ContextMonitorCache {
     jobId: string,
     maxChars = TRAJECTORY_DETAIL_CHARS,
   ): TrajectoryExecutorDetail | null {
-    const jobsDir = path.join(this.stateDir, "jobs");
+    const jobsDir = path.join(this.state.stateDir, "jobs");
     const jobDir = path.join(jobsDir, jobId);
     if (!jobId || !isDir(jobDir)) return null;
     let metaPath = path.join(jobDir, "meta.json");
     if (!isFile(metaPath)) metaPath = path.join(jobDir, "job.json");
-    const meta = this._readJsonCached(metaPath);
+    const meta = this.jobs.readJsonCached(metaPath);
     if (!meta) return null;
     const limit = Math.max(1_000, Math.min(maxChars, TRAJECTORY_DETAIL_CHARS * 2));
     const stdoutPath = text(meta.stdout_path) || path.join(jobDir, "stdout.log");
@@ -250,13 +259,13 @@ export class TrajectoryMonitor extends ContextMonitorCache {
   ): TrajectoryPayload {
     const timing = beginTiming("trajectory_snapshot");
     try {
-      return this._trajectorySnapshot(options);
+      return this.trajectorySnapshotInternal(options);
     } finally {
       finishTiming(timing);
     }
   }
 
-  private _trajectorySnapshot(
+  private trajectorySnapshotInternal(
     options: {
       conversationId?: string | null;
       conversation_id?: string | null;
@@ -279,10 +288,10 @@ export class TrajectoryMonitor extends ContextMonitorCache {
         ? null
         : Math.trunc(Number(rawBefore));
 
-    const now = this._clock();
-    const jobs = measureTiming("scan_jobs", () => this._scanJobs());
+    const now = this.state._clock();
+    const jobs = measureTiming("scan_jobs", () => this.jobs.scanJobs());
     const conversations = measureTiming("scan_conversations", () =>
-      this._scanConversations(this._jobRoots(jobs), jobs),
+      this.cache.scanConversations(this.transcript.jobRoots(jobs), jobs),
     );
     const active = measureTiming("select_active", () =>
       selectActive(conversations, conversationId, projectRoot, now),
@@ -303,13 +312,13 @@ export class TrajectoryMonitor extends ContextMonitorCache {
         stats: trajectoryStats([]),
         conversations: trajectoryConversationRefs(conversations),
         executors: measureTiming("executors", () =>
-          this._trajectoryExecutors(projectRoot),
+          this.trajectoryExecutors(projectRoot),
         ),
       };
     }
 
     const { turns, stats } = measureTiming("project_trajectory", () =>
-      this._trajectoryProjection(active),
+      this.cache.trajectoryProjection(active),
     );
     const totalSteps = turns.reduce((total, turn) => total + turn.steps.length, 0);
     const paged = measureTiming("paginate", () =>
@@ -330,7 +339,7 @@ export class TrajectoryMonitor extends ContextMonitorCache {
       stats,
       conversations: trajectoryConversationRefs(conversations),
       executors: measureTiming("executors", () =>
-        this._trajectoryExecutors(active.project_root ? text(active.project_root) : projectRoot),
+        this.trajectoryExecutors(active.project_root ? text(active.project_root) : projectRoot),
       ),
     };
   }
@@ -344,15 +353,18 @@ export class TrajectoryMonitor extends ContextMonitorCache {
     stepIndex: number,
     maxChars = TRAJECTORY_DETAIL_CHARS,
   ): TrajectoryStepDetail | null {
-    const now = this._clock();
-    const jobs = this._scanJobs();
-    const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
+    const now = this.state._clock();
+    const jobs = this.jobs.scanJobs();
+    const conversations = this.cache.scanConversations(
+      this.transcript.jobRoots(jobs),
+      jobs,
+    );
     const conversation = conversations.find((entry) => text(entry.id) === conversationId);
     if (!conversation) {
       return null;
     }
     const rawSteps = conversation.steps as Dict[];
-    const projected = this._trajectoryProjection(conversation).turns;
+    const projected = this.cache.trajectoryProjection(conversation).turns;
     let step: TrajectoryStep | null = null;
     for (const turn of projected) {
       step = turn.steps.find((entry) => entry.step_index === stepIndex) ?? null;

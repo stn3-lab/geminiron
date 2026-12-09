@@ -1,10 +1,24 @@
-// MCP tool, skill and workspace memory/rule context discovery.
+// MCP tool, skill and workspace memory/rule context discovery collaborator.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Dict, MAX_FILES } from "./types";
-import { argValue, estimateTokens, expandUser, isDir, isFile, isRecord, normPath, pyJsonDumps, pyStripChars, sameSignature, sortedEntries, statSignature, text } from "./helpers";
-import { TrajectoryMonitor } from "./trajectory";
+import {
+  argValue,
+  estimateTokens,
+  expandUser,
+  isDir,
+  isFile,
+  isRecord,
+  normPath,
+  pyJsonDumps,
+  pyStripChars,
+  sameSignature,
+  sortedEntries,
+  statSignature,
+  text,
+} from "./helpers";
+import { ContextMonitorState } from "./state";
 
 export function loadedReferences(activeSteps: Dict[]): [Set<string>, Set<string>] {
   const names = new Set<string>();
@@ -62,21 +76,19 @@ export function frontmatter(content: string): Record<string, string> {
   return meta;
 }
 
-export class ResourcesMonitor extends TrajectoryMonitor {
-  protected _mcpSig: string | null = null;
-  protected _mcpData: Dict[] = [];
-  protected _skillsSig: string | null = null;
-  protected _skillsData: Dict[] = [];
-  protected readonly _fileTokenCache = new Map<string, { mtimeNs: bigint; size: number; tokens: number }>();
+/**
+ * Discovers MCP schemas, plugin/builtin skills and workspace memory files.
+ * Catalog and file-token caches live in shared state.
+ */
+export class ResourcesMonitor {
+  constructor(readonly state: ContextMonitorState) {}
 
-  // -- MCP tools ---------------------------------------------------------
-
-  protected _scanMcp(): Dict[] {
-    const root = path.join(this.antigravityDir, "mcp");
+  scanMcp(): Dict[] {
+    const root = path.join(this.state.antigravityDir, "mcp");
     const rootSignature = isDir(root) ? statSignature(root) : null;
     const signature = `${root}|${rootSignature?.mtimeNs ?? 0n}`;
-    if (this._mcpSig === signature) {
-      return this._mcpData;
+    if (this.state._mcp.signature === signature) {
+      return this.state._mcp.data;
     }
     const servers: Dict[] = [];
     if (isDir(root)) {
@@ -113,12 +125,11 @@ export class ResourcesMonitor extends TrajectoryMonitor {
       }
       return left.server < right.server ? -1 : left.server > right.server ? 1 : 0;
     });
-    this._mcpSig = signature;
-    this._mcpData = servers;
+    this.state._mcp = { signature, data: servers };
     return servers;
   }
 
-  protected _mcpContext(servers: Dict[], activeSteps: Dict[]): Dict {
+  mcpContext(servers: Dict[], activeSteps: Dict[]): Dict {
     const [loadedNames, loadedPaths] = loadedReferences(activeSteps);
     const detailServers: Dict[] = [];
     let loadedTotal = 0;
@@ -171,11 +182,9 @@ export class ResourcesMonitor extends TrajectoryMonitor {
     };
   }
 
-  // -- Skills ------------------------------------------------------------
-
-  protected _skillPaths(): Array<[string, string]> {
+  skillPaths(): Array<[string, string]> {
     const entries: Array<[string, string]> = [];
-    const builtin = path.join(this.antigravityDir, "builtin", "skills");
+    const builtin = path.join(this.state.antigravityDir, "builtin", "skills");
     if (isDir(builtin)) {
       for (const name of sortedEntries(builtin, (entry) => isDir(path.join(builtin, entry)))) {
         const candidate = path.join(builtin, name, "SKILL.md");
@@ -184,11 +193,11 @@ export class ResourcesMonitor extends TrajectoryMonitor {
         }
       }
     }
-    if (isDir(this.pluginsDir)) {
-      for (const pluginName of sortedEntries(this.pluginsDir, (entry) =>
-        isDir(path.join(this.pluginsDir, entry)),
+    if (isDir(this.state.pluginsDir)) {
+      for (const pluginName of sortedEntries(this.state.pluginsDir, (entry) =>
+        isDir(path.join(this.state.pluginsDir, entry)),
       )) {
-        const skillsDir = path.join(this.pluginsDir, pluginName, "skills");
+        const skillsDir = path.join(this.state.pluginsDir, pluginName, "skills");
         if (!isDir(skillsDir)) {
           continue;
         }
@@ -205,16 +214,16 @@ export class ResourcesMonitor extends TrajectoryMonitor {
     return entries;
   }
 
-  protected _scanSkills(): Dict[] {
-    const entries = this._skillPaths();
+  scanSkills(): Dict[] {
+    const entries = this.skillPaths();
     const signature = entries
       .map(([target, source]) => {
         const stat = statSignature(target);
         return `${target}\u0000${source}\u0000${stat?.mtimeNs ?? -1n}\u0000${stat?.size ?? -1}`;
       })
       .join("\u0001");
-    if (this._skillsSig === signature) {
-      return this._skillsData;
+    if (this.state._skills.signature === signature) {
+      return this.state._skills.data;
     }
 
     const skills: Dict[] = [];
@@ -236,12 +245,11 @@ export class ResourcesMonitor extends TrajectoryMonitor {
         tokens: Math.max(1, estimateTokens(content)),
       });
     }
-    this._skillsSig = signature;
-    this._skillsData = skills;
+    this.state._skills = { signature, data: skills };
     return skills;
   }
 
-  protected _skillsContext(skills: Dict[], activeSteps: Dict[]): Dict {
+  skillsContext(skills: Dict[], activeSteps: Dict[]): Dict {
     const [, loadedPaths] = loadedReferences(activeSteps);
     const items: Dict[] = [];
     let indexTokens = 0;
@@ -276,14 +284,12 @@ export class ResourcesMonitor extends TrajectoryMonitor {
     };
   }
 
-  // -- Memory / rules ----------------------------------------------------
-
-  protected _cachedFileTokens(target: string): number {
+  cachedFileTokens(target: string): number {
     const signature = statSignature(target);
     if (!signature) {
       return 0;
     }
-    const cached = this._fileTokenCache.get(target);
+    const cached = this.state._fileTokenCache.get(target);
     if (cached && sameSignature(cached, signature)) {
       return cached.tokens;
     }
@@ -294,11 +300,11 @@ export class ResourcesMonitor extends TrajectoryMonitor {
       return 0;
     }
     const tokens = Math.max(1, estimateTokens(content));
-    this._fileTokenCache.set(target, { ...signature, tokens });
+    this.state._fileTokenCache.set(target, { ...signature, tokens });
     return tokens;
   }
 
-  protected _memoryFiles(projectRoot: string | null): Dict[] {
+  memoryFiles(projectRoot: string | null): Dict[] {
     const entries: Array<[string, string]> = [];
     const seen = new Set<string>();
     const add = (target: string, kind: string): void => {
@@ -310,11 +316,11 @@ export class ResourcesMonitor extends TrajectoryMonitor {
       entries.push([target, kind]);
     };
 
-    if (isDir(this.pluginsDir)) {
-      for (const pluginName of sortedEntries(this.pluginsDir, (entry) =>
-        isDir(path.join(this.pluginsDir, entry)),
+    if (isDir(this.state.pluginsDir)) {
+      for (const pluginName of sortedEntries(this.state.pluginsDir, (entry) =>
+        isDir(path.join(this.state.pluginsDir, entry)),
       )) {
-        const rulesDir = path.join(this.pluginsDir, pluginName, "rules");
+        const rulesDir = path.join(this.state.pluginsDir, pluginName, "rules");
         if (!isDir(rulesDir)) {
           continue;
         }
@@ -346,7 +352,7 @@ export class ResourcesMonitor extends TrajectoryMonitor {
       }
     }
 
-    const knowledge = path.join(this.antigravityDir, "knowledge");
+    const knowledge = path.join(this.state.antigravityDir, "knowledge");
     if (isDir(knowledge)) {
       const found: string[] = [];
       const walk = (directory: string): void => {
@@ -378,9 +384,8 @@ export class ResourcesMonitor extends TrajectoryMonitor {
           ? path.relative(knowledge, target)
           : path.basename(target, path.extname(target)),
       kind,
-      tokens: this._cachedFileTokens(target),
+      tokens: this.cachedFileTokens(target),
       path: normPath(target),
     }));
   }
 }
-

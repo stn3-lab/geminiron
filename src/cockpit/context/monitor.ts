@@ -1,31 +1,188 @@
-// ContextMonitor orchestration class: settings, session usage and snapshots.
+// ContextMonitor orchestration: settings, session usage and snapshots.
 
 import * as path from "node:path";
 import { ContextMonitorPayload, UsageWindow } from "../../../ui/src/monitorContract";
 import { roundHalfEven } from "../../shared/utils";
-import { SettingsReadOptions, pickUnifiedSettingsPatch, readUnifiedSettings, resetUnifiedSettings, updateUnifiedSettings } from "../../shared/settings";
-import { Dict, INTERNAL_WINDOW_OVERRIDE, MAX_CONVERSATIONS, MonitorSettingsV2, SURFACE, SessionTokenUsage, VALID_WINDOWS } from "./types";
-import { asInt, isRecord, iso, normPath, rate, sessionUsageFromSteps, windowLimitFor } from "./helpers";
-import { ContextMonitorOptions, SnapshotOptions } from "./state";
-import { selectActive } from "./conversation_select";
+import {
+  SettingsReadOptions,
+  pickUnifiedSettingsPatch,
+  readUnifiedSettings,
+  resetUnifiedSettings,
+  updateUnifiedSettings,
+} from "../../shared/settings";
+import {
+  Dict,
+  INTERNAL_WINDOW_OVERRIDE,
+  MAX_CONVERSATIONS,
+  MonitorSettingsV2,
+  SURFACE,
+  SessionTokenUsage,
+  VALID_WINDOWS,
+} from "./types";
+import {
+  asInt,
+  isRecord,
+  iso,
+  normPath,
+  rate,
+  sessionUsageFromSteps,
+  windowLimitFor,
+} from "./helpers";
+import { ContextMonitorOptions, ContextMonitorState, SnapshotOptions } from "./state";
+import { JobTelemetryMonitor } from "./jobs_reader";
+import { TranscriptMonitor } from "./transcript_reader";
+import { ContextMonitorCache } from "./cache";
+import { TrajectoryMonitor } from "./trajectory";
+import { ResourcesMonitor } from "./resources";
+import { ContextBuilderMonitor } from "./context_builder";
 import { UsageMonitor, executorUsage, inWindow } from "./usage_windows";
+import { selectActive } from "./conversation_select";
 import { beginTiming, finishTiming, measureTiming } from "./timing";
 
 /**
  * Context monitor facade: settings, session usage and the public snapshot API.
  *
- * The heavy lifting lives in the sibling context/* modules; this class keeps the
- * original constructor signature and method surface so every existing caller
- * and test keeps working unchanged.
+ * All domain work lives in sibling collaborators wired below. The facade keeps
+ * the public method surface (and the protected seams used by existing callers
+ * and tests) stable.
  */
-export class ContextMonitor extends UsageMonitor {
+export class ContextMonitor {
+  readonly antigravityDir: string;
+  readonly pluginsDir: string;
+  readonly stateDir: string;
+  readonly state: ContextMonitorState;
+
+  private readonly _jobs: JobTelemetryMonitor;
+  private readonly _transcript: TranscriptMonitor;
+  private readonly _cache: ContextMonitorCache;
+  private readonly _trajectory: TrajectoryMonitor;
+  private readonly _resources: ResourcesMonitor;
+  private readonly _builder: ContextBuilderMonitor;
+  private readonly _usage: UsageMonitor;
+
   constructor(
     options?: ContextMonitorOptions | string | null,
     pluginsDir?: string,
     stateDir?: string,
     clock?: () => Date | number,
   ) {
-    super(options, pluginsDir, stateDir, clock);
+    this.state = new ContextMonitorState(options, pluginsDir, stateDir, clock);
+    this.antigravityDir = this.state.antigravityDir;
+    this.pluginsDir = this.state.pluginsDir;
+    this.stateDir = this.state.stateDir;
+
+    this._jobs = new JobTelemetryMonitor(this.state);
+    this._transcript = new TranscriptMonitor(this.state, (target, signature) =>
+      this._parseTranscript(target, signature),
+    );
+    this._cache = new ContextMonitorCache(this.state, this._transcript);
+    this._trajectory = new TrajectoryMonitor(
+      this.state,
+      this._jobs,
+      this._transcript,
+      this._cache,
+    );
+    this._resources = new ResourcesMonitor(this.state);
+    this._builder = new ContextBuilderMonitor(this._resources);
+    this._usage = new UsageMonitor(this.state);
+  }
+
+  /** Clock seam shared by the facade and every collaborator. */
+  protected get _clock(): () => Date {
+    return this.state._clock;
+  }
+
+  protected set _clock(clock: () => Date) {
+    this.state._clock = clock;
+  }
+
+  // -- job metadata ------------------------------------------------------
+
+  protected _scanJobs(): Dict[] {
+    return this._jobs.scanJobs();
+  }
+
+  // -- transcript parsing ------------------------------------------------
+
+  protected _parseTranscript(
+    target: string,
+    signature: { mtimeNs: bigint; size: number },
+  ): Dict[] {
+    return this._transcript.parseTranscript(target, signature);
+  }
+
+  protected _loadTranscript(target: string): Dict[] {
+    return this._transcript.loadTranscript(target);
+  }
+
+  protected _jobRoots(jobs: Dict[]): string[] {
+    return this._transcript.jobRoots(jobs);
+  }
+
+  // -- snapshots and projections ----------------------------------------
+
+  protected _scanConversations(jobRoots: string[], jobs: Dict[] = []): Dict[] {
+    return this._cache.scanConversations(jobRoots, jobs);
+  }
+
+  trajectoryExecutorDetail(
+    jobId: string,
+    maxChars?: number,
+  ): ReturnType<TrajectoryMonitor["trajectoryExecutorDetail"]> {
+    return this._trajectory.trajectoryExecutorDetail(jobId, maxChars);
+  }
+
+  trajectorySnapshot(
+    options?: Parameters<TrajectoryMonitor["trajectorySnapshot"]>[0],
+  ): ReturnType<TrajectoryMonitor["trajectorySnapshot"]> {
+    return this._trajectory.trajectorySnapshot(options);
+  }
+
+  trajectoryStepDetail(
+    conversationId: string,
+    stepIndex: number,
+    maxChars?: number,
+  ): ReturnType<TrajectoryMonitor["trajectoryStepDetail"]> {
+    return this._trajectory.trajectoryStepDetail(conversationId, stepIndex, maxChars);
+  }
+
+  // -- context and usage -------------------------------------------------
+
+  protected _buildContext(
+    conversation: Dict | null,
+    settings: MonitorSettingsV2,
+    now: Date,
+  ): Dict {
+    return this._builder.buildContext(conversation, settings, now);
+  }
+
+  protected _buildAlerts(
+    conversation: Dict | null,
+    context: Dict,
+    settings: MonitorSettingsV2,
+    now: Date,
+  ): Dict[] {
+    return this._usage.buildAlerts(conversation, context, settings, now);
+  }
+
+  protected _resolveWindow(
+    window: string | null | undefined,
+    settings: MonitorSettingsV2,
+    conversations: Dict[],
+    jobs: Dict[],
+    now: Date,
+  ): [UsageWindow, Date, string] {
+    return this._usage.resolveWindow(window, settings, conversations, jobs, now);
+  }
+
+  protected _buildUsage(
+    conversations: Dict[],
+    jobs: Dict[],
+    start: Date,
+    end: Date,
+    windowKey: UsageWindow,
+  ): Dict {
+    return this._usage.buildUsage(conversations, jobs, start, end, windowKey);
   }
 
   protected _selectActive(
@@ -133,7 +290,7 @@ export class ContextMonitor extends UsageMonitor {
       );
       return sessionUsageFromSteps(this._loadTranscript(target));
     }
-    const now = this._clock();
+    const now = this.state._clock();
     const jobs = this._scanJobs();
     const conversations = this._scanConversations(this._jobRoots(jobs), jobs);
     const active = this._selectActive(conversations, null, null, now);
@@ -166,7 +323,7 @@ export class ContextMonitor extends UsageMonitor {
           }
         }
         if (hasCheckpoint) {
-          total = this._buildContext(conversation, settings, this._clock()).total_used_tokens;
+          total = this._buildContext(conversation, settings, this.state._clock()).total_used_tokens;
         }
       }
       return {
@@ -210,7 +367,7 @@ export class ContextMonitor extends UsageMonitor {
       projectRoot = options.projectRoot ?? options.project_root ?? null;
     }
     const settings = measureTiming("settings", () => this.loadSettings());
-    const now = this._clock();
+    const now = this.state._clock();
     const jobs = measureTiming("scan_jobs", () => this._scanJobs());
     const jobRoots: string[] = [];
     const seenRoots = new Set<string>();
@@ -323,7 +480,7 @@ export class ContextMonitor extends UsageMonitor {
       projectRoot = options.projectRoot ?? options.project_root ?? null;
     }
     const settings = measureTiming("settings", () => this.loadSettings());
-    const now = this._clock();
+    const now = this.state._clock();
     const jobs = measureTiming("scan_jobs", () => this._scanJobs());
     const jobRoots: string[] = [];
     const seenRoots = new Set<string>();
@@ -441,6 +598,4 @@ export class ContextMonitor extends UsageMonitor {
 
     return { primary, windows };
   }
-
 }
-

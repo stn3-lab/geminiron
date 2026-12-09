@@ -1,8 +1,7 @@
 // Shared context-monitor types, constants and internal data structures.
 //
-// Extracted from `src/cockpit/context_monitor.ts` (Wave 3C). Kept dependency
-// free apart from the monitor/trajectory contracts so every other context
-// module can import these without creating a cycle.
+// Kept dependency free apart from the monitor/trajectory contracts so every
+// other context module can import these without creating a cycle.
 
 import { MonitorSettings, UsageWindow } from "../../../ui/src/monitorContract";
 import { TrajectoryExecutor, TrajectoryStepKind } from "../../../ui/src/trajectoryContract";

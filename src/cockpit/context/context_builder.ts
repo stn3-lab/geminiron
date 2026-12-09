@@ -1,8 +1,25 @@
-// Context-window breakdown, turn summaries and threshold/alert evaluation.
+// Context-window breakdown, turn summaries and threshold/alert evaluation
+// collaborator.
 
 import { roundHalfEven } from "../../shared/utils";
-import { AUTOCOMPACT_RATIO, DEFAULT_STATIC_OVERHEAD, Dict, INTERNAL_WINDOW_OVERRIDE, MAX_TURNS, MonitorSettingsV2 } from "./types";
-import { asInt, average, estimateTokens, iso, pyJsonDumps, reconcileContextBuckets, sessionUsageFromSteps, windowLimitFor } from "./helpers";
+import {
+  AUTOCOMPACT_RATIO,
+  DEFAULT_STATIC_OVERHEAD,
+  Dict,
+  INTERNAL_WINDOW_OVERRIDE,
+  MAX_TURNS,
+  MonitorSettingsV2,
+} from "./types";
+import {
+  asInt,
+  average,
+  estimateTokens,
+  iso,
+  pyJsonDumps,
+  reconcileContextBuckets,
+  sessionUsageFromSteps,
+  windowLimitFor,
+} from "./helpers";
 import { ResourcesMonitor } from "./resources";
 
 // -- contexts ----------------------------------------------------------
@@ -70,9 +87,14 @@ export function turnSummary(turns: Dict[]): Dict {
   };
 }
 
-export class ContextBuilderMonitor extends ResourcesMonitor {
+/**
+ * Folds conversation state into the context-window payload. Resource
+ * discovery is delegated to the injected resources collaborator.
+ */
+export class ContextBuilderMonitor {
+  constructor(readonly resources: ResourcesMonitor) {}
 
-  protected _emptyContext(settings: MonitorSettingsV2): Dict {
+  emptyContext(settings: MonitorSettingsV2): Dict {
     const limit = windowLimitFor("", INTERNAL_WINDOW_OVERRIDE);
     const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
     return {
@@ -132,13 +154,13 @@ export class ContextBuilderMonitor extends ResourcesMonitor {
     };
   }
 
-  protected _buildContext(
+  buildContext(
     conversation: Dict | null,
     settings: MonitorSettingsV2,
     now: Date,
   ): Dict {
     if (conversation === null) {
-      return this._emptyContext(settings);
+      return this.emptyContext(settings);
     }
 
     const steps: Dict[] = conversation.steps;
@@ -163,9 +185,9 @@ export class ContextBuilderMonitor extends ResourcesMonitor {
     );
     const autocompactBuffer = roundHalfEven(limit * AUTOCOMPACT_RATIO);
 
-    const mcp = this._mcpContext(this._scanMcp(), activeSteps);
-    const skills = this._skillsContext(this._scanSkills(), activeSteps);
-    const memoryItems = this._memoryFiles(conversation.project_root);
+    const mcp = this.resources.mcpContext(this.resources.scanMcp(), activeSteps);
+    const skills = this.resources.skillsContext(this.resources.scanSkills(), activeSteps);
+    const memoryItems = this.resources.memoryFiles(conversation.project_root);
     const memoryTotal = memoryItems.reduce((sum, item) => sum + item.tokens, 0);
     const skillsTotal = skills.index_tokens + skills.loaded_tokens;
     const mcpLoaded = mcp.loaded_tokens;

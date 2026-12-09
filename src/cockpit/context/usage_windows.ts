@@ -4,7 +4,7 @@ import { MonitorSettings, UsageWindow } from "../../../ui/src/monitorContract";
 import { formatCommaInt, roundHalfEven } from "../../shared/utils";
 import { DEFAULT_WINDOW, Dict, INTERNAL_RESET_HOUR, INTERNAL_RESET_WEEKDAY, MonitorSettingsV2, VALID_WINDOWS, WEEKDAY_CN } from "./types";
 import { asInt, formatLocalDateKey, formatLocalIsoMinutes, formatMonthDay, isRecord, iso, rate, text } from "./helpers";
-import { ContextBuilderMonitor } from "./context_builder";
+import { ContextMonitorState } from "./state";
 
 // -- usage -------------------------------------------------------------
 
@@ -319,9 +319,14 @@ export function executorUsage(jobs: Dict[], start: Date, end: Date): Dict {
   };
 }
 
-export class UsageMonitor extends ContextBuilderMonitor {
+/**
+ * Builds alert lists, window boundaries and usage aggregations. Only shared
+ * state is needed; the context builder is composed separately by the monitor.
+ */
+export class UsageMonitor {
+  constructor(readonly state: ContextMonitorState) {}
 
-  protected _buildAlerts(
+  buildAlerts(
     conversation: Dict | null,
     context: Dict,
     settings: MonitorSettingsV2,
@@ -380,7 +385,7 @@ export class UsageMonitor extends ContextBuilderMonitor {
 
     let idleSec: number = context.idle_sec;
     if (latestTurn !== null && latestTurn.dt instanceof Date) {
-      idleSec = Math.max(0, (this._clock().getTime() - latestTurn.dt.getTime()) / 1000);
+      idleSec = Math.max(0, (this.state._clock().getTime() - latestTurn.dt.getTime()) / 1000);
     }
     const ttlWindowSec = Math.max(1, asInt(settings.ttl_warning_minutes, 5)) * 60;
     const ttlWarnSec = Math.min(90, ttlWindowSec * 0.35);
@@ -409,7 +414,7 @@ export class UsageMonitor extends ContextBuilderMonitor {
     return alerts;
   }
 
-  protected _resolveWindow(
+  resolveWindow(
     window: string | null | undefined,
     settings: MonitorSettings,
     conversations: Dict[],
@@ -460,7 +465,7 @@ export class UsageMonitor extends ContextBuilderMonitor {
     ];
   }
 
-  protected _buildUsage(
+  buildUsage(
     conversations: Dict[],
     jobs: Dict[],
     start: Date,

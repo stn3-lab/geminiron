@@ -1,13 +1,35 @@
-// Antigravity transcript / brain file parsing and conversation reconstruction.
+// Antigravity transcript and brain file parsing collaborator.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { roundHalfEven } from "../../shared/utils";
 import { AgyTimingTable } from "../agy_timing";
 import { Dict, FILE_URI_RE, MODEL_TURN_TYPES, Signature, USAGE_TYPES } from "./types";
-import { asInt, decodeUriBestEffort, isDir, isFile, isRecord, iso, modelTier, normPath, normalizeStepType, normalizeToolCalls, parseIsoLocal, rate, sameSignature, snippet, statSignature, text } from "./helpers";
-import { JobTelemetryMonitor } from "./jobs_reader";
-import { annotationTitle, brainConversationDirs, conversationTimingSignature, readConversationTiming } from "./sqlite_reader";
+import {
+  asInt,
+  decodeUriBestEffort,
+  isDir,
+  isFile,
+  isRecord,
+  iso,
+  modelTier,
+  normPath,
+  normalizeStepType,
+  normalizeToolCalls,
+  parseIsoLocal,
+  rate,
+  sameSignature,
+  snippet,
+  statSignature,
+  text,
+} from "./helpers";
+import {
+  annotationTitle,
+  brainConversationDirs,
+  conversationTimingSignature,
+  readConversationTiming,
+} from "./sqlite_reader";
+import { ContextMonitorState } from "./state";
 import { measureTiming } from "./timing";
 import { toolLabel, trajectoryTurnLabel } from "./trajectory_rows";
 
@@ -60,32 +82,53 @@ export function latestUsageStep(steps: Dict[]): Dict | null {
   return null;
 }
 
-export class TranscriptMonitor extends JobTelemetryMonitor {
-  protected readonly _transcriptCache = new Map<string, { signature: Signature; steps: Dict[] }>();
+/** Parses one transcript file; injectable so the orchestrator can observe calls. */
+export type TranscriptParser = (
+  target: string,
+  signature: Signature,
+) => Dict[];
 
-  // -- transcript parsing ------------------------------------------------
+/**
+ * Parses AGY JSONL transcripts and rebuilds conversation objects. All mutable
+ * caches live in the shared state object, so the collaborator only needs the
+ * state plus a parse hook (used by the orchestrator's snapshot seam).
+ */
+export class TranscriptMonitor {
+  private readonly parse: TranscriptParser;
 
-  protected _agyTiming(conversationId: string): AgyTimingTable {
+  constructor(
+    readonly state: ContextMonitorState,
+    parseTranscript?: TranscriptParser,
+  ) {
+    this.parse =
+      parseTranscript ?? ((target, signature) => this.parseTranscript(target, signature));
+  }
+
+  agyTiming(conversationId: string): AgyTimingTable {
     return measureTiming("read_sqlite", () =>
-      readConversationTiming(this.antigravityDir, conversationId, this._agyTimingReader),
+      readConversationTiming(
+        this.state.antigravityDir,
+        conversationId,
+        this.state._agyTimingReader,
+      ),
     );
   }
 
-  protected _agyTimingSignature(conversationId: string): string {
-    return conversationTimingSignature(this.antigravityDir, conversationId);
+  agyTimingSignature(conversationId: string): string {
+    return conversationTimingSignature(this.state.antigravityDir, conversationId);
   }
 
-  protected _brainConversationDirs(): Array<{
+  brainConversationDirs(): Array<{
     id: string;
     dir: string;
     transcript: string;
     mtimeMs: number;
   }> {
-    return brainConversationDirs(this.antigravityDir);
+    return brainConversationDirs(this.state.antigravityDir);
   }
 
-  protected _transcriptPaths(): string[] {
-    const brain = path.join(this.antigravityDir, "brain");
+  transcriptPaths(): string[] {
+    const brain = path.join(this.state.antigravityDir, "brain");
     if (!isDir(brain)) {
       return [];
     }
@@ -121,7 +164,10 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
       .map((entry) => entry.target);
   }
 
-  protected _parseTranscript(target: string, signature: { mtimeNs: bigint; size: number }): Dict[] {
+  parseTranscript(
+    target: string,
+    signature: { mtimeNs: bigint; size: number },
+  ): Dict[] {
     let content: string;
     try {
       content = fs.readFileSync(target, "utf8");
@@ -174,28 +220,33 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
         step.model = model;
       }
     }
-    this._transcriptCache.set(target, { signature, steps });
+    this.state._transcriptCache.set(target, { signature, steps });
     return steps;
   }
 
-  protected _loadTranscript(target: string): Dict[] {
+  /** Invoke the injected parser, or the default file parser when absent. */
+  parseActive(target: string, signature: Signature): Dict[] {
+    return this.parse(target, signature);
+  }
+
+  loadTranscript(target: string): Dict[] {
     const signature = statSignature(target);
     if (!signature) {
-      this._transcriptCache.delete(target);
+      this.state._transcriptCache.delete(target);
       return [];
     }
-    const cached = this._transcriptCache.get(target);
+    const cached = this.state._transcriptCache.get(target);
     if (cached && sameSignature(cached.signature, signature)) {
       return cached.steps;
     }
-    return this._parseTranscript(target, signature);
+    return this.parseActive(target, signature);
   }
 
-  protected _annotationTitle(conversationId: string): string {
-    return annotationTitle(this.antigravityDir, conversationId);
+  annotationTitle(conversationId: string): string {
+    return annotationTitle(this.state.antigravityDir, conversationId);
   }
 
-  protected _inferProject(
+  inferProject(
     steps: Dict[],
     jobRoots: string[],
     conversationId?: string | null,
@@ -259,7 +310,7 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
     return candidates[0];
   }
 
-  protected _buildConversation(
+  buildConversation(
     conversationId: string,
     target: string,
     steps: Dict[],
@@ -268,8 +319,8 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
   ): Dict | null {
     const userInputs = steps.filter((step) => step.type === "USER_INPUT");
     const firstUser = userInputs.length > 0 ? userInputs[0] : null;
-    const annotation = this._annotationTitle(conversationId);
-    const projectRoot = this._inferProject(steps, jobRoots, conversationId, jobs);
+    const annotation = this.annotationTitle(conversationId);
+    const projectRoot = this.inferProject(steps, jobRoots, conversationId, jobs);
     let model = "";
     for (const step of steps) {
       if (step.type === "PLANNER_RESPONSE" && step.model) {
@@ -317,11 +368,11 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
       try {
         updatedDt = createdDt = new Date(fs.statSync(target).mtimeMs);
       } catch {
-        updatedDt = createdDt = this._clock();
+        updatedDt = createdDt = this.state._clock();
       }
     }
 
-    const turns = this._buildTurns(steps);
+    const turns = this.buildTurns(steps);
     const latestUsage = latestUsageStep(steps);
     const latestTurn =
       [...turns].reverse().find((turn) => turn.kind === "turn" && turn.in_active_window) ?? null;
@@ -342,13 +393,11 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
       turns_count: turns.filter((turn) => turn.kind === "turn").length,
       updated_dt: updatedDt,
       created_dt: createdDt,
-      _agyTiming: this._agyTiming(conversationId),
+      _agyTiming: this.agyTiming(conversationId),
     };
   }
 
-  // -- turns -------------------------------------------------------------
-
-  protected _jobRoots(jobs: Dict[]): string[] {
+  jobRoots(jobs: Dict[]): string[] {
     const roots: string[] = [];
     const seen = new Set<string>();
     for (const job of jobs) {
@@ -364,7 +413,7 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
     return roots;
   }
 
-  protected _buildTurns(steps: Dict[]): Dict[] {
+  buildTurns(steps: Dict[]): Dict[] {
     let lastCheckpointPos = -1;
     steps.forEach((step, position) => {
       if (step.type === "CHECKPOINT") {
@@ -446,4 +495,3 @@ export class TranscriptMonitor extends JobTelemetryMonitor {
     return turns;
   }
 }
-

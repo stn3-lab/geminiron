@@ -1,7 +1,6 @@
 // Small value, date, path and filesystem helpers shared by the context modules.
 //
-// These are byte-for-byte ports of the Python monitor's coercion helpers, moved
-// out of the monolithic module during Wave 3C without behaviour changes.
+// These are byte-for-byte ports of the Python monitor's coercion helpers.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
