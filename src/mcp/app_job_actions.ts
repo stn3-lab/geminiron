@@ -215,7 +215,7 @@ export async function runAppJobAction(
       // Re-read through the same precedence the cockpit uses. The snapshot
       // is authoritative (it already applies env overrides); only fill in a
       // patched key that the monitor persisted but the snapshot omitted.
-      const settings: Dict = { ...cockpitState.settings };
+      const settings = { ...cockpitState.settings };
       for (const key of Object.keys(effectivePatch)) {
         if (!(key in settings) && key in savedSettings) {
           settings[key] = (savedSettings as Dict)[key];

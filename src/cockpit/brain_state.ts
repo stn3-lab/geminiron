@@ -24,6 +24,7 @@ import {
   type LsHubInfo,
 } from "../wake/ls_hub";
 import { readConversationStepHead } from "../wake/conversation_store";
+import type { BrainActivitySource } from "../../shared/contracts/cockpit";
 
 type Dict = Record<string, any>;
 
@@ -37,7 +38,7 @@ export const BRAIN_RPC_CACHE_MS = 1_500;
 export const BRAIN_RPC_STALE_SEC = 300;
 
 export type BrainHookStatus = "running" | "idle";
-export type BrainActivitySource = "ls_rpc" | "hook" | "transcript" | "none";
+export type { BrainActivitySource };
 
 export interface BrainHookState {
   conversation_id: string;

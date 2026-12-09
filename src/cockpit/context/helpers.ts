@@ -5,7 +5,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ModelTier } from "../../../ui/src/monitorContract";
+import type { ModelTier } from "../../../shared/contracts/monitor";
 import { formatLocalIso, parseIsoTimestamp, pyStringify, roundHalfEven, safeRealpath } from "../../shared/utils";
 import { CJK_RE, CLAUDE_CONTEXT_WINDOW, DEFAULT_CONTEXT_WINDOW, Dict, KNOWN_STEP_TYPES, SessionTokenUsage } from "./types";
 

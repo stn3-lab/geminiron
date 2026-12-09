@@ -44,6 +44,7 @@ import type {
   CockpitBrainHealthSummary,
   CockpitSession,
   CockpitSessionSource,
+  CockpitSettingsWire,
   CockpitState,
   Dict,
 } from "./types";
@@ -476,7 +477,7 @@ export function buildCockpitState(
     pluginRoot: jobManager.pluginRoot,
     env: jobManager.environment(),
   });
-  const settings: Dict = { ...unifiedSettings };
+  const settings: CockpitSettingsWire = { ...unifiedSettings };
   const defaultExecutor = asString(settings.default_executor, "dsh");
   const delegationGranularity = asString(
     settings.delegation_granularity,

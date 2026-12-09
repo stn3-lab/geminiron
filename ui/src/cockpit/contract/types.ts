@@ -1,62 +1,54 @@
 /**
- * Cockpit wire-contract types.
+ * Cockpit contract types consumed by the panel.
  *
- * Pure declarations only: the normalized payload has exactly one definition, and
- * every consumer imports these shapes from here.
+ * Identical wire shapes are re-exported from `shared/contracts/cockpit.ts`;
+ * the remaining declarations are panel view models (camelCase, orb-aware).
+ * Keep wire inputs typed against the shared contract so the two sides cannot
+ * drift.
  */
 
+import type {
+  Brain,
+  BrainHealthSummary,
+  CockpitFailureDiagnostics,
+  CockpitLifecycle,
+  CockpitSessionSource,
+} from "../../../../shared/contracts/cockpit";
 import type { OrbModel } from "../../orbFamily";
 import type { OrbState } from "../../orbs";
 import type { OrbVendor } from "../../orbs";
 
-export type CockpitLifecycle = "tripped" | "warn" | "running" | "done" | "idle";
+// Identical wire shapes are re-exported from the single shared source of truth.
+export type {
+  Brain,
+  BrainHealthSummary,
+  CockpitBrainHealthSummary,
+  CockpitBrainState,
+  CockpitFailureCode,
+  CockpitFailureDiagnostics,
+  CockpitLifecycle,
+  CockpitSessionSource,
+  FailureCode,
+  FailureDiagnostics,
+} from "../../../../shared/contracts/cockpit";
+
 export type CockpitGranularity = "coarse" | "balanced" | "fine";
 export type CockpitTone = "run" | "pass" | "warn" | "fail" | "queued" | "verify";
 export type CockpitReviewStatus = "none" | "pending" | "approved" | "rejected";
 export type CockpitUsageWindow = "5h" | "reset";
-/** Top-level live brain signal shared by the orb, graph and gating UI. */
-export type CockpitBrainState = "idle" | "working" | "warning" | "error";
 
-export interface CockpitBrainHealthSummary {
-  context_used_pct: number;
-  context_warn_pct: number;
-  context_critical_pct: number;
-  cache_ttl_alert: boolean;
-  cache_ttl_warning_enabled: boolean;
-  active_subagents: number;
-  attention_open_count: number;
-  pending_completions_count: number;
-}
-
-export interface CockpitBrain {
-  state: CockpitBrainState;
-  /** Backend-compatible snake_case flag (the payload emits `brain_active`). */
-  brain_active: boolean;
+/**
+ * Panel view model: the shared wire brain plus the camelCase aliases the views
+ * consume. Only the aliases are UI-specific; the wire fields stay aligned.
+ */
+export interface CockpitBrain extends Omit<Brain, "source" | "active_subagents"> {
   brainActive: boolean;
   subagent_active: boolean;
   subagentActive: boolean;
   active_subagents: number;
   activeSubagents: number;
   source: string;
-  reason: string | null;
-  /** Independent cache-TTL hint; never drives `state` or the orb color. */
-  cache_ttl_alert: boolean;
-  health_summary: CockpitBrainHealthSummary;
-}
-
-export type CockpitFailureCode =
-  | "timed_out"
-  | "idle_timeout"
-  | "loop_guard"
-  | "failed"
-  | "cancelled"
-  | null;
-
-export interface CockpitFailureDiagnostics {
-  failure_code: CockpitFailureCode;
-  failure_duration_sec: number | null;
-  failure_touched_files: boolean;
-  failure_detail: string | null;
+  health_summary: BrainHealthSummary;
 }
 
 export interface CockpitFile {
@@ -90,14 +82,7 @@ export interface CockpitSession {
   conversationId: string;
   title: string;
   scoped: boolean;
-  source:
-    | "explicit"
-    | "host"
-    | "hook_active"
-    | "monitor"
-    | "bound"
-    | "unbound"
-    | "none";
+  source: CockpitSessionSource;
   /** True only for an explicit/host-pinned session; inferred ids stay false. */
   pinned: boolean;
   /**

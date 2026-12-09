@@ -3,7 +3,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TrajectoryStats, TrajectoryTurn } from "../../../ui/src/trajectoryContract";
+import type { TrajectoryStats, TrajectoryTurn } from "../../../shared/contracts/trajectory";
 import { atomicWriteText } from "../../shared/utils";
 import { AgyTimingTable } from "../agy_timing";
 import { Dict, MAX_CONVERSATIONS, UUID_CONVERSATION_RE } from "./types";

@@ -1,6 +1,6 @@
 // Usage windows (5h / since_reset / today / 7d / all), costs and alerts inputs.
 
-import { MonitorSettings, UsageWindow } from "../../../ui/src/monitorContract";
+import type { MonitorSettings, UsageWindow } from "../../../shared/contracts/monitor";
 import { formatCommaInt, roundHalfEven } from "../../shared/utils";
 import { DEFAULT_WINDOW, Dict, INTERNAL_RESET_HOUR, INTERNAL_RESET_WEEKDAY, MonitorSettingsV2, VALID_WINDOWS, WEEKDAY_CN } from "./types";
 import { asInt, formatLocalDateKey, formatLocalIsoMinutes, formatMonthDay, isRecord, iso, rate, text } from "./helpers";

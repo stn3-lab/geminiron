@@ -1,7 +1,7 @@
 // ContextMonitor orchestration: settings, session usage and snapshots.
 
 import * as path from "node:path";
-import { ContextMonitorPayload, UsageWindow } from "../../../ui/src/monitorContract";
+import type { ContextMonitorPayload, UsageWindow } from "../../../shared/contracts/monitor";
 import { roundHalfEven } from "../../shared/utils";
 import {
   SettingsReadOptions,

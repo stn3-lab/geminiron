@@ -3,9 +3,12 @@
 // Kept dependency free apart from the monitor/trajectory contracts so every
 // other context module can import these without creating a cycle.
 
-import { MonitorSettings, UsageWindow } from "../../../ui/src/monitorContract";
-import { TrajectoryExecutor, TrajectoryStepKind } from "../../../ui/src/trajectoryContract";
+import type { MonitorSettings, UsageWindow } from "../../../shared/contracts/monitor";
+import type { TrajectoryExecutor, TrajectoryStepKind } from "../../../shared/contracts/trajectory";
 import { DEFAULT_UNIFIED_SETTINGS } from "../../shared/settings";
+
+export type { MonitorSettings, SessionTokenUsage, UsageWindow } from "../../../shared/contracts/monitor";
+export type { TrajectoryExecutor, TrajectoryStepKind } from "../../../shared/contracts/trajectory";
 
 export const SURFACE = "context_monitor";
 export const DEFAULT_WINDOW: UsageWindow = "since_reset";
@@ -17,17 +20,6 @@ export const VALID_WINDOWS: readonly UsageWindow[] = ["5h", "since_reset", "toda
  * Context & Usage surface and the cockpit never disagree.
  */
 export interface MonitorSettingsV2 extends MonitorSettings {}
-
-export interface SessionTokenUsage {
-  uncached_input_tokens: number;
-  cached_tokens: number;
-  output_tokens: number;
-  input_total_tokens: number;
-  total_tokens: number;
-  cache_hit_rate: number | null;
-  calls: number;
-  has_data: boolean;
-}
 
 export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
   delegation_granularity: DEFAULT_UNIFIED_SETTINGS.delegation_granularity,

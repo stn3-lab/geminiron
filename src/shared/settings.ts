@@ -13,13 +13,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import type { ExecutorName } from "../../shared/contracts/cockpit";
 import { PLUGIN_ROOT } from "./constants";
 import { atomicWriteJson, safeRealpath, withFileLock } from "./utils";
 
 type Dict = Record<string, unknown>;
 
-export const EXECUTOR_NAMES = ["dsh", "claude", "codex"] as const;
-export type ExecutorName = (typeof EXECUTOR_NAMES)[number];
+export const EXECUTOR_NAMES = ["dsh", "claude", "codex"] as const satisfies readonly ExecutorName[];
+export type { ExecutorName };
 
 export const GRANULARITIES = ["coarse", "balanced", "fine"] as const;
 export type DelegationGranularity = (typeof GRANULARITIES)[number];

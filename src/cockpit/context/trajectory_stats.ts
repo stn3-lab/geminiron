@@ -1,6 +1,6 @@
 // Whole-conversation trajectory statistics and per-step detail aggregation.
 
-import { TrajectoryStats, TrajectoryStep, TrajectoryStepStat, TrajectoryTurn, TrajectoryTurnStat, TrajectoryUsage } from "../../../ui/src/trajectoryContract";
+import type { TrajectoryStats, TrajectoryStep, TrajectoryStepStat, TrajectoryTurn, TrajectoryTurnStat, TrajectoryUsage } from "../../../shared/contracts/trajectory";
 import { roundHalfEven } from "../../shared/utils";
 import { Dict } from "./types";
 import { rate } from "./helpers";

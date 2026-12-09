@@ -10,6 +10,7 @@ export default defineConfig({
       "src/**/*.test.ts",
       "ui/src/**/*.test.ts",
       "tests/**/*.test.ts",
+      "shared/**/*.test.ts",
     ],
     exclude: [
       "dist/**",

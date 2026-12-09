@@ -4,7 +4,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { TrajectoryStats, TrajectoryTurn } from "../../../ui/src/trajectoryContract";
+import type { TrajectoryStats, TrajectoryTurn } from "../../../shared/contracts/trajectory";
 import { analyzeStdout } from "../../telemetry/telemetry";
 import { AgyTimingTable } from "../agy_timing";
 import { Dict, Signature } from "./types";

@@ -1,7 +1,7 @@
 // One transcript row -> one projected trajectory step (labels, spans, tool calls).
 
 import * as path from "node:path";
-import { TrajectoryStep, TrajectoryStepKind, TrajectoryToolCall, TrajectoryUsage } from "../../../ui/src/trajectoryContract";
+import type { TrajectoryStep, TrajectoryStepKind, TrajectoryToolCall, TrajectoryUsage } from "../../../shared/contracts/trajectory";
 import { AgyStepTiming } from "../agy_timing";
 import { Dict, TRAJECTORY_MAX_ACTIVITY_GAP_MS, TRAJECTORY_MAX_CALLS, TrajectoryRowSeed, USAGE_TYPES } from "./types";
 import { argValue, asInt, isRecord, iso, parseIsoLocal, pyJsonDumps, rate, snippet, text } from "./helpers";

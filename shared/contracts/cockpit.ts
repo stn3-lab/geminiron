@@ -1,0 +1,474 @@
+/**
+ * Cockpit bridge wire contracts.
+ *
+ * The backend scheduler emits this snake_case payload and the cockpit panel
+ * normalizes it into its own camelCase view models. This module owns the wire
+ * half only: pure TypeScript declarations, zero `node:*`, `src/`, `ui/`, or DOM
+ * imports. Keep every field name exactly as it appears in JSON.
+ *
+ * Wire types are suffixed with `Wire`; the legacy names used by the backend
+ * bridge and the panel are exported as aliases at the bottom so existing
+ * imports keep working without redefining the shapes.
+ */
+
+import type { SessionTokenUsage } from "./monitor";
+
+export type Dict = Record<string, any>;
+
+/** Canonical executor identity shared by the runtime, settings and wire DTOs. */
+export type ExecutorName = "dsh" | "claude" | "codex";
+
+export type CockpitLifecycle = "tripped" | "warn" | "running" | "done" | "idle";
+export type CockpitNodeKind = "brain" | "worker" | "reviewer";
+export type CockpitBrainState = "idle" | "working" | "warning" | "error";
+export type BrainActivitySource = "ls_rpc" | "hook" | "transcript" | "none";
+
+export interface BrainHealthSummary {
+  /** Main-brain prompt occupancy percentage (never a subagent signal). */
+  context_used_pct: number;
+  context_warn_pct: number;
+  context_critical_pct: number;
+  /** Cache TTL is a separate badge; it must not drive `brain.state`. */
+  cache_ttl_alert: boolean;
+  cache_ttl_warning_enabled: boolean;
+  active_subagents: number;
+  attention_open_count: number;
+  pending_completions_count: number;
+}
+
+/** The live main-brain signal emitted on the wire. */
+export interface Brain {
+  state: CockpitBrainState;
+  brain_active: boolean;
+  /** Main-brain idle while delegated jobs are running (never "working"). */
+  subagent_active: boolean;
+  active_subagents: number;
+  source: BrainActivitySource | "subagents";
+  reason: string | null;
+  /** Independent cache-TTL hint; deliberately separate from `state`. */
+  cache_ttl_alert: boolean;
+  health_summary: BrainHealthSummary;
+}
+
+export interface CockpitHotspotWire {
+  job_id: string;
+  title: string;
+  severity: "critical" | "warning";
+  message: string;
+}
+
+export interface CockpitPulseWire {
+  tone: CockpitLifecycle;
+  label: string;
+  active_count: number;
+  completed_count: number;
+  total_count: number;
+  hotspot: CockpitHotspotWire | null;
+}
+
+export type FailureCode =
+  | "timed_out"
+  | "idle_timeout"
+  | "loop_guard"
+  | "failed"
+  | "cancelled"
+  | null;
+
+/** Structured, frontend-translatable terminal-failure diagnostics. */
+export interface FailureDiagnostics {
+  failure_code: FailureCode;
+  failure_duration_sec: number | null;
+  failure_touched_files: boolean;
+  failure_detail: string | null;
+}
+
+/**
+ * Objective diff evidence for a job: how much changed and whether any path fell
+ * outside the caller's `allowed_paths`. Purely informational — it never gates a
+ * job or forces a verification state.
+ */
+export interface CockpitDiffScope {
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  outside_allowed_paths: string[];
+}
+
+export interface CockpitChangedFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface CockpitTopologyAttemptWire extends FailureDiagnostics {
+  job_id: string;
+  attempt_index: number;
+  status: string;
+  executor: string;
+  model_provider: string;
+  model: string;
+  orb_state: string;
+  activity: string;
+  /** Objective diff facts; never a pass/fail verdict. */
+  diff_scope: CockpitDiffScope;
+  diff_stat: string;
+  summary_excerpt: string;
+  elapsed_sec: number;
+  created_at: number | null;
+  finished_at: number | null;
+  changed_files: string[];
+  changed_file_stats: CockpitChangedFileStat[];
+}
+
+export type CockpitAttentionCode = "failed" | "changes_requested" | null;
+export type CockpitAttentionResolvedBy =
+  | "retry"
+  | "downstream"
+  | "superseded"
+  | "dismissed"
+  | "batch_progressed"
+  | "brain"
+  | null;
+
+export interface CockpitAttentionWire {
+  active: boolean;
+  code: CockpitAttentionCode;
+  source_job_id: string | null;
+  resolved: boolean;
+  resolved_by: CockpitAttentionResolvedBy;
+  resolved_by_job_id: string | null;
+  resolved_at: number | null;
+}
+
+export interface CockpitTopologyNodeWire extends FailureDiagnostics {
+  id: string;
+  kind: CockpitNodeKind;
+  title: string;
+  /** Latest round's job id; `id` is the folded chain root. */
+  job_id: string;
+  parent_job_id: string | null;
+  root_job_id: string;
+  attempt_index: number;
+  attempt_count: number;
+  attempts: CockpitTopologyAttemptWire[];
+  /** Folded root ids / job ids this node waits on (Star Map dependencies). */
+  depends_on: string[];
+  created_at: number | null;
+  started_at: number | null;
+  ended_at: number | null;
+  batch_id: string | null;
+  executor: string;
+  model_provider: string;
+  model: string;
+  status: string;
+  orb_state: string;
+  activity: string;
+  /** Objective diff facts; never a pass/fail verdict. */
+  diff_scope: CockpitDiffScope;
+  review: Dict | null;
+  changed_files: string[];
+  changed_file_stats: CockpitChangedFileStat[];
+  diff_stat: string;
+  summary_excerpt: string;
+  elapsed_sec: number;
+  effective_cwd: string | null;
+  project_root: string | null;
+  attention: CockpitAttentionWire;
+}
+
+export interface CockpitTopologyEdgeWire {
+  from: string;
+  to: string;
+  state: string;
+}
+
+export interface CockpitTopologyWire {
+  batch_id: string | null;
+  nodes: CockpitTopologyNodeWire[];
+  edges: CockpitTopologyEdgeWire[];
+}
+
+export interface CockpitUsageSummaryWire {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_hit_rate: number;
+  cold_start_count: number;
+  local_tokens: number;
+  local_cost_usd: number;
+  total_jobs: number;
+}
+
+export interface CockpitContextWire {
+  conversation_id: string | null;
+  total_tokens: number;
+  window_limit: number;
+  used_pct: number;
+  warn_tokens: number;
+  cache_hit_rate: number;
+  is_latest_cold_start: boolean;
+  idle_sec: number;
+  ttl_risk: boolean;
+  ttl_remaining_sec: number;
+  ttl_warning_enabled: boolean;
+  ttl_window_sec: number;
+  warn_pct: number;
+  critical_pct: number;
+  active_project_root: string | null;
+  session_usage: SessionTokenUsage;
+  main_session_usage: SessionTokenUsage;
+  buckets: Dict[];
+  recent_turns: Dict[];
+  turns: Dict[];
+  turn_summary: Dict;
+  deferred: Dict[];
+  details: Dict;
+  conversations: Dict[];
+  alerts: Dict[];
+  usage_5h: CockpitUsageSummaryWire;
+  usage_since_reset: CockpitUsageSummaryWire;
+  usage_windows: Record<string, CockpitUsageSummaryWire>;
+  usage_window: string;
+  usage_window_label: string;
+  usage_window_start_iso: string;
+  brain_tokens: number;
+  brain_turns: number;
+  local_tokens: number;
+  local_turns: number;
+  local_cost_usd: number;
+  offload_pct: number;
+  saved_tokens_estimate: number;
+  settings: Dict;
+}
+
+export type CockpitSessionSource =
+  | "explicit"
+  | "host"
+  | "hook_active"
+  | "monitor"
+  | "bound"
+  | "unbound"
+  | "none";
+
+export interface CockpitRecentSessionWire {
+  conversation_id: string;
+  title: string | null;
+  updated_at: number;
+  job_count: number;
+  active: boolean;
+  /** Project that owns this conversation, so the switcher can tag it. */
+  project_root: string | null;
+  project_name: string | null;
+}
+
+export interface CockpitSessionWire {
+  conversation_id: string | null;
+  title: string | null;
+  scoped: boolean;
+  source: CockpitSessionSource;
+  pinned: boolean;
+  /**
+   * True while a manually opened (`+` menu) panel has no owning conversation
+   * yet. The panel must then paint a "waiting to bind" card instead of another
+   * session's scorecard/Star Map/Git Graph.
+   */
+  unbound: boolean;
+  /** Epoch seconds when the manual open happened (drives `unbound_since`). */
+  opened_at: number | null;
+  recent_sessions: CockpitRecentSessionWire[];
+}
+
+export interface CockpitSessionScorecardExecutorWire {
+  tasks: number;
+  tokens: number;
+  token_share: number;
+}
+
+export interface CockpitSessionMainComparisonWire {
+  uncached_input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  input_total_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  calls: number;
+  has_data: boolean;
+}
+
+export interface CockpitSessionSubagentComparisonWire {
+  uncached_input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  job_count: number;
+  tool_calls: number;
+  has_data: boolean;
+}
+
+export interface CockpitSessionComparisonWire {
+  main: CockpitSessionMainComparisonWire;
+  subagents: CockpitSessionSubagentComparisonWire;
+}
+
+export interface CockpitSessionScorecardInputsWire {
+  brain_tokens_in_window: number;
+  subagent_net_new_input_tokens: number;
+  measured_at: number;
+}
+
+export interface CockpitSessionScorecardWire {
+  tasks_total: number;
+  tasks_completed: number;
+  tasks_running: number;
+  tasks_failed: number;
+  subagent_tokens_total: number;
+  subagent_cached_tokens: number;
+  subagent_cache_hit_rate: number;
+  subagent_tool_calls: number;
+  subagent_wall_ms: number;
+  by_executor: {
+    dsh: CockpitSessionScorecardExecutorWire;
+    claude: CockpitSessionScorecardExecutorWire;
+    codex: CockpitSessionScorecardExecutorWire;
+  };
+  brain_context_tokens: number;
+  brain_context_limit: number;
+  brain_used_pct: number;
+  offload_ratio: number;
+  offload_ratio_basis: string;
+  estimated_brain_tokens_saved: number;
+  estimated_brain_tokens_saved_basis: string;
+  pending_completions_count: number;
+  /** Equal-scale main-session vs subagent token/cache comparison. */
+  comparison: CockpitSessionComparisonWire;
+  /** Real inputs used for the estimates, so the numbers stay traceable. */
+  inputs: CockpitSessionScorecardInputsWire;
+}
+
+/**
+ * One dashboard job record. The backend carries a few more optional fields, so
+ * the contract stays open while documenting the keys the UI actually reads.
+ */
+export interface CockpitJobWire {
+  job_id?: string;
+  parent_job_id?: string | null;
+  root_job_id?: string | null;
+  batch_id?: string | null;
+  title?: string;
+  status?: string;
+  executor?: string;
+  model?: string;
+  model_provider?: string;
+  created_at?: string | number | null;
+  started_at?: string | number | null;
+  finished_at?: string | number | null;
+  summary?: string;
+  changed_files?: string[];
+  changed_file_stats?: CockpitChangedFileStat[];
+  diff_stat?: string;
+  failure_code?: FailureCode;
+  failure_duration_sec?: number | null;
+  failure_touched_files?: boolean;
+  failure_detail?: string | null;
+  [key: string]: any;
+}
+
+export interface CockpitCapabilitiesWire {
+  dsh: boolean;
+  claude: boolean;
+  codex: boolean;
+  agentapi: boolean;
+  executors?: CockpitExecutorWire[];
+}
+
+export interface CockpitExecutorWire {
+  name: ExecutorName;
+  available: boolean;
+  path: string | null;
+  version: string | null;
+  is_default: boolean;
+}
+
+/** Legacy dashboard payload embedded in the cockpit snapshot. */
+export interface CockpitDashboardWire {
+  generated_at?: number;
+  jobs: CockpitJobWire[];
+  all_jobs: CockpitJobWire[];
+  active_project?: Dict | null;
+  session?: Dict | null;
+  capabilities?: CockpitCapabilitiesWire;
+  settings?: Dict;
+  focus_batch_id?: string | null;
+  [key: string]: any;
+}
+
+/** Persisted unified settings as echoed on the cockpit wire. */
+export interface CockpitSettingsWire {
+  delegation_granularity: "coarse" | "balanced" | "fine";
+  default_executor: ExecutorName;
+  strict_delegate: boolean;
+  poll_guard_enabled: boolean;
+  context_warn_pct: number;
+  context_critical_pct: number;
+  ttl_warning_enabled: boolean;
+  ttl_warning_minutes: number;
+  language: "auto" | "zh" | "en";
+  developer_tools_enabled: boolean;
+  sidebar_title_status: boolean;
+  env_overrides?: Record<string, any>;
+  /** Unknown persisted keys are preserved by the backend. */
+  [key: string]: any;
+}
+
+export interface CockpitStateWire {
+  generated_at: number;
+  project_root: string | null;
+  project_name: string | null;
+  capabilities: CockpitCapabilitiesWire;
+  executors: CockpitExecutorWire[];
+  settings: CockpitSettingsWire;
+  default_executor: string;
+  delegation_granularity: string;
+  lifecycle: CockpitLifecycle;
+  attention_open_count: number;
+  priority_state: CockpitLifecycle;
+  brain: Brain;
+  pulse: CockpitPulseWire;
+  topology: CockpitTopologyWire;
+  context: CockpitContextWire;
+  dashboard: Dict;
+  session: CockpitSessionWire;
+  pending_completions: Array<Record<string, any>>;
+  pending_completions_count: number;
+  session_scorecard: CockpitSessionScorecardWire;
+}
+
+/* ------------------------------------------------------------------ *
+ * Legacy backend names. These aliases keep `src/cockpit/bridge/types.ts`
+ * re-export-only while the Wire-suffixed names above remain the source of
+ * truth for new code.
+ * ------------------------------------------------------------------ */
+
+export type CockpitPriorityState = CockpitLifecycle;
+export type CockpitBrainHealthSummary = BrainHealthSummary;
+export type CockpitBrain = Brain;
+export type CockpitHotspot = CockpitHotspotWire;
+export type CockpitPulse = CockpitPulseWire;
+export type CockpitFailureCode = FailureCode;
+export type CockpitFailureDiagnostics = FailureDiagnostics;
+export type CockpitTopologyAttempt = CockpitTopologyAttemptWire;
+export type CockpitAttention = CockpitAttentionWire;
+export type CockpitTopologyNode = CockpitTopologyNodeWire;
+export type CockpitTopologyEdge = CockpitTopologyEdgeWire;
+export type CockpitTopology = CockpitTopologyWire;
+export type CockpitUsageSummary = CockpitUsageSummaryWire;
+export type CockpitContext = CockpitContextWire;
+export type CockpitRecentSession = CockpitRecentSessionWire;
+export type CockpitSession = CockpitSessionWire;
+export type CockpitSessionScorecardExecutor = CockpitSessionScorecardExecutorWire;
+export type CockpitSessionMainComparison = CockpitSessionMainComparisonWire;
+export type CockpitSessionSubagentComparison = CockpitSessionSubagentComparisonWire;
+export type CockpitSessionComparison = CockpitSessionComparisonWire;
+export type CockpitSessionScorecard = CockpitSessionScorecardWire;
+export type CockpitState = CockpitStateWire;

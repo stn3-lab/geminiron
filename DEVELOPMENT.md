@@ -45,6 +45,16 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
   parsing), `wake/` (completion notifier, waiter, attention), `guard/` (hook guard), `cockpit/`
   (dashboard aggregation, sidebar title), and `shared/` (constants, settings, utils) — with tests
   co-located next to the module they cover (`src/**/*.test.ts`, `ui/src/**/*.test.ts`).
+- `shared/contracts/`: the **single source of truth for every wire DTO** exchanged between the
+  backend and the panel. `monitor.ts` owns Context & Usage payloads, `trajectory.ts` owns the
+  Trajectory surface, and `cockpit.ts` owns the snake_case Cockpit Bridge payload; `index.ts` is the
+  type-only barrel. These modules contain pure TypeScript declarations with zero runtime imports,
+  zero `node:*`/`src/`/`ui/`/DOM dependencies, and therefore cost **0 bytes** in both bundles.
+  `src/cockpit/bridge/types.ts`, `ui/src/monitorContract.ts`, `ui/src/trajectoryContract.ts`, and
+  `ui/src/cockpit/contract/types.ts` re-export these shapes instead of redefining them. A contract
+  test (`shared/contracts/contracts.test.ts`) enforces the boundaries: no non-test file under `src/`
+  may import from `ui/`, no shared module may import `src/`, `ui/`, or `node:*`, and a live
+  `buildCockpitState` payload must normalize through the panel contract without drift.
   - Async background job execution (`dispatch_task`) plus a zero-token completion notifier
     (`src/wake/notifier.ts`): AGY dispatches and goes idle, and the conversation is woken once per batch
     when the work finishes.
@@ -416,10 +426,11 @@ resource limit, so it was demoted to the soft budget above.
 `scripts/publish.mjs` uses only Node.js built-ins, so it runs identically on macOS, Linux, and Windows
 with no `rsync` or shell dependency. It honours `GEMINIRON_PLUGIN_DIR` (or a positional target) to
 publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean
-`.package-id`. It copies a closed whitelist of runtime files and never the source, tests, scripts, or
-project-level `.agents/` tree; it also heals a dirty target by removing stale `.agents/`, `release/`,
-`server/`, `ui/`, `scripts/`, `tests/`, `dist/ui/side-panel.html`, and `dist/ui/cockpit-widget.js`
-artifacts. Any `*.test.*` file
+`.package-id`. It copies a closed whitelist of runtime files (`plugin.json`, `mcp_config.json`,
+`hooks.json`, `README.md`, `DEVELOPMENT.md`, `assets/`, `rules/`, `skills/`, `dist/`) and never the
+source, tests, scripts, `shared/` contracts, or project-level `.agents/` tree; it also heals a dirty
+target by removing stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`,
+`shared/`, `dist/ui/side-panel.html`, and `dist/ui/cockpit-widget.js` artifacts. Any `*.test.*` file
 that reaches the payload is scrubbed, and the publish fails if one survives. `scripts/publish.sh` is a
 thin compatibility wrapper that execs the Node script, so existing `./scripts/publish.sh` invocations
 keep working on macOS and Linux.
@@ -432,8 +443,8 @@ subprocess and packaging E2E suites, matching the previous contract. Use `npm ru
 fast run without rebuilding (it requires an existing `dist/` for the E2E tests), or
 `npm run test:watch` while iterating.
 
-`vitest.config.ts` discovers `*.test.ts` directly from `src/`, `ui/src/`, and `tests/`; no test
-bundling or intermediate `.test-dist/` directory exists. It excludes `dist/**`, `.test-dist/**`,
+`vitest.config.ts` discovers `*.test.ts` directly from `src/`, `ui/src/`, `tests/`, and
+`shared/`; no test bundling or intermediate `.test-dist/` directory exists. It excludes `dist/**`, `.test-dist/**`,
 `node_modules/**`, and `ui/node_modules/**`, and runs in the Node environment with the `forks` pool
 (so suites that mutate `process.env`, call `process.chdir()`, spawn child processes, or install
 signal handlers stay isolated). Test and hook timeouts default to 30 seconds so unit-test hangs
@@ -447,6 +458,7 @@ Tests are organised by *module*, not by development phase or version:
 | --- | --- |
 | `src/**/<module>.test.ts` | Backend unit tests, co-located with the module they cover: `src/jobs/`, `src/telemetry/`, `src/wake/`, `src/guard/`, `src/cockpit/`, `src/mcp/`, `src/shared/`. |
 | `ui/src/**/<module>.test.ts` | Frontend unit tests next to their module: `ui/src/cockpit/cockpitContract.test.ts`, `topology.test.ts`, `gitGraph.test.ts`, `gitGraphMerge.test.ts`, `cockpitView.test.ts`, `ui/src/trajectoryTimeline.test.ts`, … |
+| `shared/contracts/contracts.test.ts` | Wire-contract integrity: static import-boundary enforcement plus a live backend -> panel normalization round-trip. |
 | `tests/e2e/` | End-to-end and cross-subsystem contracts: the real stdio MCP session, settings persistence across the host boundary, plugin packaging/publish, prompt contract, UI workbench. |
 | `tests/helpers/` | Shared, non-test fixtures (`serverHarness.ts`, `fakeCli.ts`, `pluginRoot.ts`, `miniDom.ts`). |
 
@@ -456,10 +468,10 @@ directly under `tests/`. Historical names such as `phase2_backend.test.ts`, `v5_
 the module they exercise, and bug-specific cases are grouped under `regression:` headings in those
 module suites.
 
-`ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard, and
-`ui/tsconfig.json` excludes test files from the app program while
-`ui/tsconfig.test.json` typechecks them separately (with Node globals available for the imported
-backend modules).
+`ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard.
+`ui/tsconfig.json` typechecks `ui/src/` plus the shared contract declarations (excluding tests)
+under `isolatedModules`/`verbatimModuleSyntax`; `ui/tsconfig.test.json` typechecks both UI and shared
+tests separately with Node globals available for the imported backend modules.
 
 `package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from
 `package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`,

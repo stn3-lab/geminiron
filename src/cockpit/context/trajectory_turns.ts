@@ -1,6 +1,6 @@
 // Group transcript rows into DSH-shaped turns, preserving compaction boundaries.
 
-import { TrajectoryStep, TrajectoryStepKind, TrajectoryTurn } from "../../../ui/src/trajectoryContract";
+import type { TrajectoryStep, TrajectoryStepKind, TrajectoryTurn } from "../../../shared/contracts/trajectory";
 import { AgyTimingTable } from "../agy_timing";
 import { Dict, TRAJECTORY_MAX_CALLS, TrajectoryRowSeed } from "./types";
 import { asInt, rate } from "./helpers";
