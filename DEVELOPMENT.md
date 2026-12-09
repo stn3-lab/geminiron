@@ -18,7 +18,7 @@ is one statically inlined HTML file (the small set of frontend packages — `@mo
    and raw job IDs stays out of the conversation unless the user asks for technical detail. The
    resident policy lives in [`rules/AGENTS.md`](rules/AGENTS.md); the staged SOP lives in
    [`skills/delegate-and-review/SKILL.md`](skills/delegate-and-review/SKILL.md).
-2. **Default delegate-all (默认全部委派)**: Dispatch every workspace code, UI, test, and config edit —
+2. **Default delegate-all**: Dispatch every workspace code, UI, test, and config edit —
    including small one-line fixes — through `dispatch_task` (default `dsh`), and use `resume_task` for
    follow-ups. Reading source files into AGY permanently bloats every later turn (the "compound token
    tax"); a fast/low-cost `dsh` job does the work without putting the file in AGY's high-base context.
