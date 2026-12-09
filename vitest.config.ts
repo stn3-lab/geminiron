@@ -1,0 +1,31 @@
+import { defineConfig } from "vitest/config";
+
+// Vitest runs the TypeScript suites directly from the source tree, so no
+// `.test-dist/` bundling step is required. The source roots mirror the old
+// custom runner exactly: backend unit tests under `src/`, frontend unit tests
+// under `ui/src/`, and cross-subsystem/E2E suites under `tests/`.
+export default defineConfig({
+  test: {
+    include: [
+      "src/**/*.test.ts",
+      "ui/src/**/*.test.ts",
+      "tests/**/*.test.ts",
+    ],
+    exclude: [
+      "dist/**",
+      ".test-dist/**",
+      "node_modules/**",
+      "ui/node_modules/**",
+    ],
+    environment: "node",
+    // Forks isolate files that mutate `process.env`, call `process.chdir()`,
+    // spawn child processes, or install process-level signal handlers.
+    pool: "forks",
+    testTimeout: 30000,
+    hookTimeout: 30000,
+    // UI tests read CSS as text and never rely on stylesheet side effects;
+    // stubbing CSS keeps any incidental `.css`/`?inline` import resolvable
+    // just as the previous esbuild bundle did.
+    css: false,
+  },
+});

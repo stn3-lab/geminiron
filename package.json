@@ -13,12 +13,16 @@
     "build:all": "npm run build:ui && npm run build",
     "dev:ui": "node scripts/ui-dev.mjs",
     "typecheck": "tsc --noEmit && npm --prefix ui run typecheck",
-    "test": "node scripts/build.mjs --tests && node scripts/run-tests.mjs",
+    "test": "npm run build && vitest run",
+    "test:unit": "vitest run",
+    "test:watch": "vitest",
     "publish:local": "node scripts/publish.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite": "^6.4.6",
+    "vitest": "^3.2.4"
   }
 }

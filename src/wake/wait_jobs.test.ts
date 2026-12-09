@@ -1,4 +1,4 @@
-import { before, test } from "node:test";
+import { beforeAll, test } from "vitest";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -12,7 +12,7 @@ import * as jobs from "../jobs/jobs";
 const PLUGIN_DIR = PLUGIN_ROOT;
 const WAITER = path.join(PLUGIN_DIR, "dist", "wait-jobs.mjs");
 
-before(() => {
+beforeAll(() => {
   if (!fs.existsSync(WAITER)) {
     const result = spawnSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "build.mjs")], {
       cwd: PLUGIN_DIR,

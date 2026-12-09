@@ -1,10 +1,10 @@
 // Depth-independent plugin-root lookup for tests.
 //
-// Tests are compiled to `.test-dist/` with their source-relative directory
-// structure preserved (e.g. `.test-dist/src/cockpit/agy_timing.test.mjs`), so a
-// fixed `path.resolve(dirname(import.meta.url), "..")` no longer points at the
-// repository root. Walk up until the `plugin.json` manifest is found instead,
-// which resolves identically from `tests/`, `src/**`, and the bundled copies.
+// Vitest runs suites directly from their source directories (`src/**`,
+// `ui/src/**`, and `tests/**`), and built bundles execute from a different
+// layout, so a fixed `path.resolve(dirname(import.meta.url), "..")` is brittle.
+// Walk up until the `plugin.json` manifest is found instead, which resolves
+// identically from every source depth and from bundled copies.
 
 import * as fs from "node:fs";
 import * as path from "node:path";

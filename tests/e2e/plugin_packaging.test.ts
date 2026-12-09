@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -609,7 +609,7 @@ test("publish script syncs lean runtime and node server works", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}, { timeout: 180_000 });
 
 test("publish creates a clean canonical state dir without importing old history", () => {
   const dir = tmp();
@@ -649,7 +649,7 @@ test("publish creates a clean canonical state dir without importing old history"
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}, { timeout: 180_000 });
 
 test("publish heals a dirty target dir (stale .agents/, release/, side-panel.html)", () => {
   const dir = tmp();
@@ -718,7 +718,7 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}, { timeout: 180_000 });
 
 test("publish rebuilds the UI bundle instead of trusting an existing dashboard.html", () => {
   const dir = tmp();
@@ -766,7 +766,7 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
     }
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}, { timeout: 180_000 });
 
 test("publish wrapper and package script delegate to the Node publisher", () => {
   const wrapper = fs.readFileSync(PUBLISH_WRAPPER, "utf8");
@@ -840,7 +840,7 @@ test("publish defaults to the HOME plugin dir through the wrapper", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
+}, { timeout: 180_000 });
 
 test("publish refuses root, home, and trailing-slash HOME without deleting anything", () => {
   const dir = tmp();
@@ -955,9 +955,9 @@ test("publish refuses STATE_DIR and its neighbors without deleting state", () =>
   }
 });
 
-test("publish wrapper forwards non-zero exit codes", (t) => {
+test("publish wrapper forwards non-zero exit codes", (ctx) => {
   if (process.platform === "win32") {
-    t.skip("the bash wrapper is POSIX-only");
+    ctx.skip(); // the bash wrapper is POSIX-only
     return;
   }
   const dir = tmp();

@@ -411,7 +411,9 @@ The plugin ships with a single-file MCP App bundle, so no frontend toolchain is 
 npm run typecheck                          # typecheck root + ui
 npm run build:all                          # build dist/*.mjs and dist/ui/dashboard.html
 npm --prefix ui run analyze                # build, then print dashboard.html byte composition
-npm test                                   # run the complete node:test suite
+npm test                                   # build dist/*.mjs, then run the complete Vitest suite
+npm run test:unit                          # run Vitest without rebuilding dist/
+npm run test:watch                         # Vitest watch mode
 npm run publish:local                      # typecheck, build, test, and sync to ~/.gemini/config/plugins/geminiron
 npm run publish:local -- --build-ui        # accepted for compatibility; the UI bundle is always rebuilt
 npm run publish:local -- --skip-tests      # rebuild and sync without the typecheck/test gate
@@ -447,12 +449,20 @@ keep working on macOS and Linux.
 
 ### Test layout
 
-`npm test` bundles every `*.test.ts` under `src/`, `ui/src/`, and `tests/` into `.test-dist/`,
-preserving each file's directory relative to the repository root (so
-`src/cockpit/agy_timing.test.ts` compiles to `.test-dist/src/cockpit/agy_timing.test.mjs` and can
-never collide with a same-named file elsewhere). `scripts/run-tests.mjs` then enumerates every
-`.test-dist/**/*.test.mjs` and passes the explicit list to `node --test`, so discovery works
-identically on Node >= 18 and under bash/zsh (no shell globstar required).
+`npm test` runs `npm run build` first, then Vitest. The build guarantees the three production
+bundles (`dist/server.mjs`, `dist/hook-guard.mjs`, `dist/wait-jobs.mjs`) are fresh for the
+subprocess and packaging E2E suites, matching the previous contract. Use `npm run test:unit` for a
+fast run without rebuilding (it requires an existing `dist/` for the E2E tests), or
+`npm run test:watch` while iterating.
+
+`vitest.config.ts` discovers `*.test.ts` directly from `src/`, `ui/src/`, and `tests/`; no test
+bundling or intermediate `.test-dist/` directory exists. It excludes `dist/**`, `.test-dist/**`,
+`node_modules/**`, and `ui/node_modules/**`, and runs in the Node environment with the `forks` pool
+(so suites that mutate `process.env`, call `process.chdir()`, spawn child processes, or install
+signal handlers stay isolated). Test and hook timeouts default to 30 seconds so unit-test hangs
+fail fast; the packaging E2E publish tests opt into a 180-second per-test budget, which exceeds
+the 120–180-second child-process timeouts they wrap. The supported minimum remains
+Node.js >= 18; the pinned Vite 6 line keeps the Vitest toolchain on the same floor.
 
 Tests are organised by *module*, not by development phase or version:
 

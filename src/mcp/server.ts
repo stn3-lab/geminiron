@@ -51,7 +51,7 @@ export type {
 
 function isEntrypoint(): boolean {
   // Bundled entrypoints are always `dist/server.mjs`; tests import this module
-  // from `.test-dist`, so never start the stdio loop for an importing harness.
+  // directly from `src/`, so never start the stdio loop for an importing harness.
   const base = path.basename(process.argv[1] ?? "");
   return base === "server.mjs" && fileURLToPath(import.meta.url).endsWith("server.mjs");
 }

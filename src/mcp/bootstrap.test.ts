@@ -1,10 +1,10 @@
-import { test } from "node:test";
+import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { PLUGIN_ROOT } from "../../tests/helpers/pluginRoot";
 import { handleRuntimeFailure, installLifecycleListeners, installRuntimeGuards, logStartupFailure, main, runtimeGuardsInstalled } from "./bootstrap";
 import * as server from "./server";
 
@@ -228,13 +228,10 @@ test("main rejects when core assembly cannot start and installs no runtime guard
   }
 });
 
-test("the stdio entrypoint exits non-zero and logs a startup failure", (t) => {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  // Tests run from `.test-dist/src/mcp`, so the repo root is three levels up.
-  const repoRoot = path.resolve(here, "..", "..", "..");
-  const serverPath = path.join(repoRoot, "dist", "server.mjs");
+test("the stdio entrypoint exits non-zero and logs a startup failure", (ctx) => {
+  const serverPath = path.join(PLUGIN_ROOT, "dist", "server.mjs");
   if (!fs.existsSync(serverPath)) {
-    t.skip("dist/server.mjs is built by `npm test`; run the full suite");
+    ctx.skip(); // dist/server.mjs is built by `npm test`; run the full suite
     return;
   }
   const base = tmpDir();

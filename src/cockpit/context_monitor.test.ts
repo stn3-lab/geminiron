@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -45,7 +45,7 @@ import {
 import { runNotifierTick } from "../wake/notifier";
 import { readPendingCompletions } from "../wake/pending_completions";
 /// <reference lib="dom" />
-// Port of tests/test_context_monitor.py to node:test.
+// Port of tests/test_context_monitor.py to vitest.
 //
 // All 32 Python cases are represented. The six MCPServer cases are adapted to
 // assert the monitor-owned payload/settings contract they exposed; Wave 3 owns

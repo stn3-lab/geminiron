@@ -1,6 +1,6 @@
 // Minimal but real DOM shim for event-delegation regression tests.
 //
-// `node:test` runs without a DOM library in this repo (and the sandbox has no
+// The Vitest suite runs without a DOM library in this repo (and the sandbox has no
 // network), yet the Settings drawer's bugs only appear with *real* bubbling
 // events and ancestor attributes. This shim parses the rendered markup into a
 // tree, supports the selectors SettingsView uses, and dispatches events that

@@ -19,12 +19,12 @@ export const SERVER_VERSION = "0.2.0";
 /**
  * Resolve the plugin root without assuming a fixed directory depth.
  *
- * `constants.ts` sits at `src/shared/constants.ts` in the source tree, is inlined
- * into the single-file `dist/*.mjs` bundles at the plugin root, and is also
- * inlined into `.test-dist/**\/*.test.mjs` bundles nested arbitrarily deep. A
- * fixed `..` walk is therefore wrong in at least one of those layouts, so walk
- * up until the `plugin.json` manifest is found and fall back to the bundled
- * layout (`dist/` -> root) when no manifest is reachable.
+ * `constants.ts` sits at `src/shared/constants.ts` in the source tree and is
+ * inlined into the single-file `dist/*.mjs` bundles at the plugin root. Tests
+ * import it directly from `src/`, while published bundles execute from `dist/`,
+ * so a fixed `..` walk is wrong in at least one layout. Walk up until the
+ * `plugin.json` manifest is found and fall back to the bundled layout
+ * (`dist/` -> root) when no manifest is reachable.
  */
 function resolvePluginRoot(): string {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));

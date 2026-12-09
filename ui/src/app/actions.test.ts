@@ -5,7 +5,7 @@
 // matching source text, so a future refactor cannot silently reintroduce
 // duplicate root listeners or double-confirm a destructive job action.
 
-import { test, afterEach } from "node:test";
+import { test, afterEach } from "vitest";
 import assert from "node:assert/strict";
 
 type Dict = Record<string, any>;

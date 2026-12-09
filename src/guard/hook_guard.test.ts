@@ -1,7 +1,4 @@
-import {
-  before,
-  test,
-} from "node:test";
+import { beforeAll, test } from "vitest";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -20,7 +17,7 @@ const ARTIFACT =
   "/home/tester/.gemini/antigravity/brain/" +
   "0f1e2d3c-aaaa-bbbb-cccc-ddddeeeeffff/scratch/fix.py";
 
-before(() => {
+beforeAll(() => {
   if (!fs.existsSync(GUARD)) {
     const result = spawnSync(process.execPath, [path.join(PLUGIN_DIR, "scripts", "build.mjs")], {
       cwd: PLUGIN_DIR,

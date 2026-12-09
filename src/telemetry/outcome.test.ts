@@ -1,7 +1,7 @@
 // Unit coverage for `src/telemetry/outcome.ts`: inferring a job outcome from a
 // CLI log without trusting the executor's exit code.
 
-import { test } from "node:test";
+import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";

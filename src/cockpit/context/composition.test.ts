@@ -1,7 +1,7 @@
 // Composition contract tests: collaborators are independent classes, the
 // monitor wires them explicitly and no domain class inherits from another.
 
-import { test } from "node:test";
+import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
