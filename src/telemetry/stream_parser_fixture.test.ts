@@ -30,13 +30,8 @@ import * as server from "../mcp/server";
 import { ContextMonitor } from "../cockpit/context_monitor";
 import * as pending from "../wake/pending_completions";
 import { safeRealpath } from "../shared/utils";
-// Legacy Python-parity CLI fixtures for the stream parser.
-//
-// The original Python suite carried a second copy of these cases with older
-// fixture paths (`server/jobs.py`). They are kept as their own suite so the
-// historical assertions stay intact without duplicating the primary coverage.
-
-
+// CLI fixture coverage for the stream parser: stdout parsing, model extraction,
+// and dashboard projection over realistic executor output.
 
 type Dict = Record<string, any>;
 

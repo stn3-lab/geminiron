@@ -54,8 +54,8 @@ export function readAttentionDismissed(stateDir: string): AttentionDismissedStor
   if (!isDict(raw)) {
     return emptyStore();
   }
-  // Accept both the wrapped format and a legacy direct map so an older file
-  // never loses dismissals after an upgrade.
+  // Accept both the wrapped format and a direct map so existing dismissals
+  // survive a format change.
   const candidates = isDict(raw.items) ? raw.items : raw;
   const items: Record<string, DismissedAttentionRecord> = {};
   for (const [key, value] of Object.entries(candidates)) {

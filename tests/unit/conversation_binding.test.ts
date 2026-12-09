@@ -68,8 +68,8 @@ test("active_conversation is isolated per LS scope across concurrent windows", (
     assert.equal(b.boundConversationBinding()?.conversationId, CONV_B);
     assert.equal(a.boundConversationBinding()?.scoped, true);
 
-    // The legacy top-level record still points at the newest writer, but a
-    // scoped read must never fall through to another window's conversation.
+    // The top-level record still points at the newest writer, but a scoped read
+    // must never fall through to another window's conversation.
     const raw = JSON.parse(fs.readFileSync(a.conversationBindingPath, "utf8"));
     assert.equal(raw.conversation_id, CONV_B);
     assert.equal(raw.by_scope["ls:111:6111"].conversation_id, CONV_A);

@@ -1,7 +1,7 @@
 // Git and worktree helpers for isolated parallel local-executor runs.
 //
-// 1:1 port of `server/git_ops.py`, including the exact return field names so
-// callers and the dashboard keep working unchanged.
+// Return field names are part of the wire contract expected by callers and the
+// dashboard.
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -38,7 +38,7 @@ function runGit(
   };
 }
 
-/** Approximate Python `str.splitlines()` for git output. */
+/** Split git output on LF, drop a trailing newline, and strip CR from CRLF lines. */
 function splitLines(text: string): string[] {
   if (text === "") {
     return [];
@@ -436,15 +436,6 @@ function treeExists(repoRoot: string, tree: string): boolean {
   return runGit(repoRoot, ["cat-file", "-e", `${tree}^{tree}`]).returncode === 0;
 }
 
-/**
- * Diff the current workspace against a previously captured baseline tree.
- *
- * Because both sides are real tree objects, existing uncommitted WIP is part of
- * the baseline and therefore disappears from the result; only files touched
- * after the snapshot show up. Untracked files are included, renames are folded
- * to their new path (`-M`), and binary files are reported with real paths and
- * zero-line counts (numstat prints `-` for them).
- */
 /** Build a diff summary for an explicit immutable `baseline..end` tree pair. */
 function diffTrees(
   repoRoot: string,
@@ -534,6 +525,15 @@ function diffTrees(
   return result;
 }
 
+/**
+ * Diff the current workspace against a captured baseline tree.
+ *
+ * Because both sides are real tree objects, existing uncommitted WIP is part of
+ * the baseline and therefore disappears from the result; only files touched
+ * after the snapshot show up. Untracked files are included, renames are folded
+ * to their new path (`-M`), and binary files are reported with real paths and
+ * zero-line counts (numstat prints `-` for them).
+ */
 export function getIncrementalDiffSummary(
   cwd: string,
   baselineTree: string,

@@ -219,7 +219,7 @@ export function layoutStaysInside(layout: TopoLayout, inset = 0): boolean {
 }
 
 /* ------------------------------------------------------------------ *
- * Phase 3 two-tier constellation ("Star Map") layout
+ * Two-tier constellation ("Star Map") layout
  * ------------------------------------------------------------------ */
 
 /** Safe canvas edge margin; the Star Map must never come closer than this. */
@@ -291,8 +291,8 @@ export interface StarInputNode {
    */
   dependsOn?: readonly string[];
   /**
-   * Legacy upstream-first layer hint for `bridge` nodes. Kept for callers that
-   * still populate it; unified `dependsOn` layering wins when present.
+   * Upstream-first layer hint for `bridge` nodes, used when `dependsOn` is
+   * absent; unified `dependsOn` layering wins when present.
    */
   layer?: number;
 }
@@ -331,9 +331,9 @@ export interface StarMapLayout {
   gemRows: number;
   gemColumns: number;
   nodes: StarPlacedNode[];
-  /** Always empty: kept for old callers/tests that still read the field. */
+  /** Always empty: the field remains for callers/tests that read it. */
   overflow: StarPlacedNode[];
-  /** Always null: the legacy overflow collapse pill was removed in v5. */
+  /** Always null: overflow is never collapsed into a pill. */
   cluster: StarCluster | null;
   maxGems: number;
   safe: { left: number; right: number; top: number; bottom: number };

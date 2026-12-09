@@ -182,8 +182,9 @@ export function readWakeAnchor(
 /**
  * True when the user has sent a new message since `baseline` was captured.
  *
- * Missing/garbled anchors are treated as "not advanced" so legacy jobs keep
- * their existing wake-up behaviour instead of silently losing notifications.
+ * Missing/garbled anchors are treated as "not advanced" so jobs without a
+ * usable baseline keep their wake-up behaviour instead of silently losing
+ * notifications.
  */
 export function wakeAnchorAdvanced(
   baseline: WakeAnchor | null | undefined,

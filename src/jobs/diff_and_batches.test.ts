@@ -28,9 +28,6 @@ import {
   initRepo,
 } from "../../tests/helpers/serverHarness";
 
-// ---------------------------------------------------------------------------
-// incremental_diff.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -236,9 +233,6 @@ test("resume inherits the chain root's workspace baseline", async () => {
 });
 })();
 
-// ---------------------------------------------------------------------------
-// batch_resolution.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Fix 4: deterministic same-batch resolution for read-only explorer failures,
 // plus explicit Main-Brain resolution via `manage_job(action: "resolve")`.
@@ -727,9 +721,6 @@ test("no user-facing Dismiss button is introduced for attention", () => {
 });
 })();
 
-// ---------------------------------------------------------------------------
-// review_regressions.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

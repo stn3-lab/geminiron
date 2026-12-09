@@ -1,5 +1,5 @@
 /**
- * Reusable cockpit controller (Phase 3).
+ * Reusable cockpit controller.
  *
  * Embedded layout, top to bottom:
  *   1. equal-scale dual-bar scorecard (shared by both views)
@@ -9,8 +9,8 @@
  * Pending completions never live at the bottom of the page: the Star Map HUD
  * owns Report/Dismiss actions so they are always in view.
  *
- * Context telemetry now lives on the Brain Orb (arc + badge + hover popover),
- * so there is no standalone Context card in the side panel. Settings open as a
+ * Context telemetry lives on the Brain Orb (arc + badge + hover popover), so
+ * there is no standalone Context card in the side panel. Settings open as a
  * full-panel slide-over, and every visible string routes through `t()`.
  */
 
@@ -33,10 +33,10 @@ import { SettingsView } from "./settingsView";
 import { storeLanguage, type UiLanguage } from "../i18n";
 
 export type CockpitMode = "drawer" | "embedded";
-/** Retained for callers/tests: "graph" now opens the inline accordion. */
+/** Compatibility alias: `"graph"` selects the inline accordion. */
 export type CockpitPageView = "star" | "graph";
 
-/** Kept for backwards compatibility with the old context drawer tests. */
+/** Compatibility constant for the context drawer tests. */
 export const CONTEXT_DRAWER_DEFAULT_OPEN = false;
 
 export interface CockpitControllerOptions {
@@ -48,7 +48,7 @@ export interface CockpitControllerOptions {
   pollMs?: number;
   manualPolling?: boolean;
   notify?: (message: string) => void;
-  /** Retained for API compatibility; embedded mode no longer mounts a Context card. */
+  /** Accepted for API compatibility; embedded mode does not mount a Context card. */
   mountTelemetry?: (host: HTMLElement) => void;
   projectRoot?: string | null;
   /** Bubble a locally-applied settings toggle to the surrounding shell. */
@@ -424,9 +424,9 @@ function emptyState(): CockpitState {
 }
 
 /**
- * Backwards-compatible pure pending markup helper. The page-bottom card is
- * gone; this now renders the same Star Map capsule used by `MiniTopology` so
- * older embedders/tests still get escaped, actionable markup.
+ * Compatibility wrapper for pure pending markup. It renders the same Star Map
+ * capsule used by `MiniTopology`, so embedders and tests receive escaped,
+ * actionable markup.
  */
 export function pendingMarkup(
   state: Pick<CockpitState, "pendingCompletions"> | CockpitState["pendingCompletions"],

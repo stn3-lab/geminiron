@@ -2201,8 +2201,8 @@ canvas.gi-orb-16 {
  * Single item: a strict two-row layout. Row 1 = bell + summary + ×,
  * row 2 = task title + Report. The copy column truncates with an ellipsis and
  * the buttons never shrink, so text can never slide under a button even at
- * 320px. (The previous one-row flex let the non-wrapping summary collide with
- * the Report pill at ~325px.)
+ * 320px. The strict two-row layout keeps the non-wrapping summary from
+ * colliding with the Report pill at ~325px.
  */
 .gi-star-pending-single {
   display: flex;
@@ -2653,7 +2653,7 @@ canvas.gi-orb-16 {
 }
 
 /* ==================================================================
- * Phase 3 — dual-bar scorecard, Star Map, Execution Graph, Settings
+ * Dual-bar scorecard, Star Map, Execution Graph, Settings
  * ================================================================== */
 
 .gi-cockpit {

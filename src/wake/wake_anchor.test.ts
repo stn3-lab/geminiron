@@ -76,9 +76,6 @@ function testTarget() {
 }
 
 
-// ---------------------------------------------------------------------------
-// review_regressions.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -199,8 +196,8 @@ test("M1 wake anchors require a readable transcript and real timestamps", () => 
     // Missing transcript: no anchor at all.
     assert.equal(wake.readWakeAnchor(conversation, { appDataDir, cache: false }), null);
 
-    // USER_INPUT without a timestamp must keep last_user_ts null; the old code
-    // filled it with the read-time clock, which looked like a new user turn.
+    // USER_INPUT without a timestamp must keep last_user_ts null; filling it with
+    // the read-time clock would look like a new user turn.
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(
       target,
@@ -277,9 +274,6 @@ test("M7 transient denied tool results recover when the final is clean", () => {
 // ---------------------------------------------------------------------------
 })();
 
-// ---------------------------------------------------------------------------
-// cross_session_hijack.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

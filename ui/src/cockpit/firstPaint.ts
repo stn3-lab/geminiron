@@ -15,7 +15,7 @@ import { emptyState } from "./cockpitView";
  *
  * Session/context visuals survive, but the cached settings block is replaced by
  * a clean default block. Fresh backend settings (and the stored language
- * preference) therefore always win; a stale cache can never resurrect an old
+ * preference) therefore always win; a stale cache can never resurrect a stale
  * language, developer-tools gate, or hook-guard toggle.
  */
 export function sanitizeCachedCockpit(value: unknown): CockpitState | null {

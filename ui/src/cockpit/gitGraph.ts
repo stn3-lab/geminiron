@@ -641,7 +641,7 @@ export const GRAPH_TRUNK_FORK_MIN_SPAN = 14;
 /**
  * Gap between the measured row bottom and a root fork's trunk departure.
  *
- * Collapsed rows keep the historical look (a ~60px row departs 15px above its
+ * Collapsed rows keep the compact look (a ~60px row departs 15px above its
  * bottom, i.e. exactly `center + 22`). The anchor is driven by the *row bottom*
  * so an expanded accordion carries the fork-out down with it instead of leaving
  * a squished bow beside the header.
@@ -670,8 +670,8 @@ export function graphRowCenterY(row: GraphRowMetrics): number {
  * The departure point is driven by the *measured row bottom*, not just the
  * fixed header: when an accordion expands from 60px to 360px the fork-out rides
  * down with the bottom of the card instead of leaving a squished bow floating
- * under the header. `GRAPH_TRUNK_FORK_GAP` keeps the historical compact-row
- * look (`center + 22`) so a collapsed row is pixel-identical, while the bottom
+ * under the header. `GRAPH_TRUNK_FORK_GAP` keeps the compact-row look
+ * (`center + 22`) so a collapsed row is pixel-identical, while the bottom
  * anchor takes over as soon as the row grows.
  *
  * The origin is clamped to `brainY`: it can sit on the Main-session dot (the
@@ -824,7 +824,7 @@ export const GRAPH_RAIL_MAX_SPAN = 34;
  * Path for a cross-lane dependency that may span several display rows.
  *
  * A single full-height S-curve has its geometric midpoint exactly on the
- * intermediate row, so a two-row parent → join link used to slice through the
+ * intermediate row, so a two-row parent → join link would slice through the
  * middle node's dot (the diamond `audio → align` wire cutting `remotion`).
  * Multi-row links therefore travel vertically along the *parent's own lane*
  * first, then bend into the target dot within ~34px of its row:
@@ -898,8 +898,8 @@ export function fanInCurve(
 /**
  * Exact SVG height for the row stack.
  *
- * With the Main session at the very bottom, every fork now rises from a point
- * at or above `brainY` and every merge lands inside the top padding, so the
+ * With the Main session at the very bottom, every fork rises from a point at
+ * or above `brainY` and every merge lands inside the top padding, so the
  * canvas is exactly the measured row stack: no wasted space below the final
  * (Main session) row and no clipped curve above Row 0.
  */

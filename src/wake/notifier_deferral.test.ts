@@ -33,9 +33,6 @@ import {
   cleanup,
 } from "../../tests/helpers/serverHarness";
 
-// ---------------------------------------------------------------------------
-// v6_backend.test.ts
-// ---------------------------------------------------------------------------
 const TEST_HUB = {
   httpPort: 57334,
   csrfToken: "test-csrf-never-persisted",

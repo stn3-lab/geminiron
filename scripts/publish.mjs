@@ -21,9 +21,9 @@ const RUNTIME_DIRS = ["assets", "rules", "skills", "dist"];
 const RUNTIME_ENTRIES = new Set([...RUNTIME_FILES, ...RUNTIME_DIRS]);
 
 const IGNORED_NAMES = new Set([".DS_Store", "node_modules", ".git"]);
-// Retired UI artifacts. Both `ui://geminiron/*` URIs read
+// Stale UI artifacts. Both `ui://geminiron/*` URIs read
 // `dist/ui/dashboard.html`; the duplicate side panel and the standalone widget
-// pipeline must never ship again.
+// pipeline must never ship.
 const RETIRED_UI_ARTIFACTS = ["side-panel.html", "cockpit-widget.js"];
 const RETIRED_UI_ARTIFACT_SET = new Set(RETIRED_UI_ARTIFACTS);
 // Build-time handoff only: the runtime reads its compile-time constants, so
@@ -203,7 +203,7 @@ function copyTree(source, destination) {
   });
 }
 
-/** Remove retired UI artifacts from a plugin root (source checkout or target). */
+/** Remove stale UI artifacts from a plugin root (source checkout or target). */
 function removeRetiredUiArtifacts(root) {
   for (const artifact of RETIRED_UI_ARTIFACTS) {
     const stale = path.join(root, "dist", "ui", artifact);
@@ -316,8 +316,8 @@ async function main() {
   const { buildUi, skipTests, targetArg } = parseArgs(process.argv.slice(2));
   const target = resolveTarget(targetArg);
 
-  // Stale UI artifacts from older checkouts are retired before the build so
-  // the published payload never carries them.
+  // Stale UI artifacts are removed before the build so the published payload
+  // never carries them.
   removeRetiredUiArtifacts(REPO_ROOT);
 
   if (buildUi) console.log("[publish] --build-ui is now the default; rebuilding the UI bundle and Node entrypoints.");

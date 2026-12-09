@@ -45,13 +45,10 @@ import {
 import { runNotifierTick } from "../wake/notifier";
 import { readPendingCompletions } from "../wake/pending_completions";
 /// <reference lib="dom" />
-// Port of tests/test_context_monitor.py to vitest.
+// Context monitor, cockpit bridge, settings, and attention integration coverage.
 //
-// All 32 Python cases are represented. The six MCPServer cases are adapted to
-// assert the monitor-owned payload/settings contract they exposed; Wave 3 owns
-// the server tool registration and resource routing.
-
-
+// MCPServer cases assert the monitor-owned payload/settings contract the server
+// exposes.
 
 type Dict = Record<string, any>;
 
@@ -466,8 +463,8 @@ test("buckets reconcile and details expand", () => {
 test("context window comes from the model; the retired override is ignored", () => {
   withTemp((base) => {
     const { monitor, project } = bucketFixture(base);
-    // The old `context_window_override` setting was unreachable from the UI and
-    // split-brained; it must not be persisted nor change the live window.
+    // `context_window_override` is not a live setting: it must not be persisted
+    // or change the live window.
     monitor.updateSettings({ context_window_override: 250_000 } as Dict);
     const payload = monitor.snapshot("conv-e", "5h", project) as Dict;
     assert.equal(payload.context.window_limit, 512_000);
@@ -637,7 +634,7 @@ test("since reset uses the internal weekly boundary; retired custom reset is ign
     assert.ok(start.getTime() > NOW.getTime() - 7 * 86_400_000);
     assert.equal(payload.usage.gemini.calls, 3);
 
-    // Custom reset windows were retired: the weekly boundary is an internal
+    // Custom reset windows are not supported: the weekly boundary is an internal
     // default, and a stale patch must not change it.
     const custom = new Date(NOW.getTime() - (9 * 24 + 1) * 3600_000).toISOString();
     monitor.updateSettings({ reset_mode: "custom", custom_reset_iso: custom });
@@ -1057,7 +1054,7 @@ test("subagent only transcript is labelled", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Server-facing contract (Wave 3 owns transport)
+// Server-facing contract
 // ---------------------------------------------------------------------------
 
 test("tool metadata and resource contract", () => {
@@ -1453,9 +1450,6 @@ test("zero-turn conversation reports zero used context without inflating alerts"
   });
 });
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -1645,9 +1639,6 @@ test("context monitor honors pct thresholds and ttl settings from config.json", 
 // ---------------------------------------------------------------------------
 })();
 
-// ---------------------------------------------------------------------------
-// v6_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

@@ -209,8 +209,8 @@ export class ContextMonitor {
   }
 
   /**
-   * Retained for wire/back-compat with older callers. User settings no longer
-   * live here; `<stateDir>/config.json` is the single source of truth.
+   * Settings path exposed for callers that read `settingsPath`. It resolves to
+   * the unified `<stateDir>/config.json`.
    */
   get settingsPath(): string {
     return path.join(this.stateDir, "config.json");
@@ -244,8 +244,8 @@ export class ContextMonitor {
 
   /**
    * Persist a validated partial patch to `<stateDir>/config.json` and return
-   * the effective settings. Unknown keys (legacy monitor fields) are ignored —
-   * never written into `monitor_settings.json`, which is no longer authoritative.
+   * the effective settings. Unknown keys are ignored and never written;
+   * `monitor_settings.json` is not authoritative.
    */
   updateSettings(changes?: Dict | null): MonitorSettingsV2 {
     const patch = changes ?? {};

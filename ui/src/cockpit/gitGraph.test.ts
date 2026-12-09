@@ -54,9 +54,6 @@ import {
 
 type Dict = Record<string, any>;
 
-// ---------------------------------------------------------------------------
-// git_graph_flow.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Execution Graph flow contract:
 // - Tasks are newest-at-top (Row 0); Main session is the very bottom row and
@@ -666,9 +663,6 @@ test("only Main session: row 0, finite height, in-bounds trunk and no negative c
 });
 })();
 
-// ---------------------------------------------------------------------------
-// git_graph_reduction.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Git Graph DAG hygiene:
 // 1. Transitive reduction drops a redundant A → C shortcut when A → B → C.
@@ -892,7 +886,7 @@ test("a >6-parent fan-in join is deterministic and distinct from every parent co
 
 /* ------------------------------------------------------------------ *
  * Diamond fan-in (root → [audio, remotion] → align): exactly ONE path
- * per parent. A fork curve and a fan-in curve used to overlap.
+ * per parent. A fork curve and a fan-in curve must never overlap.
  * ------------------------------------------------------------------ */
 
 test("diamond fan-in draws exactly one converging edge per parent (no duplicates)", () => {
@@ -1098,9 +1092,6 @@ test("fanInCurve refuses a same-lane pair (vertical segment already connects)", 
 });
 })();
 
-// ---------------------------------------------------------------------------
-// session_resolution.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

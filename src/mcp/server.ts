@@ -1,7 +1,7 @@
 // Zero-dependency stdio MCP server exposing DeepSeek Harness, Claude Code, and Codex.
 //
-// 1:1 port of `server/server.py`: newline-delimited JSON-RPC 2.0 over stdio,
-// compact single-line responses, and snake_case wire payloads.
+// Newline-delimited JSON-RPC 2.0 over stdio, compact single-line responses,
+// and snake_case wire payloads.
 //
 // This module is the public facade. The implementation lives in sibling
 // modules so each concern stays small and testable:

@@ -2,8 +2,8 @@
 //
 // Everything here is pure or filesystem-local: path/cwd validation, project
 // identity resolution, persisted-settings wrappers, timeout normalisation, and
-// the Python-parity timestamp/shell helpers. Keeping them out of `jobs.ts`
-// makes the facade and the stateful modules easier to follow.
+// the timestamp and shell helpers. Keeping them out of `jobs.ts` makes the
+// facade and the stateful modules easier to follow.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -66,7 +66,7 @@ export function expandUser(value: string): string {
   return value;
 }
 
-/** Python `len(str)` counts Unicode code points; JS `.length` counts UTF-16 units. */
+/** Count Unicode code points rather than UTF-16 code units. */
 export function cpLength(text: string): number {
   return Array.from(text).length;
 }
@@ -81,7 +81,7 @@ export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** How long a hook-written conversation binding stays authoritative. */
 export const CONVERSATION_BINDING_TTL_SEC = 2 * 60 * 60;
 
-/** Python `float(value)` / `datetime.fromisoformat(value)` dual parse. */
+/** Parse a number or numeric/ISO-8601 timestamp string; return null otherwise. */
 export function parseTimestamp(value: unknown): number | null {
   if (value === null || value === undefined || typeof value === "boolean") {
     return null;
@@ -99,7 +99,7 @@ export function parseTimestamp(value: unknown): number | null {
   return parseIsoTimestamp(trimmed);
 }
 
-/** Python `shlex.quote`. */
+/** Quote a value for POSIX shell use. */
 export function shellQuote(value: string): string {
   if (value === "") {
     return "''";
@@ -422,7 +422,7 @@ export function modelProvider(resolvedModel?: string | null, vendorName = "other
   return stream_parser.modelProvider(resolvedModel, vendorName);
 }
 
-/** Python positional wrapper around `stream_parser.orbState`. */
+/** Snake_case positional wrapper around `stream_parser.orbState`. */
 export function _orb_state(
   status: string | null | undefined,
   idle_state?: string | null,
@@ -440,7 +440,7 @@ export function _orb_state(
   });
 }
 
-/** Python positional wrapper around `stream_parser.orbStatusText`. */
+/** Snake_case positional wrapper around `stream_parser.orbStatusText`. */
 export function _orb_status_text(
   orb_state: string,
   status?: string | null,

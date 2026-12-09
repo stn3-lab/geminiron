@@ -35,7 +35,7 @@ export class ContextMonitorCache {
     const conversations: Dict[] = [];
     const seenConversationIds = new Set<string>();
     const livePaths = new Set<string>();
-    // Project inference now also reads job metadata, so a newly dispatched job
+    // Project inference also reads job metadata, so a newly dispatched job
     // must invalidate the cached conversation even when its transcript has not
     // changed yet (for example, right after a workspace rename).
     const rootsKey = [

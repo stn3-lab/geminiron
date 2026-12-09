@@ -116,8 +116,8 @@ export function cockpitContext(
     total_tokens: asInt(context.total_used_tokens),
     window_limit: asInt(context.window_limit),
     used_pct: asNumber(context.used_pct),
-    // Derived from the live percentage threshold; the retired
-    // `compact_warn_tokens` legacy setting is never consulted.
+    // Derived from the live percentage threshold; `compact_warn_tokens` is not
+    // consulted.
     warn_tokens:
       windowLimit > 0
         ? Math.max(0, roundHalfEven(windowLimit * (warnPct / 100)))

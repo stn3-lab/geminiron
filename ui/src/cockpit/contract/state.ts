@@ -1,8 +1,8 @@
 /**
  * Top-level cockpit payload normalization plus user-facing copy.
  *
- * Accepts the unified `CockpitState` JSON and the legacy `DashboardState`
- * fallback, then emits the single user-facing shape every view consumes. The
+ * Accepts the unified `CockpitState` JSON and the `DashboardState` fallback,
+ * then emits the single user-facing shape every view consumes. The
  * takeover/segment labels and standalone readiness hint live here too, since
  * they read i18n at load and are consumed alongside the normalized state.
  */
@@ -97,8 +97,8 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
   const pulseObject = rec(pulseRaw);
   const computedPulse = pulseFor(lifecycle, jobs, nodes);
   // Derive the status strip from the actual job states. A stale backend pulse
-  // label used to show a scary triangle while merely running (or hide the real
-  // warning), which is exactly the false-alarm behaviour we must avoid.
+  // label would show a scary triangle while merely running (or hide the real
+  // warning), which is the false-alarm behaviour to avoid.
   const pulseText = computedPulse.text;
   const pulseTip = computedPulse.tip;
 

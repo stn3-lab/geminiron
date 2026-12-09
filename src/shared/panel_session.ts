@@ -24,7 +24,7 @@ export type PanelSessionSource = "hook" | "mcp" | "host";
  * `panel_active_session.json` is a human-activity signal for the side panel: a
  * background wake-up, a Stop hook, or a model tool call is NOT a user prompt and
  * must never steal a manually opened (`+`) panel from its owner. Entries without
- * this marker are legacy/non-prompt writes and are ignored by every selector.
+ * this marker are non-prompt writes and are ignored by every selector.
  */
 export type PanelSessionCause = "user_prompt";
 
@@ -79,8 +79,8 @@ function readEntry(value: unknown): PanelActiveSession | null {
     value.source === "hook" || value.source === "mcp" || value.source === "host"
       ? value.source
       : "hook";
-  // Deliberately do NOT default a missing cause to "user_prompt": legacy or
-  // background writes must stay ineligible for manual-panel auto-binding.
+  // Deliberately do NOT default a missing cause to "user_prompt": writes without
+  // a human-prompt cause must stay ineligible for manual-panel auto-binding.
   const cause = value.cause === "user_prompt" ? "user_prompt" : undefined;
   const scopeKey =
     typeof value.scope_key === "string" && value.scope_key.trim()
@@ -277,10 +277,10 @@ function readOpenIntent(value: unknown): PanelOpenIntent | null {
 }
 
 /**
- * Read every retained intent, tolerating a missing/corrupt/legacy file.
+ * Read every retained intent, tolerating a missing, corrupt, or older-format file.
  *
- * The on-disk shape was a single object before the queue existed. Accepting
- * both shapes lets an in-flight upgrade keep binding its one pending open.
+ * The file holds either one intent object or an array of them; accepting both
+ * shapes lets an in-flight upgrade keep binding its pending open.
  */
 function readOpenIntentEntries(stateDir: string): PanelOpenIntent[] {
   let raw: unknown;
@@ -516,7 +516,7 @@ export function freshPanelOpenIntent(
     if (targetPpid !== null && Number.isInteger(entry.owner_ppid)) {
       return entry.owner_ppid === targetPpid;
     }
-    // Legacy intents without identity stay eligible only when the queue has
+    // Intents without identity stay eligible only when the queue has
     // no identity at all; otherwise they could cross-bind two windows.
     if (!entry.scope_key && !entry.owner_ppid) {
       return !entries.some((candidate) => candidate.scope_key || candidate.owner_ppid);
@@ -589,7 +589,7 @@ export const UNBOUND_CONVERSATION_SENTINEL = "__unbound__";
 
 /**
  * Every genuinely human-prompt tracker entry (deduplicated by conversation id,
- * freshest first). Legacy/background writes are dropped so no selector can ever
+ * freshest first). Background writes are dropped so no selector can ever
  * see them.
  */
 export function userPromptPanelSessions(
@@ -653,7 +653,7 @@ export function panelActivitySince(
     if (targetPpid !== null && Number.isInteger(entry.owner_ppid)) {
       return entry.owner_ppid === targetPpid;
     }
-    // Legacy entries without identity are only eligible before any scoped
+    // Entries without identity are only eligible before any scoped
     // writer exists; otherwise they could bind a different window.
     return !hasScoped;
   };
@@ -712,7 +712,7 @@ function readWakeInflightEntries(stateDir: string): WakeInflightToken[] {
     const conversationId =
       typeof value.conversation_id === "string" ? value.conversation_id.trim() : "";
     if (!conversationId) continue;
-    // `ts`/`expires_at` are the current shape; `recorded_at` is the legacy
+    // `ts`/`expires_at` are the current shape; `recorded_at` is the fallback
     // single-slot field and is upgraded on the next write.
     const legacy = Number(value.recorded_at);
     const tsRaw = Number(value.ts);

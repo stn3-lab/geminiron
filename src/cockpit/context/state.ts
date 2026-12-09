@@ -11,9 +11,8 @@ import { Dict, Signature } from "./types";
 import { expandUser, firstNonEmpty, nowLocal } from "./helpers";
 
 /**
- * Minimal manager surface accepted by the monitor options. The monitor itself
- * never calls the manager: it scans `state_dir/jobs` directly, matching
- * Python's implementation.
+ * Minimal manager surface accepted by the monitor options. The monitor never
+ * calls the manager: it scans `state_dir/jobs` directly.
  */
 export interface MonitorJobManagerLike {
   readonly stateDir: string | URL;

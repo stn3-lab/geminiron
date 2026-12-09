@@ -13,7 +13,7 @@ export function writeFile(filePath: string, text: string): string {
   fs.writeFileSync(filePath, text, "utf8");
   return filePath;
 }
-/** Python `sys.executable -c <code>` equivalent that writes literal stdout. */
+/** Node command that writes a literal stdout payload. */
 export function fakeCommand(payload: string): [string[], string | null] {
   return [[process.execPath, "-e", `process.stdout.write(${JSON.stringify(payload)})`], null];
 }

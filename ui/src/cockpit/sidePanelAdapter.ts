@@ -168,7 +168,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       if (scope.projectRoot) args.project_root = scope.projectRoot;
     } else if (sessionScope) {
       // Auto-follow is cross-project: never send the previous session's sticky
-      // project_root, or every later poll stays trapped in the old project.
+      // project_root, or every later poll stays trapped in the stale project.
       args.auto_follow = true;
     } else if (scope.projectRoot) {
       args.project_root = scope.projectRoot;
@@ -185,7 +185,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     if (this.host.hostCapabilities()?.serverTools) {
       // Capture the selection before the host round-trip. A response that
       // arrives after the user pinned another session must be rejected by the
-      // host's token check instead of repainting the old conversation.
+      // host's token check instead of repainting the previous conversation.
       const token = this.host.sessionRequestToken?.();
       const args: Json = { action: "get_cockpit_state", ...this.scopedArgs() };
       const state = await this.callTool("app_job_action", args);
@@ -198,7 +198,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
         const accepted = this.host.applyCockpitState?.(normalized, token);
         if (accepted === false) {
           // Stale: return the live snapshot (if any) so the caller never
-          // repaints the old conversation over the newly pinned one.
+          // repaints the previous conversation over the newly pinned one.
           return this.host.cockpitState?.() ?? null;
         }
         return normalized;

@@ -286,8 +286,8 @@ export function buildCockpitState(
         null,
     window,
     // Auto-follow resolves an explicit conversation by id; filtering the
-    // discovery scan by the previous project could reject it and paint the old
-    // project's context. Project scoping happens later on the dashboard.
+    // discovery scan by the previous project could reject it and paint the
+    // previous project's context. Project scoping happens later on the dashboard.
     autoFollow ? null : effectiveProjectRoot,
   );
   const monitorSession = unbound
@@ -405,8 +405,8 @@ export function buildCockpitState(
       : null;
   const requestedScope = options.scope ?? null;
   // Explicit `session` always wins. When the caller omits scope, an explicit
-  // project/batch hint keeps the legacy project behaviour; a bare side-panel
-  // poll (no hints) defaults to the whole conversation.
+  // project/batch hint selects project scope; a bare side-panel poll (no hints)
+  // defaults to the whole conversation.
   const scope: "session" | "project" = autoFollow
     ? "session"
     : requestedScope === "project"
@@ -509,7 +509,7 @@ export function buildCockpitState(
     contextSnapshot,
   );
   // Lazy hygiene: a newer batch in this conversation supersedes stale inbox
-  // entries from a previous session (e.g. v6-hotfix after v6-hotfix-3 started).
+  // entries from earlier batches.
   pruneStalePendingCompletions(jobManager.stateDir, scopedConversationId);
   const pending: PendingCompletion[] = listPendingCompletions(
     jobManager.stateDir,

@@ -48,9 +48,6 @@ import {
   normalizeExecutor,
 } from "../executorRegistry";
 
-// ---------------------------------------------------------------------------
-// cockpit_topology.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Cockpit topology: resume-chain folding + safe-area layout invariants.
 /// <reference lib="dom" />
@@ -296,9 +293,6 @@ test("orb labels are counted in bounds and never overlap at 420px / 760px", () =
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cockpit_star_bridge.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Star Map “active-chain settled ancestor bridge”: settled upstream ancestors of
 // a live/attention task stay in the Primary Stage as compact micro-orbs (never
@@ -921,9 +915,6 @@ test("multi-layer bridge → active1 → active2 chain has strictly increasing c
 });
 })();
 
-// ---------------------------------------------------------------------------
-// star_map_centering.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Fix 3: the Star Map must use ONE real measured width for both the layout and
 // the SVG. A baked `|| 440` fallback shifted every orb right inside narrow aux
@@ -952,8 +943,8 @@ function read(relative: string): string {
  *
  * `.gi-star-brain`, `.gi-star-node` and `.gi-star-gem` all use
  * `transform: translate(-50%, -50%)`, so the layout `x` IS the rendered centre
- * (the DOM box spans `x - size/2 … x + size/2`). The bug was a layout width
- * larger than the real canvas, which pushed that centre right of `width / 2`.
+ * (the DOM box spans `x - size/2 … x + size/2`). A layout width larger than the
+ * real canvas would push that centre right of `width / 2`.
  */
 function centerXOf(node: { x: number; size: number }): number {
   const left = node.x - node.size / 2; // translate(-50%) paints from here
@@ -1012,7 +1003,7 @@ test("layout width is echo'd exactly, never rounded up to a 440 fallback", () =>
 test("miniTopo measures once and shares that width with computeStarMapLayout + the SVG", () => {
   const source = read("ui/src/cockpit/miniTopo.ts");
 
-  // The old baked fallback must be gone.
+  // No baked width fallback may exist.
   assert.doesNotMatch(
     source,
     /clientWidth \|\| this\.root\.clientWidth \|\| 440/,
@@ -1039,7 +1030,7 @@ test("miniTopo measures once and shares that width with computeStarMapLayout + t
   assert.match(source, /const width = this\.measuredWidth/);
   assert.match(source, /computeStarMapLayout\(\{\s*\n\s*width,/);
   // The SVG reads the layout width verbatim (never a re-measured/rounded rect,
-  // which diverged from the orbs below the old 220px clamp).
+  // which would diverge from the orbs below the 220px clamp).
   assert.match(source, /const width = layout\.width/);
   assert.match(source, /this\.svg\.setAttribute\("width", String\(width\)\)/);
   assert.match(source, /viewBox", `0 0 \$\{width\}/);
@@ -1049,9 +1040,9 @@ test("miniTopo measures once and shares that width with computeStarMapLayout + t
 });
 
 test("sub-220px widths keep layout and SVG viewBox identical", () => {
-  // The old `Math.max(220, …)` clamp made `layout.width` (and every orb x) 220
-  // while the renderer's viewBox used the real ~180px rect: tethers and orbs
-  // diverged. Below the old floor, the layout must echo the measured width.
+  // A `Math.max(220, …)` clamp makes `layout.width` (and every orb x) 220 while
+  // the renderer's viewBox uses the real ~180px rect, so tethers and orbs
+  // diverge. Below 220px the layout must echo the measured width.
   for (const width of [160, 180, 200, 219]) {
     const layout = layoutAt(width);
     assert.equal(
@@ -1104,9 +1095,6 @@ test("star map containers declare no asymmetric padding/margin for positioned or
 });
 })();
 
-// ---------------------------------------------------------------------------
-// orb_family.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 test("legacy orb states map onto lifecycle + health", () => {
   assert.deepEqual(resolveOrbFamily("queued", "agy"), {

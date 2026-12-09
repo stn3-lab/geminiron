@@ -6,9 +6,9 @@
  * half only: pure TypeScript declarations, zero `node:*`, `src/`, `ui/`, or DOM
  * imports. Keep every field name exactly as it appears in JSON.
  *
- * Wire types are suffixed with `Wire`; the legacy names used by the backend
- * bridge and the panel are exported as aliases at the bottom so existing
- * imports keep working without redefining the shapes.
+ * Wire types are suffixed with `Wire`; the backend and panel names are exported
+ * as aliases at the bottom so existing imports keep working without redefining
+ * the shapes.
  */
 
 import type { SessionTokenUsage } from "./monitor";
@@ -398,7 +398,7 @@ export interface CockpitBuildInfoWire {
   build_id: string;
 }
 
-/** Legacy dashboard payload embedded in the cockpit snapshot. */
+/** Dashboard payload embedded in the cockpit snapshot. */
 export interface CockpitDashboardWire {
   generated_at?: number;
   jobs: CockpitJobWire[];
@@ -455,9 +455,8 @@ export interface CockpitStateWire {
 }
 
 /* ------------------------------------------------------------------ *
- * Legacy backend names. These aliases keep `src/cockpit/bridge/types.ts`
- * re-export-only while the Wire-suffixed names above remain the source of
- * truth for new code.
+ * Backend aliases. They keep `src/cockpit/bridge/types.ts` re-export-only while
+ * the Wire-suffixed names above remain the source of truth.
  * ------------------------------------------------------------------ */
 
 export type CockpitPriorityState = CockpitLifecycle;

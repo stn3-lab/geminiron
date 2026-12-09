@@ -11,10 +11,10 @@ import { evaluateHook } from "../../src/guard/hook_guard";
 import { PACKAGE_ID } from "../../src/shared/constants";
 
 /// <reference lib="dom" />
-// Port of tests/test_branding.py adapted for the pure TypeScript/Node runtime.
+// Packaging contract for the pure TypeScript/Node runtime.
 //
 // Verifies manifests, MCP/stdio commands, bundle imports, publish end-to-end,
-// portable state overrides, and that no Python runtime or stale migration code remains.
+// and portable state overrides, including that no stray script artifacts ship.
 
 
 
@@ -837,7 +837,7 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
   let poisoned = false;
   try {
     // Poison the *source* bundle (a target-only fixture would be overwritten by
-    // rsync either way) and drop the retired duplicate beside it. Publishing
+    // rsync either way) and drop the stale duplicate beside it. Publishing
     // must rebuild the UI instead of trusting the existing dashboard.html.
     fs.writeFileSync(sourceDashboard, `${marker}stale dashboard`, "utf8");
     fs.writeFileSync(sourceSidePanel, `${marker}stale panel`, "utf8");
@@ -891,7 +891,7 @@ test("publish wrapper and package script delegate to the Node publisher", () => 
   assert.equal(packageJson.scripts["publish:local"], "node scripts/publish.mjs");
 
   // The Node publisher must stay self-contained: built-in modules only, no
-  // rsync/bash dependency, and no Python-era cleanup.
+  // rsync/bash dependency, and no stray bytecode artifacts.
   const source = fs.readFileSync(PUBLISH_SCRIPT, "utf8");
   assert.doesNotMatch(source, /\brsync\b/);
   assert.doesNotMatch(source, /\.pyc?\b|__pycache__/);
@@ -1136,7 +1136,7 @@ test("docs and policy present dsh as the default subagent executor", () => {
   assert.match(readme, /DeepSeek Harness/);
   assert.match(readme, /`dsh`/);
 
-  // The README is product-facing now: executor internals and env vars belong in
+  // The README is product-facing: executor internals and env vars belong in
   // DEVELOPMENT.md, which carries the full agent/developer specification.
   for (const variable of [
     "GEMINIRON_DEFAULT_EXECUTOR",

@@ -32,9 +32,6 @@ import { getDiffSummary } from "../../../src/jobs/git_ops";
 import { JobManager } from "../../../src/jobs/jobs";
 import { TOOL_DEFINITIONS } from "../../../src/mcp/server";
 
-// ---------------------------------------------------------------------------
-// cockpit_contract.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Regression coverage for the unified cockpit payload normalizer.
 /// <reference lib="dom" />
@@ -341,8 +338,8 @@ test("verification payload is objective evidence only, with no gate state machin
           exit_code: 0,
           task_title: "客观证据",
           verification: {
-            // Even if a legacy sender still emits gate fields, the normalizer
-            // must not resurface them as badges.
+            // Even if a sender still emits gate fields, the normalizer must not
+            // resurface them as badges.
             gate_status: "warning",
             checks: [{ name: "tests", label: "单测", status: "warning" }],
             diff_scope: {
@@ -548,9 +545,6 @@ test("M4 scorecard fallback never mixes subagent cache into the brain row", () =
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cockpit_labels.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Localized execution-graph run labels: no bare ×N badge remains.
 
@@ -593,7 +587,7 @@ test("execution graph and star map use clear labels, never an unexplained ×N", 
   assert.match(graph, /graph\.runLabel/);
   assert.match(topo, /graph\.runsTitle/);
   assert.match(topo, /graph\.runs/);
-  // The 12px SVG dot no longer carries a redundant micro-label at all.
+  // The 12px SVG dot does not carry a redundant micro-label.
   assert.doesNotMatch(graph, /gi-lane-attempt/);
 });
 
@@ -648,7 +642,7 @@ test("single-item capsule uses a two-row layout so text never hits the buttons",
     setLanguage("en");
     const markup = pendingCapsuleMarkup([pendingItem("a", "Fix the ledger")]);
     // Dedicated single-item two-row structure: head (bell + summary + ×) then
-    // body (title + Report). The old one-row bar let the summary text slide
+    // body (title + Report). A one-row bar would let the summary text slide
     // under the Report pill at ~325px.
     assert.match(markup, /class="gi-star-pending is-single"/);
     assert.match(markup, /gi-star-pending-single-head/);
@@ -692,9 +686,6 @@ test("single-item capsule uses a two-row layout so text never hits the buttons",
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cockpit_polish.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Cockpit UX polish (#1-#7) and get_task_details slimming (#8).
 /// <reference lib="dom" />
@@ -1113,7 +1104,7 @@ test("#9 cockpit renders the dual-bar scorecard and Star Map pending capsule", (
   assert.match(scorecard, /scaleMax/);
   assert.match(scorecard, /gi-dual-cached/);
   assert.match(scorecard, /gi-dual-net/);
-  // The old bottom-of-page inbox is gone: pending actions live in the Star Map.
+  // Pending actions live in the Star Map, not a bottom-of-page inbox.
   assert.doesNotMatch(view, /data-page-pending/);
   assert.match(view, /onReportPending/);
   assert.match(view, /onDismissPending/);

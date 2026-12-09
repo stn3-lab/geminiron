@@ -290,8 +290,8 @@ export async function pollTick(): Promise<void> {
 export function looksLikeDashboard(value: unknown): boolean {
   const data = asRecord(value);
   // Only commit payloads that actually carry job/batch collections. The compact
-  // `open_dashboard` summary shares `active_project` but has no `jobs` array; treating
-  // it as dashboard state used to wipe task titles and leave a blank stage.
+  // `open_dashboard` summary shares `active_project` but has no `jobs` array;
+  // committing it would wipe task titles and leave a blank stage.
   const nested = asRecord(first(data.dashboard, data.state, data.data));
   const source = Object.keys(nested).length ? { ...data, ...nested } : data;
   return Array.isArray(source.jobs) || Array.isArray(source.batches) || Array.isArray(source.projects);

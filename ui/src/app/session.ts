@@ -34,7 +34,7 @@ export function cockpitAdapter(): SidePanelCockpitAdapter {
       refresh: () => refreshTelemetryAndDashboard(),
       notify: (message, kind) => setNotice(message, kind ?? "info"),
       openFullPanel: () => {
-        // The filterable node list is retired; keep the unified cockpit in place.
+        // The unified cockpit is the only node surface; keep it in place.
         state.sideDetailOpen = false;
         requestRefresh();
       },
@@ -155,7 +155,7 @@ export function selectPanelSession(
     state.projectPinned = false;
   }
   // A project change is a real session transition even when the pin is the
-  // same: the old conversation's jobs/context no longer belong to this scope.
+  // same: the previous conversation's jobs/context no longer belong to this scope.
   const nextRoot = pin ? state.activeProject.projectRoot?.trim() ?? "" : "";
   // Leaving the unbound card is always a real transition, even when the target
   // pin happened to equal the last one (the card may have replaced that paint).
@@ -176,7 +176,7 @@ export function selectPanelSession(
   // previous session must be ignored completely, not committed then corrected.
   state.sessionGeneration += 1;
   state.displayedConversationId = "";
-  // Drop the old session's paint and every transient graph/star selection before
+  // Drop the previous session's paint and every transient graph/star selection before
   // the forced refresh returns.
   state.cockpitState = null;
   resetTransientPanelUi();
@@ -264,7 +264,7 @@ export function cockpitRequestArgs(selection?: { pinnedConversationId: string })
       args.auto_follow = true;
     } else {
       // Auto-follow is cross-project. The previous session's project_root is a
-      // sticky display value; sending it would trap every later poll in the old
+      // sticky display value; sending it would trap every later poll in the stale
       // project, so explicitly ask the backend to follow the freshest session.
       args.auto_follow = true;
     }

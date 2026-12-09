@@ -42,15 +42,9 @@ import {
 import { runNotifierTick } from "../wake/notifier";
 /// <reference lib="dom" />
 
-// ---------------------------------------------------------------------------
-// v5_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
-// Session Cockpit v5 backend phase 1:
-// live brain activity, transitive/cross-batch attention resolution, developer
+// Live brain activity, transitive/cross-batch attention resolution, developer
 // tools settings, and rich topology metadata.
-
-
 
 type Dict = Record<string, any>;
 
@@ -513,9 +507,6 @@ test("pending completions and subagent failures stay visible without recoloring 
 // ---------------------------------------------------------------------------
 })();
 
-// ---------------------------------------------------------------------------
-// v6_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

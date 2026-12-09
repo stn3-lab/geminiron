@@ -1,5 +1,4 @@
 // Shared JSON Schema fragments for the MCP tool catalog.
-// Extracted verbatim from the original server.ts to keep the catalog readable.
 
 export const LOOP_PROPERTIES = {
   max_consecutive_errors: {

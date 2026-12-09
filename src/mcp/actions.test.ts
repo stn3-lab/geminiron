@@ -560,9 +560,6 @@ test("get details action and cancel", async () => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -756,9 +753,6 @@ test("app_job_action update_settings, probe_executors and dismiss_attention are 
 });
 })();
 
-// ---------------------------------------------------------------------------
-// v6_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

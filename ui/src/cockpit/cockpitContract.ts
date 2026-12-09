@@ -24,9 +24,8 @@
  * 1. The unified `CockpitState` JSON emitted by the scheduler
  *    (`priority_state` / `pulse` / `topology` / `context` / `dashboard` /
  *    `delegation_granularity`).
- * 2. The legacy `DashboardState` payload (a `jobs` array plus health summaries),
- *    so the official GeminIron side panel keeps working before the scheduler
- *    starts emitting the unified payload.
+ * 2. The `DashboardState` payload (a `jobs` array plus health summaries),
+ *    accepted from hosts that emit only the older dashboard shape.
  *
  * Everything downstream consumes only the normalized, user-facing shape defined
  * in `./contract/types`. Internal Git plumbing (worktrees, branches, merges)

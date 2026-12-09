@@ -96,7 +96,7 @@ export function isFailed(job: JobView): boolean {
 /**
  * Idle/stall warning: ONLY a still-running job that explicitly reports an idle
  * warn/stalled state and a positive idle duration. A completed job can never
- * be "stalled", which kills the old bogus "已 0 秒没有新的输出" copy.
+ * be "stalled", so the bogus "已 0 秒没有新的输出" copy never appears.
  */
 export function isIdleStalled(job: JobView): boolean {
   if (!isRunning(job)) return false;

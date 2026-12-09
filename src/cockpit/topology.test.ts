@@ -42,9 +42,6 @@ import {
 } from "./brain_state";
 import { writePendingCompletions } from "../wake/pending_completions";
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -229,9 +226,6 @@ test("cockpit nodes expose effective_cwd and context exposes project/settings fi
 });
 })();
 
-// ---------------------------------------------------------------------------
-// v5_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

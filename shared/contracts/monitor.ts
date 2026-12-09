@@ -215,9 +215,9 @@ export interface ExecutorModelUsageRow {
 
 /**
  * Effective settings echoed in the Context & Usage payload. `<stateDir>/
- * config.json` is the single source of truth; the retired legacy fields
+ * config.json` is the single source of truth. Fields outside the unified shape
  * (`compact_warn_tokens`, `reset_mode`, `weekly_reset_*`, `custom_reset_iso`,
- * `context_window_override`, `theme`) are no longer surfaced.
+ * `context_window_override`, `theme`) are not surfaced.
  */
 export interface MonitorSettings {
   delegation_granularity: "coarse" | "balanced" | "fine";

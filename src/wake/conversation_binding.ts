@@ -1,9 +1,9 @@
 // Per-LS `active_conversation.json` isolation.
 //
-// Historically the PreToolUse hook wrote one global `{conversation_id, at}`
-// record. With multiple Antigravity windows every tool call clobbered the
-// other window's wake-routing target. The file now keeps a scoped map while
-// retaining the legacy top-level fields for old readers/hooks.
+// The file keeps a scoped map plus top-level `{conversation_id, at}` fields for
+// readers and hooks that only understand the flat shape. A scoped map always
+// wins, so multiple Antigravity windows cannot clobber each other's
+// wake-routing target.
 //
 // Read rules are deliberately strict: once a scoped map exists, a window with
 // no matching entry gets `null` rather than another window's conversation.
@@ -189,7 +189,7 @@ export interface ReadConversationBindingOptions {
   projectRoot?: string | null;
   /** Parent (window) pid used as a safe scope alias. */
   ownerPpid?: number | null;
-  /** Legacy top-level fallback (default true only when no scoped map exists). */
+  /** Allow the top-level record as a fallback (default true only when no scoped map exists). */
   allowLegacyFallback?: boolean;
 }
 
@@ -197,8 +197,8 @@ export interface ReadConversationBindingOptions {
  * Resolve this window's binding.
  *
  * A scoped map is authoritative: a missing entry is `null` (never another
- * window's conversation). Files written before scoping fall back to the legacy
- * top-level record so hooks and upgrades keep working.
+ * window's conversation). The top-level record is accepted only when the file
+ * has no scoped entries, so hooks and upgrades keep working.
  */
 export function readConversationBinding(
   stateDirOrPath: string,
@@ -237,14 +237,14 @@ export function readConversationBinding(
     }
     return { ...entry, scoped: true };
   }
-  // `by_project` is only safe when there is no LS identity at all (legacy or
-  // a hook that runs without ANTIGRAVITY_LS_ADDRESS/ppid metadata).
+  // `by_project` is only safe when there is no LS identity at all (a hook that
+  // runs without ANTIGRAVITY_LS_ADDRESS/ppid metadata).
   if (!scopeKey && !ownerPpid && root && document.by_project?.[root]) {
     return { ...document.by_project[root], scoped: true };
   }
-  // Once any scoped entries exist, a window without a matching key must not
-  // inherit another window's conversation. Only an entirely legacy file may
-  // fall back to the top-level record.
+  // Once any scoped entry exists, a window without a matching key must not
+  // inherit another window's conversation. The top-level record is read only
+  // for a file with no scoped entries.
   if (hasScoped) {
     return null;
   }
@@ -299,8 +299,8 @@ export interface WriteConversationBindingOptions {
 }
 
 /**
- * Atomically persist a scoped binding while keeping the legacy top-level
- * fields for older hooks/readers.
+ * Atomically persist a scoped binding while retaining the top-level fields for
+ * hooks and readers that only understand the flat shape.
  */
 export function writeConversationBinding(
   stateDirOrPath: string,

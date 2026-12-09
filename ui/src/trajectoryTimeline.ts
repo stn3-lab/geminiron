@@ -1,10 +1,10 @@
 /**
  * Timeline projections for the trajectory overview.
  *
- * Ported from DSH's `deriveTrajectoryTimeline`: `sequence` lays records out by
- * order, `duration` draws real block widths while removing idle gaps, `time`
- * places zero-width points on the complete wall-clock axis, and `actual` draws
- * real block widths on that same uncompressed axis.
+ * The modes share one projection contract: `sequence` lays records out by order,
+ * `duration` draws real block widths while removing idle gaps, `time` places
+ * zero-width points on the complete wall-clock axis, and `actual` draws real
+ * block widths on that same uncompressed axis.
  */
 
 import type { TrajectoryStep, TrajectoryTurn } from "./trajectoryContract";

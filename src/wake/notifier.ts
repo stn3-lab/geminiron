@@ -1100,10 +1100,10 @@ function metaMtimeSec(path: string): number | null {
 /**
  * Keep supervising a job whose owning MCP process is gone.
  *
- * The worker is detached and keeps running, but the supervisor loop that used
- * to refresh `heartbeat_at` and enforce idle/wall-clock budgets died with the
- * old server. Without this, a restarted app shows a stale heartbeat forever and
- * a hung executor is never reaped.
+ * The worker is detached and keeps running, but the supervisor loop that
+ * refreshes `heartbeat_at` and enforces idle/wall-clock budgets dies with the
+ * server. Without this, a restarted app would show a stale heartbeat forever
+ * and a hung executor would never be reaped.
  */
 export function superviseRunningJob(jobDir: string, nowSec: number): "ok" | "timed_out" | "skipped" {
   const metaPath = path.join(jobDir, "meta.json");

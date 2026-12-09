@@ -1085,7 +1085,7 @@ test("MCP schemas expose every setting plus reset", () => {
 
 test("built dashboard bundle stays strictly under the 10 MiB platform limit", () => {
   // Both UI URIs read this single artifact; a duplicate `side-panel.html` must
-  // not exist anymore.
+  // not exist.
   const dashboard = path.join(ROOT, "dist", "ui", "dashboard.html");
   assert.ok(!fs.existsSync(path.join(ROOT, "dist", "ui", "side-panel.html")));
   assert.ok(fs.existsSync(dashboard), `missing ${dashboard}; run npm run build:all`);

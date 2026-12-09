@@ -185,7 +185,7 @@ function firstTruthy(...values: unknown[]): unknown {
   return undefined;
 }
 
-/** Python `int(value)` with the project's non-negative clamp. */
+/** Parse a finite number or integer string, truncate toward zero, and clamp to non-negative. */
 function toInt(value: unknown): number {
   if (typeof value === "boolean") {
     return 0;
@@ -704,7 +704,7 @@ export function computeReview(jobMeta: Dict, peers: Dict[] | null | undefined): 
     return Number.isFinite(value) ? value : 0;
   };
 
-  // Python max() keeps the first maximal item; a strict `>` preserves that.
+  // Ties keep the earliest candidate: a strict `>` preserves the first maximum.
   let reviewer = candidates[0];
   for (const candidate of candidates.slice(1)) {
     if (createdAt(candidate) > createdAt(reviewer)) {
@@ -838,9 +838,9 @@ function hotspot(jobs: Dict[]): [string | null, string | null] {
 /**
  * Aggregate objective telemetry and loop health across jobs.
  *
- * No `gate_*` counters: the dashboard no longer reports a coarse verification
- * verdict per job. Reviewers see real tokens, cache hit rate, errors, cost, and
- * loop-health hotspots instead.
+ * No `gate_*` counters: the dashboard reports measured tokens, cache hit rate,
+ * errors, cost, and loop-health hotspots rather than a coarse per-job
+ * verification verdict.
  */
 export function summarizeHealth(jobs: Dict[]): Dict {
   const totals: Dict = {

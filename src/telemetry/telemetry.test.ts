@@ -926,9 +926,9 @@ test("every job exposes telemetry loop and verification", () => {
 });
 
 test("legacy meta.json with gate_status/checks loads without errors", () => {
-  // Old installs persisted a full verification block with a forced gate verdict
-  // and a per-check checklist. Those keys are retired, but reading such a
-  // meta.json must keep working (and must never crash the dashboard).
+  // A persisted meta.json may carry a full verification block with a forced gate
+  // verdict and a per-check checklist. Those keys are not surfaced, but reading
+  // such a file must keep working (and must never crash the dashboard).
   const stateDir = tmpDir();
   const legacyShape = {
     status: "passed",
@@ -959,7 +959,7 @@ test("legacy meta.json with gate_status/checks loads without errors", () => {
         job_id: "legacy-gate",
         batch_id: "legacy",
         verification: { ...legacyShape, gate_status: "warning" },
-        // Older writers also persisted these top-level mirror keys.
+        // Some writers also persist these top-level mirror keys.
         gate_status: "warning",
         checks: legacyShape.checks,
       },
@@ -967,7 +967,7 @@ test("legacy meta.json with gate_status/checks loads without errors", () => {
       "Legacy job finished; see diff.",
     );
 
-    // Reading the persisted meta back must preserve the legacy block verbatim.
+    // Reading the persisted meta back must preserve the block verbatim.
     const meta = manager.loadMeta("legacy-gate");
     assert.equal(meta.verification.gate_status, "warning");
     assert.equal(meta.verification.checks.length, 3);
@@ -991,7 +991,7 @@ test("legacy meta.json with gate_status/checks loads without errors", () => {
     assert.equal(details.verification.review.summary, legacyShape.review.summary);
     assert.equal(details.last_message, "Legacy job finished; see diff.");
 
-    // A legacy `review.status = changes_requested` must surface as objective
+    // A persisted `review.status = changes_requested` must surface as objective
     // review evidence on both surfaces, not be swallowed by the normalizer.
     assert.equal(row.verification.review.status, "changes_requested");
     assert.equal(row.verification.review.reviewer_executor, "codex");
@@ -1042,7 +1042,7 @@ test("summarize counts only objective job states, never a gate verdict", () => {
   assert.equal(summary.running_jobs, 1);
   assert.equal(summary.failed_jobs, 1);
   assert.equal(summary.warning_jobs, 1);
-  // The old coarse gate rollup is gone for good.
+  // The coarse gate rollup is not reported.
   for (const key of [
     "gate_passed_jobs",
     "gate_warning_jobs",

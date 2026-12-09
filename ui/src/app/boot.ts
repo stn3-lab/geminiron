@@ -18,7 +18,7 @@ export function applyHostAppearance(context?: ReturnType<App["getHostContext"]>)
   const current = context ?? app.getHostContext();
   // Host context identifies the conversation that opened the pane, but an
   // automatic/host open must stay in follow mode: pinning here would keep
-  // polling the old conversation after the user switches chats in this window.
+  // polling the previous conversation after the user switches chats in this window.
   const theme = asString(current?.theme).trim().toLowerCase();
   if (theme === "light" || theme === "dark") {
     applyDocumentTheme(theme);

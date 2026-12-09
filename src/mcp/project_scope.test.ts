@@ -368,8 +368,8 @@ function seedJob(
 /**
  * Inline dashboard read used by the project-resolution tests.
  *
- * A non-bare `open_side_panel` without an explicit owner is now deliberately
- * `unbound` (B1: it must never auto-follow another session), so these tests
+ * A non-bare `open_side_panel` without an explicit owner is deliberately
+ * `unbound` (it must never auto-follow another session), so these tests
  * exercise the same `getDashboardState` project resolution through the inline
  * `open_dashboard` surface instead.
  */
@@ -681,9 +681,6 @@ test("open dashboard persists resolved focus batch", async () => {
 // End-to-end stdio
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// autofollow_regressions.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -856,7 +853,7 @@ async function callTool(
 }
 
 function seedTwoProjects(fixture: Fixture): void {
-  // Project A has an old transcript and an old job; Project B is fresher.
+  // Project A has an older transcript and job; Project B is fresher.
   writeTranscript(fixture, CONV_A, [plannerStep(0, NOW_MS - 45 * 60_000)]);
   writeTranscript(fixture, CONV_B, [plannerStep(0, NOW_MS - 60_000)]);
   seedJob(fixture, {
@@ -1195,9 +1192,6 @@ test("auto_follow ignores host _meta and never pins the originating conversation
 });
 })();
 
-// ---------------------------------------------------------------------------
-// review_regressions.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

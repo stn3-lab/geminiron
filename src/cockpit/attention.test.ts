@@ -42,9 +42,6 @@ import {
 } from "./brain_state";
 import { writePendingCompletions } from "../wake/pending_completions";
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -215,8 +212,8 @@ test("attentionForJobs classifies unresolved, retry, downstream and dismissed st
   assert.equal(changes.get("changes")?.active, true);
   assert.equal(changes.get("changes")?.code, "changes_requested");
 
-  // A completed job is NOT escalated just because a heuristic "gate" flipped:
-  // the old `gate_failed` attention code is gone for good.
+  // A completed job is NOT escalated just because a heuristic "gate" flipped;
+  // `gate_failed` is not an attention code.
   const clean = attentionForJobs([
     {
       job_id: "clean",
@@ -389,9 +386,6 @@ test("lifecycle ignores resolved historical failures and exposes attention_open_
 });
 })();
 
-// ---------------------------------------------------------------------------
-// v5_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

@@ -31,9 +31,6 @@ import { writePendingCompletions } from "../wake/pending_completions";
 
 type Dict = Record<string, any>;
 
-// ---------------------------------------------------------------------------
-// v5_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 test("hooks.json keeps PreInvocation and Stop as flat handler arrays (no matcher)", () => {
   const hooks = JSON.parse(

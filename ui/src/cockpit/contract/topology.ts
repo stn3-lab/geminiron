@@ -1,8 +1,8 @@
 /**
  * Topology contract: node/attempt/edge derivation.
  *
- * Explicit scheduler topology nodes and legacy dashboard jobs converge here into
- * the same normalized node/edge shape.
+ * Explicit scheduler topology nodes and dashboard jobs converge here into the
+ * same normalized node/edge shape.
  */
 
 import { foldJobChains, logLines, readFileStats, readFiles } from "./jobs";
@@ -508,8 +508,8 @@ export function readTopologyNodes(value: unknown, jobs: readonly JobView[], life
 }
 
 /**
- * Defensive second pass: old hosts may still emit one topology node per
- * resume attempt. Merge those duplicates by chain root and remap every edge.
+ * Defensive second pass: a host may emit one topology node per resume attempt.
+ * Merge those duplicates by chain root and remap every edge.
  */
 export function foldTopologyNodes(
   nodes: readonly CockpitNode[],

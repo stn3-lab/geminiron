@@ -37,7 +37,7 @@ export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
 
 export type Dict = Record<string, any>;
 
-/** Local alias retained from the original monolithic module. */
+/** Alias for the trajectory executor identifier. */
 export type TrajectoryExecutorRef = TrajectoryExecutor;
 
 /** File signature used for mtime/size based incremental cache invalidation. */
@@ -48,8 +48,8 @@ export interface Signature {
 
 /**
  * Weekly reset window: an internal product default, not a user setting. The
- * `since_reset` window keeps the documented Thursday 06:00 boundary; there is
- * no UI or config persistence for it anymore.
+ * `since_reset` window keeps the documented Thursday 06:00 boundary and is not
+ * configurable.
  */
 export const INTERNAL_RESET_WEEKDAY = 4;
 export const INTERNAL_RESET_HOUR = 6;
@@ -69,9 +69,9 @@ export const MODEL_TURN_TYPES = new Set(["PLANNER_RESPONSE"]);
 export const USAGE_TYPES = new Set(["PLANNER_RESPONSE", "CHECKPOINT"]);
 export const DEFAULT_STATIC_OVERHEAD = 12_000;
 /**
- * Antigravity's built-in context ring is computed against a 512k window
- * (`53.5K of 512K = 10%`). Keeping the monitor on the old 1M fallback made the
- * same usage read 5% in our panel, so the two surfaces disagreed by 2x.
+ * Antigravity's built-in context ring uses a 512k window
+ * (`53.5K of 512K = 10%`). The monitor must use the same window, or the same
+ * usage reads 5% in our panel and the two surfaces disagree by 2x.
  */
 export const DEFAULT_CONTEXT_WINDOW = 512_000;
 export const CLAUDE_CONTEXT_WINDOW = 200_000;

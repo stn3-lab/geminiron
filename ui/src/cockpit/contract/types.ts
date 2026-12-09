@@ -429,7 +429,7 @@ export interface CockpitState {
   scorecard: CockpitSessionScorecard;
   /** Live brain priority signal (idle/working/warning/error). */
   brain: CockpitBrain;
-  /** Unified Phase 2 settings + executor probe + attention summary. */
+  /** Unified settings + executor probe + attention summary. */
   settings: CockpitUiSettings;
   /** Backend build identity; null when the payload omitted it. */
   buildInfo: CockpitBuildInfo | null;

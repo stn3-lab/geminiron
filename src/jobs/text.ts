@@ -2,7 +2,7 @@
 //
 // The byte/character caps here are part of the wire contract: a giant JSONL
 // event must never bloat an MCP reply, and truncation markers are asserted by
-// tests. Logic is moved verbatim from the original monolithic `jobs.ts`.
+// tests.
 
 import * as fs from "node:fs";
 import * as path from "node:path";

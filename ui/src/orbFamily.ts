@@ -47,7 +47,7 @@ export interface BrainOrbPalette {
 
 /**
  * State-driven Brain Orb palettes. `idle` is deliberately star-silver /
- * mist-slate, never the old amber/gold platitude.
+ * mist-slate, never amber/gold.
  */
 export const BRAIN_STATE_PALETTES: Record<BrainOrbState, BrainOrbPalette> = {
   idle: {
@@ -135,7 +135,7 @@ const STATUSES: Record<OrbHealth, HealthProfile> = {
   failed: { mix: 1, dim: 0.85, core: 0.45 },
 };
 
-/** The eight legacy orb states stay the public contract. */
+/** The eight orb states below remain the public contract. */
 const LEGACY_STATE: Record<string, { lifecycle: OrbLifecycle; health: OrbHealth }> = {
   queued: { lifecycle: "queued", health: "normal" },
   thinking: { lifecycle: "thinking", health: "normal" },
@@ -476,7 +476,7 @@ function buildCodexMark(): MarkPoint[] {
 /**
  * DSH combines a light boundary pass with a sparser interior fill. The edge
  * particles restore the whale outline that pure interior noise blurs away,
- * while the interior particles keep it from becoming the old hollow ring.
+ * while the interior particles keep the mark from reading as a hollow ring.
  */
 function buildDshMark(): MarkPoint[] {
   const edge = sampleLogoMark(LOGO_PATHS.deepseek, {
@@ -521,8 +521,8 @@ function drawDshUnderlay(
 ): void {
   const path = logoPath("deepseek");
   if (!path) return;
-  // Match the projected particle footprint (glyph scale × SHELL_R), not the
-  // old oversized filled mark.
+  // Match the projected particle footprint (glyph scale × SHELL_R), not an
+  // oversized filled mark.
   const half = R * DSH_MARK_STYLE.underlayRadius;
   const scale = (half * 2) / 24;
   const alpha = clamp(DSH_MARK_STYLE.underlayAlpha * dim * lamp, 0, 1);

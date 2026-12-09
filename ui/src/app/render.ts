@@ -4,7 +4,7 @@
  * `boot.ts` explicitly calls `registerPainter()` once during initialization so
  * lower layers can invalidate the view through `requestFullRender()` /
  * `requestRefresh()` without importing the renderer (which would create a
- * cycle). Registration is idempotent and no longer a module-load side effect.
+ * cycle). Registration is idempotent and does not run at module load.
  */
 
 import { actionMarkup, changedFileCount, crossReviewMarkup, drawerFactsMarkup, drawerMarkup, retryMarkup } from "./markup";

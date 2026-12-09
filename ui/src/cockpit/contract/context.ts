@@ -101,9 +101,9 @@ export function readSessionTurns(context: Json): CockpitTurn[] {
       if (hit === null) return null;
       const kind = str(turn.kind).toLowerCase();
       const cachedRead = num(pick(turn, "cache_read_tokens", "cacheReadTokens")) ?? 0;
-      // `input_tokens` is defined by the backend as *uncached* input. Legacy
-      // payloads that only carry `total_prompt_tokens` can derive uncached as
-      // total prompt minus cache reads; never subtract cache from input again.
+      // `input_tokens` is defined by the backend as *uncached* input. Payloads
+      // that only carry `total_prompt_tokens` derive uncached as total prompt
+      // minus cache reads; never subtract cache from `input_tokens`.
       const uncachedInput = num(pick(turn, "input_tokens", "inputTokens"));
       const sortedPrompt = num(pick(turn, "total_prompt_tokens", "totalPromptTokens"));
       return {

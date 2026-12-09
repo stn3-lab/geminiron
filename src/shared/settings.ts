@@ -82,7 +82,7 @@ export const SETTINGS_LIMITS = {
 
 export interface SettingsReadOptions {
   env?: Record<string, string | undefined>;
-  /** Legacy plugin-level config is still honoured for the two original keys. */
+  /** Plugin-level `config.json` fallback for the two original keys. */
   pluginRoot?: string;
 }
 
@@ -217,7 +217,7 @@ function readPluginConfig(pluginRoot: string | undefined): Dict {
  *
  *   1. explicit env override (`GEMINIRON_GRANULARITY`)
  *   2. the user's persisted `<stateDir>/config.json`
- *   3. the legacy `<pluginRoot>/config.json` default
+ *   3. the plugin-level `<pluginRoot>/config.json` default
  *   4. built-in `balanced`
  *
  * Persisted state must beat the shipped plugin default, otherwise every click
@@ -252,7 +252,7 @@ export function resolveGranularity(
  *
  *   1. explicit env override (`GEMINIRON_DEFAULT_EXECUTOR`)
  *   2. the user's persisted `<stateDir>/config.json`
- *   3. the legacy `<pluginRoot>/config.json` default
+ *   3. the plugin-level `<pluginRoot>/config.json` default
  *   4. built-in `dsh`
  *
  * An explicitly malformed environment override is a hard error for dispatch (a

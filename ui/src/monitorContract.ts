@@ -50,7 +50,7 @@ export const MODEL_TIER_LABEL: Record<ModelTier, string> = {
   other: "Other",
 };
 
-/** Backend weekday numbering: Python `datetime.weekday()` (0=Monday … 6=Sunday). */
+/** Backend weekday numbering: 0 = Monday … 6 = Sunday. */
 export const WEEKDAY_LABEL = [
   "Monday",
   "Tuesday",

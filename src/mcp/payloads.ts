@@ -152,8 +152,8 @@ export function resolveOpenPanelOwner(
   if (host) return { conversationId: host, source: "host" };
   // This window's own strict binding is a safe fallback for a bare `+` open
   // (and for model-initiated opens whose PreToolUse intent was missed). A
-  // legacy/global binding is deliberately not used: another window's session
-  // must never bind this pane.
+  // The global binding is deliberately not used: another window's session must
+  // never bind this pane.
   const own = manager.boundConversationBinding();
   const ownScoped =
     own?.scoped === true ? own.conversationId : null;
@@ -327,8 +327,8 @@ export function dashboardPayload(
       state.session.recent_sessions = [];
     }
   }
-  // Lazy stale-batch pruning makes existing zombie inbox entries (written by an
-  // older release) disappear on the next cockpit refresh.
+  // Lazy stale-batch pruning removes zombie inbox entries on the next cockpit
+  // refresh.
   pruneStalePendingCompletions(manager.stateDir, conversationId);
   const pending = pendingCompletionSummary(
     listPendingCompletions(manager.stateDir, conversationId),

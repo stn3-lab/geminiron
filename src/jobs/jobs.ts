@@ -1,14 +1,14 @@
 // Asynchronous job orchestration for DeepSeek Harness, Claude Code, and Codex.
 //
-// This file is the stable, thin facade. It re-exports the full historical
-// public surface (constants, helpers, option types, `JobManager`) so existing
-// imports keep working unchanged, while the implementation is split into
-// focused modules:
+// This file is the stable, thin facade. It re-exports the complete public
+// surface (constants, helpers, option types, `JobManager`) so existing imports
+// keep working unchanged, while the implementation is split into focused
+// modules:
 //
 //   types.ts       wire-contract types and constants
 //   helpers.ts     cwd/project/settings/text primitives
 //   text.ts        log tails, truncation, titles, failure details
-//   store.ts       meta.json IO, index scan, legacy backfill, diff evidence
+//   store.ts       meta.json IO, index scan, field backfill, diff evidence
 //   runner.ts      spawn, monitor loop, timeouts, finalize
 //   dispatch.ts    dispatchTask / resumeTask orchestration
 //   dashboard.ts   dashboard aggregation and session auto-follow
@@ -93,7 +93,7 @@ import {
 import { extractClaudeResult } from "./executors/claude";
 import { scanCodexJsonl } from "./executors/codex";
 
-// Snake_case aliases for parity with the Python module surface.
+// Snake_case aliases exposed as part of the public API.
 export const _extract_claude_result = extractClaudeResult;
 export const _extract_dsh_result = dsh.extractDshResult;
 export const _scan_codex_jsonl = scanCodexJsonl;

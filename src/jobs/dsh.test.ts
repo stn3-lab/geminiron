@@ -47,9 +47,6 @@ import {
 } from "../../tests/helpers/serverHarness";
 import { jsonl } from "../../tests/helpers/fakeCli";
 
-// ---------------------------------------------------------------------------
-// utils_and_parser.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

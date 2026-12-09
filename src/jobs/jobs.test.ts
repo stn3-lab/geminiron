@@ -39,9 +39,6 @@ import {
 } from "../../tests/helpers/fakeCli";
 /// <reference lib="dom" />
 
-// ---------------------------------------------------------------------------
-// server.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -64,7 +61,7 @@ function writeFile(filePath: string, text: string): string {
   return filePath;
 }
 
-/** Python `sys.executable -c <code>` equivalent that writes literal stdout. */
+/** Node command that writes a literal stdout payload. */
 function fakeCommand(payload: string): [string[], string | null] {
   return [[process.execPath, "-e", `process.stdout.write(${JSON.stringify(payload)})`], null];
 }

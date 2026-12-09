@@ -438,7 +438,7 @@ export async function spawnWorker(
       if (adapterFailed) {
         meta.status = "failed";
         // Generic wording: the adapter reported a semantic failure with no
-        // specific reason. `dsh` keeps its historical wire value.
+        // specific reason. `dsh` keeps its established wire value.
         meta.failure_reason = adapterFailureReason ?? `${executor}_semantic_failure`;
       } else {
         meta.status = "completed";

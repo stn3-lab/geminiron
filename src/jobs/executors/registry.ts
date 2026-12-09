@@ -1,5 +1,4 @@
-// Executor registry: the single lookup point that replaces the old
-// `if (executor === "dsh") ... else if ...` chains.
+// Executor registry: the single lookup point for per-executor adapters.
 
 import { VALID_EXECUTORS } from "../types";
 import { claudeAdapter } from "./claude";
@@ -33,7 +32,7 @@ export function listExecutorAdapters(): readonly ExecutorAdapter[] {
 /**
  * Construct the CLI command array and optional stdin payload for an executor.
  *
- * Preserves the historical `buildCliCommand` contract exactly, including the
+ * Preserves the public `buildCliCommand` contract, including the
  * unsupported-executor error text.
  */
 export function buildCliCommand(

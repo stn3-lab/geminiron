@@ -1,5 +1,5 @@
 /**
- * DSH Trajectory ledger, ported to the GeminIron side panel.
+ * DSH Trajectory ledger for the GeminIron side panel.
  *
  * The ledger answers "what happened" for one AGY conversation: turns, model
  * messages, one row per tool call, explicit nested dispatches, and compaction
@@ -902,8 +902,8 @@ export class TrajectoryView {
   /**
    * Wheel zooms around the cursor, right-drag pans a zoomed window, and
    * left-drag selects an interval that dims the ledger to matching records.
-   * Ported from DSH's `TrajectoryTimeline` so an outlier cannot pin every
-   * other event to the edges of the axis.
+   * The timeline layout keeps an outlier from pinning every other event to the
+   * edges of the axis.
    *
    * Every handler reads the live window from `viewportDomain()` instead of a
    * captured value, and repaints geometry in place: re-rendering the timeline
@@ -1632,7 +1632,7 @@ export class TrajectoryView {
     this.state.selectedStep = null;
     this.state.error = "";
     this.resetInspector();
-    // The project changed, so a request already in flight targets the old one.
+    // The project changed, so a request already in flight targets the previous one.
     // Bump the sequence so its response is dropped instead of painting.
     if (this.inflight) {
       this.requestSeq += 1;

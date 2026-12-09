@@ -52,8 +52,8 @@ ARCHIVE_PATH="${RELEASE_DIR}/${ARCHIVE_NAME}"
 mkdir -p "${RELEASE_DIR}"
 rm -f "${ARCHIVE_PATH}"
 
-# Retired UI artifacts: both `ui://geminiron/*` URIs read `dashboard.html`, and
-# the standalone widget pipeline is gone. Refuse to pack stale copies.
+# Stale UI artifacts: both `ui://geminiron/*` URIs read `dashboard.html`, and
+# the standalone widget pipeline does not exist. Refuse to pack stale copies.
 LEGACY_SIDE_PANEL="${REPO_ROOT}/dist/ui/side-panel.html"
 LEGACY_WIDGET="${REPO_ROOT}/dist/ui/cockpit-widget.js"
 for stale in "${LEGACY_SIDE_PANEL}" "${LEGACY_WIDGET}"; do
@@ -114,7 +114,7 @@ archive_contains() {
   printf '%s\n' "${ARCHIVE_LIST}" | grep -Fx -- "$1" >/dev/null
 }
 
-# Final guard: the archive itself must not carry a retired UI artifact or the
+# Final guard: the archive itself must not carry a stale UI artifact or the
 # build-time handoff (runtime reads its compile-time constants).
 for stale in 'dist/ui/side-panel.html' 'dist/ui/cockpit-widget.js' 'dist/.build-info.json'; do
   if archive_contains "${stale}"; then
@@ -123,7 +123,7 @@ for stale in 'dist/ui/side-panel.html' 'dist/ui/cockpit-widget.js' 'dist/.build-
   fi
 done
 
-# Tests live beside the source (`src/**/*.test.ts`) now and must never reach the
+# Tests live beside the source (`src/**/*.test.ts`) and must never reach the
 # tarball. Only runtime payload is packed above, so an entry here means a build
 # artifact leaked into `dist/` or a payload path was widened incorrectly.
 ARCHIVE_TEST_ENTRIES="$(printf '%s\n' "${ARCHIVE_LIST}" | grep -E '\.test\.(ts|tsx|js|jsx|mjs)$' || true)"

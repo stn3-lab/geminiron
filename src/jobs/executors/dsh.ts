@@ -1,8 +1,7 @@
 // DeepSeek Harness (`dsh`) executor adapter.
 //
-// Reuses the discovery/overlay helpers in `src/jobs/dsh.ts`; that module keeps
-// its original exports for compatibility. Only command construction and the
-// result bridge live here.
+// Reuses the discovery/overlay helpers in `src/jobs/dsh.ts`; only command
+// construction and the result bridge live here.
 
 import * as fs from "node:fs";
 import * as path from "node:path";

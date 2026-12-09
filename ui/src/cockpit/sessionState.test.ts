@@ -50,9 +50,6 @@ import {
 type Dict = Record<string, any>;
 /// <reference lib="dom" />
 
-// ---------------------------------------------------------------------------
-// cockpit_session_race.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Behavioral regressions for the session-switch race (B1) and Auto-follow
 // transient-state reset (M3). These drive the real fetch coordinator and the
@@ -422,9 +419,6 @@ test("B2 an in-flight Auto/A adapter poll cannot repaint over a user pin to B", 
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cross_session_hijack.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

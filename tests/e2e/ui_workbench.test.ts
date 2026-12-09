@@ -192,7 +192,7 @@ test("workbench live_local endpoint enforces loopback origin, size limits, and z
   fs.mkdirSync(legacyJobDir, { recursive: true });
   fs.mkdirSync(deadRunningDir, { recursive: true });
   fs.mkdirSync(projectDir, { recursive: true });
-  // Seed a legacy job missing `project_root` AND a dead running Claude job whose settled
+  // Seed a job meta missing `project_root` AND a dead running Claude job whose settled
   // `stdout.log` has a recoverable terminal result & missing `last_message.md`.
   // A read-only manager must NEVER create `last_message.md` or mutate any file in `stateDir`.
   const legacyMetaPath = path.join(legacyJobDir, "meta.json");

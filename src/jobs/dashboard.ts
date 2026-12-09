@@ -62,7 +62,7 @@ function projectActivityStamp(metas: Dict[]): number {
  *
  * Order: panel-active tracker for the target project, then the freshest job
  * dispatched from that project, and only then the wake binding as the
- * lowest-priority legacy fallback. `active_conversation.json` stays the
+ * lowest-priority fallback. `active_conversation.json` stays the
  * exclusive wake-routing source; this helper only reads it.
  */
 export function resolveAutoFollowConversation(
@@ -441,7 +441,7 @@ export function getDashboardState(
   const baseMetasAll = host.loadAllMetas();
   if (!conversationId && autoFollow) {
     // Cross-project auto-follow: the globally freshest tracker/job session
-    // wins, and its own project replaces the previously displayed root.
+    // wins, and its own project replaces the displayed root.
     const target = resolveGlobalAutoFollowTarget(host, projectRootOpt);
     conversationId = target.conversationId;
     if (target.projectRoot) projectRootOpt = target.projectRoot;

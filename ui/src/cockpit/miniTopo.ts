@@ -1,5 +1,5 @@
 /**
- * Phase 3 two-tier constellation Star Map.
+ * Two-tier constellation Star Map.
  *
  * Primary Stage: Brain Orb + full-size active subagent orbs + medium unresolved
  * attention orbs. Settled Zone: every settled task (succeeded, cancelled,
@@ -906,7 +906,7 @@ export class MiniTopology {
     try {
       await handler(ids);
     } catch {
-      // The capsule stays actionable; surface the same toast as the old inbox.
+      // The capsule stays actionable; surface the shared pending-action failure toast.
       this.onNotify?.(
         t(action === "report" ? "pending.failedReport" : "pending.failedDismiss"),
       );
@@ -945,9 +945,9 @@ export class MiniTopology {
   /**
    * Resolve the canvas width from live layout, never a baked fallback.
    *
-   * The old `clientWidth || root.clientWidth || 440` fallback put `cx = 220px`
-   * inside a ~360px aux pane and shifted every orb right while the SVG used the
-   * real rect. Height is real, width must be real too.
+   * Never use a baked width fallback: a fixed 440 puts `cx = 220px` inside a
+   * ~360px aux pane and shifts every orb right while the SVG uses the real
+   * rect. Height is real, width must be real too.
    */
   private measureWidth(observed?: number): number {
     const valid = (value: unknown): value is number =>
@@ -1174,7 +1174,7 @@ export class MiniTopology {
             `<path class="${cls}" data-edge-from="${esc(source.id)}" data-edge-to="${esc(target.id)}" d="${d}"></path>`,
           );
         }
-        // Dependency lineage replaces the old direct brain tether.
+        // Dependency lineage draws the tether to its upstream node, not the Brain.
         continue;
       }
       // No in-stage upstream: a root bridge micro-orb still hangs off the Brain

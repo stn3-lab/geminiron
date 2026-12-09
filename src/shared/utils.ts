@@ -1,15 +1,14 @@
-// Python-parity helpers shared by the Node runtime.
+// Formatting, filesystem, and process helpers shared by the runtime.
 //
-// These mirror the semantics the Python bridge relied on (banker's rounding,
-// local-time ISO timestamps, `os.path.realpath` for not-yet-created paths,
-// `shlex.split`, atomic writes, and process-group termination) so behavior does
-// not drift across the migration.
+// The implementations pin these contracts: banker's rounding, local-time ISO
+// timestamps, `realpath` for not-yet-created paths, `shlex.split`, atomic
+// writes, and process-group termination.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
-/** Python `round()`: correctly rounded, ties to even. */
+/** Round to the nearest value at `decimals`, ties to even. */
 export function roundHalfEven(value: number, decimals = 0): number {
   if (!Number.isFinite(value)) {
     return value;
@@ -29,7 +28,7 @@ export function roundHalfEven(value: number, decimals = 0): number {
   return result === 0 ? 0 : result; // normalize -0 to 0
 }
 
-/** Python `datetime.now().astimezone().isoformat(timespec="seconds")`. */
+/** Format a Date as local-time ISO-8601 with a numeric UTC offset and second precision. */
 export function formatLocalIso(date: Date = new Date()): string {
   const pad = (n: number): string => String(Math.abs(n)).padStart(2, "0");
   const year = date.getFullYear();
@@ -58,7 +57,7 @@ export function parseIsoTimestamp(value: string): number | null {
   if (/^\d{4}-\d{2}-\d{2} /.test(text)) {
     text = text.replace(" ", "T");
   }
-  // Python accepts a compact `+0800` offset; Date.parse wants `+08:00`.
+  // Normalize a compact `+0800` offset to the `+08:00` form Date.parse requires.
   text = text.replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
   const millis = Date.parse(text);
   if (Number.isNaN(millis)) {
@@ -68,8 +67,8 @@ export function parseIsoTimestamp(value: string): number | null {
 }
 
 /**
- * Python `os.path.realpath` even when the leaf does not exist: resolve the
- * nearest existing ancestor and re-append the missing tail.
+ * Resolve symlinks like `realpath`, including when the leaf does not exist:
+ * resolve the nearest existing ancestor and re-append the missing tail.
  */
 export function safeRealpath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
@@ -176,7 +175,7 @@ export function atomicWriteText(filePath: string, content: string): void {
   }
 }
 
-/** Write JSON atomically with Python-like indentation and trailing newline. */
+/** Write JSON atomically with two-space indentation and a trailing newline. */
 export function atomicWriteJson(filePath: string, data: unknown): void {
   atomicWriteText(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
@@ -313,7 +312,7 @@ export async function terminateProcessGroup(pid: number, graceMs = 5000): Promis
   signalGroup(pid, "SIGKILL");
 }
 
-/** Python `f"{n:,}"` ASCII comma grouping. */
+/** Format an integer with ASCII comma grouping (`1234567` -> `1,234,567`). */
 export function formatCommaInt(n: number): string {
   const negative = n < 0;
   const digits = Math.trunc(Math.abs(n)).toString();
@@ -389,7 +388,7 @@ export function readTailBytes(
   }
 }
 
-/** Python `json.dumps(value, ensure_ascii=False, sort_keys=True)` for plain data. */
+/** Deterministic JSON for plain data: keys sorted, non-ASCII preserved, `", "` separators. */
 export function pyStringify(value: unknown): string {
   if (value === null || value === undefined) {
     return "null";
@@ -425,8 +424,8 @@ export function pyStringify(value: unknown): string {
 }
 
 /**
- * Python `str(value)` semantics for the values that flow through parser details.
- * Booleans become "True"/"False"; lists join with newlines; dicts use sorted JSON.
+ * Stringify a parser-detail value: booleans become "True"/"False"; lists join
+ * with newlines; objects use sorted JSON.
  */
 export function pyString(value: unknown): string {
   if (value === null || value === undefined) {

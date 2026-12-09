@@ -1,5 +1,5 @@
 /**
- * DSH session statistics, ported to the GeminIron side panel.
+ * DSH session statistics for the GeminIron side panel.
  *
  * The table answers "how much did this cost": per-turn and per-step prompt
  * size, output, cache level, model/tool time, and the time-composition bar.

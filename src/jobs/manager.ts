@@ -204,7 +204,7 @@ export class JobManager implements JobManagerHost {
    * `active_context.json` is a single global file shared by every window, so
    * it must never override host project metadata, this window's scoped
    * binding, or the process workspace. It remains the last-resort fallback for
-   * legacy hook-only launches.
+   * hook-only launches that carry no project metadata.
    */
   private currentProjectRoot(): string | null {
     const envProject = this.env.ANTIGRAVITY_PROJECT_ID;

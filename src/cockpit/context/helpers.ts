@@ -1,6 +1,6 @@
 // Small value, date, path and filesystem helpers shared by the context modules.
 //
-// These are byte-for-byte ports of the Python monitor's coercion helpers.
+// The coercion helpers keep the monitor's exact value semantics.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -17,7 +17,7 @@ export function isRecord(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Date);
 }
 
-/** Python `int(value)`, rejecting booleans and truncating toward zero. */
+/** Coerce to an integer, rejecting booleans and truncating toward zero. */
 export function asInt(value: unknown, fallback = 0): number {
   if (typeof value === "boolean" || value === null || value === undefined) {
     return fallback;
@@ -37,7 +37,7 @@ export function asInt(value: unknown, fallback = 0): number {
   return fallback;
 }
 
-/** Python `str(value)` for the scalar/container values used by the monitor. */
+/** Coerce a scalar or container value to the monitor's display string. */
 export function text(value: unknown): string {
   if (value === null || value === undefined) {
     return "";
@@ -58,7 +58,7 @@ export function text(value: unknown): string {
   }
 }
 
-/** Python `json.dumps(value, ensure_ascii=False)` with default separators. */
+/** Serialize a value as JSON with non-ASCII preserved and default separators. */
 export function pyJsonDumps(value: unknown): string {
   if (value === null || value === undefined) {
     return "null";
@@ -134,7 +134,7 @@ export function parseIsoLocal(value: unknown): Date | null {
     source = `${source.slice(0, -1)}+00:00`;
   }
 
-  // Python's fromisoformat treats timezone-less values as local time.
+  // A timezone-less timestamp is interpreted as local time.
   const match =
     /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(
       source,
@@ -159,7 +159,7 @@ export function parseIsoLocal(value: unknown): Date | null {
     }
 
     // Validate the wall-clock components before applying any offset: `Date`
-    // silently rolls over impossible dates, while Python rejects them.
+    // silently rolls over impossible dates, so reject them explicitly.
     const wallClock = new Date(
       Date.UTC(year, month - 1, day, hour, minute, second, millis),
     );
@@ -329,9 +329,9 @@ export function reconcileContextBuckets(
   return sum;
 }
 
-/** Python-name alias retained for direct port consumers. */
+/** Snake_case alias for `windowLimitFor`. */
 export const _window_limit_for = windowLimitFor;
-/** Python-name alias retained for direct port consumers. */
+/** Snake_case alias for `estimateTokens`. */
 export const estimate_tokens = estimateTokens;
 
 /**

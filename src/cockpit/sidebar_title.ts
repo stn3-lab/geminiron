@@ -249,7 +249,7 @@ function isActiveJob(job: Dict): boolean {
  *   ""  settled / no live work → restore the user's title
  *
  * Stale pending entries superseded by a newer batch are pruned first, so an
- * old completed batch can never keep the 🔔 prefix alive.
+ * earlier completed batch can never keep the 🔔 prefix alive.
  */
 export function computeDesiredSidebarPrefix(
   jobs: readonly Dict[],
@@ -363,8 +363,8 @@ export function decideSidebarTitle(
   let baseTitle: string;
   if (prior) {
     hadCustomTitle = prior.had_custom_title;
-    // Defend against a persisted base that still carries a managed prefix
-    // (old state file / partial crash): restoring it would re-stick `⚡ `.
+    // Defend against a persisted base that already carries a managed prefix
+    // (stale state or partial crash): restoring it would re-stick `⚡ `.
     baseTitle = stripManagedPrefix(asString(prior.base_title));
     // The user can rename the conversation while our managed prefix is still
     // active (or Antigravity can refresh an auto-summary). If the visible text
@@ -386,7 +386,8 @@ export function decideSidebarTitle(
       }
     }
   } else if (!current.trim()) {
-    // Originally empty annotations.title: Antigravity was showing state.summary.
+    // Antigravity shows state.summary when annotations.title is empty, so an
+    // empty title means the job still owns auto-summary.
     hadCustomTitle = false;
     baseTitle = summaryText;
   } else if (summaryText && strippedCurrent === summaryText) {

@@ -343,7 +343,7 @@ test("a Stop hook verdict overrides transcript quiet-time guessing", async () =>
   writeJob(stateDir, { jobId: "codex-010210-idle", conversation });
   const transcript = notifier.conversationTranscriptPath(conversation, appDataDir);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  // Freshly written transcript: the old heuristic would call this busy.
+  // Freshly written transcript: a read-time heuristic would call this busy.
   fs.writeFileSync(transcript, "{}\n");
 
   const statePath = path.join(stateDir, "conversation_state", `${conversation}.json`);

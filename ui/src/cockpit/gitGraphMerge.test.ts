@@ -22,9 +22,6 @@ import {
 } from "./gitGraph";
 import { buildEdgePaths } from "./gitGraphView";
 
-// ---------------------------------------------------------------------------
-// git_graph_merge_anchor.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Expanded-row merge-back geometry:
 // an accordion body must never move the commit dot or the purple trunk's top.
@@ -226,7 +223,8 @@ test("expanding a lower task row leaves the purple trunk top unchanged", () => {
     compactTrunk.top,
     "a lower-row accordion never drags the main spine to the SVG top",
   );
-  // The old formula used row.height * 0.55 and would clamp this landing to y=6.
+  // `row.height * 0.55` would clamp this landing to y=6, so the anchor must
+  // keep it inside the header band.
   const lowerCompact = compact[1] as GraphRowMetrics;
   const lowerExpanded = expandedLower[1] as GraphRowMetrics;
   assert.equal(

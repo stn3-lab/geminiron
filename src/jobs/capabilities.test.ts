@@ -311,9 +311,6 @@ test("omitted executor resolves dsh and missing dsh fails strictly", () => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

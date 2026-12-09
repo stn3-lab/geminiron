@@ -1,8 +1,8 @@
 // PreToolUse hard guard for the GeminIron anti-context-bloat policy.
 //
-// 1:1 port of `scripts/hook-guard.py`. Reads an Antigravity hook payload from
-// stdin and emits one JSON decision on stdout, always exiting 0. The guard fails
-// open so a malformed payload never bricks the agent.
+// Reads an Antigravity hook payload from stdin and emits one JSON decision on
+// stdout, always exiting 0. The guard fails open so a malformed payload never
+// bricks the agent.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -93,7 +93,7 @@ function isDict(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Python truthiness (empty dict/list/str/0 are falsy). */
+/** Truthiness for hook values: empty dict/list/string/0 are falsy. */
 function pyTruthy(value: unknown): boolean {
   if (value === null || value === undefined || value === false) {
     return false;
@@ -1147,9 +1147,9 @@ export function isStopHook(payload: Dict): boolean {
  * Persist AGY's own idle verdict for this conversation.
  *
  * The notifier uses this instead of inferring idleness from transcript mtime,
- * which previously let a completion message land *inside* the orchestrator's
- * own turn and force an extra re-plan. `fullyIdle` is the platform's real
- * answer, including "background tasks are done".
+ * which can let a completion message land *inside* the orchestrator's own turn
+ * and force an extra re-plan. `fullyIdle` is the platform's real answer,
+ * including "background tasks are done".
  */
 export function recordStopState(
   payload: Dict,

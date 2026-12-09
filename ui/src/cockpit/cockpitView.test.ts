@@ -89,9 +89,6 @@ import {
   failureReasonText,
 } from "./failureDiagnostics";
 
-// ---------------------------------------------------------------------------
-// cockpit_phase3.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Cockpit view contract: dual-bar scorecard, two-tier Star Map, Git Graph
 // lanes, floating popover, settings/i18n and native file URIs.
@@ -413,7 +410,7 @@ test("git graph child lane segments never span outside their branch lifetime", a
       ),
       `lane ${segment.lane} segment ${segment.top}-${segment.bottom} escapes its branch lifetime`,
     );
-    // A full-height child bar is the old "guitar string" defect.
+    // A full-height child bar is the "guitar string" defect.
     assert.ok(segment.top > 0, `lane ${segment.lane} starts above its branch-out row`);
     assert.ok(segment.bottom < totalHeight, `lane ${segment.lane} runs past its last live row`);
     for (const row of rows) {
@@ -646,9 +643,6 @@ test("M1 dismiss_attention forwards the polled conversation and folded root node
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cockpit_v5.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Cockpit view: brain palettes, decluttered top bar, Developer Tools gating,
 // the settled micro-gem grid, dependency lineage, popover pinning and true
@@ -1103,9 +1097,6 @@ test("Star Map keeps depends_on edges between primary and settled nodes", () => 
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cockpit_v6.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 // Cockpit view: symmetric hover components,
 // bottom-anchored settled zones, inline graph accordion, staggered branch

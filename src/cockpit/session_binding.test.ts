@@ -67,9 +67,6 @@ import {
 import * as notifier from "../wake/notifier";
 /// <reference lib="dom" />
 
-// ---------------------------------------------------------------------------
-// session_resolution.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -783,9 +780,6 @@ test("M4 malformed/traversal conversation ids are rejected across args and _meta
 });
 })();
 
-// ---------------------------------------------------------------------------
-// panel_open_binding.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -1614,9 +1608,6 @@ test("the UI wires unbound polls, the bind card and the owning-session adoption"
 });
 })();
 
-// ---------------------------------------------------------------------------
-// cross_session_hijack.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

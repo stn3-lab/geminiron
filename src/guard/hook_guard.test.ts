@@ -211,7 +211,7 @@ test("fails open on empty input", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Node waiter whitelist (new during the Python -> Node transition)
+// Node waiter whitelist
 // ---------------------------------------------------------------------------
 
 test("allows node dist wait-jobs waiter in run_command", () => {

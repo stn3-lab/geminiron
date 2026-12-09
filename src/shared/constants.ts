@@ -1,7 +1,7 @@
 // Canonical GeminIron identifiers, state paths, and environment resolution.
 //
-// Mirrors `server/__init__.py`, `server/server.py`, and `server/jobs.py` so the
-// Node runtime can share the same on-disk layout as the Python bridge.
+// These values define the on-disk layout and environment resolution the whole
+// runtime shares.
 
 import * as fs from "node:fs";
 import * as os from "node:os";

@@ -295,8 +295,8 @@ function accordionMarkup(
  * Build every SVG edge for a lane assignment.
  *
  * Fan-in joins are the subtle case: a diamond (`root → [audio, remotion] →
- * align`) used to draw a fork/lane-transition curve *and* one `fanInCurve` per
- * parent, so two identical wires overlapped. Resolution:
+ * align`) would otherwise draw a fork/lane-transition curve *and* one
+ * `fanInCurve` per parent, so two identical wires would overlap. Rules:
  *  - a fan-in node never receives a fork curve; only `fanInCurve` draws into it,
  *  - every drawn `(from, to)` pair is recorded in `drawnEdgeKeys` across the
  *    fork, lane-transition, and `assignment.links` passes, so no pair is ever

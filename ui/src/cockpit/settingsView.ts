@@ -1,7 +1,7 @@
 /**
  * Full-panel slide-over Settings view.
  *
- * Six sections, all sourced from the Phase 2 unified payload and persisted with
+ * Six sections, all sourced from the unified payload and persisted with
  * `app_job_action(update_settings)`. Language switching applies locally first
  * (zero-latency), then persists; all other controls update on commit.
  */
@@ -235,10 +235,10 @@ export function renderDeveloperSection(settings: CockpitUiSettings): string {
  * Resolve the interactive control for a delegated event.
  *
  * `closest()` walks ancestors, so a selector such as `[data-language]` can
- * match a *container* attribute (the cockpit root used to set
- * `data-language`), hijacking every click in the drawer. Every handler must
- * therefore (a) use a control-specific selector and (b) reject any match that
- * lives outside the rendered Settings markup.
+ * match a *container* attribute (such as the cockpit root's `data-language`),
+ * hijacking every click in the drawer. Every handler must therefore (a) use a
+ * control-specific selector and (b) reject any match that lives outside the
+ * rendered Settings markup.
  */
 function ownControl<T extends HTMLElement = HTMLElement>(
   root: Element,
@@ -867,7 +867,7 @@ export class SettingsView {
     if (reset) {
       // Pure in-DOM two-step confirmation. No `window.confirm`: sandboxed
       // iframes/webviews may throw SecurityError or silently return false,
-      // which used to block Reset forever.
+      // which can block Reset forever.
       if (reset.getAttribute("data-confirming") !== "true") {
         this.armResetConfirmation(reset);
         return;

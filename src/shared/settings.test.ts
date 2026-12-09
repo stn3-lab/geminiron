@@ -52,9 +52,6 @@ import {
 } from "../wake/pending_completions";
 import { runNotifierTick } from "../wake/notifier";
 
-// ---------------------------------------------------------------------------
-// phase2_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -285,9 +282,6 @@ test("unified settings persist atomically, preserve unknown keys, and reject inv
 });
 })();
 
-// ---------------------------------------------------------------------------
-// v5_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -504,9 +498,6 @@ test("updateUnifiedSettings validates developer_tools_enabled as a boolean", () 
 });
 })();
 
-// ---------------------------------------------------------------------------
-// v6_backend.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

@@ -1,7 +1,6 @@
-// Pure normalization helpers for executor limits, ported from `server/jobs.py`.
+// Pure normalization helpers for executor limits.
 //
-// Wave 1 exposes these so the loop-guard/verification tests can run before the
-// full JobManager lands. `jobs.ts` will consume the same functions later.
+// Shared by JobManager and the loop-guard/verification paths.
 
 export const WALL_TIMEOUT_DEFAULT_SEC = 14400;
 export const WALL_TIMEOUT_MIN_SEC = 30;
@@ -15,7 +14,7 @@ export const LOOP_MAX_CONSECUTIVE_ERRORS_MAX = 100;
 export const LOOP_MAX_TURNS_DEFAULT = 0;
 export const LOOP_MAX_TURNS_MAX = 1000;
 
-/** Python `int(value)`: truncates floats, parses integer strings, raises otherwise. */
+/** Truncate finite numbers toward zero, map booleans to 1/0, parse integer strings; throw otherwise. */
 function coerceInt(value: unknown, message: string): number {
   if (typeof value === "number" && Number.isFinite(value)) {
     return Math.trunc(value);

@@ -215,7 +215,7 @@ export function readJob(value: unknown): JobView | null {
   );
   // `changed_file_stats` may be the only file source in slim payloads. Keep
   // those files instead of dropping every chip just because changed_files is
-  // absent (which used to surface as empty +0 -0 rows).
+  // absent, which would otherwise surface as empty +0 -0 rows.
   const mergedFiles: CockpitFile[] = [...(filesWithStats.length ? filesWithStats : baseFiles)];
   for (const [path, stat] of fileStats) {
     const existing = mergedFiles.find((file) => file.path === path);
@@ -317,8 +317,8 @@ export function chainRootFor(job: JobView, byId: ReadonlyMap<string, JobView>): 
     seen.add(parent.id);
     current = parent;
   }
-  // A complete parent chain wins; root_job_id is the fallback for payloads
-  // that only carry the explicit root (older hosts, partial job windows).
+  // A complete parent chain wins; root_job_id is the fallback for payloads that
+  // carry only the explicit root (partial job windows).
   const explicit = current.rootJobId || job.rootJobId;
   return explicit && byId.has(explicit) ? explicit : current.id;
 }

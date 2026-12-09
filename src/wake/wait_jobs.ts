@@ -1,9 +1,9 @@
 // Silent background waiter for GeminIron executor jobs.
 //
-// 1:1 port of `server/wait_jobs.py`. Emits nothing until a terminal event so an
-// orchestrating agent can sleep without polling or spending tokens. Pure helpers
-// are exported for unit tests; the CLI only runs when this file is the entry
-// script (built to `dist/wait-jobs.mjs`).
+// Emits nothing until a terminal event so an orchestrating agent can sleep
+// without polling or spending tokens. Pure helpers are exported for unit tests;
+// the CLI only runs when this file is the entry script (built to
+// `dist/wait-jobs.mjs`).
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -49,7 +49,7 @@ function sleep(seconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 }
 
-/** Python `float(value)` / `datetime.fromisoformat(value)` dual parse. */
+/** Parse a number or numeric/ISO-8601 timestamp string; return null otherwise. */
 export function parseTimestamp(value: unknown): number | null {
   if (value === null || value === undefined || typeof value === "boolean") {
     return null;
@@ -498,7 +498,7 @@ if (isEntrypoint("wait-jobs.mjs") || isEntrypoint("wait_jobs.mjs")) {
       process.exitCode = code;
     })
     .catch(() => {
-      // Fail open like the Python CLI: never emit an unparseable crash.
+      // Fail open: report a job failure rather than emitting an unparseable crash.
       process.exitCode = DEFAULT_EXIT_CODES.job_failed;
     });
 }

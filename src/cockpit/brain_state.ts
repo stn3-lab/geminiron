@@ -1,8 +1,8 @@
 // Live Main Brain activity detection for the cockpit.
 //
-// GeminIron used to infer "is AGY working?" from `runningSubagents > 0`, which
-// meant a chat turn with zero delegated jobs looked idle even though the Main
-// Brain was actively streaming. This module combines three independent signals:
+// AGY exposes no single "is the Main Brain working?" flag. A chat turn with no
+// delegated jobs can still be actively streaming, so this module combines three
+// independent signals:
 //
 //   A. Hook lifecycle: `PreInvocation` writes `running`, `Stop` writes `idle` to
 //      `<stateDir>/brain_state.json` (small, atomic, never blocks the hook).
@@ -182,7 +182,7 @@ export function readBrainHookState(
       return latest;
     }
   }
-  // Legacy/alternate shape: `{ "<conversationId>": {status, updated_at} }`.
+  // Alternate shape: `{ "<conversationId>": {status, updated_at} }`.
   if (id && isDict(document[id])) {
     const candidate = normalizeHookState(
       { conversation_id: id, ...(document[id] as Dict) },

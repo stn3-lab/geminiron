@@ -86,7 +86,7 @@ export const ROLE_PREAMBLES: Record<string, string> = {
 /**
  * Signature of the injected CLI builder.
  *
- * Kept structurally identical to the historical `typeof buildCliCommand` so
+ * Structurally identical to the public `typeof buildCliCommand` signature so
  * embedding hosts and tests that pass their own builder keep type-checking.
  */
 export type CliCommandBuilder = (
@@ -106,10 +106,10 @@ export interface JobManagerOptions {
   /** Epoch-seconds clock injectable for tests. */
   now?: () => number;
   pluginRoot?: string;
-  /** snake_case alias accepted for parity with Python kwargs. */
+  /** snake_case alias for `pluginRoot`. */
   plugin_root?: string;
   buildCliCommand?: CliCommandBuilder;
-  /** snake_case alias accepted for parity with Python kwargs. */
+  /** snake_case alias for `buildCliCommand`. */
   build_cli_command?: CliCommandBuilder;
   /** Environment used for state/granularity resolution and merged into children. */
   env?: Record<string, string | undefined>;
@@ -288,9 +288,9 @@ export interface MetaCacheEntry {
 }
 
 /**
- * Structural view of a `JobManager` used by the extracted implementation
- * modules. The manager owns the mutable state; modules receive it explicitly
- * so they stay free of import cycles and easy to unit test.
+ * Structural view of a `JobManager` used by the implementation modules. The
+ * manager owns the mutable state; modules receive it explicitly so they stay
+ * free of import cycles and easy to unit test.
  */
 export interface JobManagerHost {
   readonly stateDir: string;

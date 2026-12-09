@@ -316,9 +316,6 @@ test("adding a pending completion notifies the sidebar-title lifecycle", async (
   }
 });
 
-// ---------------------------------------------------------------------------
-// review_regressions.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 

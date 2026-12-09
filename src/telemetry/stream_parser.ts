@@ -1,9 +1,8 @@
 // Parse Claude Code stream-json, Codex --json, and DeepSeek Harness --json
 // output into dashboard steps.
 //
-// 1:1 port of `server/stream_parser.py`. The vendor/model/orb display helpers
-// ported from `server/jobs.py` live here too because they are pure parsing/
-// presentation concerns and jobs.ts does not exist yet in Wave 1.
+// Pure parsing and presentation helpers, including vendor/model/orb display,
+// live here because they share no state with the job store.
 
 import * as fs from "node:fs";
 import { fileStatSig, parseIsoTimestamp, pyString, pyStringify } from "../shared/utils";
@@ -40,7 +39,7 @@ export interface ActivitySummary {
   stage_progress: number;
 }
 
-/** Python truthiness (empty dict/list/str/0 are falsy; NaN is truthy). */
+/** Truthiness for parser values: empty dict/list/string/0 are falsy; NaN is truthy. */
 function isPyTruthy(value: unknown): boolean {
   if (value === null || value === undefined || value === false) {
     return false;
@@ -60,7 +59,7 @@ function isPyTruthy(value: unknown): boolean {
   return true;
 }
 
-/** Python `a or b or c`. */
+/** Return the first truthy value, or undefined when none is truthy. */
 function firstTruthy(...values: unknown[]): unknown {
   for (const value of values) {
     if (isPyTruthy(value)) {
@@ -74,7 +73,7 @@ function isDict(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Python `str(value or "")`. */
+/** Coerce a truthy value to a string; empty or absent values become "". */
 function toStr(value: unknown): string {
   return String(isPyTruthy(value) ? value : "");
 }
@@ -699,7 +698,7 @@ export class StreamTracker {
         }
       }
       if (status === "failed") {
-        // Python kept a no-op branch here; preserved for structural parity.
+        // Reference error/message so the failed branch mirrors the other event branches.
         void firstTruthy(item.error, item.message);
       }
       return;
@@ -961,7 +960,7 @@ export function parseStdout(stdoutPath: string, executor?: string | null): Snaps
 }
 
 // ---------------------------------------------------------------------------
-// Model/vendor/orb display helpers (ported from jobs.py for Wave 1)
+// Model/vendor/orb display helpers
 // ---------------------------------------------------------------------------
 
 const ORB_THINKING_STAGES = new Set(["explore", "plan", "thinking", "searching", "reading"]);

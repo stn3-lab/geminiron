@@ -40,9 +40,6 @@ import {
   shouldHydrateCachedSession,
 } from "../../ui/src/cockpit/sessionState";
 
-// ---------------------------------------------------------------------------
-// session_resolution.test.ts
-// ---------------------------------------------------------------------------
 (() => {
 type Dict = Record<string, any>;
 
@@ -194,7 +191,7 @@ function cockpit(fixture: Fixture, options: Dict = {}): Dict {
  * ------------------------------------------------------------------ */
 
 test("B2 selectPanelActiveSession ignores non-prompt entries and legacy writes", () => {
-  // A background/legacy entry (no cause) must never satisfy any selector.
+  // A background entry with no cause must never satisfy any selector.
   const legacy: any = {
     latest: { conversation_id: "conv-legacy", project_root: "/work/a", updated_at: 500, source: "hook" },
     by_project: {},

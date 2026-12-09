@@ -187,10 +187,9 @@ function telemetryValues(job: Job): Record<string, string> {
 /**
  * Objective verification evidence for the detail view.
  *
- * There is no verification checklist and no gate badge anymore: the backend no
- * longer guesses `tests`/`typecheck`/`build` results from stdout. What a
- * reviewer actually needs is the diff the job produced and, when dispatched,
- * who reviewed it.
+ * There is no verification checklist or gate badge: the backend does not guess
+ * `tests`/`typecheck`/`build` results from stdout. A reviewer needs the diff the
+ * job produced and, when dispatched, who reviewed it.
  */
 function checksMarkup(job: Job): string {
   const verification = job.verification;
@@ -450,7 +449,7 @@ export class SidePanel {
   private readonly statsSlot: HTMLElement;
   private cockpit: CockpitController | null = null;
   private cockpitAdapter: CockpitAdapter | null = null;
-  /** Shared host app for trajectory/stats; context telemetry now lives on the Brain Orb. */
+  /** Shared host app for trajectory/stats; context telemetry lives on the Brain Orb. */
   private panelApp: App | null = null;
   private panelRoot: string | null = null;
   private panelPinned = false;
@@ -574,7 +573,7 @@ export class SidePanel {
       return;
     }
     // No adapter yet (first paint before the host boots): keep the page blank
-    // rather than falling back to the retired per-batch node list.
+    // rather than falling back to a per-batch node list.
     this.cockpitSlot.hidden = true;
     this.loading.hidden = Boolean(view.selectedJob);
     this.applyCockpitVisibility();

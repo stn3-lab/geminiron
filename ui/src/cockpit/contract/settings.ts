@@ -124,9 +124,9 @@ export function normalizeSettingsPatch(value: unknown): Partial<CockpitUiSetting
 export const BRAIN_STATES = new Set<CockpitBrainState>(["idle", "working", "warning", "error"]);
 
 /**
- * Read the top-level brain signal. Old hosts that predate Backend Phase 1 are
- * upgraded from the same inputs the backend uses, so the orb is never stuck on
- * a stale hardcoded palette.
+ * Read the top-level brain signal. When a host omits it, derive the signal from
+ * the same inputs the backend uses so the orb never sticks on a stale
+ * hardcoded palette.
  */
 export function normalizeBrain(
   source: Json,

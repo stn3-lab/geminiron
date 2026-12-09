@@ -1,4 +1,4 @@
-// Permanent runtime regression coverage for the Wave 4 P0 delegation fix.
+// Runtime regression coverage for delegated prompt routing.
 //
 // These tests drive the *real* `installRootEventHandlers()` router through the
 // mini-DOM (bubbling click/keydown events, ancestor attributes) instead of

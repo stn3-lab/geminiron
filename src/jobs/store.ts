@@ -1,6 +1,6 @@
 // Job state store: task directories, atomic `meta.json` IO, index scanning,
-// legacy field backfill, and the diff-evidence resolution used by the
-// dashboard and task details.
+// field backfill, and the diff-evidence resolution used by the dashboard and
+// task details.
 //
 // All functions take the owning `JobManagerHost` explicitly. That keeps the
 // read/write cache and liveness reconciliation owned by one object while the
@@ -110,8 +110,8 @@ export function loadMeta(host: JobManagerHost, jobId: string): Dict {
 }
 
 /**
- * Fill in `project_root` / `project_name` for legacy metas written before
- * project isolation existed. Mutates and returns the same object.
+ * Fill in missing `project_root` / `project_name` from cwd/worktree metadata.
+ * Mutates and returns the same object.
  */
 export function ensureProjectIdentity(meta: Dict): Dict {
   if (!isDict(meta)) {
@@ -302,11 +302,10 @@ export function safeDiffSummary(cwd: string, includeDiff = false, maxLines = 250
 }
 
 /**
- * Fall back to the diff evidence persisted by an older install.
+ * Fill in diff evidence persisted in `meta.json` when a live Git diff is empty.
  *
- * Newer builds recompute the diff from Git, but a `meta.json` written before
- * that change may still be the only surviving record (workspace deleted,
- * worktree cleaned). A live Git diff always wins; this only fills in when Git
+ * The persisted block may be the only surviving record when the workspace or
+ * worktree is gone. A live Git diff always wins; this only fills in when Git
  * produced nothing, so a real finished diff is never reported as zero bytes.
  */
 export function withPersistedDiffEvidence(diffScope: telemetry.DiffScope, meta: Dict): telemetry.DiffScope {
@@ -340,11 +339,11 @@ export function withPersistedDiffEvidence(diffScope: telemetry.DiffScope, meta: 
 }
 
 /**
- * Fall back to the cross-engine review linkage persisted by an older install.
+ * Fill in the cross-engine review linkage persisted in `meta.json` when
+ * `computeReview()` finds no live candidate.
  *
- * `computeReview()` is authoritative while the reviewer job still exists; this
- * only echoes a legacy `verification.review` block when no live candidate is
- * found, so "who reviewed whom" is never silently erased for archived jobs.
+ * `computeReview()` is authoritative while the reviewer job exists; the
+ * persisted block keeps "who reviewed whom" for archived jobs.
  */
 export function withPersistedReview(review: Dict, meta: Dict): Dict {
   if (review.status !== "not_required") {
@@ -414,7 +413,7 @@ export function normalizeFinalDiffSummary(value: unknown): Dict | null {
  * Priority:
  *   1. the frozen `final_diff_summary` persisted at finalize time;
  *   2. a live incremental diff against the job's own workspace baseline;
- *   3. the legacy `git diff HEAD` summary for jobs dispatched before baselines.
+ *   3. the `git diff HEAD` summary for jobs without a workspace baseline.
  */
 export function diffSummaryForMeta(
   meta: Dict,
@@ -447,7 +446,7 @@ export function diffSummaryForMeta(
             maxLines,
           ) as Dict | null;
         } else if (baseline && fs.existsSync(cwd)) {
-          // Legacy frozen summary without an end tree: best-effort fallback.
+          // Frozen summary without an end tree: best-effort fallback.
           incremental = git_ops.getIncrementalDiffSummary(
             cwd,
             baseline,

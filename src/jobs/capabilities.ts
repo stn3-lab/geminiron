@@ -5,8 +5,8 @@
 // need `claude`, `codex`, `dsh`, or `agentapi`. Probes are cached briefly, and
 // `dsh` is confirmed with `--version` so a stale override cannot look healthy.
 //
-// Phase 2 exposes a per-executor status list (`executors`) in addition to the
-// legacy booleans. Version probes are best-effort, capped at 2 s per CLI, and a
+// The probe exposes a per-executor status list (`executors`) alongside the
+// boolean flags. Version probes are best-effort, capped at 2 s per CLI, and a
 // missing/broken executable never fails the whole probe.
 
 import { spawn, spawnSync } from "node:child_process";
@@ -37,7 +37,7 @@ export interface EnvironmentCapabilities {
   agentapi: boolean;
   /**
    * Detailed executor status. Optional so injected probes in tests / embedding
-   * hosts can keep returning the historical booleans-only shape.
+   * hosts can supply the booleans-only shape.
    */
   executors?: ExecutorCapability[];
 }
@@ -417,7 +417,7 @@ export async function probeEnvironmentCapabilitiesAsync(
   return cloneCapabilities(value);
 }
 
-/** Derive a status list from a legacy booleans-only capability object. */
+/** Derive a status list from a booleans-only capability object. */
 export function executorStatusesFromCapabilities(
   capabilities: Partial<EnvironmentCapabilities> | null | undefined,
   defaultExecutor: string = "dsh",
