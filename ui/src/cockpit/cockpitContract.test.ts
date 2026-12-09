@@ -41,6 +41,42 @@ import { TOOL_DEFINITIONS } from "../../../src/mcp/server";
 
 
 
+test("normalizeCockpitState normalizes build_info and its camelCase fallback", () => {
+  const fromWire = normalizeCockpitState({
+    build_info: {
+      version: "0.2.0",
+      git_sha: "575cd25",
+      built_at: "2026-12-10T03:26:00.000Z",
+      build_id: "0.2.0+575cd25.1765337160",
+    },
+  });
+  assert.deepEqual(fromWire.buildInfo, {
+    version: "0.2.0",
+    gitSha: "575cd25",
+    builtAt: "2026-12-10T03:26:00.000Z",
+    buildId: "0.2.0+575cd25.1765337160",
+  });
+
+  const fromCamel = normalizeCockpitState({
+    buildInfo: { version: "0.2.0", gitSha: "dev", builtAt: "", buildId: "" },
+  });
+  assert.deepEqual(fromCamel.buildInfo, {
+    version: "0.2.0",
+    gitSha: "dev",
+    builtAt: "",
+    buildId: "",
+  });
+
+  assert.equal(normalizeCockpitState({}).buildInfo, null);
+  assert.equal(
+    normalizeCockpitState({
+      build_info: { version: "", git_sha: "", built_at: "", build_id: "" },
+    }).buildInfo,
+    null,
+  );
+  assert.equal(normalizeCockpitState({ build_info: "invalid" }).buildInfo, null);
+});
+
 test("normalizeCockpitState preserves server percentage fields without rescaling", () => {
   for (const usedPct of [0.5, 1]) {
     const state = normalizeCockpitState({

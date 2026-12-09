@@ -6,6 +6,7 @@ import {
   type EnvironmentCapabilities,
 } from "../../jobs/capabilities";
 import type { JobManager } from "../../jobs/jobs";
+import { getBackendBuildInfo } from "../../shared/build_info";
 import { normalizeConversationId } from "../../shared/conversation_id";
 import {
   panelActivitySince,
@@ -582,6 +583,7 @@ export function buildCockpitState(
     generated_at: asNumber(dashboard.generated_at, jobManager.now()),
     project_root: resolvedRoot,
     project_name: resolvedName,
+    build_info: getBackendBuildInfo(),
     capabilities: dashboardCapabilities,
     executors,
     settings,

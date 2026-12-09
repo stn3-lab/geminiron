@@ -26,6 +26,9 @@ const IGNORED_NAMES = new Set([".DS_Store", "node_modules", ".git"]);
 // pipeline must never ship again.
 const RETIRED_UI_ARTIFACTS = ["side-panel.html", "cockpit-widget.js"];
 const RETIRED_UI_ARTIFACT_SET = new Set(RETIRED_UI_ARTIFACTS);
+// Build-time handoff only: the runtime reads its compile-time constants, so
+// this file must never reach the published plugin.
+const BUILD_HANDOFF_FILE = ".build-info.json";
 const TEST_ARTIFACT = /\.test\.(?:ts|tsx|js|jsx|mjs)$/;
 
 function usage(stream) {
@@ -192,6 +195,7 @@ function copyTree(source, destination) {
       const name = path.basename(entry);
       return (
         !IGNORED_NAMES.has(name) &&
+        name !== BUILD_HANDOFF_FILE &&
         !RETIRED_UI_ARTIFACT_SET.has(name) &&
         !TEST_ARTIFACT.test(name)
       );
@@ -326,6 +330,9 @@ async function main() {
     runNpm(["run", "typecheck"]);
     runNpm(["run", "build:all"]);
     runNpm(["test"]);
+    // Tests rebuild the backend bundle; rebuild both surfaces together so the
+    // published server and dashboard share one build id.
+    runNpm(["run", "build:all"]);
   }
 
   syncPayload(target);

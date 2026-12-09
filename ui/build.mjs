@@ -2,8 +2,11 @@ import { build } from "esbuild";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveUiBuildInfo } from "../scripts/build-info.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(root, "..");
+const buildInfo = resolveUiBuildInfo({ rootDir: repoRoot });
 const distUi = path.resolve(root, "..", "dist", "ui");
 const dashboardPath = path.join(distUi, "dashboard.html");
 const legacyWidgetPath = path.join(distUi, "cockpit-widget.js");
@@ -88,6 +91,9 @@ const dashboard = await build({
   // roughly 120 KiB of pure escaping overhead in the dashboard bundle.
   charset: "utf8",
   absWorkingDir: root,
+  define: {
+    __GEMINIRON_UI_BUILD_INFO__: JSON.stringify(buildInfo),
+  },
   plugins: [zodLocales],
   metafile: true,
 });

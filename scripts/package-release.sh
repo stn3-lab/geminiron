@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build a distributable GeminIron plugin tarball.
 #
-# Runs the full verification gate (typecheck -> build:all -> test), reads the
-# version from package.json, and packs only the files the plugin needs at
-# runtime into `release/geminiron-v<version>.tar.gz`.
+# Runs the full verification gate (typecheck -> build:all -> test -> build:all),
+# reads the version from package.json, and packs only the files the plugin needs
+# at runtime into `release/geminiron-v<version>.tar.gz`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,10 +29,13 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 if [[ "${SKIP_TESTS}" -eq 0 ]]; then
-  echo "[package-release] Verifying: typecheck -> build:all -> test..."
+  echo "[package-release] Verifying: typecheck -> build:all -> test -> build:all..."
   npm run typecheck
   npm run build:all
   npm test
+  # `npm test` rebuilds only the backend bundle; rebuild both surfaces together
+  # so the tarball always packs paired backend/UI build ids.
+  npm run build:all
 else
   echo "[package-release] Skipping verification; packing the existing build..."
 fi
@@ -98,14 +101,23 @@ for entry in plugin.json mcp_config.json hooks.json assets rules skills dist REA
 done
 
 echo "[package-release] Packing ${ARCHIVE_NAME}..."
-tar -czf "${ARCHIVE_PATH}" -C "${REPO_ROOT}" "${PAYLOAD[@]}"
+tar -czf "${ARCHIVE_PATH}" --exclude='dist/.build-info.json' -C "${REPO_ROOT}" "${PAYLOAD[@]}"
 
 echo "[package-release] Wrote ${ARCHIVE_PATH} ($(du -h "${ARCHIVE_PATH}" | cut -f1))."
-tar -tzf "${ARCHIVE_PATH}" | sed 's/^/  /'
+ARCHIVE_LIST="$(tar -tzf "${ARCHIVE_PATH}")"
+printf '%s\n' "${ARCHIVE_LIST}" | sed 's/^/  /'
 
-# Final guard: the archive itself must not carry a retired UI artifact.
-for stale in 'dist/ui/side-panel.html' 'dist/ui/cockpit-widget.js'; do
-  if tar -tzf "${ARCHIVE_PATH}" | grep -qx "${stale}"; then
+# Every guard reads the captured listing. `grep` deliberately omits `-q` so it
+# consumes the whole producer stream; under `pipefail` an early exit could
+# otherwise turn a detected leak into a SIGPIPE-masked "no match".
+archive_contains() {
+  printf '%s\n' "${ARCHIVE_LIST}" | grep -Fx -- "$1" >/dev/null
+}
+
+# Final guard: the archive itself must not carry a retired UI artifact or the
+# build-time handoff (runtime reads its compile-time constants).
+for stale in 'dist/ui/side-panel.html' 'dist/ui/cockpit-widget.js' 'dist/.build-info.json'; do
+  if archive_contains "${stale}"; then
     echo "[package-release] Archive unexpectedly contains ${stale}" >&2
     exit 1
   fi
@@ -114,8 +126,7 @@ done
 # Tests live beside the source (`src/**/*.test.ts`) now and must never reach the
 # tarball. Only runtime payload is packed above, so an entry here means a build
 # artifact leaked into `dist/` or a payload path was widened incorrectly.
-# Collect first so a SIGPIPE from `grep -q` can never mask a leak under pipefail.
-ARCHIVE_TEST_ENTRIES="$(tar -tzf "${ARCHIVE_PATH}" | grep -E '\.test\.(ts|tsx|js|jsx|mjs)$' || true)"
+ARCHIVE_TEST_ENTRIES="$(printf '%s\n' "${ARCHIVE_LIST}" | grep -E '\.test\.(ts|tsx|js|jsx|mjs)$' || true)"
 if [[ -n "${ARCHIVE_TEST_ENTRIES}" ]]; then
   echo "[package-release] Archive unexpectedly contains test files:" >&2
   printf '%s\n' "${ARCHIVE_TEST_ENTRIES}" | sed 's/^/  /' >&2

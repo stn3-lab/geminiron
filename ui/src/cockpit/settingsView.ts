@@ -11,11 +11,13 @@ import { escapeHtml } from "../format";
 import {
   clampContextThresholds,
   normalizeSettingsPatch,
+  type CockpitBuildInfo,
   type CockpitGranularity,
   type CockpitSettingsSaveResult,
   type CockpitState,
   type CockpitUiSettings,
 } from "./cockpitContract";
+import { formatBuildLine, getUiBuildInfo, isBuildMismatch } from "./buildInfo";
 
 export const SETTINGS_SECTION_KEYS = [
   "appearance",
@@ -42,6 +44,22 @@ export interface SettingsViewHost {
 
 export interface SettingsViewOptions extends SettingsViewHost {
   language?: UiLanguage;
+  /** Explicit UI build metadata; defaults to the compile-time bundle value. */
+  uiBuildInfo?: CockpitBuildInfo | null;
+}
+
+function renderBuildFooter(
+  backendBuildInfo: CockpitBuildInfo | null,
+  uiBuildInfo: CockpitBuildInfo | null,
+): string {
+  const display = backendBuildInfo ?? uiBuildInfo;
+  if (!display) return "";
+  const line = formatBuildLine(display);
+  if (!line) return "";
+  const mismatch = isBuildMismatch(backendBuildInfo, uiBuildInfo)
+    ? `<span class="gr-settings-build-mismatch" data-build-mismatch>${escapeHtml(t("settings.buildMismatch"))}</span>`
+    : "";
+  return `<footer class="gr-settings-footer" data-settings-build-footer><span class="gr-settings-build-line">${escapeHtml(line)}</span>${mismatch}</footer>`;
 }
 
 export function settingsLanguage(state: CockpitState | null): UiLanguage {
@@ -255,6 +273,7 @@ export function renderLanguageSection(settings: CockpitUiSettings): string {
 export function renderSettingsMarkup(
   state: CockpitState | null,
   errorMessage = "",
+  uiBuildInfo: CockpitBuildInfo | null = getUiBuildInfo(),
 ): string {
   const fallbackSettings: CockpitUiSettings = {
     delegationGranularity: "balanced",
@@ -304,6 +323,7 @@ export function renderSettingsMarkup(
       ${renderDeveloperSection(settings)}
       ${renderResetSection()}
     </div>
+    ${renderBuildFooter(state?.buildInfo ?? null, uiBuildInfo)}
   </div>`;
 }
 
@@ -378,10 +398,12 @@ export class SettingsView {
     { value: unknown; at: number }
   >();
   private readonly unsubscribeLanguage: () => void;
+  private readonly uiBuildInfo: CockpitBuildInfo | null;
 
   constructor(host: HTMLElement, options: SettingsViewOptions) {
     this.host = host;
     this.options = options;
+    this.uiBuildInfo = options.uiBuildInfo !== undefined ? options.uiBuildInfo : getUiBuildInfo();
     this.host.hidden = true;
     this.host.addEventListener("click", (event) => void this.onClick(event));
     this.host.addEventListener("input", (event) => this.onInput(event));
@@ -452,12 +474,17 @@ export class SettingsView {
     const signature = JSON.stringify({
       settings: this.state?.settings ?? null,
       executors: this.state?.executors ?? null,
+      buildInfo: this.state?.buildInfo ?? null,
       theme: typeof document !== "undefined" ? document.documentElement.dataset.theme ?? "" : "",
       error: this.errorMessage,
     });
     if (signature === this.signature) return;
     this.signature = signature;
-    this.host.innerHTML = renderSettingsMarkup(this.state, this.errorMessage);
+    this.host.innerHTML = renderSettingsMarkup(
+      this.state,
+      this.errorMessage,
+      this.uiBuildInfo,
+    );
   }
 
   /** Mark controls as locally authoritative before the host round-trip. */

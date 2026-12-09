@@ -38,6 +38,7 @@
   --gi-text-lg: var(--font-text-lg-size, 15px);
   --gi-text-sm: var(--font-text-sm-size, 12.5px);
   --gi-text-xs: clamp(11.5px, var(--font-text-sm-size, 12px), 12.5px);
+  --gi-text-build: 11px;
   --gi-shadow-drawer: 0 -18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--gi-border-strong);
   --gi-shadow-pop: 0 14px 34px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--gi-border-strong);
 
@@ -5027,4 +5028,37 @@ canvas.gi-orb-16 {
 
 .gi-settings-guards + .gi-settings-hint {
   margin-top: 10px;
+}
+
+/* Settings build footer */
+.gr-settings-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  margin-top: auto;
+  padding: 9px 18px 14px;
+  border-top: 1px solid var(--gi-p3-border-soft);
+  color: var(--gi-p3-muted);
+  font-family: var(--gi-mono);
+  font-size: var(--gi-text-build);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  opacity: 0.72;
+}
+
+.gr-settings-build-line {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.gr-settings-build-mismatch {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gi-amber) 12%, transparent);
+  color: color-mix(in srgb, var(--gi-amber) 82%, var(--gi-p3-text));
+  font-family: inherit;
+  font-size: var(--gi-text-build);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }

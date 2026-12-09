@@ -55,8 +55,12 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => T): T 
   }
 }
 
-function runNpmCommand(args: string[], timeout = 180000) {
-  const options = { cwd: PLUGIN_DIR, encoding: "utf8" as const, timeout, shell: false };
+function runNpmCommand(
+  args: string[],
+  timeout = 180000,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const options = { cwd: PLUGIN_DIR, encoding: "utf8" as const, timeout, shell: false, env };
   if (process.platform !== "win32") return spawnSync("npm", args, options);
   const execPath = process.env.npm_execpath;
   if (execPath && /\.(?:c?js|mjs)$/i.test(execPath)) {
@@ -245,6 +249,98 @@ test("built bundle has no legacy branding and no external imports", () => {
   assert.ok(text.includes("GeminIron"));
   assert.ok(!/<script\b[^>]*\bsrc\s*=\s*["']?https?:\/\//i.test(text));
   assert.ok(!/<link\b[^>]*\bhref\s*=\s*["']?https?:\/\//i.test(text));
+});
+
+test("build:all injects one matching build id into the backend and UI bundles", () => {
+  const built = runNpmCommand(["run", "build:all"]);
+  assert.equal(built.status, 0, `build:all failed:\n${built.stdout}\n${built.stderr}`);
+
+  const handoffPath = path.join(PLUGIN_DIR, "dist", ".build-info.json");
+  assert.ok(fs.existsSync(handoffPath), "build:all must write the build-info handoff");
+  const handoff = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
+  assert.equal(typeof handoff.build_id, "string");
+  assert.ok(handoff.build_id.length > 0, "build_id must be non-empty");
+
+  const buildIdsIn = (text: string): string[] =>
+    [...text.matchAll(/\bbuild_id\s*:\s*"([^"]+)"/g)].map((match) => match[1]);
+  const readBuildIds = (file: string): string[] => buildIdsIn(fs.readFileSync(file, "utf8"));
+  const serverIds = readBuildIds(path.join(PLUGIN_DIR, "dist", "server.mjs"));
+  const uiIds = readBuildIds(path.join(PLUGIN_DIR, "dist", "ui", "dashboard.html"));
+  assert.deepEqual(serverIds, [handoff.build_id]);
+  assert.deepEqual(uiIds, [handoff.build_id]);
+
+  const releaseScript = fs.readFileSync(path.join(PLUGIN_DIR, "scripts", "package-release.sh"), "utf8");
+  const verificationCommands = [...releaseScript.matchAll(/^\s*npm (?:run )?(typecheck|build:all|test)\b/gm)]
+    .map((match) => match[1]);
+  assert.deepEqual(
+    verificationCommands.slice(0, 4),
+    ["typecheck", "build:all", "test", "build:all"],
+    "package-release must rebuild both surfaces after the test step",
+  );
+
+  if (process.platform !== "win32") {
+    const archive = path.join(PLUGIN_DIR, "release", "geminiron-v0.2.0.tar.gz");
+    const release = spawnSync("bash", [path.join(PLUGIN_DIR, "scripts", "package-release.sh"), "--skip-tests"], {
+      cwd: PLUGIN_DIR,
+      encoding: "utf8",
+      timeout: 120000,
+    });
+    assert.equal(release.status, 0, `package-release failed:\n${release.stdout}\n${release.stderr}`);
+    try {
+      const listing = spawnSync("tar", ["-tzf", archive], { encoding: "utf8", timeout: 60000 });
+      assert.equal(listing.status, 0, listing.stderr);
+      assert.equal(
+        listing.stdout.split(/\r?\n/).includes("dist/.build-info.json"),
+        false,
+        "release archive must not pack the build-time handoff",
+      );
+
+      const readArchiveEntry = (entry: string): string => {
+        const extracted = spawnSync("tar", ["-xOf", archive, entry], {
+          encoding: "utf8",
+          timeout: 60000,
+        });
+        assert.equal(extracted.status, 0, `could not extract ${entry}: ${extracted.stderr}`);
+        return extracted.stdout;
+      };
+      const archivedServerIds = buildIdsIn(readArchiveEntry("dist/server.mjs"));
+      const archivedUiIds = buildIdsIn(readArchiveEntry("dist/ui/dashboard.html"));
+      assert.deepEqual(archivedServerIds, [handoff.build_id]);
+      assert.deepEqual(archivedUiIds, [handoff.build_id]);
+      assert.equal(
+        archivedServerIds[0],
+        archivedUiIds[0],
+        "release archive must pair the backend and UI build ids",
+      );
+    } finally {
+      fs.rmSync(archive, { force: true });
+    }
+  }
+});
+
+test("fixed GEMINIRON_BUILT_AT reuses the handoff and keeps bundle build ids paired", () => {
+  const fixedBuiltAt = "2024-01-02T03:04:05.000Z";
+  const env: NodeJS.ProcessEnv = { ...process.env, GEMINIRON_BUILT_AT: fixedBuiltAt };
+  delete env.GEMINIRON_BUILD_ID;
+  const built = runNpmCommand(["run", "build:all"], 180000, env);
+  assert.equal(built.status, 0, `fixed build:all failed:\n${built.stdout}\n${built.stderr}`);
+
+  const handoff = JSON.parse(
+    fs.readFileSync(path.join(PLUGIN_DIR, "dist", ".build-info.json"), "utf8"),
+  );
+  assert.equal(handoff.built_at, fixedBuiltAt);
+  const epochSeconds = Math.floor(Date.parse(fixedBuiltAt) / 1000);
+  assert.ok(
+    handoff.build_id.endsWith(`.${epochSeconds}`),
+    `build_id must use the fixed built_at epoch, got ${handoff.build_id}`,
+  );
+
+  const readBuildIds = (file: string): string[] => {
+    const text = fs.readFileSync(file, "utf8");
+    return [...text.matchAll(/\bbuild_id\s*:\s*"([^"]+)"/g)].map((match) => match[1]);
+  };
+  assert.deepEqual(readBuildIds(path.join(PLUGIN_DIR, "dist", "server.mjs")), [handoff.build_id]);
+  assert.deepEqual(readBuildIds(path.join(PLUGIN_DIR, "dist", "ui", "dashboard.html")), [handoff.build_id]);
 });
 
 test("dist mjs bundles contain zero non-node imports", () => {
@@ -576,6 +672,11 @@ test("publish script syncs lean runtime and node server works", () => {
     assert.equal(files.includes("package.json"), false);
     assert.equal(files.includes("tsconfig.json"), false);
     assert.equal(files.some((name) => name.endsWith(".package-id")), false);
+    assert.equal(
+      files.includes("dist/.build-info.json"),
+      false,
+      "publish must not copy the build-time handoff",
+    );
 
     // .package-id lives in the state dir, not the plugin payload.
     assert.equal(

@@ -390,6 +390,14 @@ export interface CockpitExecutorWire {
   is_default: boolean;
 }
 
+/** Compile-time build metadata exposed by the backend to the panel. */
+export interface CockpitBuildInfoWire {
+  version: string;
+  git_sha: string;
+  built_at: string;
+  build_id: string;
+}
+
 /** Legacy dashboard payload embedded in the cockpit snapshot. */
 export interface CockpitDashboardWire {
   generated_at?: number;
@@ -425,6 +433,8 @@ export interface CockpitStateWire {
   generated_at: number;
   project_root: string | null;
   project_name: string | null;
+  /** Present on bundled backends; older/dev payloads may omit it. */
+  build_info?: CockpitBuildInfoWire;
   capabilities: CockpitCapabilitiesWire;
   executors: CockpitExecutorWire[];
   settings: CockpitSettingsWire;

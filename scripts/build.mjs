@@ -5,9 +5,11 @@ import { build } from "esbuild";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeBuildInfo, writeBuildInfoHandoff } from "./build-info.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptsDir, "..");
+const buildInfo = computeBuildInfo({ rootDir });
 
 const ENTRYPOINTS = [
   ["src/mcp/server.ts", "dist/server.mjs"],
@@ -43,6 +45,9 @@ async function buildEntrypoints() {
       sourcemap: false,
       legalComments: "none",
       banner: { js: "#!/usr/bin/env node" },
+      define: {
+        __GEMINIRON_BUILD_INFO__: JSON.stringify(buildInfo),
+      },
       logLevel: "warning",
     });
     chmodExecutable(outPath);
@@ -55,3 +60,4 @@ async function buildEntrypoints() {
 }
 
 await buildEntrypoints();
+writeBuildInfoHandoff(path.join(rootDir, "dist"), buildInfo);

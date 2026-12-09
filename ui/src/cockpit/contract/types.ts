@@ -400,6 +400,14 @@ export interface CockpitCapabilities {
   agentapi: boolean;
 }
 
+/** Baked-in build identity for the backend and the panel bundle. */
+export interface CockpitBuildInfo {
+  version: string;
+  gitSha: string;
+  builtAt: string;
+  buildId: string;
+}
+
 export interface CockpitState {
   lifecycle: CockpitLifecycle;
   pulseText: string;
@@ -423,6 +431,8 @@ export interface CockpitState {
   brain: CockpitBrain;
   /** Unified Phase 2 settings + executor probe + attention summary. */
   settings: CockpitUiSettings;
+  /** Backend build identity; null when the payload omitted it. */
+  buildInfo: CockpitBuildInfo | null;
   executors: CockpitExecutorStatus[];
   attentionOpenCount: number;
   projectRoot: string;

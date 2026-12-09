@@ -17,9 +17,20 @@ import type { Json } from "./schemas";
 import { normalizePendingCompletions, normalizeScorecard, normalizeSession } from "./session";
 import { normalizeBrain, normalizeExecutorStatuses, normalizeSettings } from "./settings";
 import { buildNodes, edgesForNodes, foldTopologyNodes, readTopologyNodes } from "./topology";
-import type { CockpitCapabilities, CockpitEdge, CockpitSegmentKey, CockpitState, CockpitTone } from "./types";
+import type { CockpitBuildInfo, CockpitCapabilities, CockpitEdge, CockpitSegmentKey, CockpitState, CockpitTone } from "./types";
 import { hasDispatchExecutor } from "../../executorRegistry";
 import { t } from "../../i18n";
+
+function normalizeBuildInfo(value: unknown): CockpitBuildInfo | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = rec(value);
+  const version = str(raw.version);
+  const gitSha = str(pick(raw, "git_sha", "gitSha"));
+  const builtAt = str(pick(raw, "built_at", "builtAt"));
+  const buildId = str(pick(raw, "build_id", "buildId"));
+  if (!version && !gitSha && !builtAt && !buildId) return null;
+  return { version, gitSha, builtAt, buildId };
+}
 
 export function normalizeCockpitState(raw: unknown): CockpitState {
   const root = rec(raw);
@@ -156,6 +167,7 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
     scorecard,
     brain,
     settings,
+    buildInfo: normalizeBuildInfo(pick(source, "build_info", "buildInfo")),
     executors,
     attentionOpenCount: Math.max(0, attentionOpenCount),
     projectRoot: firstText(pick(source, "project_root", "projectRoot"), context.activeProjectRoot),

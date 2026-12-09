@@ -10,7 +10,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:ui": "npm --prefix ui run build",
-    "build:all": "npm run build:ui && npm run build",
+    "build:all": "npm run build && npm run build:ui",
     "dev:ui": "node scripts/ui-dev.mjs",
     "typecheck": "tsc --noEmit && npm --prefix ui run typecheck",
     "test": "npm run build && vitest run",

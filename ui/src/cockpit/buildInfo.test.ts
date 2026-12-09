@@ -1,0 +1,159 @@
+import { afterEach, test } from "vitest";
+import assert from "node:assert/strict";
+import {
+  formatBuildLine,
+  formatBuildTimestamp,
+  getUiBuildInfo,
+  isBuildMismatch,
+} from "./buildInfo";
+import type { CockpitBuildInfo, CockpitState } from "./contract/types";
+import { emptyState } from "./cockpitView";
+import { renderSettingsMarkup, SettingsView } from "./settingsView";
+import { setLanguage } from "../i18n";
+
+afterEach(() => {
+  setLanguage("auto");
+});
+
+function buildInfo(overrides: Partial<CockpitBuildInfo> = {}): CockpitBuildInfo {
+  return {
+    version: "0.2.0",
+    gitSha: "575cd25",
+    builtAt: new Date(2026, 11, 10, 3, 26).toISOString(),
+    buildId: "build-a",
+    ...overrides,
+  };
+}
+
+function fakeHost(): HTMLElement {
+  return {
+    hidden: false,
+    innerHTML: "",
+    addEventListener: () => undefined,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  } as unknown as HTMLElement;
+}
+
+test("formatBuildTimestamp renders local YYYY-MM-DD HH:mm and rejects invalid input", () => {
+  assert.equal(formatBuildTimestamp(""), "");
+  assert.equal(formatBuildTimestamp("not-a-date"), "");
+  assert.equal(
+    formatBuildTimestamp(new Date(2026, 11, 10, 3, 26).toISOString()),
+    "2026-12-10 03:26",
+  );
+  assert.equal(
+    formatBuildTimestamp(new Date(2026, 0, 2, 9, 5).toISOString()),
+    "2026-01-02 09:05",
+  );
+});
+
+test("formatBuildLine omits missing parts and keeps the product prefix", () => {
+  assert.equal(
+    formatBuildLine(buildInfo()),
+    "GeminIron v0.2.0 · 575cd25 · 2026-12-10 03:26",
+  );
+  assert.equal(
+    formatBuildLine(buildInfo({ builtAt: "" })),
+    "GeminIron v0.2.0 · 575cd25",
+  );
+  assert.equal(formatBuildLine(buildInfo({ gitSha: "", builtAt: "" })), "GeminIron v0.2.0");
+  assert.equal(formatBuildLine(null), "");
+});
+
+test("isBuildMismatch only trips when both non-empty build ids differ", () => {
+  const backend = buildInfo();
+  assert.equal(isBuildMismatch(backend, buildInfo()), false);
+  assert.equal(isBuildMismatch(backend, buildInfo({ buildId: "build-b" })), true);
+  assert.equal(isBuildMismatch(backend, buildInfo({ buildId: "" })), false);
+  assert.equal(isBuildMismatch(buildInfo({ buildId: "" }), buildInfo()), false);
+  assert.equal(isBuildMismatch(null, buildInfo()), false);
+  assert.equal(isBuildMismatch(backend, null), false);
+  assert.equal(isBuildMismatch(null, null), false);
+});
+
+test("getUiBuildInfo accepts an explicit override without touching globals", () => {
+  assert.equal(getUiBuildInfo(null), null);
+  assert.equal(getUiBuildInfo("not-an-object"), null);
+  assert.deepEqual(getUiBuildInfo({ version: "1.2.3", git_sha: "abc", built_at: "", build_id: "x" }), {
+    version: "1.2.3",
+    gitSha: "abc",
+    builtAt: "",
+    buildId: "x",
+  });
+});
+
+test("SettingsView footer prefers backend metadata and hides the hint on a match", () => {
+  setLanguage("en");
+  const backend = buildInfo();
+  const state = { ...emptyState(), buildInfo: backend } as CockpitState;
+  const host = fakeHost();
+  const view = new SettingsView(host, { uiBuildInfo: buildInfo() });
+  try {
+    view.show(state);
+    assert.match(host.innerHTML, /<footer class="gr-settings-footer" data-settings-build-footer>/);
+    assert.match(host.innerHTML, /GeminIron v0\.2\.0 · 575cd25 · 2026-12-10 03:26/);
+    assert.doesNotMatch(host.innerHTML, /data-build-mismatch/);
+  } finally {
+    view.dispose();
+  }
+});
+
+test("SettingsView footer shows the localized hint when backend and UI build ids differ", () => {
+  const backend = buildInfo({ buildId: "backend-build" });
+  const ui = buildInfo({ buildId: "ui-build" });
+  const state = { ...emptyState(), buildInfo: backend } as CockpitState;
+
+  setLanguage("zh");
+  const zhHost = fakeHost();
+  const zhView = new SettingsView(zhHost, { uiBuildInfo: ui });
+  try {
+    zhView.show(state);
+    assert.match(zhHost.innerHTML, /data-build-mismatch/);
+    assert.match(zhHost.innerHTML, /侧边栏 UI 非最新，重开面板即可刷新/);
+  } finally {
+    zhView.dispose();
+  }
+
+  setLanguage("en");
+  const enHost = fakeHost();
+  const enView = new SettingsView(enHost, { uiBuildInfo: ui });
+  try {
+    enView.show(state);
+    assert.match(enHost.innerHTML, /data-build-mismatch/);
+    assert.match(enHost.innerHTML, /Sidebar UI is outdated — reopen the panel to refresh/);
+  } finally {
+    enView.dispose();
+  }
+});
+
+test("Settings footer falls back to UI metadata and is omitted when both sides are absent", () => {
+  setLanguage("en");
+  const ui = buildInfo({ version: "9.9.9", gitSha: "ui-sha", buildId: "ui-build" });
+  const withUi = renderSettingsMarkup(null, "", ui);
+  assert.match(withUi, /GeminIron v9\.9\.9 · ui-sha · 2026-12-10 03:26/);
+  assert.doesNotMatch(withUi, /data-build-mismatch/);
+
+  const withoutBuildInfo = renderSettingsMarkup(null, "", null);
+  assert.doesNotMatch(withoutBuildInfo, /data-settings-build-footer/);
+});
+
+test("SettingsView footer escapes hostile version and git sha characters", () => {
+  setLanguage("en");
+  const hostile = buildInfo({
+    version: '<img src=x onerror="alert(1)">',
+    gitSha: '"><script>alert(2)</script>',
+  });
+  const state = { ...emptyState(), buildInfo: hostile } as CockpitState;
+  const host = fakeHost();
+  const view = new SettingsView(host, { uiBuildInfo: hostile });
+  try {
+    view.show(state);
+    assert.doesNotMatch(host.innerHTML, /<img\b/i);
+    assert.doesNotMatch(host.innerHTML, /<script\b/i);
+    assert.match(host.innerHTML, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+    assert.match(host.innerHTML, /&quot;&gt;&lt;script&gt;alert\(2\)&lt;\/script&gt;/);
+  } finally {
+    view.dispose();
+  }
+});

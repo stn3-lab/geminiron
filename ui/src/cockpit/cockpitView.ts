@@ -419,6 +419,7 @@ function emptyState(): CockpitState {
     executors: [],
     attentionOpenCount: 0,
     projectRoot: "",
+    buildInfo: null,
   };
 }
 

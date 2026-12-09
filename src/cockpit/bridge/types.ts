@@ -15,6 +15,7 @@ export type {
   CockpitBrain,
   CockpitBrainHealthSummary,
   CockpitBrainState,
+  CockpitBuildInfoWire,
   CockpitCapabilitiesWire,
   CockpitChangedFileStat,
   CockpitContext,

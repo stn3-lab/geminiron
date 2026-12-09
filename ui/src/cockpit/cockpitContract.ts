@@ -40,6 +40,7 @@ export type {
   CockpitBrain,
   CockpitBrainHealthSummary,
   CockpitBrainState,
+  CockpitBuildInfo,
   CockpitCapabilities,
   CockpitComparisonMain,
   CockpitComparisonSubagents,

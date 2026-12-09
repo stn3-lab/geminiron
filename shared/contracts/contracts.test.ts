@@ -815,6 +815,10 @@ test("live buildCockpitState wire payload normalizes through the UI contract wit
   assert.equal(normalized.projectRoot, wire.project_root);
   assert.equal(normalized.attentionOpenCount, wire.attention_open_count);
   assert.equal(normalized.pendingCompletionsCount, wire.pending_completions_count);
+  assert.ok(wire.build_info, "backend payload is missing build_info");
+  assert.equal(normalized.buildInfo?.version, wire.build_info?.version);
+  assert.equal(normalized.buildInfo?.gitSha, wire.build_info?.git_sha);
+  assert.equal(normalized.buildInfo?.buildId, wire.build_info?.build_id);
 
   assert.equal(normalized.session.conversationId, wire.session.conversation_id);
   assert.equal(normalized.session.source, wire.session.source);
