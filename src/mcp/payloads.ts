@@ -434,6 +434,8 @@ export function settingsSummary(settings: Dict): Dict {
     language: settings.language,
     developer_tools_enabled: settings.developer_tools_enabled,
     sidebar_title_status: settings.sidebar_title_status,
+    interjected_wake_mode: settings.interjected_wake_mode,
+    interjected_wake_grace_sec: settings.interjected_wake_grace_sec,
     env_overrides: settings.env_overrides ?? {},
   };
 }

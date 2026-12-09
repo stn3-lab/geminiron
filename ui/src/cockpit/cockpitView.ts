@@ -565,6 +565,7 @@ export class CockpitController {
       onOpenFull: (nodeId) => this.openGraph(nodeId),
       onReportPending: (ids) => this.applyPendingAction("report", ids),
       onDismissPending: (ids) => this.applyPendingAction("dismiss", ids),
+      onHoldPending: (ids) => this.applyPendingAction("hold", ids),
     });
     this.graph = new GitGraphView(this.graphHost, {
       adapter: this.adapter,
@@ -807,12 +808,16 @@ export class CockpitController {
   }
 
   private async applyPendingAction(
-    action: "report" | "dismiss",
+    action: "report" | "dismiss" | "hold",
     ids: readonly string[],
   ): Promise<void> {
     if (ids.length === 0) return;
     const method =
-      action === "report" ? this.adapter.reportPending : this.adapter.dismissPending;
+      action === "report"
+        ? this.adapter.reportPending
+        : action === "hold"
+          ? this.adapter.holdPending
+          : this.adapter.dismissPending;
     if (!method) throw new Error("pending action unavailable");
     await method.call(this.adapter, ids);
     // Re-read immediately so the Star Map capsule/halo disappear in the same

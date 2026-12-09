@@ -61,15 +61,30 @@ test("formatBuildLine omits missing parts and keeps the product prefix", () => {
   assert.equal(formatBuildLine(null), "");
 });
 
-test("isBuildMismatch only trips when both non-empty build ids differ", () => {
+test("isBuildMismatch is commit-aware and ignores same-commit build timestamps", () => {
   const backend = buildInfo();
   assert.equal(isBuildMismatch(backend, buildInfo()), false);
-  assert.equal(isBuildMismatch(backend, buildInfo({ buildId: "build-b" })), true);
+  // A separately-built bundle from the same commit has a different build id
+  // but is NOT a stale bundle.
+  assert.equal(isBuildMismatch(backend, buildInfo({ buildId: "build-b" })), false);
+  // A genuinely different commit is a mismatch.
+  assert.equal(
+    isBuildMismatch(backend, buildInfo({ gitSha: "def5678", buildId: "build-b" })),
+    true,
+  );
   assert.equal(isBuildMismatch(backend, buildInfo({ buildId: "" })), false);
   assert.equal(isBuildMismatch(buildInfo({ buildId: "" }), buildInfo()), false);
   assert.equal(isBuildMismatch(null, buildInfo()), false);
   assert.equal(isBuildMismatch(backend, null), false);
   assert.equal(isBuildMismatch(null, null), false);
+  // Dev bundles without a commit fall back to build-id comparison.
+  assert.equal(
+    isBuildMismatch(
+      buildInfo({ gitSha: "dev", buildId: "a" }),
+      buildInfo({ gitSha: "dev", buildId: "b" }),
+    ),
+    true,
+  );
 });
 
 test("getUiBuildInfo accepts an explicit override without touching globals", () => {
@@ -100,8 +115,8 @@ test("SettingsView footer prefers backend metadata and hides the hint on a match
 });
 
 test("SettingsView footer shows the localized hint when backend and UI build ids differ", () => {
-  const backend = buildInfo({ buildId: "backend-build" });
-  const ui = buildInfo({ buildId: "ui-build" });
+  const backend = buildInfo({ gitSha: "backend-sha", buildId: "backend-build" });
+  const ui = buildInfo({ gitSha: "ui-sha", buildId: "ui-build" });
   const state = { ...emptyState(), buildInfo: backend } as CockpitState;
 
   setLanguage("zh");
@@ -110,7 +125,7 @@ test("SettingsView footer shows the localized hint when backend and UI build ids
   try {
     zhView.show(state);
     assert.match(zhHost.innerHTML, /data-build-mismatch/);
-    assert.match(zhHost.innerHTML, /侧边栏 UI 非最新，重开面板即可刷新/);
+    assert.match(zhHost.innerHTML, /界面与后台构建版本不一致，关闭并重开侧边栏可同步刷新/);
   } finally {
     zhView.dispose();
   }
@@ -121,7 +136,7 @@ test("SettingsView footer shows the localized hint when backend and UI build ids
   try {
     enView.show(state);
     assert.match(enHost.innerHTML, /data-build-mismatch/);
-    assert.match(enHost.innerHTML, /Sidebar UI is outdated — reopen the panel to refresh/);
+    assert.match(enHost.innerHTML, /UI and backend builds differ — close and reopen the side panel to sync/);
   } finally {
     enView.dispose();
   }

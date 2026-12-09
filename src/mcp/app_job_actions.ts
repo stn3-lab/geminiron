@@ -11,6 +11,7 @@ import { syncSidebarTitleForConversation } from "../cockpit/sidebar_title";
 import { reportPendingCompletions } from "../wake/notifier";
 import {
   confirmPendingCompletions,
+  holdPendingCompletions,
   pendingCompletionSummary,
 } from "../wake/pending_completions";
 import {
@@ -39,7 +40,11 @@ export async function runAppJobAction(
     requestedConversationId,
     autoFollow,
   } = context;
-  if (args.action === "report_pending" || args.action === "dismiss_pending") {
+  if (
+    args.action === "report_pending" ||
+    args.action === "dismiss_pending" ||
+    args.action === "hold_pending"
+  ) {
     const rawConversationId =
       requestedConversationId ?? host.manager.currentConversationId();
     const conversationId =
@@ -61,6 +66,7 @@ export async function runAppJobAction(
       ok: boolean;
       reported?: Array<Record<string, any>>;
       confirmed?: Array<Record<string, any>>;
+      held?: Array<Record<string, any>>;
       detail?: string;
     };
     try {
@@ -76,6 +82,28 @@ export async function runAppJobAction(
           reported: pendingCompletionSummary(reported.reported),
           detail: reported.detail,
         };
+      } else if (args.action === "hold_pending") {
+        // Pausing auto-return keeps every entry in the inbox; it only flips
+        // it to manual confirmation (Report/Dismiss still available later).
+        if (!conversationId && !pendingId && pendingIds.length === 0) {
+          outcome = {
+            ok: false,
+            held: [],
+            detail:
+              "conversation_id or pending_id/pending_ids is required to hold pending completions",
+          };
+        } else {
+          const held = holdPendingCompletions(host.manager.stateDir, {
+            conversationId,
+            id: pendingId,
+            ids: pendingIds,
+          });
+          outcome = {
+            ok: true,
+            held: pendingCompletionSummary(held),
+            detail: held.length ? "held" : "no pending completions",
+          };
+        }
       } else {
         // Never clear every conversation's inbox: without a conversation
         // the caller must name explicit ids.

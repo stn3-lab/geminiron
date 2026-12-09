@@ -231,6 +231,10 @@ export interface MonitorSettings {
   language: "auto" | "zh" | "en";
   developer_tools_enabled: boolean;
   sidebar_title_status: boolean;
+  /** Plan A: `auto_after_grace` (default) or strict `manual`. */
+  interjected_wake_mode: "auto_after_grace" | "manual";
+  /** Quiet grace window, integer seconds 0..300. */
+  interjected_wake_grace_sec: number;
 }
 
 export interface GeminiUsageWindow {

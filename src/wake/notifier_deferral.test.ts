@@ -301,6 +301,7 @@ async function runWake(
   const sends: string[] = [];
   try {
     const result = await runNotifierTick({
+      verifyDelivery: false,
     resolveTarget: testTarget,
       stateDir,
       appDataDir,

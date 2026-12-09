@@ -459,6 +459,7 @@ test("the notifier records a wake token before delivery and a failed delivery re
     // by the target's PreInvocation hook.
     let tokenDuringDelivery = false;
     const sent = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
       stateDir: fixture.state,
       appDataDir,
@@ -486,6 +487,7 @@ test("the notifier records a wake token before delivery and a failed delivery re
       }),
     );
     const failed = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
       stateDir: fixture.state,
       appDataDir,

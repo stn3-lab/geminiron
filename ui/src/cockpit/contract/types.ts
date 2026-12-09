@@ -96,6 +96,13 @@ export interface CockpitSession {
   recentSessions: CockpitRecentSession[];
 }
 
+export type CockpitPendingAutoReturnStatus =
+  | "counting_down"
+  | "waiting_idle"
+  | "manual_held"
+  | "manual_mode"
+  | "manual_topic_switched";
+
 export interface CockpitPendingCompletion {
   id: string;
   jobId: string;
@@ -103,6 +110,14 @@ export interface CockpitPendingCompletion {
   executor: string;
   completedAt: number | null;
   wakeDeferredAt: number | null;
+  /** Plan A auto-return state (older payloads omit it → manual confirmation). */
+  autoReturnStatus?: CockpitPendingAutoReturnStatus;
+  /** Epoch milliseconds when the quiet countdown expires. */
+  autoReturnAt?: number | null;
+  /** Configured quiet grace window, echoed for accurate copy. */
+  graceSec?: number;
+  holdManual?: boolean;
+  holdReason?: "user_held" | "topic_switched" | "manual_mode" | null;
 }
 
 export interface CockpitAttention {
@@ -348,6 +363,10 @@ export interface CockpitUiSettings {
   developerToolsEnabled: boolean;
   /** Live job-status prefix on left-sidebar conversation titles; default true. */
   sidebarTitleStatus: boolean;
+  /** Plan A interjected-completion policy (optional for older payloads). */
+  interjectedWakeMode?: "auto_after_grace" | "manual";
+  /** Quiet grace window in seconds (0..300). */
+  interjectedWakeGraceSec?: number;
   /** Explicit read-only env overrides, so settings controls can lock visibly. */
   envOverrides: CockpitEnvOverrides;
 }
@@ -455,6 +474,8 @@ export interface CockpitAdapter {
   /** Forward deferred completions to the brain / dismiss them (0-Token actions). */
   reportPending?(ids: readonly string[]): Promise<void>;
   dismissPending?(ids: readonly string[]): Promise<void>;
+  /** Pause auto-return; the entries stay in the inbox as manual cards. */
+  holdPending?(ids: readonly string[]): Promise<void>;
   openFileDiff?(path: string): Promise<void>;
   /** Open a changed file in the host's native auxiliary pane. */
   openFile?(path: string, cwd?: string | null): Promise<void>;

@@ -58,6 +58,21 @@ export const UNIFIED_SETTINGS_SCHEMA_PROPERTIES = {
     description:
       "Show live job-status prefixes (⚡/🔴/🔔) on left-sidebar conversation titles.",
   },
+  interjected_wake_mode: {
+    type: "string",
+    enum: ["auto_after_grace", "manual"],
+    default: "auto_after_grace",
+    description:
+      "How normal completions are returned after a user interjection: auto-report after a quiet idle window (Plan A), or always wait for manual confirmation.",
+  },
+  interjected_wake_grace_sec: {
+    type: "integer",
+    minimum: 0,
+    maximum: 300,
+    default: 15,
+    description:
+      "Quiet grace window in seconds for interjected completions (0..300, integer).",
+  },
   reset: {
     type: "boolean",
     default: false,

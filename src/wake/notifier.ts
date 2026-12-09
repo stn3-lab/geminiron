@@ -45,7 +45,13 @@ import { inferOutcomeFromLog, logQuietSec, readLogTail } from "../telemetry/outc
 import {
   addPendingCompletion,
   confirmPendingCompletions,
+  conversationTopicSwitched,
+  latestConversationFinishedMs,
   listPendingCompletions,
+  patchPendingCompletions,
+  readConversationJobs,
+  readPendingCompletions,
+  type ConversationJobMeta,
   type PendingCompletion,
 } from "./pending_completions";
 import { syncSidebarTitleForConversation } from "../cockpit/sidebar_title";
@@ -57,7 +63,15 @@ import {
 import {
   beginWakeInflight,
   cancelWakeInflight,
+  claimWakeInflight,
 } from "../shared/panel_session";
+import { readUnifiedSettings, type InterjectedWakeMode } from "../shared/settings";
+import {
+  BRAIN_HOOK_FRESH_SEC,
+  queryConversationRunState,
+  readBrainHookState,
+  readTranscriptTail,
+} from "../cockpit/brain_state";
 
 type Dict = Record<string, any>;
 
@@ -178,6 +192,8 @@ export interface JobSnapshot {
   worktree_branch: string | null;
   batch_id: string | null;
   origin_conversation_id: string | null;
+  /** Dispatch timestamp (epoch seconds); absent on legacy/synthetic snapshots. */
+  created_at?: number;
   notified_at: number | null;
   pid?: number | null;
   finished_at?: number | null;
@@ -218,6 +234,7 @@ export function readJobSnapshot(jobDir: string): JobSnapshot | null {
       typeof meta.origin_conversation_id === "string" && meta.origin_conversation_id
         ? meta.origin_conversation_id
         : null,
+    created_at: typeof meta.created_at === "number" ? meta.created_at : 0,
     notified_at: notified,
     pid: Number.isInteger(meta.pid) ? Number(meta.pid) : null,
     finished_at: typeof meta.finished_at === "number" ? meta.finished_at : null,
@@ -694,9 +711,16 @@ function deferCompletion(
   job: JobSnapshot,
   message: string,
   nowSec: number,
+  options: {
+    mode: InterjectedWakeMode;
+    anchor: WakeAnchor | null;
+    jobs: readonly ConversationJobMeta[];
+  },
 ): PendingCompletion | null {
   try {
     const summary = readSummary(jobDir);
+    const baselineTurns = job.wake_anchor?.user_turns ?? null;
+    const baselineTs = job.wake_anchor?.last_user_ts ?? null;
     const item: PendingCompletion = {
       id: job.job_id,
       job_id: job.job_id,
@@ -711,8 +735,28 @@ function deferCompletion(
       wake_deferred_reason: "user_moved_on",
       confirmed_at: null,
       confirmed_by: null,
+      hold_manual: false,
+      hold_reason: null,
+      auto_return_at: null,
+      last_user_turn_count: options.anchor?.user_turns ?? baselineTurns,
+      last_user_ts: options.anchor?.last_user_ts ?? baselineTs,
+      auto_return_attempts: 0,
     };
     if (!item.conversation_id) return null;
+    // A newer, unrelated batch dispatched after this job (and after the
+    // interjection) means the user switched topics: keep the completion for
+    // an explicit manual report instead of auto-returning it later.
+    const switched = conversationTopicSwitched(options.jobs, item, {
+      itemDispatchedAtMs:
+        typeof job.created_at === "number" && job.created_at > 0
+          ? job.created_at * 1000
+          : null,
+    });
+    if (options.mode === "manual" || switched) {
+      item.hold_manual = true;
+      item.hold_reason = switched ? "topic_switched" : "manual_mode";
+      item.auto_return_at = null;
+    }
     const stored = addPendingCompletion(stateDir, item);
     // Explicit lifecycle trigger (the pending module's change listener is the
     // hard guarantee; this keeps the transition obvious at the call site).
@@ -981,6 +1025,15 @@ export interface NotifierOptions {
   isPidAlive?: (pid: number) => boolean;
   lockOwnerResolver?: (lockFile: string) => number | number[] | null;
   now?: () => number;
+  /** Read-only settings override used only by tests. */
+  interjectedWakeMode?: InterjectedWakeMode;
+  interjectedWakeGraceSec?: number;
+  /** Test/async override for the LS RPC run-state probe. */
+  brainRpcResult?: boolean | null;
+  /** Injectable deferral stamp writer (tests simulate a transient failure). */
+  deferStamp?: (jobDir: string, nowSec: number, reason?: string) => boolean;
+  pluginRoot?: string;
+  env?: Record<string, string | undefined>;
   log?: (line: string) => void;
 }
 
@@ -999,6 +1052,8 @@ export interface NotifierTickResult {
     verification?: string;
   }>;
   skipped: Array<{ job_id: string; reason: string }>;
+  /** Plan A auto-return pass summary (present on every tick). */
+  auto_return?: AutoReturnTickResult;
 }
 
 function listJobDirs(stateDir: string): string[] {
@@ -1266,15 +1321,9 @@ export async function verifyWakeDelivery(options: {
   const dbState =
     options.baseline.db.state ??
     (options.baseline.db.available ? "available" : "absent");
-  if (dbState === "absent") {
-    // Synthetic environments have no AGY database at all. Keep the explicit
-    // exit-code behavior, but still prefer a real marker when one is present.
-    return {
-      verified: true,
-      reason: markerSeen() ? "marker_observed" : "no_db_baseline",
-      waited_ms: Date.now() - started,
-    };
-  }
+  // A missing DB is NOT proof of delivery. The explicit `verifyDelivery:false`
+  // opt-out above is the only way to skip verification; otherwise a real
+  // `[wake:...]` marker or a transcript/step advance is required.
 
   const timeoutMs = Math.max(0, options.timeoutMs ?? WAKE_VERIFY_TIMEOUT_MS);
   const pollMs = Math.max(1, options.pollMs ?? WAKE_VERIFY_POLL_MS);
@@ -1288,13 +1337,16 @@ export async function verifyWakeDelivery(options: {
       return { verified: true, reason: "step_head_advanced", waited_ms: Date.now() - started };
     }
     if (
-      dbState === "unreadable" &&
+      dbState !== "available" &&
       head.transcript.available &&
       conversationHeadAdvanced(options.baseline, head)
     ) {
       return {
         verified: true,
-        reason: "transcript_advanced_after_unreadable_db",
+        reason:
+          dbState === "unreadable"
+            ? "transcript_advanced_after_unreadable_db"
+            : "transcript_advanced_after_absent_db",
         waited_ms: Date.now() - started,
       };
     }
@@ -1307,7 +1359,9 @@ export async function verifyWakeDelivery(options: {
         reason:
           dbState === "unreadable"
             ? "db_unreadable_no_advance_or_marker"
-            : `no_step_advance_or_marker (db steps=${lastHead.db.stepCount})`,
+            : dbState === "absent"
+              ? "db_absent_no_marker_or_transcript_advance"
+              : `no_step_advance_or_marker (db steps=${lastHead.db.stepCount})`,
         waited_ms: Date.now() - started,
       };
     }
@@ -1325,6 +1379,29 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
   const coalesceSec = options.wakeCoalesceSec ?? DEFAULT_WAKE_COALESCE_SEC;
   const nowSec = options.now ? options.now() : Date.now() / 1000;
   const result: NotifierTickResult = { sent: [], skipped: [] };
+  // Read settings on every tick: changing the interjected wake policy in the
+  // Side Panel must apply without restarting the notifier.
+  let unifiedSettings;
+  try {
+    unifiedSettings = readUnifiedSettings(stateDir, {
+      env: options.env ?? process.env,
+      pluginRoot: options.pluginRoot,
+    });
+  } catch {
+    unifiedSettings = readUnifiedSettings(stateDir, { env: {}, pluginRoot: options.pluginRoot });
+  }
+  const interjectedWakeMode: InterjectedWakeMode =
+    options.interjectedWakeMode ?? unifiedSettings.interjected_wake_mode;
+  const stampDeferred = options.deferStamp ?? markWakeDeferred;
+  // Cache per-conversation job metas for topic-switch detection inside one tick.
+  const conversationJobs = new Map<string, ConversationJobMeta[]>();
+  const jobsForConversation = (conversationId: string): ConversationJobMeta[] => {
+    const cached = conversationJobs.get(conversationId);
+    if (cached) return cached;
+    const jobs = readConversationJobs(stateDir, conversationId);
+    conversationJobs.set(conversationId, jobs);
+    return jobs;
+  };
   const readHead = (conversationId: string): ConversationStepHead =>
     options.readStepHead?.(conversationId, { agyDataDir: appDataDir }) ??
     readConversationStepHead(conversationId, { agyDataDir: appDataDir });
@@ -1382,7 +1459,9 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
 
     // The user may have sent a new message while the job was running. Waking
     // the brain then would fold the completion into the new topic's turn, so
-    // the summary goes to the inbox and the cockpit asks for explicit action.
+    // the summary goes to the inbox first. Plan A then returns it automatically
+    // after a quiet grace window (or keeps it manual when the user switched to
+    // a newer unrelated batch or configured `manual` mode).
     //
     // Failures/timeouts are the exception: silently deferring them would leave
     // a red job hanging with nobody handling it, so they always proceed to the
@@ -1399,22 +1478,54 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
         continue;
       }
       let deferred = false;
+      let skipReason = "deferral failed";
       try {
-        const summary = readSummary(jobDir);
-        const message = buildNotification([{ ...job, summary }], {
-          maxChars: options.maxMessageChars,
-        });
-        deferred =
-          deferCompletion(stateDir, jobDir, job, message, nowSec) !== null;
-        if (deferred) {
-          markWakeDeferred(jobDir, nowSec, "user_moved_on");
+        // Another process may have notified this job after our initial scan
+        // but before we acquired the lock. Re-read under the lock so a second
+        // deferral can never overwrite an existing held inbox entry.
+        const lockedJob = readJobSnapshot(jobDir);
+        if (!lockedJob || lockedJob.notified_at !== null) {
+          skipReason = "already notified; deferral skipped";
+        } else {
+          const summary = readSummary(jobDir);
+          const message = buildNotification([{ ...lockedJob, summary }], {
+            maxChars: options.maxMessageChars,
+          });
+          const stored = deferCompletion(
+            stateDir,
+            jobDir,
+            lockedJob,
+            message,
+            nowSec,
+            {
+              mode: interjectedWakeMode,
+              anchor: currentAnchor,
+              jobs: jobsForConversation(
+                lockedJob.origin_conversation_id ?? job.origin_conversation_id ?? "",
+              ),
+            },
+          );
+          if (stored) {
+            if (stampDeferred(jobDir, nowSec, "user_moved_on")) {
+              deferred = true;
+            } else {
+              // Leave the unconfirmed item in place. `addPendingCompletion`
+              // dedupes by job_id and preserves hold/auto-return state, so the
+              // next tick can retry the stamp without hiding the card or
+              // overriding a user hold.
+              skipReason = "deferral stamp failed; retrying next tick";
+              options.log?.(
+                `[geminiron] could not stamp deferral for ${lockedJob.job_id}; retrying next tick`,
+              );
+            }
+          }
         }
       } finally {
         releaseLock(lock);
       }
       result.skipped.push({
         job_id: job.job_id,
-        reason: deferred ? "user_moved_on; deferred to inbox" : "deferral failed",
+        reason: deferred ? "user_moved_on; deferred to inbox" : skipReason,
       });
       continue;
     }
@@ -1759,6 +1870,560 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
     }
   }
 
+  // Plan A: drive unconfirmed completions toward a quiet-idle auto-return.
+  // Runs after the scan so siblings completing in this tick land in the same
+  // inbox wave, and concurrently across conversations so one merge/verification
+  // can never block another window.
+  try {
+    result.auto_return = await runAutoReturnTick({
+      ...options,
+      stateDir,
+      appDataDir,
+      daemonDir,
+      presenceDir,
+    });
+  } catch (error) {
+    options.log?.(
+      `[geminiron] auto-return pass failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  return result;
+}
+
+function stopVerdict(
+  conversationId: string,
+  stateDir: string,
+): { fullyIdle: boolean; at: number } | null {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(conversationIdlePath(conversationId, stateDir), "utf8"),
+    );
+    if (!isDict(raw) || typeof raw.at !== "number") return null;
+    return { fullyIdle: raw.fully_idle === true, at: raw.at };
+  } catch {
+    return null;
+  }
+}
+
+function transcriptActivityMs(transcriptPath: string | null | undefined): number {
+  if (!transcriptPath) return 0;
+  try {
+    return fs.statSync(transcriptPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+interface QuietVerdict {
+  idle: boolean;
+  /** Epoch ms of the post-interjection idle proof that anchors the grace. */
+  idleAtMs: number;
+  reason: string;
+}
+
+/**
+ * Decide whether the conversation is quiet *after* the user's interjection.
+ *
+ * A stale `fully_idle` Stop that predates the interjection proves nothing: the
+ * brain was idle before the new turn, not after it. We therefore require a
+ * post-interjection Stop (or an explicit RPC-idle + non-pending transcript
+ * proof), and fail closed to `waiting_idle` otherwise. The returned
+ * `idleAtMs` anchors the grace countdown so it can never start before the
+ * interjection ended.
+ */
+async function conversationQuietNow(
+  conversationId: string,
+  transcriptPath: string | null | undefined,
+  nowSec: number,
+  stateDir: string,
+  options: {
+    latestUserTurnMs: number;
+    appDataDir: string;
+    env?: Record<string, string | undefined>;
+    brainRpcResult?: boolean | null;
+  },
+): Promise<QuietVerdict> {
+  const latestUserTurnMs = Number.isFinite(options.latestUserTurnMs)
+    ? Math.max(0, options.latestUserTurnMs)
+    : 0;
+  const hook = readBrainHookState(stateDir, conversationId);
+  const hookFresh =
+    hook !== null && nowSec - hook.updated_at <= BRAIN_HOOK_FRESH_SEC;
+  const stop = stopVerdict(conversationId, stateDir);
+  const tail = transcriptPath
+    ? readTranscriptTail(transcriptPath, nowSec)
+    : null;
+  let rpcResult: boolean | null = null;
+  if (options.brainRpcResult !== undefined) {
+    rpcResult = options.brainRpcResult;
+  } else {
+    try {
+      rpcResult = await queryConversationRunState(conversationId, {
+        env: options.env ?? process.env,
+        antigravityDir: options.appDataDir,
+        stateDir,
+      });
+    } catch {
+      rpcResult = null;
+    }
+  }
+  // RPC says the brain is running: fail closed, even if an older Stop says
+  // idle. The reverse (RPC idle) is only accepted with clean transcript proof.
+  if (rpcResult === true) {
+    return { idle: false, idleAtMs: 0, reason: "ls_rpc_running" };
+  }
+
+  const stopMs = stop ? stop.at * 1000 : 0;
+  const stopIsPostInterjection =
+    stop !== null &&
+    nowSec - stop.at <= DEFAULT_STOP_MAX_AGE_SEC &&
+    nowSec >= stop.at - 5 &&
+    stopMs + 1000 >= latestUserTurnMs;
+  if (stopIsPostInterjection) {
+    if (!stop.fullyIdle) {
+      return { idle: false, idleAtMs: 0, reason: "stop_busy" };
+    }
+    if (
+      hookFresh &&
+      hook.status === "running" &&
+      hook.updated_at * 1000 > stopMs + 1000
+    ) {
+      return { idle: false, idleAtMs: 0, reason: "brain_hook_running" };
+    }
+    if (tail && tail.pending && tail.mtime * 1000 > stopMs + 1000) {
+      return { idle: false, idleAtMs: 0, reason: "transcript_pending_after_stop" };
+    }
+    return {
+      idle: true,
+      idleAtMs: Math.max(stopMs, latestUserTurnMs),
+      reason: "post_interjection_stop_idle",
+    };
+  }
+
+  if (hookFresh && hook.status === "running") {
+    return { idle: false, idleAtMs: 0, reason: "brain_hook_running" };
+  }
+  // RPC-idle is authoritative when the transcript is no longer waiting on a
+  // model/tool result and has advanced past the interjection.
+  if (
+    rpcResult === false &&
+    tail !== null &&
+    !tail.pending &&
+    tail.mtime * 1000 >= latestUserTurnMs
+  ) {
+    return {
+      idle: true,
+      // The observation time is the only trustworthy post-interjection idle
+      // timestamp when no Stop hook exists; never anchor to an older mtime.
+      idleAtMs: Math.max(nowSec * 1000, latestUserTurnMs),
+      reason: "rpc_idle_transcript_settled",
+    };
+  }
+  return {
+    idle: false,
+    idleAtMs: 0,
+    reason: stop
+      ? "no_post_interjection_idle_proof"
+      : "no_reliable_idle_proof",
+  };
+}
+
+export interface AutoReturnTickResult {
+  reported: Array<{ conversation_id: string; ids: string[]; detail: string }>;
+  skipped: Array<{ conversation_id: string; ids: string[]; reason: string }>;
+}
+
+/**
+ * Plan A: return deferred completions once the main brain has been quiet.
+ *
+ * One pass per conversation, concurrent across independent conversations. It
+ * deliberately reuses `reportPendingCompletions` so owner-aware LS routing,
+ * merged summaries, `[wake:...]` verification and CSRF scrubbing stay in one
+ * place. Pending entries are only confirmed after verified delivery.
+ */
+export async function runAutoReturnTick(
+  options: NotifierOptions = {},
+): Promise<AutoReturnTickResult> {
+  const stateDir = options.stateDir ?? resolveStateDir();
+  const appDataDir = options.appDataDir ?? path.join(os.homedir(), ".gemini", "antigravity");
+  const nowSec = options.now ? options.now() : Date.now() / 1000;
+  const nowMs = nowSec * 1000;
+  const result: AutoReturnTickResult = { reported: [], skipped: [] };
+  let settings;
+  try {
+    settings = readUnifiedSettings(stateDir, {
+      env: options.env ?? process.env,
+      pluginRoot: options.pluginRoot,
+    });
+  } catch {
+    settings = readUnifiedSettings(stateDir, { env: {}, pluginRoot: options.pluginRoot });
+  }
+  const mode: InterjectedWakeMode =
+    options.interjectedWakeMode ?? settings.interjected_wake_mode;
+  const graceSec =
+    options.interjectedWakeGraceSec ?? settings.interjected_wake_grace_sec;
+  const graceMs = Math.max(0, Math.min(300, Math.trunc(graceSec))) * 1000;
+
+  const groups = new Map<string, PendingCompletion[]>();
+  for (const item of readPendingCompletions(stateDir)) {
+    if (item.confirmed_at !== null) continue;
+    const conversationId = item.conversation_id;
+    if (!conversationId) continue;
+    const list = groups.get(conversationId) ?? [];
+    list.push(item);
+    groups.set(conversationId, list);
+  }
+  if (groups.size === 0) return result;
+
+  const processGroup = async (
+    conversationId: string,
+    initialItems: PendingCompletion[],
+  ): Promise<void> => {
+    let items = initialItems;
+    const patchItem = (
+      item: PendingCompletion,
+      patch: Parameters<typeof patchPendingCompletions>[2],
+    ): PendingCompletion => {
+      const [updated] = patchPendingCompletions(
+        stateDir,
+        { conversationId, ids: [item.id] },
+        patch,
+      );
+      return updated ?? { ...item, ...patch };
+    };
+
+    if (mode === "manual") {
+      const converted: string[] = [];
+      for (const item of items) {
+        if (item.hold_manual === true && item.auto_return_at == null) continue;
+        const held = patchItem(item, {
+          hold_manual: true,
+          hold_reason:
+            item.hold_reason === "topic_switched"
+              ? "topic_switched"
+              : item.hold_reason === "user_held"
+                ? "user_held"
+                : "manual_mode",
+          auto_return_at: null,
+          auto_return_retry_after: null,
+        });
+        items = items.map((entry) => (entry.id === held.id ? held : entry));
+        converted.push(item.id);
+      }
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: converted.length > 0 ? converted : items.map((item) => item.id),
+        reason: "interjected wake mode is manual",
+      });
+      return;
+    }
+
+    // A newer unrelated batch supersedes auto-return: keep it visible as a
+    // manual topic-switch card instead of injecting it into the new topic.
+    const jobs = readConversationJobs(stateDir, conversationId);
+    const switchedIds: string[] = [];
+    for (const item of items) {
+      if (item.hold_manual === true) continue;
+      if (!conversationTopicSwitched(jobs, item)) {
+        continue;
+      }
+      const held = patchItem(item, {
+        hold_manual: true,
+        hold_reason: "topic_switched",
+        auto_return_at: null,
+        auto_return_retry_after: null,
+      });
+      items = items.map((entry) => (entry.id === held.id ? held : entry));
+      switchedIds.push(item.id);
+    }
+    if (switchedIds.length > 0) {
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: switchedIds,
+        reason: "topic switched; held for manual confirmation",
+      });
+    }
+
+    let eligible = items.filter((item) => item.hold_manual !== true);
+    if (eligible.length === 0) {
+      if (switchedIds.length === 0) {
+        result.skipped.push({
+          conversation_id: conversationId,
+          ids: items.map((item) => item.id),
+          reason: "held for manual confirmation",
+        });
+      }
+      return;
+    }
+
+    const transcriptPath = conversationTranscriptPath(conversationId, appDataDir);
+    const anchor = readWakeAnchor(conversationId, { appDataDir, nowSec });
+    // The user may keep talking while the completion waits. Any new user turn
+    // restarts the quiet window only *after* the brain answers and goes idle.
+    const spokeAgain = eligible.filter((item) => {
+      if (!anchor || anchor.reliable === false) return false;
+      if (
+        typeof item.last_user_turn_count === "number" &&
+        anchor.user_turns > item.last_user_turn_count
+      ) {
+        return true;
+      }
+      return (
+        typeof item.last_user_ts === "number" &&
+        typeof anchor.last_user_ts === "number" &&
+        anchor.last_user_ts > item.last_user_ts + 0.001
+      );
+    });
+    if (spokeAgain.length > 0) {
+      for (const item of spokeAgain) {
+        const updated = patchItem(item, {
+          last_user_turn_count: anchor?.user_turns ?? item.last_user_turn_count ?? null,
+          last_user_ts: anchor?.last_user_ts ?? item.last_user_ts ?? null,
+          auto_return_at: null,
+          auto_return_retry_after: null,
+        });
+        items = items.map((entry) => (entry.id === updated.id ? updated : entry));
+      }
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: spokeAgain.map((item) => item.id),
+        reason: "user spoke again; waiting for idle",
+      });
+      return;
+    }
+
+    const userTurnTimes = [
+      typeof anchor?.last_user_ts === "number" ? anchor.last_user_ts * 1000 : 0,
+      ...eligible.map((item) =>
+        typeof item.last_user_ts === "number" ? item.last_user_ts * 1000 : 0,
+      ),
+    ].filter((value) => value > 0);
+    // Only a real user timestamp is an interjection watermark. Legacy items
+    // without one fall back to the deferral so they still fail closed rather
+    // than trusting an arbitrarily old Stop.
+    const latestUserTurnMs =
+      userTurnTimes.length > 0
+        ? Math.max(...userTurnTimes)
+        : Math.max(
+            0,
+            ...eligible.map((item) =>
+              Number.isFinite(item.wake_deferred_at) && item.wake_deferred_at > 0
+                ? item.wake_deferred_at * 1000
+                : 0,
+            ),
+          );
+    const quiet = await conversationQuietNow(
+      conversationId,
+      transcriptPath,
+      nowSec,
+      stateDir,
+      {
+        latestUserTurnMs,
+        appDataDir,
+        env: options.env,
+        brainRpcResult: options.brainRpcResult,
+      },
+    );
+    if (!quiet.idle) {
+      const cleared: string[] = [];
+      for (const item of eligible) {
+        if (item.auto_return_at == null && item.auto_return_retry_after == null) continue;
+        const updated = patchItem(item, { auto_return_at: null });
+        items = items.map((entry) => (entry.id === updated.id ? updated : entry));
+        cleared.push(item.id);
+      }
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: eligible.map((item) => item.id),
+        reason:
+          cleared.length > 0
+            ? `conversation busy (${quiet.reason}); countdown deferred`
+            : `conversation busy (${quiet.reason})`,
+      });
+      return;
+    }
+
+    const retryAfterMs = Math.max(
+      0,
+      ...eligible.map((item) =>
+        typeof item.auto_return_retry_after === "number"
+          ? item.auto_return_retry_after
+          : 0,
+      ),
+    );
+    if (retryAfterMs > nowMs) {
+      for (const item of eligible) {
+        const updated = patchItem(item, { auto_return_at: retryAfterMs });
+        items = items.map((entry) => (entry.id === updated.id ? updated : entry));
+      }
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: eligible.map((item) => item.id),
+        reason: `delivery retry backoff (${Math.ceil((retryAfterMs - nowMs) / 1000)}s)`,
+      });
+      return;
+    }
+
+    // Anchor the quiet grace to the *post-interjection idle proof*, never to a
+    // stale pre-interjection Stop. The latest completion is a separate floor.
+    const latestDeferredMs = Math.max(
+      0,
+      ...items.map((item) => item.wake_deferred_at * 1000),
+      ...items.map((item) => item.created_at * 1000),
+      latestConversationFinishedMs(jobs),
+    );
+    const activityMs = Math.max(
+      quiet.idleAtMs,
+      transcriptActivityMs(transcriptPath),
+      latestConversationFinishedMs(jobs),
+      ...eligible.map((item) =>
+        Number.isFinite(item.wake_deferred_at) && item.wake_deferred_at > 0
+          ? item.wake_deferred_at * 1000
+          : 0,
+      ),
+    );
+    const targetMs =
+      graceMs === 0
+        ? nowMs
+        : Math.max((activityMs > 0 ? activityMs : latestDeferredMs) + graceMs, latestDeferredMs);
+    const effectiveTargetMs = Math.max(targetMs, retryAfterMs);
+
+    if (nowMs < effectiveTargetMs) {
+      for (const item of eligible) {
+        const updated = patchItem(item, {
+          auto_return_at: effectiveTargetMs,
+          auto_return_retry_after: null,
+          last_user_turn_count: anchor?.user_turns ?? item.last_user_turn_count ?? null,
+          last_user_ts: anchor?.last_user_ts ?? item.last_user_ts ?? null,
+        });
+        items = items.map((entry) => (entry.id === updated.id ? updated : entry));
+      }
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: eligible.map((item) => item.id),
+        reason: `auto-return in ${Math.ceil((effectiveTargetMs - nowMs) / 1000)}s`,
+      });
+      return;
+    }
+
+    // Re-read immediately before delivery: a user click on 暂不汇报 must win
+    // even if it arrived while this tick was computing the countdown.
+    const autoIds = new Set(eligible.map((item) => item.id));
+    const deliveredItems = listPendingCompletions(stateDir, conversationId).filter(
+      (item) => autoIds.has(item.id) && item.hold_manual !== true,
+    );
+    if (deliveredItems.length === 0) {
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids: [...autoIds],
+        reason: "auto-return items were held or dismissed before delivery",
+      });
+      return;
+    }
+    const ids = deliveredItems.map((item) => item.id);
+    const delivered = await reportPendingCompletions({
+      stateDir,
+      conversationId,
+      ids,
+      nowSec,
+      appDataDir,
+      daemonDir: options.daemonDir,
+      presenceDir: options.presenceDir,
+      env: options.env,
+      onlyUnheld: true,
+      deliver: options.deliver,
+      resolveTarget: options.resolveTarget,
+      verifyDelivery: options.verifyDelivery,
+      verifyTimeoutMs: options.verifyTimeoutMs,
+      verifyPollMs: options.verifyPollMs,
+      readStepHead: options.readStepHead,
+      isPidAlive: options.isPidAlive,
+      lockOwnerResolver: options.lockOwnerResolver,
+    });
+    if (delivered.ok) {
+      if (delivered.reported.length > 0) {
+        result.reported.push({
+          conversation_id: conversationId,
+          ids: delivered.reported.map((item) => item.id),
+          detail: delivered.detail,
+        });
+      } else {
+        result.skipped.push({
+          conversation_id: conversationId,
+          ids,
+          reason: "delivery completed but every item was held meanwhile",
+        });
+      }
+      return;
+    }
+    if (delivered.busy === true) {
+      result.skipped.push({
+        conversation_id: conversationId,
+        ids,
+        reason: "wake already in flight",
+      });
+      return;
+    }
+    // Never confirm on failure. Back off within the bounded wake-attempt cap;
+    // at the cap the item becomes a plain manual card instead of looping.
+    const stillEligible = listPendingCompletions(stateDir, conversationId).filter(
+      (item) => ids.includes(item.id) && item.hold_manual !== true,
+    );
+    for (const item of stillEligible) {
+      const attempts = (item.auto_return_attempts ?? 0) + 1;
+      const exhausted = attempts >= MAX_WAKE_ATTEMPTS;
+      const retryAfter = nowMs + wakeRetryDelaySec(attempts) * 1000;
+      const updated = patchItem(
+        item,
+        exhausted
+          ? {
+              hold_manual: true,
+              hold_reason: null,
+              auto_return_at: null,
+              auto_return_retry_after: null,
+              auto_return_attempts: attempts,
+            }
+          : {
+              auto_return_at: retryAfter,
+              auto_return_retry_after: retryAfter,
+              auto_return_attempts: attempts,
+            },
+      );
+      items = items.map((entry) => (entry.id === updated.id ? updated : entry));
+    }
+    result.skipped.push({
+      conversation_id: conversationId,
+      ids: stillEligible.length > 0 ? stillEligible.map((item) => item.id) : ids,
+      reason: `auto-return delivery failed: ${delivered.detail}`,
+    });
+  };
+
+  const groupsList = [...groups.entries()];
+  const CONCURRENCY = 4;
+  for (let index = 0; index < groupsList.length; index += CONCURRENCY) {
+    const chunk = groupsList.slice(index, index + CONCURRENCY);
+    const settled = await Promise.allSettled(
+      chunk.map(([conversationId, items]) => processGroup(conversationId, items)),
+    );
+    for (let offset = 0; offset < settled.length; offset += 1) {
+      const outcome = settled[offset];
+      if (outcome.status === "rejected") {
+        const conversationId = chunk[offset]?.[0] ?? "unknown";
+        result.skipped.push({
+          conversation_id: conversationId,
+          ids: (chunk[offset]?.[1] ?? []).map((item) => item.id),
+          reason: `auto-return error: ${
+            outcome.reason instanceof Error
+              ? outcome.reason.message
+              : String(outcome.reason)
+          }`,
+        });
+      }
+    }
+  }
   return result;
 }
 
@@ -1784,10 +2449,23 @@ export async function reportPendingCompletions(options: {
   appDataDir?: string;
   daemonDir?: string;
   presenceDir?: string;
+  env?: Record<string, string | undefined>;
   resolveTarget?: WakeTargetResolver;
   isPidAlive?: (pid: number) => boolean;
   lockOwnerResolver?: (lockFile: string) => number | number[] | null;
-}): Promise<{ ok: boolean; reported: PendingCompletion[]; detail: string }> {
+  verifyDelivery?: boolean;
+  verifyTimeoutMs?: number;
+  verifyPollMs?: number;
+  readStepHead?: NotifierOptions["readStepHead"];
+  /** Auto-return path: never deliver/confirm an item the user just held. */
+  onlyUnheld?: boolean;
+}): Promise<{
+  ok: boolean;
+  reported: PendingCompletion[];
+  detail: string;
+  /** True when another wake already owned this conversation's lease. */
+  busy?: boolean;
+}> {
   const conversationId = options.conversationId;
   if (!conversationId) {
     return { ok: false, reported: [], detail: "no active conversation" };
@@ -1807,21 +2485,23 @@ export async function reportPendingCompletions(options: {
         targetIds.has(item.job_id),
     );
   }
+  if (options.onlyUnheld === true) {
+    items = items.filter((item) => item.hold_manual !== true);
+  }
   if (items.length === 0) {
     return { ok: true, reported: [], detail: "no pending completions" };
   }
   // Freeze the exact batch that goes into this delivery. Confirming the whole
   // conversation afterwards would also erase completions that landed while the
   // wake-up was being sent.
-  const deliveredIds = items.map((item) => item.id);
-  const message = items
-    .map((item) => item.message)
-    .filter(Boolean)
-    .join("\n\n");
+  let deliveredIds = items.map((item) => item.id);
   const appDataDir =
     options.appDataDir ?? path.join(os.homedir(), ".gemini", "antigravity");
   const daemonDir = options.daemonDir ?? path.join(appDataDir, "daemon");
   const presenceDir = options.presenceDir ?? path.join(appDataDir, "presence");
+  const env = options.env ?? process.env;
+  const scrub = (value: string, extra: Array<string | null | undefined> = []): string =>
+    scrubWakeDetail(value, [env.ANTIGRAVITY_CSRF_TOKEN, process.env.ANTIGRAVITY_CSRF_TOKEN, ...extra]);
   let resolution: HubTargetResolution;
   try {
     resolution = options.resolveTarget
@@ -1832,7 +2512,7 @@ export async function reportPendingCompletions(options: {
           daemonDir,
           presenceDir,
           originLs: captureOriginLs({
-            env: process.env,
+            env,
             conversationId,
             daemonDir,
             agyDataDir: appDataDir,
@@ -1845,7 +2525,7 @@ export async function reportPendingCompletions(options: {
     return {
       ok: false,
       reported: [],
-      detail: error instanceof Error ? error.message : String(error),
+      detail: scrub(error instanceof Error ? error.message : String(error)),
     };
   }
   if (!resolution.hub) {
@@ -1859,28 +2539,124 @@ export async function reportPendingCompletions(options: {
     options.deliver ??
     ((conversation: string, text: string, hub?: LsHubInfo | null) =>
       sendWake(conversation, text, { hub }));
-  // Same pre-delivery marker as the background wake path: the target's
-  // PreInvocation hook must not treat this injected prompt as human activity.
-  const wakeToken = beginWakeInflight(options.stateDir, conversationId);
+  const nowSec = options.nowSec ?? Date.now() / 1000;
+  // Atomically claim this conversation's wake lease BEFORE sending. The
+  // loser of a manual-report vs auto-return race aborts without a duplicate.
+  // The same marker also tells the target's PreInvocation hook that this is
+  // an injected wake, not human activity.
+  const claim = claimWakeInflight(options.stateDir, conversationId, nowSec);
+  if (!claim.claimed) {
+    return {
+      ok: false,
+      reported: [],
+      detail:
+        claim.reason === "busy"
+          ? "wake already in flight for this conversation"
+          : "invalid wake claim",
+      busy: claim.reason === "busy",
+    };
+  }
+  const inflightToken = claim.token;
+  // Last possible re-read: a 暂不汇报 click that landed while this path was
+  // resolving the owner hub must remove that item from the delivery.
+  if (options.onlyUnheld === true) {
+    const initialIds = new Set(deliveredIds);
+    const fresh = listPendingCompletions(options.stateDir, conversationId).filter(
+      (item) => initialIds.has(item.id) && item.hold_manual !== true,
+    );
+    deliveredIds = fresh.map((item) => item.id);
+    items = fresh;
+    if (deliveredIds.length === 0) {
+      cancelWakeInflight(options.stateDir, conversationId, inflightToken);
+      return {
+        ok: true,
+        reported: [],
+        detail: "every item was held or dismissed before delivery",
+      };
+    }
+  }
+  const wakeToken = createWakeToken();
+  // Keep the same `[wake:...]` correlation contract as the background path so
+  // a successful send can be verified instead of being blindly confirmed.
+  const message = `${items
+    .map((item) => item.message)
+    .filter(Boolean)
+    .join("\n\n")}\n[wake:${wakeToken}]`;
+  // Capture the step head immediately BEFORE delivery. `agentapi` exiting 0
+  // only means the prompt was accepted; a step/marker proves it landed.
+  const baseline =
+    options.readStepHead?.(conversationId, { agyDataDir: appDataDir }) ??
+    readConversationStepHead(conversationId, { agyDataDir: appDataDir });
   let delivered: SendResult;
   try {
     delivered = await deliver(conversationId, message, resolution.hub);
   } catch (error) {
-    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
+    cancelWakeInflight(options.stateDir, conversationId, inflightToken);
     return {
       ok: false,
       reported: [],
-      detail: error instanceof Error ? error.message : String(error),
+      detail: scrub(
+        error instanceof Error ? error.message : String(error),
+        [resolution.hub.csrfToken],
+      ),
     };
   }
   if (!delivered.ok) {
-    cancelWakeInflight(options.stateDir, conversationId, wakeToken);
-    return { ok: false, reported: [], detail: delivered.detail };
+    cancelWakeInflight(options.stateDir, conversationId, inflightToken);
+    return {
+      ok: false,
+      reported: [],
+      detail: scrub(delivered.detail, [resolution.hub.csrfToken]),
+    };
   }
-  const nowSec = options.nowSec ?? Date.now() / 1000;
+  const verification = await verifyWakeDelivery({
+    conversationId,
+    wakeToken,
+    baseline,
+    agyDataDir: appDataDir,
+    verifyDelivery: options.verifyDelivery,
+    timeoutMs: options.verifyTimeoutMs,
+    pollMs: options.verifyPollMs,
+    readStepHead: options.readStepHead,
+  });
+  if (!verification.verified) {
+    // Exit 0 without an observed step/marker is NOT a delivery: keep the inbox
+    // entries pending so the user (or the auto-return tick) can retry safely.
+    cancelWakeInflight(options.stateDir, conversationId, inflightToken);
+    return {
+      ok: false,
+      reported: [],
+      detail: scrub(`delivery unverified: ${verification.reason}`, [
+        resolution.hub.csrfToken,
+      ]),
+    };
+  }
+  // Auto-return must not confirm an item the user held while delivery was in
+  // flight. Re-read the inbox and confirm only delivered ids that are still
+  // unconfirmed and unheld.
+  let confirmIds = deliveredIds;
+  if (options.onlyUnheld === true) {
+    const fresh = new Map(
+      listPendingCompletions(options.stateDir, conversationId).map((item) => [
+        item.id,
+        item,
+      ]),
+    );
+    confirmIds = deliveredIds.filter((id) => {
+      const item = fresh.get(id);
+      return item !== undefined && item.hold_manual !== true;
+    });
+  }
+  if (confirmIds.length === 0) {
+    return {
+      ok: true,
+      reported: [],
+      detail: "delivered; every item was held or dismissed meanwhile",
+    };
+  }
   const confirmed = confirmPendingCompletions(options.stateDir, {
     conversationId,
-    ids: deliveredIds,
+    ids: confirmIds,
     confirmedBy: "reported",
     nowSec,
   });

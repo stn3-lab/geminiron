@@ -598,7 +598,10 @@ export function buildCockpitState(
     context,
     dashboard,
     session,
-    pending_completions: pendingCompletionSummary(pending),
+    pending_completions: pendingCompletionSummary(pending, {
+      mode: settings.interjected_wake_mode,
+      graceSec: settings.interjected_wake_grace_sec,
+    }),
     pending_completions_count: pending.length,
     session_scorecard: sessionScorecardFor(
       allJobs,

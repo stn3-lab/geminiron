@@ -436,6 +436,68 @@ test("open_side_panel surfaces deferred completions and dismiss_pending clears t
   }
 });
 
+test("hold_pending pauses auto-return through the MCP app_job_action path", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  try {
+    const conversation = "ffffffff-6666-4777-8888-999900001111";
+    const manager = new jobs.JobManager(stateDir);
+    const srv = new server.MCPServer(manager);
+    seedJob(manager, projectDir, "codex-hold", "completed", Date.now() / 1000);
+    fs.writeFileSync(
+      manager.conversationBindingPath,
+      JSON.stringify({ conversation_id: conversation, at: Date.now() / 1000 }),
+      "utf8",
+    );
+    pending.addPendingCompletion(stateDir, {
+      id: "codex-hold",
+      job_id: "codex-hold",
+      conversation_id: conversation,
+      batch_id: null,
+      task_title: "auto-return work",
+      status: "completed",
+      summary: "finished while the user moved on",
+      message: "[GeminIron] auto-return work completed",
+      created_at: Date.now() / 1000,
+      wake_deferred_at: Date.now() / 1000,
+      wake_deferred_reason: "user_moved_on",
+      confirmed_at: null,
+      confirmed_by: null,
+      hold_manual: false,
+      hold_reason: null,
+      auto_return_at: Date.now() + 15_000,
+      auto_return_retry_after: null,
+      auto_return_attempts: 0,
+      last_user_turn_count: 1,
+      last_user_ts: Date.now() / 1000,
+    });
+
+    const held = content(
+      await callTool(srv, "app_job_action", {
+        action: "hold_pending",
+        conversation_id: conversation,
+        pending_ids: ["codex-hold"],
+      }),
+    );
+    assert.equal(held.ok, true);
+    assert.equal(held.held.length, 1);
+    const [item] = pending.readPendingCompletions(stateDir);
+    assert.equal(item.hold_manual, true);
+    assert.equal(item.hold_reason, "user_held");
+    assert.equal(item.auto_return_at, null);
+    assert.equal(item.auto_return_retry_after, null);
+
+    const panel = response(
+      await callTool(srv, "open_side_panel", { conversation_id: conversation }),
+    ).result.structuredContent as Dict;
+    assert.equal(panel.pending_completions[0].hold_manual, true);
+    assert.equal(panel.pending_completions[0].hold_reason, "user_held");
+    assert.equal(panel.pending_completions[0].auto_return_status, "manual_held");
+  } finally {
+    cleanup(stateDir, projectDir);
+  }
+});
+
 test("prefers project with running jobs over saved context", async () => {
   const stateDir = tmp();
   const rootDir = tmp();

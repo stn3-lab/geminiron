@@ -424,6 +424,10 @@ export interface CockpitSettingsWire {
   language: "auto" | "zh" | "en";
   developer_tools_enabled: boolean;
   sidebar_title_status: boolean;
+  /** Plan A: auto-return interjected completions after a quiet grace window. */
+  interjected_wake_mode: "auto_after_grace" | "manual";
+  /** Quiet grace window in seconds (clamped to 0..300). */
+  interjected_wake_grace_sec: number;
   env_overrides?: Record<string, any>;
   /** Unknown persisted keys are preserved by the backend. */
   [key: string]: any;

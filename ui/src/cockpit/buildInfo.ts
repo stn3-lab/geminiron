@@ -67,5 +67,17 @@ export function isBuildMismatch(
 ): boolean {
   const backendId = backend?.buildId?.trim() ?? "";
   const uiId = ui?.buildId?.trim() ?? "";
-  return backendId !== "" && uiId !== "" && backendId !== uiId;
+  if (!backendId || !uiId || backendId === uiId) return false;
+  // Separate builds from the same commit legitimately carry different build
+  // timestamps. Comparing the commit avoids a false "backend updated" warning
+  // while still catching a genuinely stale bundle.
+  const backendVersion = backend?.version?.trim() ?? "";
+  const uiVersion = ui?.version?.trim() ?? "";
+  if (backendVersion && uiVersion && backendVersion !== uiVersion) return true;
+  const backendSha = backend?.gitSha?.trim() ?? "";
+  const uiSha = ui?.gitSha?.trim() ?? "";
+  if (backendSha && uiSha && backendSha !== "dev" && uiSha !== "dev") {
+    return backendSha !== uiSha;
+  }
+  return true;
 }

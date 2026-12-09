@@ -29,6 +29,18 @@ export const LANGUAGES = ["auto", "zh", "en"] as const;
 export type Language = (typeof LANGUAGES)[number];
 
 /**
+ * How a normal completion is surfaced after the user sent an interjection
+ * (a newer message) while the job was running.
+ *
+ * `auto_after_grace` keeps the completion in the inbox but returns it to the
+ * brain automatically once the conversation has been continuously idle for
+ * `interjected_wake_grace_sec` seconds. `manual` preserves the old strict
+ * click-to-report behaviour.
+ */
+export const INTERJECTED_WAKE_MODES = ["auto_after_grace", "manual"] as const;
+export type InterjectedWakeMode = (typeof INTERJECTED_WAKE_MODES)[number];
+
+/**
  * Names the environment variable that currently wins for a control. The UI
  * disables that control (and explains why) instead of accepting a click that
  * the next read would immediately revert.
@@ -56,6 +68,10 @@ export interface UnifiedSettings {
   developer_tools_enabled: boolean;
   /** Prefix managed conversation titles with live job status (default on). */
   sidebar_title_status: boolean;
+  /** Interjected completion policy (Plan A by default). */
+  interjected_wake_mode: InterjectedWakeMode;
+  /** Quiet grace window in seconds before an interjected completion returns. */
+  interjected_wake_grace_sec: number;
   env_overrides: SettingsEnvOverrides;
 }
 
@@ -71,6 +87,8 @@ export const DEFAULT_UNIFIED_SETTINGS: UnifiedSettings = {
   language: "auto",
   developer_tools_enabled: false,
   sidebar_title_status: true,
+  interjected_wake_mode: "auto_after_grace",
+  interjected_wake_grace_sec: 15,
   env_overrides: {},
 };
 
@@ -78,6 +96,7 @@ export const SETTINGS_LIMITS = {
   context_warn_pct: [30, 90] as const,
   context_critical_pct: [40, 98] as const,
   ttl_warning_minutes: [1, 30] as const,
+  interjected_wake_grace_sec: [0, 300] as const,
 };
 
 export interface SettingsReadOptions {
@@ -89,6 +108,7 @@ export interface SettingsReadOptions {
 const EXECUTOR_SET = new Set<string>(EXECUTOR_NAMES);
 const GRANULARITY_SET = new Set<string>(GRANULARITIES);
 const LANGUAGE_SET = new Set<string>(LANGUAGES);
+const INTERJECTED_WAKE_MODE_SET = new Set<string>(INTERJECTED_WAKE_MODES);
 
 /** Corrupt-file and malformed-env warnings are emitted once per signature. */
 const REPORTED_WARNINGS = new Set<string>();
@@ -177,6 +197,18 @@ export function normalizeGranularity(value: unknown): DelegationGranularity | nu
   const normalized = value.trim().toLowerCase();
   return GRANULARITY_SET.has(normalized)
     ? (normalized as DelegationGranularity)
+    : null;
+}
+
+export function normalizeInterjectedWakeMode(
+  value: unknown,
+): InterjectedWakeMode | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  return INTERJECTED_WAKE_MODE_SET.has(normalized)
+    ? (normalized as InterjectedWakeMode)
     : null;
 }
 
@@ -448,6 +480,16 @@ export function readUnifiedSettings(
         )
       : DEFAULT_UNIFIED_SETTINGS.ttl_warning_minutes;
 
+  const interjectedGraceRaw = config.interjected_wake_grace_sec;
+  const interjectedGrace =
+    typeof interjectedGraceRaw === "number" && Number.isFinite(interjectedGraceRaw)
+      ? clampInt(
+          interjectedGraceRaw,
+          SETTINGS_LIMITS.interjected_wake_grace_sec[0],
+          SETTINGS_LIMITS.interjected_wake_grace_sec[1],
+        )
+      : DEFAULT_UNIFIED_SETTINGS.interjected_wake_grace_sec;
+
   return {
     delegation_granularity: resolveGranularity(stateDir, options),
     // A malformed GEMINIRON_DEFAULT_EXECUTOR must never break a dashboard or
@@ -473,6 +515,10 @@ export function readUnifiedSettings(
         ? config.developer_tools_enabled
         : DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
     sidebar_title_status: resolveSidebarTitleStatus(stateDir, options),
+    interjected_wake_mode:
+      normalizeInterjectedWakeMode(config.interjected_wake_mode) ??
+      DEFAULT_UNIFIED_SETTINGS.interjected_wake_mode,
+    interjected_wake_grace_sec: interjectedGrace,
     env_overrides: settingsEnvOverrides(options.env ?? process.env),
   };
 }
@@ -489,6 +535,8 @@ export interface SettingsPatch {
   language?: unknown;
   developer_tools_enabled?: unknown;
   sidebar_title_status?: unknown;
+  interjected_wake_mode?: unknown;
+  interjected_wake_grace_sec?: unknown;
 }
 
 const UNIFIED_KEYS = new Set([
@@ -503,6 +551,8 @@ const UNIFIED_KEYS = new Set([
   "language",
   "developer_tools_enabled",
   "sidebar_title_status",
+  "interjected_wake_mode",
+  "interjected_wake_grace_sec",
 ]);
 
 const ENV_LOCKED_KEYS: Record<string, keyof SettingsEnvOverrides> = {
@@ -661,6 +711,24 @@ export function validateSettingsPatch(
     updated.sidebar_title_status = requireBoolean(
       patch.sidebar_title_status,
       "sidebar_title_status",
+    );
+  }
+  if ("interjected_wake_mode" in patch) {
+    const value = normalizeInterjectedWakeMode(patch.interjected_wake_mode);
+    if (value === null) {
+      throw new Error(
+        `Invalid interjected wake mode '${String(patch.interjected_wake_mode)}'. ` +
+          `Expected one of ${JSON.stringify(INTERJECTED_WAKE_MODES)}.`,
+      );
+    }
+    updated.interjected_wake_mode = value;
+  }
+  if ("interjected_wake_grace_sec" in patch) {
+    updated.interjected_wake_grace_sec = requireIntegerInRange(
+      patch.interjected_wake_grace_sec,
+      "interjected_wake_grace_sec",
+      SETTINGS_LIMITS.interjected_wake_grace_sec[0],
+      SETTINGS_LIMITS.interjected_wake_grace_sec[1],
     );
   }
   return updated;

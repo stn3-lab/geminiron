@@ -6,7 +6,13 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import path from "node:path";
 
 export const BUILD_INFO_FILENAME = ".build-info.json";
-export const BUILD_INFO_REUSE_WINDOW_MS = 120_000;
+/**
+ * Retained for API compatibility. Reuse is keyed by version + git SHA instead
+ * of wall-clock age: sequential `build` / `build:ui` runs (or a UI-only rebuild
+ * from the same commit) must keep one paired build id, or the panel would show
+ * a false "backend updated" warning.
+ */
+export const BUILD_INFO_REUSE_WINDOW_MS = Number.POSITIVE_INFINITY;
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
@@ -104,8 +110,10 @@ export function canReuseBuildInfo(
   const info = normalizeBuildInfo(handoff);
   if (!info) return false;
   if (info.version !== version || info.git_sha !== gitSha) return false;
+  // The handoff must still exist (mtime is our existence proof), but it never
+  // expires: same version + same commit means the paired build identity is
+  // still valid.
   if (!Number.isFinite(handoffMtimeMs)) return false;
-  if (Math.abs(now.getTime() - handoffMtimeMs) > BUILD_INFO_REUSE_WINDOW_MS) return false;
   const override = nonEmptyString(env.GEMINIRON_BUILD_ID);
   if (override && override !== info.build_id) return false;
   return Boolean(info.build_id);

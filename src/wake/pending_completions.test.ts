@@ -435,6 +435,7 @@ test("M2/M6 report confirms only the delivered ids and merges into one wake", as
 
     const sends: string[] = [];
     const outcome = await notifier.reportPendingCompletions({
+    verifyDelivery: false,
       stateDir,
       conversationId: conversation,
       ids: ["job-a", "job-b"],

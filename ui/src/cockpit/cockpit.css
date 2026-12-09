@@ -5062,3 +5062,120 @@ canvas.gi-orb-16 {
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+
+/* ------------------------- interjected auto-return ---------------------- */
+
+.gi-star-pending-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.gi-star-pending .gi-star-pending-actions .gi-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.gi-star-pending-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--gi-p3-muted);
+  font-size: var(--gi-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gi-star-pending .gi-star-pending-hold {
+  color: var(--gi-p3-muted);
+}
+
+.gi-star-pending.is-counting_down .gi-star-pending-title,
+.gi-star-pending.is-waiting_idle .gi-star-pending-title {
+  font-variant-numeric: tabular-nums;
+}
+
+.gi-seg-control.is-stacked {
+  flex-direction: column;
+  border-radius: 12px;
+}
+
+.gi-seg-control.is-stacked .gi-seg-btn {
+  border-radius: 9px;
+  text-align: left;
+}
+
+.gi-settings-grace {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.gi-settings-grace[hidden] {
+  display: none;
+}
+
+.gi-settings-grace-label {
+  color: var(--gi-p3-muted);
+  font-size: var(--gi-text-sm);
+}
+
+.gi-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gi-preset-pill {
+  padding: 3px 10px;
+  border: 1px solid var(--gi-p3-border-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--gi-p3-muted);
+  font: inherit;
+  font-size: var(--gi-text-xs);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.gi-preset-pill.is-active {
+  border-color: color-mix(in srgb, var(--gi-p3-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--gi-p3-accent) 14%, transparent);
+  color: var(--gi-p3-text);
+}
+
+.gi-settings-number-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gi-settings-number {
+  width: 86px;
+  padding: 5px 8px;
+  border: 1px solid var(--gi-p3-border-soft);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gi-p3-text) 4%, transparent);
+  color: var(--gi-p3-text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.gi-settings-number-unit {
+  color: var(--gi-p3-muted);
+  font-size: var(--gi-text-sm);
+}
+
+.gi-star-pending-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}

@@ -103,6 +103,8 @@ export const DEFAULT_SETTINGS: MonitorSettings = {
   language: "auto",
   developer_tools_enabled: false,
   sidebar_title_status: true,
+  interjected_wake_mode: "auto_after_grace",
+  interjected_wake_grace_sec: 15,
 };
 
 export const DEFAULT_TURN_SUMMARY: TurnSummary = {
@@ -658,6 +660,22 @@ export function normalizeSettings(value: unknown): MonitorSettings {
     sidebar_title_status: asBoolean(
       settings.sidebar_title_status,
       DEFAULT_SETTINGS.sidebar_title_status,
+    ),
+    interjected_wake_mode:
+      asString(settings.interjected_wake_mode).trim().toLowerCase() === "manual"
+        ? "manual"
+        : "auto_after_grace",
+    interjected_wake_grace_sec: Math.min(
+      300,
+      Math.max(
+        0,
+        Math.round(
+          asNumber(
+            settings.interjected_wake_grace_sec,
+            DEFAULT_SETTINGS.interjected_wake_grace_sec,
+          ),
+        ),
+      ),
     ),
   };
 }

@@ -109,6 +109,7 @@ test("notifies a finished job once and stamps meta", async () => {
   const sends: Array<{ to: string; message: string }> = [];
 
   const first = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -124,6 +125,7 @@ test("notifies a finished job once and stamps meta", async () => {
   assert.ok(typeof readMeta(jobDir).notified_at === "number");
 
   const second = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -148,6 +150,7 @@ test("unchanged wake anchor keeps the normal automatic wake-up", async () => {
   });
   const sends: string[] = [];
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -175,6 +178,7 @@ test("advanced wake anchor suppresses sendWake and defers to the inbox", async (
   });
   let sends = 0;
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -201,6 +205,7 @@ test("advanced wake anchor suppresses sendWake and defers to the inbox", async (
 
   // A second tick must not duplicate the inbox entry or send a wake.
   await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -215,6 +220,7 @@ test("advanced wake anchor suppresses sendWake and defers to the inbox", async (
   // Explicit reporting wakes once and confirms the entry.
   const reported: string[] = [];
   const outcome = await notifier.reportPendingCompletions({
+    verifyDelivery: false,
     stateDir,
     conversationId: conversation,
     resolveTarget: testTarget,
@@ -265,6 +271,7 @@ test("running and origin-less jobs are never announced", async () => {
   writeJob(stateDir, { jobId: "codex-010205-cafe", conversation: null });
   const sends: string[] = [];
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir: tmpRoot(),
@@ -285,6 +292,7 @@ test("parallel jobs in one conversation collapse into a single wake-up", async (
   writeJob(stateDir, { jobId: "claude-010207-bbbb", batchId, title: "单页驾驶舱" });
   const sends: string[] = [];
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -310,6 +318,7 @@ test("does not interrupt a conversation that is still writing", async () => {
 
   let sends = 0;
   const busy = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -323,6 +332,7 @@ test("does not interrupt a conversation that is still writing", async () => {
   assert.equal(sends, 0);
 
   const idle = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -355,6 +365,7 @@ test("a Stop hook verdict overrides transcript quiet-time guessing", async () =>
 
   let sends = 0;
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -387,6 +398,7 @@ test("a Stop hook saying still-busy suppresses the wake-up", async () => {
 
   let sends = 0;
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -412,6 +424,7 @@ test("a bare job id in the transcript is not treated as an acknowledgement", asy
 
   let sends = 0;
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -440,6 +453,7 @@ test("skips jobs whose wake-up line is already in the transcript", async () => {
 
   let sends = 0;
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -457,6 +471,7 @@ test("a delivery failure leaves the job pending for the next tick", async () => 
   const stateDir = tmpRoot();
   const jobDir = writeJob(stateDir, { jobId: "codex-010210-ffff" });
   const failed = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir: tmpRoot(),
@@ -466,6 +481,7 @@ test("a delivery failure leaves the job pending for the next tick", async () => 
   assert.equal(readMeta(jobDir).notified_at, null);
 
   const retried = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir: tmpRoot(),
@@ -515,6 +531,7 @@ test("recovers a job orphaned by a server restart", async () => {
     }),
   );
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -539,6 +556,7 @@ test("leaves a healthy running job alone", async () => {
     }),
   );
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir: tmpRoot(),
@@ -579,6 +597,7 @@ test("an orphaned job whose log completed is reported as completed", async () =>
   fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
   const messages: string[] = [];
   await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -629,6 +648,7 @@ test("an orphaned dsh job is recovered from final or turn_end", async () => {
     const settledAt = Date.now() / 1000 - 60;
     fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
     await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
       stateDir,
       appDataDir: tmpRoot(),
@@ -665,6 +685,7 @@ test("a mid-turn kill is never mistaken for a completed run", async () => {
   const settledAt = Date.now() / 1000 - 60;
   fs.utimesSync(path.join(jobDir, "stdout.log"), settledAt, settledAt);
   await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir: tmpRoot(),
@@ -680,6 +701,7 @@ test("staggered completions share one wake-up window", async () => {
   writeJob(stateDir, { jobId: "codex-010216-aaaa", conversation });
   let sends = 0;
   await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,
@@ -693,6 +715,7 @@ test("staggered completions share one wake-up window", async () => {
   // A job finishing 10s later must not trigger a second full-context replay.
   const later = writeJob(stateDir, { jobId: "claude-010217-bbbb", conversation });
   const result = await notifier.runNotifierTick({
+    verifyDelivery: false,
     resolveTarget: testTarget,
     stateDir,
     appDataDir,

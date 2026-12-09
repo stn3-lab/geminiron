@@ -366,6 +366,8 @@ function literalMonitorPayload(): ContextMonitorPayload {
       language: "en",
       developer_tools_enabled: true,
       sidebar_title_status: false,
+      interjected_wake_mode: "auto_after_grace",
+      interjected_wake_grace_sec: 15,
     },
   };
 }

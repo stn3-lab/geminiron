@@ -831,6 +831,54 @@ export function beginWakeInflight(
   }
 }
 
+export interface WakeClaim {
+  /** True only for the single caller that now owns this conversation's wake. */
+  claimed: boolean;
+  token: string | null;
+  reason: "claimed" | "busy" | "invalid";
+}
+
+/**
+ * Atomically claim the per-conversation wake lease.
+ *
+ * Check-and-insert happens under the same file lock, so a manual
+ * `report_pending` and an auto-return tick can never both inject a wake into
+ * the same conversation. The loser aborts without sending anything.
+ */
+export function claimWakeInflight(
+  stateDir: string,
+  conversationId: string | null | undefined,
+  nowSec?: number,
+): WakeClaim {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) return { claimed: false, token: null, reason: "invalid" };
+  const now =
+    typeof nowSec === "number" && Number.isFinite(nowSec) && nowSec > 0
+      ? nowSec
+      : Date.now() / 1000;
+  const token = `${process.pid}-${Math.random().toString(36).slice(2, 10)}-${Math.floor(now * 1000)}`;
+  try {
+    return withFileLock(wakeInflightPath(stateDir), () => {
+      const fresh = pruneWakeInflightEntries(readWakeInflightEntries(stateDir), now);
+      if (fresh.some((entry) => entry.conversation_id === id)) {
+        // Persist the pruned view so expired tokens do not accumulate.
+        writeWakeInflightEntries(stateDir, capWakeInflightEntries(fresh));
+        return { claimed: false, token: null, reason: "busy" as const };
+      }
+      fresh.push({
+        conversation_id: id,
+        token,
+        ts: now,
+        expires_at: now + WAKE_INFLIGHT_TTL_SEC,
+      });
+      writeWakeInflightEntries(stateDir, capWakeInflightEntries(fresh));
+      return { claimed: true, token, reason: "claimed" as const };
+    });
+  } catch {
+    return { claimed: false, token: null, reason: "invalid" };
+  }
+}
+
 /**
  * Remove one pending wake token after a failed delivery.
  *
@@ -861,6 +909,23 @@ export function cancelWakeInflight(
   } catch {
     return false;
   }
+}
+
+/** True when this conversation already has an unexpired in-flight wake. */
+export function hasWakeInflight(
+  stateDir: string,
+  conversationId: string | null | undefined,
+  nowSec?: number,
+): boolean {
+  const id = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!id) return false;
+  const now =
+    typeof nowSec === "number" && Number.isFinite(nowSec) && nowSec > 0
+      ? nowSec
+      : Date.now() / 1000;
+  return pruneWakeInflightEntries(readWakeInflightEntries(stateDir), now).some(
+    (entry) => entry.conversation_id === id,
+  );
 }
 
 /**

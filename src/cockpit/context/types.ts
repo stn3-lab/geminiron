@@ -33,6 +33,8 @@ export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
   language: DEFAULT_UNIFIED_SETTINGS.language,
   developer_tools_enabled: DEFAULT_UNIFIED_SETTINGS.developer_tools_enabled,
   sidebar_title_status: DEFAULT_UNIFIED_SETTINGS.sidebar_title_status,
+  interjected_wake_mode: DEFAULT_UNIFIED_SETTINGS.interjected_wake_mode,
+  interjected_wake_grace_sec: DEFAULT_UNIFIED_SETTINGS.interjected_wake_grace_sec,
 };
 
 export type Dict = Record<string, any>;

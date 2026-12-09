@@ -296,19 +296,20 @@ export const TOOL_DEFINITIONS: Dict[] = [
             "dismiss_attention",
             "report_pending",
             "dismiss_pending",
+            "hold_pending",
           ],
         },
         job_id: { type: "string" },
         pending_id: {
           type: "string",
           description:
-            "Pending completion id (usually the job id) for report_pending/dismiss_pending; omit to act on the whole current session.",
+            "Pending completion id (usually the job id) for report_pending/dismiss_pending/hold_pending; omit to act on the whole current session.",
         },
         pending_ids: {
           type: "array",
           items: { type: "string" },
           description:
-            "Exact pending completion ids to report/dismiss in one merged wake-up. Omit to act on the whole current session.",
+            "Exact pending completion ids to report/dismiss/hold. Omit to act on the whole current session.",
         },
         granularity: {
           type: "string",

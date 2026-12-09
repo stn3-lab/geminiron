@@ -11,7 +11,7 @@ import type { JobView } from "./jobs";
 import { isDone, isFailed, isRunning } from "./lifecycle";
 import { arr, bool, firstText, num, pct, pct100, pick, rec, stamp, str } from "./schemas";
 import type { Json } from "./schemas";
-import type { CockpitContext, CockpitPendingCompletion, CockpitRecentSession, CockpitSession, CockpitSessionScorecard, CockpitSessionScorecardExecutor } from "./types";
+import type { CockpitContext, CockpitPendingAutoReturnStatus, CockpitPendingCompletion, CockpitRecentSession, CockpitSession, CockpitSessionScorecard, CockpitSessionScorecardExecutor } from "./types";
 import { t } from "../../i18n";
 
 export function normalizeSession(source: Json, context: CockpitContext): CockpitSession {
@@ -73,6 +73,26 @@ export function normalizePendingCompletions(source: Json): CockpitPendingComplet
       const item = rec(entry);
       const jobId = firstText(pick(item, "job_id", "jobId", "id"));
       if (!jobId) return null;
+      const rawStatus = str(
+        pick(item, "auto_return_status", "autoReturnStatus"),
+      ).toLowerCase();
+      const holdManual = pick(item, "hold_manual", "holdManual") === true;
+      const holdReasonRaw = str(pick(item, "hold_reason", "holdReason"));
+      const autoReturnAt = num(pick(item, "auto_return_at", "autoReturnAt"));
+      const autoReturnStatus: CockpitPendingAutoReturnStatus =
+        rawStatus === "counting_down" ||
+        rawStatus === "waiting_idle" ||
+        rawStatus === "manual_held" ||
+        rawStatus === "manual_mode" ||
+        rawStatus === "manual_topic_switched"
+          ? rawStatus
+          : holdManual
+            ? holdReasonRaw === "topic_switched"
+              ? "manual_topic_switched"
+              : "manual_held"
+            : // Older payloads had no auto-return state: preserve the old
+              // strict manual-confirmation capsule.
+              "manual_held";
       return {
         id: firstText(pick(item, "id"), jobId),
         jobId,
@@ -83,6 +103,26 @@ export function normalizePendingCompletions(source: Json): CockpitPendingComplet
         executor: firstText(pick(item, "executor", "agent")),
         completedAt: num(pick(item, "completed_at", "completedAt", "finished_at", "finishedAt")),
         wakeDeferredAt: num(pick(item, "wake_deferred_at", "wakeDeferredAt")),
+        autoReturnStatus,
+        autoReturnAt:
+          autoReturnStatus === "counting_down" &&
+          autoReturnAt !== null &&
+          Number.isFinite(autoReturnAt)
+            ? autoReturnAt
+            : null,
+        graceSec: Math.round(
+          Math.min(
+            300,
+            Math.max(0, num(pick(item, "grace_sec", "graceSec")) ?? 15),
+          ),
+        ),
+        holdManual,
+        holdReason:
+          holdReasonRaw === "user_held" ||
+          holdReasonRaw === "topic_switched" ||
+          holdReasonRaw === "manual_mode"
+            ? holdReasonRaw
+            : null,
       };
     })
     .filter((item): item is CockpitPendingCompletion => item !== null);

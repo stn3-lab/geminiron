@@ -80,6 +80,17 @@ export function normalizeSettings(source: Json, context: CockpitContext): Cockpi
             pick(raw, "sidebar_title_status", "sidebarTitleStatus"),
             true,
           ),
+    interjectedWakeMode:
+      str(pick(raw, "interjected_wake_mode", "interjectedWakeMode")).toLowerCase() === "manual"
+        ? "manual"
+        : "auto_after_grace",
+    interjectedWakeGraceSec: Math.round(
+      clamp(
+        num(pick(raw, "interjected_wake_grace_sec", "interjectedWakeGraceSec")) ?? 15,
+        0,
+        300,
+      ),
+    ),
     envOverrides: readEnvOverrides(source, raw),
   };
 }
@@ -116,6 +127,18 @@ export function normalizeSettingsPatch(value: unknown): Partial<CockpitUiSetting
   if (typeof developer === "boolean") out.developerToolsEnabled = developer;
   const sidebar = pick(raw, "sidebar_title_status", "sidebarTitleStatus");
   if (typeof sidebar === "boolean") out.sidebarTitleStatus = sidebar;
+  const interjectedMode = str(
+    pick(raw, "interjected_wake_mode", "interjectedWakeMode"),
+  ).toLowerCase();
+  if (interjectedMode === "manual" || interjectedMode === "auto_after_grace") {
+    out.interjectedWakeMode = interjectedMode;
+  }
+  const interjectedGrace = num(
+    pick(raw, "interjected_wake_grace_sec", "interjectedWakeGraceSec"),
+  );
+  if (interjectedGrace !== null) {
+    out.interjectedWakeGraceSec = Math.round(clamp(interjectedGrace, 0, 300));
+  }
   const theme = str(pick(raw, "theme"));
   if (theme === "auto" || theme === "light" || theme === "dark") out.theme = theme;
   return out;

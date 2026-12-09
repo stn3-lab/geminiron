@@ -451,7 +451,7 @@ test("settings exposes every section and switches zh/en live", async () => {
   setLanguage("zh");
   const zh = renderSettingsMarkup(state);
   for (const key of SETTINGS_SECTION_KEYS) assert.ok(key.length > 0);
-  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 9);
+  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 10);
   assert.match(zh, /外观/);
   assert.match(zh, /调度粒度/);
   assert.match(zh, /Hook 安全护栏/);

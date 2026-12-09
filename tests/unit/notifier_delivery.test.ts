@@ -454,6 +454,7 @@ test("independent conversations are verified concurrently", async () => {
       appDataDir,
       resolveTarget: target,
       idleGraceSec: 0,
+      verifyDelivery: false,
       deliver: async () => {
         active += 1;
         maxActive = Math.max(maxActive, active);

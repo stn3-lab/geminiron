@@ -25,6 +25,7 @@ export const SETTINGS_SECTION_KEYS = [
   "guards",
   "context",
   "ttl",
+  "interjected",
   "agents",
   "language",
   "sidebar",
@@ -166,6 +167,49 @@ export function renderTtlSection(settings: CockpitUiSettings): string {
   );
 }
 
+export const INTERJECTED_GRACE_PRESETS = [5, 15, 30, 60] as const;
+
+/**
+ * Plan A controls: choose auto-return vs strict manual, plus the quiet buffer.
+ * The buffer only matters in auto mode, so it collapses when manual is picked.
+ */
+export function renderInterjectedSection(settings: CockpitUiSettings): string {
+  const mode = settings.interjectedWakeMode ?? "auto_after_grace";
+  const grace = Math.round(
+    Math.min(300, Math.max(0, settings.interjectedWakeGraceSec ?? 15)),
+  );
+  const modes: Array<{ value: "auto_after_grace" | "manual"; key: string }> = [
+    { value: "auto_after_grace", key: "settings.interjected.modeAuto" },
+    { value: "manual", key: "settings.interjected.modeManual" },
+  ];
+  const modeButtons = modes
+    .map(
+      (entry) =>
+        `<button class="gi-seg-btn${mode === entry.value ? " is-active" : ""}" type="button" role="radio" aria-checked="${mode === entry.value}" data-interjected-mode="${entry.value}">${escapeHtml(t(entry.key))}</button>`,
+    )
+    .join("");
+  const presets = INTERJECTED_GRACE_PRESETS.map(
+    (value) =>
+      `<button class="gi-preset-pill${grace === value ? " is-active" : ""}" type="button" data-grace-preset="${value}" aria-pressed="${grace === value}">${value}s</button>`,
+  ).join("");
+  const gracePanel =
+    `<div class="gi-settings-grace" data-grace-group${mode === "auto_after_grace" ? "" : " hidden"}>
+      <label class="gi-settings-grace-label" for="gi-grace-sec">${escapeHtml(t("settings.interjected.grace"))}</label>
+      <div class="gi-preset-row" role="group" aria-label="${escapeHtml(t("settings.interjected.grace"))}">${presets}</div>
+      <div class="gi-settings-number-row">
+        <input id="gi-grace-sec" class="gi-settings-number" type="number" inputmode="numeric" min="0" max="300" step="1" value="${grace}" data-grace-input aria-label="${escapeHtml(t("settings.interjected.grace"))}" />
+        <span class="gi-settings-number-unit">s</span>
+      </div>
+      <p class="gi-settings-hint">${escapeHtml(t("settings.interjected.graceHint"))}</p>
+    </div>`;
+  return sectionHeading(
+    t("settings.interjected.title"),
+    `<div class="gi-seg-control is-stacked" role="radiogroup">${modeButtons}</div>
+     ${gracePanel}
+     <p class="gi-settings-hint">${escapeHtml(t("settings.interjected.hint"))}</p>`,
+  );
+}
+
 export function renderAgentsSection(state: CockpitState): string {
   const executorLockedBy = state.settings.envOverrides?.defaultExecutor;
   const executors = state.executors.length > 0
@@ -288,6 +332,8 @@ export function renderSettingsMarkup(
     theme: "auto",
     developerToolsEnabled: false,
     sidebarTitleStatus: true,
+    interjectedWakeMode: "auto_after_grace",
+    interjectedWakeGraceSec: 15,
     envOverrides: {},
   };
   const settings = state?.settings ?? fallbackSettings;
@@ -317,6 +363,7 @@ export function renderSettingsMarkup(
       ${renderGuardsSection(settings)}
       ${renderContextSection(settings)}
       ${renderTtlSection(settings)}
+      ${renderInterjectedSection(settings)}
       ${renderAgentsSection(safeState)}
       ${renderLanguageSection(settings)}
       ${renderSidebarTitleSection(settings)}
@@ -344,6 +391,8 @@ export const SETTINGS_PATCH_TO_FIELD: Record<string, keyof CockpitUiSettings> = 
   language: "language",
   theme: "theme",
   sidebar_title_status: "sidebarTitleStatus",
+  interjected_wake_mode: "interjectedWakeMode",
+  interjected_wake_grace_sec: "interjectedWakeGraceSec",
 };
 
 export type OptimisticSettings = ReadonlyMap<
@@ -742,6 +791,25 @@ export class SettingsView {
     if (range === "ttl-minutes") {
       const minutes = Math.min(30, Math.max(1, Number(target.value)));
       await this.persist({ ttl_warning_minutes: minutes });
+      return;
+    }
+    if (target.matches("[data-grace-input]")) {
+      const seconds = Math.round(
+        Math.min(300, Math.max(0, Number(target.value) || 0)),
+      );
+      target.value = String(seconds);
+      this.syncGracePresets(seconds);
+      await this.persist({ interjected_wake_grace_sec: seconds });
+    }
+  }
+
+  private syncGracePresets(seconds: number): void {
+    for (const button of this.host.querySelectorAll<HTMLElement>(
+      "button[data-grace-preset]",
+    )) {
+      const active = Number(button.dataset.gracePreset) === seconds;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
     }
   }
 
@@ -861,6 +929,38 @@ export class SettingsView {
       setting.setAttribute("aria-checked", String(enabled));
       setting.classList.toggle("is-on", enabled);
       await this.persist({ poll_guard_enabled: enabled });
+      return;
+    }
+    const interjectedMode = ownControl(
+      hostRoot,
+      target,
+      "button[data-interjected-mode]",
+    );
+    if (interjectedMode?.dataset.interjectedMode) {
+      const value =
+        interjectedMode.dataset.interjectedMode === "manual"
+          ? "manual"
+          : "auto_after_grace";
+      for (const button of this.host.querySelectorAll<HTMLElement>(
+        "button[data-interjected-mode]",
+      )) {
+        button.classList.toggle("is-active", button === interjectedMode);
+        button.setAttribute("aria-checked", String(button === interjectedMode));
+      }
+      const group = this.host.querySelector<HTMLElement>("[data-grace-group]");
+      if (group) group.hidden = value === "manual";
+      await this.persist({ interjected_wake_mode: value });
+      return;
+    }
+    const preset = ownControl(hostRoot, target, "button[data-grace-preset]");
+    if (preset?.dataset.gracePreset) {
+      const seconds = Math.round(
+        Math.min(300, Math.max(0, Number(preset.dataset.gracePreset) || 0)),
+      );
+      const input = this.host.querySelector<HTMLInputElement>("[data-grace-input]");
+      if (input) input.value = String(seconds);
+      this.syncGracePresets(seconds);
+      await this.persist({ interjected_wake_grace_sec: seconds });
       return;
     }
     const reset = ownControl(hostRoot, target, "button[data-reset-defaults]");

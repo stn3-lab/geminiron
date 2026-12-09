@@ -292,8 +292,12 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     await this.pendingAction("dismiss_pending", ids);
   }
 
+  async holdPending(ids: readonly string[]): Promise<void> {
+    await this.pendingAction("hold_pending", ids);
+  }
+
   private async pendingAction(
-    action: "report_pending" | "dismiss_pending",
+    action: "report_pending" | "dismiss_pending" | "hold_pending",
     ids: readonly string[],
   ): Promise<void> {
     const scope = this.host.scope?.() ?? {};
@@ -313,7 +317,11 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       throw new Error(detail);
     }
     this.host.notify(
-      action === "report_pending" ? t("toast.reported") : t("toast.dismissed"),
+      action === "report_pending"
+        ? t("toast.reported")
+        : action === "hold_pending"
+          ? t("toast.held")
+          : t("toast.dismissed"),
       "success",
     );
     await this.host.refresh();
