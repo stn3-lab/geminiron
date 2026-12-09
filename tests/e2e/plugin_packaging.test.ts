@@ -21,6 +21,8 @@ import { PACKAGE_ID } from "../../src/shared/constants";
 type Dict = Record<string, any>;
 
 const PLUGIN_DIR = path.resolve(".");
+const PUBLISH_SCRIPT = path.join(PLUGIN_DIR, "scripts", "publish.mjs");
+const PUBLISH_WRAPPER = path.join(PLUGIN_DIR, "scripts", "publish.sh");
 
 function loadJson(name: string): Dict {
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, name), "utf8"));
@@ -51,6 +53,48 @@ function withEnv<T>(values: Record<string, string | undefined>, fn: () => T): T 
       }
     }
   }
+}
+
+function runNpmCommand(args: string[], timeout = 180000) {
+  const options = { cwd: PLUGIN_DIR, encoding: "utf8" as const, timeout, shell: false };
+  if (process.platform !== "win32") return spawnSync("npm", args, options);
+  const execPath = process.env.npm_execpath;
+  if (execPath && /\.(?:c?js|mjs)$/i.test(execPath)) {
+    return spawnSync(process.execPath, [execPath, ...args], options);
+  }
+  return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm.cmd", ...args], options);
+}
+
+function publishEnv(
+  home: string,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.GEMINIRON_PLUGIN_DIR;
+  delete env.GEMINIRON_STATE_DIR;
+  delete env.PLUGIN_DATA;
+  return {
+    ...env,
+    HOME: home,
+    USERPROFILE: home,
+    ANTIGRAVITY_CSRF_TOKEN: "",
+    ...extra,
+  };
+}
+
+function runPublish(args: string[], env: Record<string, string | undefined>) {
+  return spawnSync(process.execPath, [PUBLISH_SCRIPT, ...args], {
+    cwd: PLUGIN_DIR,
+    encoding: "utf8",
+    env,
+    timeout: 30000,
+  });
+}
+
+function toggleCase(value: string): string {
+  return value.replace(/[a-zA-Z]/g, (character) =>
+    character === character.toLowerCase() ? character.toUpperCase() : character.toLowerCase(),
+  );
 }
 
 function walkFiles(root: string): string[] {
@@ -482,17 +526,12 @@ test("publish script syncs lean runtime and node server works", () => {
   const pluginData = path.join(home, ".gemini", "antigravity", "plugin_data", "geminiron");
   try {
     const result = spawnSync(
-      path.join(PLUGIN_DIR, "scripts", "publish.sh"),
-      ["--skip-tests", target],
+      process.execPath,
+      [PUBLISH_SCRIPT, "--skip-tests", target],
       {
         cwd: PLUGIN_DIR,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          GEMINIRON_PLUGIN_DIR: target,
-          HOME: home,
-          ANTIGRAVITY_CSRF_TOKEN: "",
-        },
+        env: publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
         timeout: 120000,
       },
     );
@@ -503,7 +542,9 @@ test("publish script syncs lean runtime and node server works", () => {
       fs.readFileSync(widget, "utf8").includes("geminiron-cockpit"),
       "published widget must register the cockpit element",
     );
-    const files = walkFiles(target).map((file) => path.relative(target, file)).sort();
+    const files = walkFiles(target)
+      .map((file) => path.relative(target, file).replaceAll("\\", "/"))
+      .sort();
     assert.deepEqual(
       files,
       [
@@ -580,15 +621,10 @@ test("publish creates a clean canonical state dir without importing old history"
     fs.mkdirSync(path.join(oldState, "jobs", "old-job"), { recursive: true });
     fs.writeFileSync(path.join(oldState, "jobs", "old-job", "meta.json"), "{\"job_id\":\"old-job\"}\n");
     fs.writeFileSync(path.join(oldState, "active_context.json"), "{\"project_root\":\"/x\"}\n");
-    const result = spawnSync(path.join(PLUGIN_DIR, "scripts", "publish.sh"), ["--skip-tests", target], {
+    const result = spawnSync(process.execPath, [PUBLISH_SCRIPT, "--skip-tests", target], {
       cwd: PLUGIN_DIR,
       encoding: "utf8",
-      env: {
-        ...process.env,
-        GEMINIRON_PLUGIN_DIR: target,
-        HOME: home,
-        ANTIGRAVITY_CSRF_TOKEN: "",
-      },
+      env: publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
       timeout: 120000,
     });
     assert.equal(result.status, 0, result.stderr);
@@ -599,15 +635,10 @@ test("publish creates a clean canonical state dir without importing old history"
       assert.ok(!marker.includes("migrated"), marker);
     }
     // A second publish is idempotent and still leaves old history untouched.
-    const second = spawnSync(path.join(PLUGIN_DIR, "scripts", "publish.sh"), ["--skip-tests", target], {
+    const second = spawnSync(process.execPath, [PUBLISH_SCRIPT, "--skip-tests", target], {
       cwd: PLUGIN_DIR,
       encoding: "utf8",
-      env: {
-        ...process.env,
-        GEMINIRON_PLUGIN_DIR: target,
-        HOME: home,
-        ANTIGRAVITY_CSRF_TOKEN: "",
-      },
+      env: publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
       timeout: 120000,
     });
     assert.equal(second.status, 0, second.stderr);
@@ -643,19 +674,22 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
     fs.mkdirSync(path.join(target, "dist", "ui"), { recursive: true });
     fs.writeFileSync(path.join(target, "dist", "ui", "side-panel.html"), "<html>stale</html>", "utf8");
     fs.writeFileSync(path.join(target, "dist", "ui", "dashboard.html"), "<html>stale</html>", "utf8");
+    for (const stale of ["src", "tests", "ui", "server", "scripts"]) {
+      fs.mkdirSync(path.join(target, stale), { recursive: true });
+      fs.writeFileSync(path.join(target, stale, "stale.txt"), "stale", "utf8");
+    }
+    fs.mkdirSync(path.join(target, "node_modules", "stale"), { recursive: true });
+    fs.writeFileSync(path.join(target, "node_modules", "stale", "index.js"), "stale", "utf8");
+    fs.writeFileSync(path.join(target, "package.json"), "{}", "utf8");
+    fs.writeFileSync(path.join(target, "tsconfig.json"), "{}", "utf8");
 
     const result = spawnSync(
-      path.join(PLUGIN_DIR, "scripts", "publish.sh"),
-      ["--skip-tests", target],
+      process.execPath,
+      [PUBLISH_SCRIPT, "--skip-tests", target],
       {
         cwd: PLUGIN_DIR,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          GEMINIRON_PLUGIN_DIR: target,
-          HOME: home,
-          ANTIGRAVITY_CSRF_TOKEN: "",
-        },
+        env: publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
         timeout: 180000,
       },
     );
@@ -664,6 +698,12 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
     // Stale project-level / build-output trees are gone.
     assert.equal(fs.existsSync(path.join(target, ".agents")), false, "target .agents/ must be removed");
     assert.equal(fs.existsSync(path.join(target, "release")), false, "target release/ must be removed");
+    for (const stale of ["src", "tests", "ui", "server", "scripts", "node_modules"]) {
+      assert.equal(fs.existsSync(path.join(target, stale)), false, `target ${stale}/ must be removed`);
+    }
+    for (const stale of ["package.json", "tsconfig.json"]) {
+      assert.equal(fs.existsSync(path.join(target, stale)), false, `target ${stale} must be removed`);
+    }
     assert.equal(
       fs.existsSync(path.join(target, "dist", "ui", "side-panel.html")),
       false,
@@ -697,17 +737,12 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
     poisoned = true;
 
     const result = spawnSync(
-      path.join(PLUGIN_DIR, "scripts", "publish.sh"),
-      ["--skip-tests", target],
+      process.execPath,
+      [PUBLISH_SCRIPT, "--skip-tests", target],
       {
         cwd: PLUGIN_DIR,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          GEMINIRON_PLUGIN_DIR: target,
-          HOME: home,
-          ANTIGRAVITY_CSRF_TOKEN: "",
-        },
+        env: publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
         timeout: 180000,
       },
     );
@@ -727,12 +762,228 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
   } finally {
     // Leave the repo's own bundle freshly built, never poisoned, for later tests.
     if (poisoned) {
-      spawnSync("npm", ["run", "build:ui"], {
+      runNpmCommand(["run", "build:ui"]);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish wrapper and package script delegate to the Node publisher", () => {
+  const wrapper = fs.readFileSync(PUBLISH_WRAPPER, "utf8");
+  assert.ok(
+    wrapper.includes('exec node "$(cd "$(dirname "$0")" && pwd)/publish.mjs" "$@"'),
+    "publish.sh must stay a thin wrapper around publish.mjs",
+  );
+  assert.ok(
+    wrapper.split(/\r?\n/).filter((line) => line.trim().length > 0).length <= 4,
+    "publish.sh must remain a minimal wrapper",
+  );
+
+  const packageJson = loadJson("package.json");
+  assert.equal(packageJson.scripts["publish:local"], "node scripts/publish.mjs");
+
+  // The Node publisher must stay self-contained: built-in modules only, no
+  // rsync/bash dependency, and no Python-era cleanup.
+  const source = fs.readFileSync(PUBLISH_SCRIPT, "utf8");
+  assert.doesNotMatch(source, /\brsync\b/);
+  assert.doesNotMatch(source, /\.pyc?\b|__pycache__/);
+  for (const match of source.matchAll(/from\s+["']([^"']+)["']/g)) {
+    assert.ok(match[1].startsWith("node:"), `publish.mjs must only import built-ins, found ${match[1]}`);
+  }
+
+  if (process.platform !== "win32") {
+    const dir = tmp();
+    const home = path.join(dir, "home");
+    fs.mkdirSync(home, { recursive: true });
+    try {
+      const help = spawnSync(PUBLISH_WRAPPER, ["--help"], {
         cwd: PLUGIN_DIR,
         encoding: "utf8",
-        timeout: 180000,
+        env: publishEnv(home),
+        timeout: 30000,
       });
+      assert.equal(help.status, 0, `wrapper --help failed:\n${help.stdout}\n${help.stderr}`);
+      assert.match(help.stdout, /Usage:/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test("publish defaults to the HOME plugin dir through the wrapper", () => {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  const target = path.join(home, ".gemini", "config", "plugins", "geminiron");
+  const stateDir = path.join(home, ".gemini", "antigravity", "plugin_data", "geminiron");
+  fs.mkdirSync(home, { recursive: true });
+  try {
+    const env = publishEnv(home);
+    const useWrapper = process.platform !== "win32";
+    const result = spawnSync(
+      useWrapper ? PUBLISH_WRAPPER : process.execPath,
+      useWrapper ? ["--skip-tests"] : [PUBLISH_SCRIPT, "--skip-tests"],
+      {
+        cwd: PLUGIN_DIR,
+        encoding: "utf8",
+        env,
+        timeout: 180000,
+      },
+    );
+    assert.equal(result.status, 0, `publish failed:\n${result.stdout}\n${result.stderr}`);
+
+    assert.ok(fs.statSync(path.join(target, "dist", "server.mjs")).size > 0);
+    assert.equal(
+      fs.readFileSync(path.join(stateDir, ".package-id"), "utf8").trim(),
+      PACKAGE_ID,
+    );
+    assert.equal(fs.existsSync(path.join(target, ".package-id")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish refuses root, home, and trailing-slash HOME without deleting anything", () => {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  const sentinel = path.join(home, "keep.txt");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(sentinel, "keep me", "utf8");
+  try {
+    const root = path.parse(process.cwd()).root;
+    const rootResult = runPublish(["--skip-tests", root], publishEnv(home));
+    assert.equal(rootResult.status, 1, rootResult.stderr);
+    assert.match(rootResult.stderr, /filesystem root/);
+
+    const homeResult = runPublish(["--skip-tests", home], publishEnv(home));
+    assert.equal(homeResult.status, 1, homeResult.stderr);
+    assert.match(homeResult.stderr, /home directory/);
+
+    const trailingHome = home + path.sep;
+    const trailingResult = runPublish(["--skip-tests", trailingHome], publishEnv(trailingHome));
+    assert.equal(trailingResult.status, 1, trailingResult.stderr);
+    assert.match(trailingResult.stderr, /home directory/);
+
+    const homeCaseVariant = toggleCase(home);
+    if (homeCaseVariant !== home && fs.existsSync(homeCaseVariant)) {
+      const caseResult = runPublish(["--skip-tests", homeCaseVariant], publishEnv(homeCaseVariant));
+      assert.equal(caseResult.status, 1, caseResult.stderr);
+      assert.match(caseResult.stderr, /home directory/);
+    }
+
+    assert.equal(fs.existsSync(sentinel), true, "a refused publish must not delete the home directory");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish refuses the source checkout, its ancestors, and its subdirectories", () => {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const marker = path.join(PLUGIN_DIR, "plugin.json");
+  try {
+    const env = publishEnv(home);
+    const targets = [
+      PLUGIN_DIR,
+      path.dirname(PLUGIN_DIR),
+      path.join(PLUGIN_DIR, "src"),
+      path.join(PLUGIN_DIR, "dist"),
+    ];
+    for (const target of targets) {
+      const result = runPublish(["--skip-tests", target], env);
+      assert.equal(result.status, 1, `${target}\n${result.stderr}`);
+      assert.match(result.stderr, /source checkout/);
+      assert.equal(fs.existsSync(marker), true, `${target} must not delete the checkout`);
+    }
+
+    const link = path.join(dir, "repo-link");
+    let linked = false;
+    try {
+      fs.symlinkSync(PLUGIN_DIR, link, process.platform === "win32" ? "junction" : "dir");
+      linked = true;
+    } catch (error) {
+      if (process.platform !== "win32") throw error;
+    }
+    if (linked) {
+      const linkResult = runPublish(["--skip-tests", link], env);
+      assert.equal(linkResult.status, 1, linkResult.stderr);
+      assert.match(linkResult.stderr, /source checkout/);
+      assert.equal(fs.existsSync(marker), true, "a symlinked checkout must not be deleted");
+    }
+
+    const caseVariant = toggleCase(PLUGIN_DIR);
+    if (caseVariant !== PLUGIN_DIR && fs.existsSync(caseVariant)) {
+      const caseResult = runPublish(["--skip-tests", caseVariant], env);
+      assert.equal(caseResult.status, 1, caseResult.stderr);
+      assert.match(caseResult.stderr, /source checkout/);
+      assert.equal(fs.existsSync(marker), true, "a case-variant checkout must not be deleted");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish refuses STATE_DIR and its neighbors without deleting state", () => {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  const stateDir = path.join(home, ".gemini", "antigravity", "plugin_data", "geminiron");
+  const stateSentinel = path.join(stateDir, "jobs", "keep.json");
+  fs.mkdirSync(path.dirname(stateSentinel), { recursive: true });
+  fs.writeFileSync(stateSentinel, "{\"job_id\":\"keep\"}\n", "utf8");
+  try {
+    const env = publishEnv(home);
+    for (const target of [stateDir, path.join(stateDir, "jobs"), path.join(home, ".gemini", "antigravity")]) {
+      const result = runPublish(["--skip-tests", target], env);
+      assert.equal(result.status, 1, `${target}\n${result.stderr}`);
+      assert.match(result.stderr, /state directory/);
+      assert.equal(fs.existsSync(stateSentinel), true, `${target} must not delete job state`);
+    }
+
+    const customState = path.join(dir, "custom-state");
+    const customSentinel = path.join(customState, "jobs", "keep.json");
+    fs.mkdirSync(path.dirname(customSentinel), { recursive: true });
+    fs.writeFileSync(customSentinel, "{\"job_id\":\"custom\"}\n", "utf8");
+    const customResult = runPublish(
+      ["--skip-tests", customState],
+      publishEnv(home, { GEMINIRON_STATE_DIR: customState }),
+    );
+    assert.equal(customResult.status, 1, customResult.stderr);
+    assert.match(customResult.stderr, /state directory/);
+    assert.equal(fs.existsSync(customSentinel), true, "GEMINIRON_STATE_DIR must stay protected");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("publish wrapper forwards non-zero exit codes", (t) => {
+  if (process.platform === "win32") {
+    t.skip("the bash wrapper is POSIX-only");
+    return;
+  }
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home, { recursive: true });
+  try {
+    const env = publishEnv(home);
+    const unknown = spawnSync(PUBLISH_WRAPPER, ["--unknown-flag"], {
+      cwd: PLUGIN_DIR,
+      encoding: "utf8",
+      env,
+      timeout: 30000,
+    });
+    assert.equal(unknown.status, 2, unknown.stderr);
+    assert.match(unknown.stderr, /Unknown option/);
+
+    const refused = spawnSync(PUBLISH_WRAPPER, ["--skip-tests", PLUGIN_DIR], {
+      cwd: PLUGIN_DIR,
+      encoding: "utf8",
+      env,
+      timeout: 30000,
+    });
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /source checkout/);
+    assert.equal(fs.existsSync(path.join(PLUGIN_DIR, "plugin.json")), true);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

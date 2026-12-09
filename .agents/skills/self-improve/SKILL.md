@@ -7,7 +7,7 @@ description: >-
 
 # Self-Improving the GeminIron Plugin
 
-The GeminIron source repository is the Git checkout that contains this plugin (`plugin.json`, `src/`, `ui/`, `tests/`, `scripts/publish.sh`), and it is published to `~/.gemini/config/plugins/geminiron` via `./scripts/publish.sh` (override with `GEMINIRON_PLUGIN_DIR`). The runtime is TypeScript/Node.js **>= 18** (use Antigravity's built-in Node if `node` is not on `PATH`); each `dist/*.mjs` entrypoint is a self-contained single-file bundle that needs no `node_modules` or native addon at runtime, and `dist/ui/dashboard.html` is one statically inlined HTML file (its few frontend dependencies are bundled by esbuild at build time). Strict delegation is enforced by default, so all plugin edits — including small fixes — go to a `dsh` job rather than direct AGY edits.
+The GeminIron source repository is the Git checkout that contains this plugin (`plugin.json`, `src/`, `ui/`, `tests/`, `scripts/publish.mjs`), and it is published to `~/.gemini/config/plugins/geminiron` via `npm run publish:local` (override with `GEMINIRON_PLUGIN_DIR`). The runtime is TypeScript/Node.js **>= 18** (use Antigravity's built-in Node if `node` is not on `PATH`); each `dist/*.mjs` entrypoint is a self-contained single-file bundle that needs no `node_modules` or native addon at runtime, and `dist/ui/dashboard.html` is one statically inlined HTML file (its few frontend dependencies are bundled by esbuild at build time). Strict delegation is enforced by default, so all plugin edits — including small fixes — go to a `dsh` job rather than direct AGY edits.
 
 ## Steps
 
@@ -17,5 +17,5 @@ The GeminIron source repository is the Git checkout that contains this plugin (`
    `npm run typecheck && npm run build:all && npm test`. Use `timeout_sec=14400` (up to `86400`) and leave `idle_timeout_sec` at its `1080` default.
 4. Optionally dispatch a `role: "reviewer"` job on the worktree's `effective_cwd` using a different engine than the implementer (for example a `dsh` implementation reviewed by `codex`). After every dispatch, end the turn: GeminIron notifies this conversation once the job reaches a terminal state, so there is no waiter or polling to run. Use `get_task_details(..., log_tail_lines=...)` for bounded output and never read raw `stdout.log` / `stderr.log`.
 5. Review `diff_stat` and `get_task_details(..., include_diff=true)`, then apply cleanly with `merge_worktree(job_id=..., cleanup=true)`.
-6. Run `./scripts/publish.sh` (pass `--build-ui` if `ui/` changed) from the GeminIron source repository root to run tests and sync changes to `~/.gemini/config/plugins/geminiron`.
+6. Run `npm run publish:local` from the GeminIron source repository root to run tests and sync changes to `~/.gemini/config/plugins/geminiron`. Add `-- --skip-tests` to rebuild and sync without the verification gate; the UI bundle is always rebuilt.
 7. Remind the user if `dist/*`, `hooks.json`, or `mcp_config.json` changed: in Antigravity 2.0, toggle **GeminIron** (`geminiron`) off/on in the left sidebar **`Customizations`** (or restart Antigravity with Cmd+Q) so the Language Server reloads the MCP process.

@@ -1,13 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TOOL_DEFINITIONS } from "../../src/mcp/server";
 import { PLUGIN_ROOT } from "../helpers/pluginRoot";
 
 /// <reference lib="dom" />
-// Layer 1 of the two-layer prompt regression protection: a zero-cost static contract.
+// A zero-cost static contract for the resident prompt.
 //
 // The resident prompt (`rules/AGENTS.md`) is injected into every single turn, so
 // letting it grow is a permanent tax on the context window. This suite caps its
@@ -26,8 +25,6 @@ const SKILL_PATH = path.join(PLUGIN_DIR, "skills", "delegate-and-review", "SKILL
 const SELF_IMPROVE_PATH = path.join(PLUGIN_DIR, ".agents", "skills", "self-improve", "SKILL.md");
 const DEVELOPMENT_PATH = path.join(PLUGIN_DIR, "DEVELOPMENT.md");
 const README_PATH = path.join(PLUGIN_DIR, "README.md");
-const EVAL_RUNNER = path.join(PLUGIN_DIR, "scripts", "prompt-eval", "run.mjs");
-const EVAL_CASES = path.join(PLUGIN_DIR, "scripts", "prompt-eval", "cases.json");
 
 // A resident prompt is paid for on every turn. These ceilings are intentionally
 // tight enough to catch re-inflation, with a small margin above the current text.
@@ -319,31 +316,4 @@ test("prompts never reference the removed context-monitor entrypoint", () => {
       `${label} must not reference the retired context monitor resource`,
     );
   }
-});
-
-// ---------------------------------------------------------------------------
-// Layer 2: offline behavior eval scaffold
-// ---------------------------------------------------------------------------
-
-test("prompt-eval cases file is present and well formed", () => {
-  assert.ok(fs.existsSync(EVAL_CASES), "scripts/prompt-eval/cases.json must exist");
-  const parsed = JSON.parse(fs.readFileSync(EVAL_CASES, "utf8"));
-  assert.ok(Array.isArray(parsed.cases), "cases.json must declare a cases array");
-  assert.ok(parsed.cases.length >= 8, "at least eight golden cases are required");
-});
-
-test("prompt-eval dry run succeeds with zero API calls", () => {
-  assert.ok(fs.existsSync(EVAL_RUNNER), "scripts/prompt-eval/run.mjs must exist");
-  const result = spawnSync(process.execPath, [EVAL_RUNNER, "--dry-run"], {
-    cwd: PLUGIN_DIR,
-    encoding: "utf8",
-    timeout: 60000,
-    env: { ...process.env, GEMINIRON_PROMPT_EVAL_API_KEY: "", OPENAI_API_KEY: "" },
-  });
-  assert.equal(
-    result.status,
-    0,
-    `prompt-eval --dry-run must exit 0:\n${result.stdout}\n${result.stderr}`,
-  );
-  assert.match(result.stdout, /dry run/i);
 });

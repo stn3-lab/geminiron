@@ -34,7 +34,7 @@ Install the GeminIron Antigravity plugin on this machine.
 2. If no release is available or the network is restricted, build from source:
    git clone https://github.com/stn3/geminiron.git
    cd geminiron && npm ci && npm --prefix ui ci
-   npm run build:all && ./scripts/publish.sh
+   npm run publish:local
 3. Verify that ~/.gemini/config/plugins/geminiron/dist/server.mjs exists and
    that ~/.gemini/antigravity/plugin_data/geminiron/.package-id contains
    com.stn3.geminiron.
@@ -44,7 +44,9 @@ Install the GeminIron Antigravity plugin on this machine.
 
 Requirements: Antigravity, Node.js 18 or newer, and at least one of `dsh`, `claude`, or `codex` on `PATH`.
 `dsh` is the default executor; the others are used when you ask for them, or when a review should run on a
-different engine than the implementer.
+different engine than the implementer. From a source checkout, `npm run publish:local` runs the full
+verification gate (typecheck, build, tests) and syncs the runtime plugin into
+`~/.gemini/config/plugins/geminiron`; set `GEMINIRON_PLUGIN_DIR` to publish elsewhere.
 
 <details>
 <summary>Manual install from a terminal</summary>
@@ -52,7 +54,7 @@ different engine than the implementer.
 ```bash
 git clone https://github.com/stn3/geminiron.git && cd geminiron
 npm ci && npm --prefix ui ci
-npm run build:all && ./scripts/publish.sh
+npm run publish:local
 ```
 
 </details>
@@ -62,6 +64,12 @@ npm run build:all && ./scripts/publish.sh
 - **Ship a change** — "Refactor billing to the new pricing API and make the tests pass." Antigravity plans it, dispatches it to `dsh`, and reports the outcome and the diff.
 - **Understand a codebase** — "Map where auth lives before we touch anything." A read-only explorer job returns the paths, constraints, and risks.
 - **Get a second opinion** — "Have Claude review what Codex just wrote." The reviewer runs on a different engine than the implementer.
+
+### Where you work
+
+GeminIron opens in Antigravity's side panel through `open_side_panel`; the inline dashboard is opt-in with
+`open_dashboard`. The panel keeps the task graph, the Brain Orb, and `Context & Usage` telemetry visible
+while the delegated work runs.
 
 ## Benchmarks / Real-World Impact
 

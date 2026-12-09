@@ -1,0 +1,336 @@
+#!/usr/bin/env node
+// Publish the GeminIron runtime plugin into an Antigravity plugin directory.
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = canonicalizePath(path.resolve(SCRIPT_DIR, ".."));
+const PACKAGE_ID = "com.stn3.geminiron";
+const HOME_DIR = canonicalizePath(path.resolve(os.homedir()));
+const DEFAULT_TARGET_DIR = path.join(HOME_DIR, ".gemini", "config", "plugins", "geminiron");
+const STATE_DIR = resolveStateDir();
+
+// The published payload is a closed whitelist. Everything under these entries
+// is runtime content; anything else in the target is removed before copying.
+const RUNTIME_FILES = ["plugin.json", "mcp_config.json", "hooks.json", "README.md", "DEVELOPMENT.md"];
+const RUNTIME_DIRS = ["assets", "rules", "skills", "dist"];
+const RUNTIME_ENTRIES = new Set([...RUNTIME_FILES, ...RUNTIME_DIRS]);
+
+const IGNORED_NAMES = new Set([".DS_Store", "node_modules", ".git"]);
+// The duplicate UI artifact is retired; both `ui://geminiron/*` URIs read
+// `dist/ui/dashboard.html`.
+const RETIRED_UI_ARTIFACT = "side-panel.html";
+const TEST_ARTIFACT = /\.test\.(?:ts|tsx|js|jsx|mjs)$/;
+
+function usage(stream) {
+  stream.write(
+    [
+      "Usage: npm run publish:local -- [--build-ui] [--skip-tests] [<target_dir>]",
+      "  --build-ui    Accepted for compatibility; the UI bundle is always rebuilt.",
+      "  --skip-tests  Skip typecheck/tests (the bundles are still rebuilt).",
+      "  <target_dir>  Override the plugin directory (also honours GEMINIRON_PLUGIN_DIR).",
+      "",
+    ].join("\n"),
+  );
+}
+
+function fail(message) {
+  console.error(`[publish] ERROR: ${message}`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  let buildUi = false;
+  let skipTests = false;
+  let targetArg;
+  for (const arg of argv) {
+    if (arg === "--build-ui") {
+      buildUi = true;
+    } else if (arg === "--skip-tests") {
+      skipTests = true;
+    } else if (arg === "-h" || arg === "--help") {
+      usage(process.stdout);
+      process.exit(0);
+    } else if (arg.startsWith("--")) {
+      console.error(`[publish] Unknown option: ${arg}`);
+      usage(process.stderr);
+      process.exit(2);
+    } else if (targetArg !== undefined) {
+      console.error(`[publish] Unexpected extra argument: ${arg}`);
+      usage(process.stderr);
+      process.exit(2);
+    } else {
+      targetArg = arg;
+    }
+  }
+  return { buildUi, skipTests, targetArg };
+}
+
+function realpath(pathname) {
+  const native = fs.realpathSync.native;
+  return typeof native === "function" ? native(pathname) : fs.realpathSync(pathname);
+}
+
+/**
+ * Resolve every existing component through the filesystem, then append the
+ * remaining non-existent segments. This resolves symlinks, 8.3 short names,
+ * and trailing separators for both existing and not-yet-created paths.
+ */
+function canonicalizePath(pathname) {
+  const absolute = path.resolve(pathname);
+  const remaining = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const resolved = realpath(current);
+      return remaining.length > 0 ? path.join(resolved, ...remaining.reverse()) : resolved;
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      remaining.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** Mirror the runtime resolution order in `src/shared/constants.ts`. */
+function resolveStateDir(env = process.env) {
+  for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
+    const value = env[key];
+    if (value && !value.includes("${")) {
+      const expanded = value.startsWith("~")
+        ? path.join(HOME_DIR, value.slice(1).replace(/^[/\\]/, ""))
+        : value;
+      return canonicalizePath(path.resolve(expanded));
+    }
+  }
+  return canonicalizePath(
+    path.join(HOME_DIR, ".gemini", "antigravity", "plugin_data", "geminiron"),
+  );
+}
+
+function normalizeForCompare(pathname) {
+  const resolved = path.normalize(path.resolve(pathname));
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+/** True when `child` is `parent` itself or lives underneath it. */
+function isWithin(child, parent) {
+  const normalizedChild = normalizeForCompare(child);
+  const normalizedParent = normalizeForCompare(parent);
+  if (normalizedChild === normalizedParent) return true;
+  const prefix = normalizedParent.endsWith(path.sep)
+    ? normalizedParent
+    : normalizedParent + path.sep;
+  return normalizedChild.startsWith(prefix);
+}
+
+function resolveTarget(targetArg) {
+  const configured = targetArg ?? process.env.GEMINIRON_PLUGIN_DIR;
+  const raw = configured ? configured : DEFAULT_TARGET_DIR;
+  const target = canonicalizePath(path.resolve(REPO_ROOT, raw));
+
+  const root = canonicalizePath(path.parse(target).root);
+  if (normalizeForCompare(target) === normalizeForCompare(root)) {
+    fail(`refusing to publish into the filesystem root: ${target}`);
+  }
+  if (isWithin(HOME_DIR, target)) {
+    fail(`refusing to publish into ${target}, which contains the home directory`);
+  }
+  if (isWithin(REPO_ROOT, target) || isWithin(target, REPO_ROOT)) {
+    fail(`refusing to publish into ${target}, which overlaps the source checkout`);
+  }
+  if (isWithin(STATE_DIR, target) || isWithin(target, STATE_DIR)) {
+    fail(`refusing to publish into ${target}, which overlaps the plugin state directory`);
+  }
+  return target;
+}
+
+function npmInvocation(args) {
+  if (process.platform !== "win32") return { command: "npm", args };
+  const execPath = process.env.npm_execpath;
+  if (execPath && /\.(?:c?js|mjs)$/i.test(execPath)) {
+    return { command: process.execPath, args: [execPath, ...args] };
+  }
+  return {
+    command: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", "npm.cmd", ...args],
+  };
+}
+
+function runNpm(args) {
+  console.log(`[publish] npm ${args.join(" ")}`);
+  const invocation = npmInvocation(args);
+  const result = spawnSync(invocation.command, invocation.args, {
+    cwd: REPO_ROOT,
+    env: process.env,
+    stdio: "inherit",
+    shell: false,
+  });
+  if (result.error) fail(`could not run npm ${args.join(" ")}: ${result.error.message}`);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+function removePath(target) {
+  fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+function copyTree(source, destination) {
+  fs.cpSync(source, destination, {
+    recursive: true,
+    force: true,
+    filter: (entry) => {
+      const name = path.basename(entry);
+      return (
+        !IGNORED_NAMES.has(name) &&
+        name !== RETIRED_UI_ARTIFACT &&
+        !TEST_ARTIFACT.test(name)
+      );
+    },
+  });
+}
+
+function walkFiles(root) {
+  const files = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        files.push(full);
+      }
+    }
+  }
+  return files;
+}
+
+function scrubTestArtifacts(target) {
+  const found = walkFiles(target).filter((file) => TEST_ARTIFACT.test(path.basename(file)));
+  for (const artifact of found) {
+    console.warn(`[publish] Removing test artifact: ${path.relative(target, artifact)}`);
+    fs.rmSync(artifact, { force: true });
+  }
+  const remaining = walkFiles(target).filter((file) => TEST_ARTIFACT.test(path.basename(file)));
+  if (remaining.length > 0) {
+    console.error(`[publish] ERROR: test files remain in ${target}; refusing to ship them.`);
+    for (const artifact of remaining) console.error(`[publish]   ${artifact}`);
+    process.exit(1);
+  }
+}
+
+function syncPayload(target) {
+  for (const entry of RUNTIME_ENTRIES) {
+    if (!fs.existsSync(path.join(REPO_ROOT, entry))) {
+      fail(`missing required runtime payload: ${entry}`);
+    }
+  }
+
+  console.log(`[publish] Syncing plugin to ${target}...`);
+  fs.mkdirSync(target, { recursive: true });
+
+  for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+    if (RUNTIME_ENTRIES.has(entry.name)) continue;
+    console.log(`[publish] Removing stale ${entry.name} from target...`);
+    removePath(path.join(target, entry.name));
+  }
+
+  for (const entry of RUNTIME_ENTRIES) {
+    const destination = path.join(target, entry);
+    removePath(destination);
+    copyTree(path.join(REPO_ROOT, entry), destination);
+  }
+
+  scrubTestArtifacts(target);
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function summarize(target) {
+  const files = walkFiles(target);
+  const bytes = files.reduce((total, file) => total + fs.statSync(file).size, 0);
+  console.log(`[publish] Published ${files.length} runtime files (${formatBytes(bytes)}) to ${target}.`);
+}
+
+function prepareStateDir() {
+  console.log(`[publish] Preparing state directory ${STATE_DIR}...`);
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  fs.writeFileSync(path.join(STATE_DIR, ".package-id"), `${PACKAGE_ID}\n`);
+}
+
+async function refreshMcpServers() {
+  if (!process.env.ANTIGRAVITY_CSRF_TOKEN) return;
+  const address = process.env.ANTIGRAVITY_LS_ADDRESS || "localhost:5387";
+  try {
+    const response = await fetch(
+      `http://${address}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-codeium-csrf-token": process.env.ANTIGRAVITY_CSRF_TOKEN,
+        },
+        body: JSON.stringify({ serverName: "geminiron_geminiron_bridge" }),
+        signal: AbortSignal.timeout(3000),
+      },
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch {
+    console.warn(
+      "[publish] WARNING: RefreshMcpServers call failed; restart Antigravity or toggle the plugin.",
+    );
+  }
+}
+
+async function main() {
+  const { buildUi, skipTests, targetArg } = parseArgs(process.argv.slice(2));
+  const target = resolveTarget(targetArg);
+
+  // A stale duplicate from an older checkout is retired before the build so
+  // the published payload never carries `side-panel.html`.
+  const sourceSidePanel = path.join(REPO_ROOT, "dist", "ui", "side-panel.html");
+  if (fs.existsSync(sourceSidePanel)) {
+    console.log("[publish] Removing stale dist/ui/side-panel.html...");
+    fs.rmSync(sourceSidePanel, { force: true });
+  }
+
+  if (buildUi) console.log("[publish] --build-ui is now the default; rebuilding both bundles.");
+
+  if (skipTests) {
+    console.log("[publish] Building Node entrypoints and MCP App frontend (tests skipped)...");
+    runNpm(["run", "build:all"]);
+  } else {
+    console.log("[publish] Typechecking, building, and running unit tests...");
+    runNpm(["run", "typecheck"]);
+    runNpm(["run", "build:all"]);
+    runNpm(["test"]);
+  }
+
+  syncPayload(target);
+  summarize(target);
+  prepareStateDir();
+  await refreshMcpServers();
+
+  console.log(
+    "[publish] Note: If dist/*, hooks.json, or mcp_config.json changed, toggle 'GeminIron' ('geminiron') off/on in the left sidebar Customizations (or restart Antigravity with Cmd+Q).",
+  );
+}
+
+try {
+  await main();
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}

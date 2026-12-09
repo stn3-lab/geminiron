@@ -94,8 +94,8 @@ the dashboard payload.
 - Default state dir: `~/.gemini/antigravity/plugin_data/geminiron` (respects `PLUGIN_DATA`, then
   `GEMINIRON_STATE_DIR`).
 - The state dir carries a `.package-id` file containing `com.stn3.geminiron`; the MCP server stamps
-  it on startup (`ensureStateDir`) and `scripts/publish.sh` stamps it during publish.
-- `scripts/publish.sh` creates the canonical state directory and stamps `.package-id`; it never
+  it on startup (`ensureStateDir`) and `scripts/publish.mjs` stamps it during publish.
+- `scripts/publish.mjs` creates the canonical state directory and stamps `.package-id`; it never
   copies or mutates history from older state roots.
 - Explicit state directories stay fully isolated. Context & Usage reads only
   `<state_dir>/jobs/*/meta.json`.
@@ -396,18 +396,12 @@ Valid phases are `explore`, `plan`, `execute`, `review`, `verify`, and `other`. 
 
 ## Prompt Regression Protection
 
-Two layers keep the resident prompt consistent with the code and the intended behavior:
-
-1. **Static contract test** (`tests/e2e/prompt_contract.test.ts`, zero cost): caps `rules/AGENTS.md` size,
-   asserts the core behavioral invariants are present in `rules/AGENTS.md` and
-   `skills/delegate-and-review/SKILL.md`, rejects retired terminology (`swarm-offload`, `gate_status`,
-   `zero runtime npm dependencies`), and cross-checks every tool name and key argument the prompts
-   reference against `TOOL_DEFINITIONS` exported from `src/mcp/server.ts`.
-2. **Offline behavior eval scaffold** (`scripts/prompt-eval/`): eight golden cases with expected and
-   forbidden tool-call behavior. `node scripts/prompt-eval/run.mjs --dry-run` validates the case
-   schema, tool-name legality, and assembles the real system prompt from `rules/AGENTS.md` +
-   `skills/delegate-and-review/SKILL.md` with zero API calls. Without `--dry-run` it can run a real
-   first-turn decision against a configured model to compare behavior.
+A static contract test (`tests/e2e/prompt_contract.test.ts`, zero cost) keeps the resident prompt
+consistent with the code and the intended behavior: it caps `rules/AGENTS.md` size, asserts the core
+behavioral invariants are present in `rules/AGENTS.md` and `skills/delegate-and-review/SKILL.md`,
+rejects retired terminology (`swarm-offload`, `gate_status`, `zero runtime npm dependencies`), and
+cross-checks every tool name and key argument the prompts reference against `TOOL_DEFINITIONS`
+exported from `src/mcp/server.ts`.
 
 ## Build, Test, and Publish
 
@@ -418,8 +412,10 @@ npm run typecheck                          # typecheck root + ui
 npm run build:all                          # build dist/*.mjs and dist/ui/dashboard.html
 npm --prefix ui run analyze                # build, then print dashboard.html byte composition
 npm test                                   # run the complete node:test suite
-./scripts/publish.sh                       # build, test, and sync to ~/.gemini/config/plugins/geminiron
-./scripts/publish.sh --build-ui            # accepted for compatibility; the UI bundle is always rebuilt
+npm run publish:local                      # typecheck, build, test, and sync to ~/.gemini/config/plugins/geminiron
+npm run publish:local -- --build-ui        # accepted for compatibility; the UI bundle is always rebuilt
+npm run publish:local -- --skip-tests      # rebuild and sync without the typecheck/test gate
+npm run publish:local -- <target_dir>      # publish into an explicit directory
 ./scripts/package-release.sh               # verify, then pack release/geminiron-v<version>.tar.gz
 ```
 
@@ -439,12 +435,15 @@ Use it before changing the size budget.
 The old `>= 1 MiB` failure conflated the `CallToolResult` 1 MiB *tool-response* envelope with the HTML
 resource limit, so it was demoted to the soft budget above.
 
-`publish.sh` honours `GEMINIRON_PLUGIN_DIR` to publish elsewhere and then prepares
-`~/.gemini/antigravity/plugin_data/geminiron` with a clean `.package-id`. It ships only the user-level
-`skills/` and never copies the project-level `.agents/` tree; it also heals a dirty target by removing
-stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`, and `dist/ui/side-panel.html`
-artifacts. Any `*.test.*` file that reaches the payload is scrubbed, and the publish fails if one
-survives.
+`scripts/publish.mjs` uses only Node.js built-ins, so it runs identically on macOS, Linux, and Windows
+with no `rsync` or shell dependency. It honours `GEMINIRON_PLUGIN_DIR` (or a positional target) to
+publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean
+`.package-id`. It copies a closed whitelist of runtime files and never the source, tests, scripts, or
+project-level `.agents/` tree; it also heals a dirty target by removing stale `.agents/`, `release/`,
+`server/`, `ui/`, `scripts/`, `tests/`, and `dist/ui/side-panel.html` artifacts. Any `*.test.*` file
+that reaches the payload is scrubbed, and the publish fails if one survives. `scripts/publish.sh` is a
+thin compatibility wrapper that execs the Node script, so existing `./scripts/publish.sh` invocations
+keep working on macOS and Linux.
 
 ### Test layout
 
@@ -481,7 +480,7 @@ backend modules).
 a missing or empty runtime file, the retired `dist/ui/side-panel.html` duplicate, or any test file.
 
 `dist/` and `release/` are build outputs and stay untracked by Git; run `npm run build:all` (or
-`./scripts/publish.sh`) to regenerate them.
+`npm run publish:local`) to regenerate them.
 
 Node.js **>= 18** is required. If `node` is not on `PATH`, use Antigravity's built-in Node. Each
 `dist/*.mjs` entrypoint is a self-contained single-file bundle that runs with no `node_modules` and no
