@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = path.dirname(fileURLToPath(import.meta.url));
 const distUi = path.resolve(root, "..", "dist", "ui");
 const dashboardPath = path.join(distUi, "dashboard.html");
-const widgetPath = path.join(distUi, "cockpit-widget.js");
+const legacyWidgetPath = path.join(distUi, "cockpit-widget.js");
 // Retired duplicate artifact: both UI URIs read dashboard.html now. Remove any
 // leftover from an older checkout so publish never ships it again.
 const legacySidePanelPath = path.join(distUi, "side-panel.html");
@@ -148,30 +148,7 @@ const html = `${htmlHead}${inlineSafe(minifiedStyles)}${htmlTail}${inlineSafe(ja
 `;
 
 /* ------------------------------------------------------------------ *
- * 2. Standalone zero-dependency `<geminiron-cockpit>` widget
- * ------------------------------------------------------------------ */
-
-const widget = await build({
-  entryPoints: ["src/cockpit/widgetEntry.ts"],
-  bundle: true,
-  minify: true,
-  format: "iife",
-  globalName: "GeminIronCockpitBundle",
-  platform: "browser",
-  target: "es2022",
-  write: false,
-  legalComments: "none",
-  absWorkingDir: root,
-  // Requested so the validation below can prove no `*.test.ts` module was
-  // pulled into the shipped widget bundle.
-  metafile: true,
-  plugins: [zodLocales, inlineCss],
-});
-
-const widgetCode = widget.outputFiles.map((file) => file.text).join("\n");
-
-/* ------------------------------------------------------------------ *
- * 3. Bundle composition analysis (--analyze)
+ * 2. Bundle composition analysis (--analyze)
  * ------------------------------------------------------------------ */
 
 const kib = (bytes) => `${(bytes / KIB).toFixed(1)} KiB`;
@@ -276,7 +253,7 @@ function analyzeDashboardBundle() {
 }
 
 /* ------------------------------------------------------------------ *
- * 4. Validation
+ * 3. Validation
  * ------------------------------------------------------------------ */
 
 const problems = [];
@@ -284,10 +261,9 @@ const problems = [];
 // Unit tests live next to the modules they cover (`src/**/*.test.ts`). They are
 // never imported by an entrypoint, but fail the build loudly if a future import
 // graph ever drags one into a shipped single-file bundle.
-const testInputs = [
-  ...Object.values(dashboard.metafile?.outputs ?? {}),
-  ...Object.values(widget.metafile?.outputs ?? {}),
-].flatMap((output) => Object.keys(output.inputs ?? {})).filter((input) => /\.test\.tsx?$/.test(input));
+const testInputs = Object.values(dashboard.metafile?.outputs ?? {})
+  .flatMap((output) => Object.keys(output.inputs ?? {}))
+  .filter((input) => /\.test\.tsx?$/.test(input));
 if (testInputs.length) {
   problems.push(`test modules leaked into the production bundles: ${[...new Set(testInputs)].join(", ")}`);
 }
@@ -296,23 +272,19 @@ const externalScript = /<script\b[^>]*\bsrc\s*=\s*["']?https?:\/\//i;
 const externalStyle = /<link\b[^>]*\bhref\s*=\s*["']?https?:\/\//i;
 if (externalScript.test(html)) problems.push("dashboard.html has an external http(s) script tag");
 if (externalStyle.test(html)) problems.push("dashboard.html has an external http(s) stylesheet link");
-if (/https?:\/\/[^"')\s]+\.(css|js)(\?|["')]|$)/i.test(widgetCode)) {
-  problems.push("cockpit-widget.js references an external http(s) asset");
-}
-
 await mkdir(distUi, { recursive: true });
 await rm(legacySidePanelPath, { force: true });
+// The standalone widget pipeline is retired; remove any stale build output so
+// publish never re-ships an obsolete artifact from an older checkout.
+await rm(legacyWidgetPath, { force: true });
 // Both `ui://geminiron/dashboard.html` and `ui://geminiron/side-panel.html` are
 // served from this single artifact; the surface is chosen at runtime from the
 // injected `agent-flow-surface` meta tag, so no duplicate HTML is written.
 await writeFile(dashboardPath, html, "utf8");
-await writeFile(widgetPath, `${widgetCode}\n`, "utf8");
 
 const dashboardBytes = (await stat(dashboardPath)).size;
-const widgetBytes = (await stat(widgetPath)).size;
 
 console.log(`Built dist/ui/dashboard.html: ${dashboardBytes} bytes (${(dashboardBytes / KIB).toFixed(1)} KiB).`);
-console.log(`Built dist/ui/cockpit-widget.js: ${widgetBytes} bytes (${(widgetBytes / KIB).toFixed(1)} KiB).`);
 
 // Soft performance budget: warn, but keep building.
 if (dashboardBytes > PERF_BUDGET_BYTES) {

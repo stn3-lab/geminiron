@@ -49,13 +49,16 @@ ARCHIVE_PATH="${RELEASE_DIR}/${ARCHIVE_NAME}"
 mkdir -p "${RELEASE_DIR}"
 rm -f "${ARCHIVE_PATH}"
 
-# The duplicate UI artifact is retired: both `ui://geminiron/*` URIs read
-# `dashboard.html`. Refuse to pack a stale one rather than shipping a second copy.
+# Retired UI artifacts: both `ui://geminiron/*` URIs read `dashboard.html`, and
+# the standalone widget pipeline is gone. Refuse to pack stale copies.
 LEGACY_SIDE_PANEL="${REPO_ROOT}/dist/ui/side-panel.html"
-if [[ -e "${LEGACY_SIDE_PANEL}" ]]; then
-  echo "[package-release] Found stale dist/ui/side-panel.html; removing it before packing."
-  rm -f "${LEGACY_SIDE_PANEL}"
-fi
+LEGACY_WIDGET="${REPO_ROOT}/dist/ui/cockpit-widget.js"
+for stale in "${LEGACY_SIDE_PANEL}" "${LEGACY_WIDGET}"; do
+  if [[ -e "${stale}" ]]; then
+    echo "[package-release] Found stale ${stale#"${REPO_ROOT}"/}; removing it before packing."
+    rm -f "${stale}"
+  fi
+done
 
 # Explicit runtime-file check: a partial `npm run build` must fail here instead
 # of producing a tarball the host cannot boot.
@@ -64,7 +67,6 @@ REQUIRED_RUNTIME_FILES=(
   "dist/hook-guard.mjs"
   "dist/wait-jobs.mjs"
   "dist/ui/dashboard.html"
-  "dist/ui/cockpit-widget.js"
 )
 missing=0
 for file in "${REQUIRED_RUNTIME_FILES[@]}"; do
@@ -77,10 +79,12 @@ if [[ "${missing}" -ne 0 ]]; then
   echo "[package-release] Build the runtime first (npm run build:all) or drop --skip-tests." >&2
   exit 1
 fi
-if [[ -e "${LEGACY_SIDE_PANEL}" ]]; then
-  echo "[package-release] dist/ui/side-panel.html reappeared; refusing to pack." >&2
-  exit 1
-fi
+for stale in "${LEGACY_SIDE_PANEL}" "${LEGACY_WIDGET}"; do
+  if [[ -e "${stale}" ]]; then
+    echo "[package-release] ${stale#"${REPO_ROOT}"/} reappeared; refusing to pack." >&2
+    exit 1
+  fi
+done
 
 # Only runtime payload: manifests, assets, rules, user-level skills, and dist/.
 # Source, UI sources, tests, scripts, and project-level `.agents/` never ship.
@@ -99,11 +103,13 @@ tar -czf "${ARCHIVE_PATH}" -C "${REPO_ROOT}" "${PAYLOAD[@]}"
 echo "[package-release] Wrote ${ARCHIVE_PATH} ($(du -h "${ARCHIVE_PATH}" | cut -f1))."
 tar -tzf "${ARCHIVE_PATH}" | sed 's/^/  /'
 
-# Final guard: the archive itself must not carry the retired duplicate.
-if tar -tzf "${ARCHIVE_PATH}" | grep -qx 'dist/ui/side-panel.html'; then
-  echo "[package-release] Archive unexpectedly contains dist/ui/side-panel.html" >&2
-  exit 1
-fi
+# Final guard: the archive itself must not carry a retired UI artifact.
+for stale in 'dist/ui/side-panel.html' 'dist/ui/cockpit-widget.js'; do
+  if tar -tzf "${ARCHIVE_PATH}" | grep -qx "${stale}"; then
+    echo "[package-release] Archive unexpectedly contains ${stale}" >&2
+    exit 1
+  fi
+done
 
 # Tests live beside the source (`src/**/*.test.ts`) now and must never reach the
 # tarball. Only runtime payload is packed above, so an entry here means a build

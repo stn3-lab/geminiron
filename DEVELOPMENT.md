@@ -65,8 +65,7 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
   - `src/cockpit/context_monitor.ts`: cached, bounded Context & Usage aggregation across Antigravity
     transcripts and dispatched jobs.
 - `dist/ui/dashboard.html`: single-file MCP App bundle shared by both surfaces (inline and side
-  panel), built from `ui/` by esbuild. `dist/ui/cockpit-widget.js` is the standalone
-  `<geminiron-cockpit>` widget.
+  panel), built from `ui/` by esbuild.
 - `rules/AGENTS.md`: resident product-first and delegation policy (kept deliberately small; a
   contract test caps its size).
 - `skills/`: user-level skills shipped with the plugin.
@@ -117,8 +116,6 @@ the dashboard payload.
 | `GEMINIRON_POLL_GUARD_STATE` | Poll-dedup state file | `$TMPDIR/geminiron-agy-guard/polls.json` |
 | `GEMINIRON_NOTIFIER_DISABLE` | Disable the completion notifier | unset |
 | `GEMINIRON_DASHBOARD_HTML` | Override the dashboard HTML path during development | bundled `dist/ui/dashboard.html` |
-| `GEMINIRON_COCKPIT_API` | Enable the optional local Cockpit API (`1`) | off |
-| `GEMINIRON_COCKPIT_PORT` | Pin the Cockpit API port | auto |
 | `GEMINIRON_SIDEBAR_TITLE_STATUS` | Override the sidebar status-prefix setting | setting value |
 | `GEMINIRON_SIDEBAR_TITLE_RECONCILE_DISABLE` | Disable sidebar title reconciliation (`1`) | unset |
 
@@ -346,29 +343,8 @@ DeepSeek model stay visually aligned without conflating a DeepSeek model running
 harness. The motion presets come from the MIT-licensed `thinking-orbs` engine; the static silhouettes,
 core logos, and shared executor identity live in `ui/src/orbFamily.ts` and `ui/src/executorRegistry.ts`.
 
-The standalone `<geminiron-cockpit>` widget can talk to an optional local Cockpit API, which is **off
-by default**. Enable it with `GEMINIRON_COCKPIT_API=1` or `config.json`:
-
-```json
-{"cockpit_api": {"enabled": true}}
-```
-
-Optionally pin the port with `GEMINIRON_COCKPIT_PORT` or `cockpit_api.port`. The bridge binds only to
-`127.0.0.1` and requires a Bearer token. On startup it writes runtime discovery info (URL, token, PID)
-to `<state_dir>/cockpit-api.json` with mode `0600`. Endpoints mirror the MCP contract:
-`GET /api/state?project_root=…&window=…` and `POST /api/action` (`set_granularity`, `cancel`,
-`get_details`, `update_monitor_settings`, `refresh`).
-
-Use the built widget (`dist/ui/cockpit-widget.js`) from any local page:
-
-```html
-<script src="dist/ui/cockpit-widget.js"></script>
-<geminiron-cockpit
-  api-url="http://127.0.0.1:PORT"
-  api-token="TOKEN"
-  project-root="/path/to/project">
-</geminiron-cockpit>
-```
+The cockpit is delivered exclusively through `dist/ui/dashboard.html`; the legacy standalone
+widget and its local HTTP bridge have been retired.
 
 ## Dispatch Example
 
@@ -442,7 +418,8 @@ with no `rsync` or shell dependency. It honours `GEMINIRON_PLUGIN_DIR` (or a pos
 publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean
 `.package-id`. It copies a closed whitelist of runtime files and never the source, tests, scripts, or
 project-level `.agents/` tree; it also heals a dirty target by removing stale `.agents/`, `release/`,
-`server/`, `ui/`, `scripts/`, `tests/`, and `dist/ui/side-panel.html` artifacts. Any `*.test.*` file
+`server/`, `ui/`, `scripts/`, `tests/`, `dist/ui/side-panel.html`, and `dist/ui/cockpit-widget.js`
+artifacts. Any `*.test.*` file
 that reaches the payload is scrubbed, and the publish fails if one survives. `scripts/publish.sh` is a
 thin compatibility wrapper that execs the Node script, so existing `./scripts/publish.sh` invocations
 keep working on macOS and Linux.
@@ -479,15 +456,15 @@ directly under `tests/`. Historical names such as `phase2_backend.test.ts`, `v5_
 the module they exercise, and bug-specific cases are grouped under `regression:` headings in those
 module suites.
 
-`ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard or the
-standalone cockpit widget, and `ui/tsconfig.json` excludes test files from the app program while
+`ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard, and
+`ui/tsconfig.json` excludes test files from the app program while
 `ui/tsconfig.test.json` typechecks them separately (with Node globals available for the imported
 backend modules).
 
 `package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from
 `package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`,
 `assets/`, `rules/`, `skills/`, `dist/`) into `release/geminiron-v<version>.tar.gz`. It refuses to pack
-a missing or empty runtime file, the retired `dist/ui/side-panel.html` duplicate, or any test file.
+a missing or empty runtime file, retired `dist/ui/` artifacts, or any test file.
 
 `dist/` and `release/` are build outputs and stay untracked by Git; run `npm run build:all` (or
 `npm run publish:local`) to regenerate them.

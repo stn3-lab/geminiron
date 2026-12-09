@@ -21,9 +21,11 @@ const RUNTIME_DIRS = ["assets", "rules", "skills", "dist"];
 const RUNTIME_ENTRIES = new Set([...RUNTIME_FILES, ...RUNTIME_DIRS]);
 
 const IGNORED_NAMES = new Set([".DS_Store", "node_modules", ".git"]);
-// The duplicate UI artifact is retired; both `ui://geminiron/*` URIs read
-// `dist/ui/dashboard.html`.
-const RETIRED_UI_ARTIFACT = "side-panel.html";
+// Retired UI artifacts. Both `ui://geminiron/*` URIs read
+// `dist/ui/dashboard.html`; the duplicate side panel and the standalone widget
+// pipeline must never ship again.
+const RETIRED_UI_ARTIFACTS = ["side-panel.html", "cockpit-widget.js"];
+const RETIRED_UI_ARTIFACT_SET = new Set(RETIRED_UI_ARTIFACTS);
 const TEST_ARTIFACT = /\.test\.(?:ts|tsx|js|jsx|mjs)$/;
 
 function usage(stream) {
@@ -190,11 +192,21 @@ function copyTree(source, destination) {
       const name = path.basename(entry);
       return (
         !IGNORED_NAMES.has(name) &&
-        name !== RETIRED_UI_ARTIFACT &&
+        !RETIRED_UI_ARTIFACT_SET.has(name) &&
         !TEST_ARTIFACT.test(name)
       );
     },
   });
+}
+
+/** Remove retired UI artifacts from a plugin root (source checkout or target). */
+function removeRetiredUiArtifacts(root) {
+  for (const artifact of RETIRED_UI_ARTIFACTS) {
+    const stale = path.join(root, "dist", "ui", artifact);
+    if (!fs.existsSync(stale)) continue;
+    console.log(`[publish] Removing retired UI artifact: ${path.relative(root, stale)}`);
+    fs.rmSync(stale, { force: true });
+  }
 }
 
 function walkFiles(root) {
@@ -251,6 +263,7 @@ function syncPayload(target) {
   }
 
   scrubTestArtifacts(target);
+  removeRetiredUiArtifacts(target);
 }
 
 function formatBytes(bytes) {
@@ -299,15 +312,11 @@ async function main() {
   const { buildUi, skipTests, targetArg } = parseArgs(process.argv.slice(2));
   const target = resolveTarget(targetArg);
 
-  // A stale duplicate from an older checkout is retired before the build so
-  // the published payload never carries `side-panel.html`.
-  const sourceSidePanel = path.join(REPO_ROOT, "dist", "ui", "side-panel.html");
-  if (fs.existsSync(sourceSidePanel)) {
-    console.log("[publish] Removing stale dist/ui/side-panel.html...");
-    fs.rmSync(sourceSidePanel, { force: true });
-  }
+  // Stale UI artifacts from older checkouts are retired before the build so
+  // the published payload never carries them.
+  removeRetiredUiArtifacts(REPO_ROOT);
 
-  if (buildUi) console.log("[publish] --build-ui is now the default; rebuilding both bundles.");
+  if (buildUi) console.log("[publish] --build-ui is now the default; rebuilding the UI bundle and Node entrypoints.");
 
   if (skipTests) {
     console.log("[publish] Building Node entrypoints and MCP App frontend (tests skipped)...");

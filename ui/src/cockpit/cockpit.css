@@ -2,8 +2,7 @@
    GeminIron Cockpit · shared styles for the drawer and embedded modes.
    Host Antigravity theme tokens come from public CSS custom properties
    (`--color-background-*`, `--color-text-*`, …) with obsidian/light fallbacks.
-   Nothing here prefixes a global selector, so it is Shadow-DOM safe and
-   inlined verbatim into `dist/ui/cockpit-widget.js`.
+   Nothing here prefixes a global selector, so it is Shadow-DOM safe.
    ============================================================ */
 
 .gi-cockpit {

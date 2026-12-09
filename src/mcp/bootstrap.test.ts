@@ -246,7 +246,6 @@ test("the stdio entrypoint exits non-zero and logs a startup failure", (ctx) => 
         ...process.env,
         PLUGIN_DATA: path.join(blocker, "state"),
         GEMINIRON_STATE_DIR: "",
-        GEMINIRON_COCKPIT_API: "",
       },
     });
     assert.equal(result.status, 1, `expected exit 1, got ${result.status}: ${result.stderr}`);

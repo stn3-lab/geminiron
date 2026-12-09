@@ -13,7 +13,6 @@
 
 import * as readline from "node:readline";
 
-import { CockpitHttpBridge } from "../cockpit/cockpit_bridge";
 import {
   startSidebarTitleReconciler,
   type SidebarTitleReconcilerHandle,
@@ -225,7 +224,6 @@ export async function main(): Promise<void> {
   // code 1 instead of leaving a half-wired process running.
   const manager = new JobManager(ensureStateDir(resolveStateDir()));
   const server = new MCPServer(manager);
-  const bridge = new CockpitHttpBridge(manager, server.monitor);
   let notifier: NotifierHandle | null = null;
   // Same boolean vocabulary as the hook guard (`1/true/on/yes` vs
   // `0/false/off/no`); an unparsable value keeps the notifier enabled.
@@ -258,24 +256,11 @@ export async function main(): Promise<void> {
     runtimeGuard = null;
     sidebarReconciler?.stop();
     notifier?.stop();
-    try {
-      await bridge.stop();
-    } catch {
-      // Shutdown must never mask the original exit path.
-    }
     process.exit(requestedExitCode !== 0 ? requestedExitCode : code);
   };
 
   activeShutdown = shutdown;
   installLifecycleListeners();
-
-  if (bridge.enabled) {
-    try {
-      await bridge.start();
-    } catch (error) {
-      process.stderr.write(`[geminiron] cockpit bridge disabled: ${errorMessage(error)}\n`);
-    }
-  }
 
   // -- runtime phase -----------------------------------------------------
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

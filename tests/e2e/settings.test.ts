@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { JobManager } from "../../src/jobs/jobs";
 import { ContextMonitor } from "../../src/cockpit/context_monitor";
-import { buildCockpitState, CockpitHttpBridge } from "../../src/cockpit/cockpit_bridge";
+import { buildCockpitState } from "../../src/cockpit/cockpit_bridge";
 import { MCPServer, TOOL_DEFINITIONS, startManagedSidebarTitleReconciler } from "../../src/mcp/server";
 import { DEFAULT_UNIFIED_SETTINGS, configPath, readConfig, readUnifiedSettings, resetUnifiedSettings, resolveDefaultExecutor, updateUnifiedSettings } from "../../src/shared/settings";
 import { resetSidebarTitleRuntime } from "../../src/cockpit/sidebar_title";
@@ -15,7 +15,6 @@ import { normalizeCockpitState } from "../../ui/src/cockpit/cockpitContract";
 import { EN, ZH, getLanguage, readStoredLanguage, setLanguage, storeLanguage } from "../../ui/src/i18n";
 import { emptyState } from "../../ui/src/cockpit/cockpitView";
 import { renderSettingsMarkup, SettingsView } from "../../ui/src/cockpit/settingsView";
-import { HttpCockpitAdapter } from "../../ui/src/cockpit/httpAdapter";
 import { applyStoredLanguageOnBoot, sanitizeCachedCockpit } from "../../ui/src/cockpit/firstPaint";
 import { PLUGIN_ROOT } from "../helpers/pluginRoot";
 
@@ -690,7 +689,7 @@ async function startMockLs(initialTitle: string): Promise<MockLs> {
   return state;
 }
 
-test("sidebar_title_status applies immediately through server and bridge", async () => {
+test("sidebar_title_status applies immediately through the MCP server", async () => {
   const ls = await startMockLs("⚡ My task");
   try {
     const fixture = setup({
@@ -724,34 +723,15 @@ test("sidebar_title_status applies immediately through server and bridge", async
     assert.equal(ls.title, "My task");
     assert.equal(readConfig(fixture.state).sidebar_title_status, false);
 
-    // HTTP bridge: ON must immediately re-apply the running prefix.
-    const bridge = new CockpitHttpBridge({
-      jobManager: fixture.manager,
-      contextMonitor: fixture.monitor,
-      pluginRoot: fixture.plugins,
-      env: { GEMINIRON_COCKPIT_API: "1" },
+    // MCP tool: ON must immediately re-apply the running prefix.
+    const on = await server.callTool("app_job_action", {
+      action: "update_settings",
+      settings: { sidebar_title_status: true },
     });
-    const info = await bridge.start();
-    assert.ok(info);
-    try {
-      const response = await fetch(`${info.url}/api/action`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${info.token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          action: "update_settings",
-          settings: { sidebar_title_status: true },
-        }),
-      });
-      assert.equal(response.status, 200);
-      await waitFor(() => ls.updates.includes("⚡ My task"));
-      assert.equal(ls.title, "⚡ My task");
-      assert.equal(readConfig(fixture.state).sidebar_title_status, true);
-    } finally {
-      await bridge.stop();
-    }
+    assert.equal(on._content.ok, true);
+    await waitFor(() => ls.updates.includes("⚡ My task"));
+    assert.equal(ls.title, "⚡ My task");
+    assert.equal(readConfig(fixture.state).sidebar_title_status, true);
   } finally {
     await ls.close();
   }
@@ -946,8 +926,47 @@ test("developer_tools_enabled persists and gates the developer views", async () 
 });
 
 /* ------------------------------------------------------------------ *
- * 7. HTTP error propagation + SettingsView never reports "Saved"
+ * 7. Settings save failures + SettingsView never reports "Saved"
  * ------------------------------------------------------------------ */
+
+test("SettingsView renders save failures and never reports Settings saved", async () => {
+  setLanguage("en");
+  const notices: string[] = [];
+  const host = {
+    hidden: false,
+    innerHTML: "",
+    addEventListener: () => undefined,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  } as unknown as HTMLElement;
+  const view = new SettingsView(host, {
+    updateSettings: async () => {
+      throw new Error("ttl_warning_minutes must be between 1 and 30.");
+    },
+    notify: (message) => notices.push(message),
+  }) as unknown as { state: Dict; show(state: unknown): void; persist(patch: Dict): Promise<void> };
+  try {
+    view.show(emptyState());
+    await view.persist({ ttl_warning_minutes: 0 });
+    assert.ok(
+      notices.some((message) => message.includes("ttl_warning_minutes must be between 1 and 30")),
+      `error must be visible, got: ${notices.join(" | ")}`,
+    );
+    assert.equal(
+      notices.some((message) => message === "Settings saved"),
+      false,
+      "a rejected save must never report Saved",
+    );
+    assert.equal(view.state.settings.ttlWarningMinutes, 5, "optimistic value rolled back");
+    assert.match(
+      String(host.innerHTML),
+      /data-settings-error[^>]*>ttl_warning_minutes must be between 1 and 30\./,
+      "the drawer renders an inline error, not just a toast",
+    );
+  } finally {
+    setLanguage("auto");
+  }
+});
 
 test("SettingsView reset control restores defaults with visible feedback", async () => {
   const notices: string[] = [];
@@ -989,78 +1008,6 @@ test("SettingsView reset control restores defaults with visible feedback", async
   );
   setLanguage("auto");
 });
-
-test("HttpCockpitAdapter propagates HTTP 400 and SettingsView shows the error", async () => {
-  const server = http.createServer((req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    if (req.method === "POST" && (req.url ?? "").startsWith("/api/action")) {
-      res.statusCode = 400;
-      res.end(
-        JSON.stringify({
-          ok: false,
-          error: "ttl_warning_minutes must be between 1 and 30.",
-        }),
-      );
-      return;
-    }
-    res.statusCode = 404;
-    res.end(JSON.stringify({ ok: false, error: "not found" }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  const baseUrl = `http://127.0.0.1:${address.port}`;
-  try {
-    const adapter = new HttpCockpitAdapter(baseUrl, "", "");
-    await assert.rejects(
-      () => adapter.updateSettings({ ttl_warning_minutes: 0 }),
-      /ttl_warning_minutes must be between 1 and 30/,
-    );
-    await assert.rejects(() => adapter.resetSettings(), /ttl_warning_minutes/);
-
-    const notices: string[] = [];
-    const host = {
-      hidden: false,
-      innerHTML: "",
-      addEventListener: () => undefined,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-    } as unknown as HTMLElement;
-    const view = new SettingsView(host, {
-      updateSettings: (patch) => adapter.updateSettings(patch),
-      notify: (message) => notices.push(message),
-    }) as unknown as {
-      state: Dict;
-      persist(patch: Dict): Promise<void>;
-      show(state: unknown): void;
-    };
-    view.show(emptyState());
-    setLanguage("en");
-    await view.persist({ ttl_warning_minutes: 0 });
-    assert.ok(
-      notices.some((message) => message.includes("ttl_warning_minutes must be between 1 and 30")),
-      `error must be visible, got: ${notices.join(" | ")}`,
-    );
-    assert.equal(
-      notices.some((message) => message === "Settings saved"),
-      false,
-      "a rejected save must never report Saved",
-    );
-    assert.equal(view.state.settings.ttlWarningMinutes, 5, "optimistic value rolled back");
-    assert.match(
-      String((host as unknown as { innerHTML: string }).innerHTML),
-      /data-settings-error[^>]*>ttl_warning_minutes must be between 1 and 30\./,
-      "the drawer renders an inline error, not just a toast",
-    );
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    setLanguage("auto");
-  }
-});
-
-/* ------------------------------------------------------------------ *
- * 8. Reset via MCP + bridge, env locks, schema, bundle budget
- * ------------------------------------------------------------------ */
 
 test("reset_settings via MCP restores defaults, keeps unrelated keys, and honours env locks", async () => {
   const fixture = setup({ GEMINIRON_GRANULARITY: "coarse" });
@@ -1385,52 +1332,6 @@ test("Reset with no authoritative result shows an error and never claims success
     }
   } finally {
     setLanguage("auto");
-  }
-});
-
-test("cockpit bridge returns structured 400s (never 500s) for invalid settings/reset", async () => {
-  const fixture = setup();
-  const bridge = new CockpitHttpBridge({
-    jobManager: fixture.manager,
-    contextMonitor: fixture.monitor,
-    pluginRoot: fixture.plugins,
-    env: { GEMINIRON_COCKPIT_API: "1" },
-  });
-  const info = await bridge.start();
-  assert.ok(info);
-  const post = (body: unknown): Promise<Response> =>
-    fetch(`${info.url}/api/action`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${info.token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-  try {
-    const invalidUpdate = await post({
-      action: "update_settings",
-      settings: { ttl_warning_minutes: 0 },
-    });
-    assert.equal(invalidUpdate.status, 400);
-    const updateBody = (await invalidUpdate.json()) as Dict;
-    assert.equal(updateBody.ok, false);
-    assert.equal(updateBody._isError, true);
-    assert.match(String(updateBody.error), /ttl_warning_minutes/);
-
-    const invalidReset = await post({ action: "reset_settings", reset: "yes" });
-    assert.equal(invalidReset.status, 400);
-    const resetBody = (await invalidReset.json()) as Dict;
-    assert.equal(resetBody.ok, false);
-    assert.equal(resetBody._isError, true);
-    assert.match(String(resetBody.error), /reset must be a boolean/);
-
-    const missingSettings = await post({ action: "update_settings" });
-    assert.equal(missingSettings.status, 400);
-    const missingBody = (await missingSettings.json()) as Dict;
-    assert.match(String(missingBody.error), /settings must be an object/);
-  } finally {
-    await bridge.stop();
   }
 });
 

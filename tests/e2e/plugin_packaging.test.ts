@@ -537,10 +537,10 @@ test("publish script syncs lean runtime and node server works", () => {
     );
     assert.equal(result.status, 0, `publish failed:\n${result.stdout}\n${result.stderr}`);
     const widget = path.join(target, "dist", "ui", "cockpit-widget.js");
-    assert.ok(fs.statSync(widget).size > 0, "publish must ship the cockpit widget");
-    assert.ok(
-      fs.readFileSync(widget, "utf8").includes("geminiron-cockpit"),
-      "published widget must register the cockpit element",
+    assert.equal(
+      fs.existsSync(widget),
+      false,
+      "publish must not ship the retired cockpit widget",
     );
     const files = walkFiles(target)
       .map((file) => path.relative(target, file).replaceAll("\\", "/"))
@@ -555,7 +555,6 @@ test("publish script syncs lean runtime and node server works", () => {
         "assets/logo.svg",
         "dist/hook-guard.mjs",
         "dist/server.mjs",
-        "dist/ui/cockpit-widget.js",
         "dist/ui/dashboard.html",
         "dist/wait-jobs.mjs",
         "hooks.json",
@@ -651,7 +650,7 @@ test("publish creates a clean canonical state dir without importing old history"
   }
 }, { timeout: 180_000 });
 
-test("publish heals a dirty target dir (stale .agents/, release/, side-panel.html)", () => {
+test("publish heals a dirty target dir (stale .agents/, release/, side-panel.html, cockpit-widget.js)", () => {
   const dir = tmp();
   const target = path.join(dir, "plugin");
   const home = path.join(dir, "home");
@@ -673,6 +672,11 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
     );
     fs.mkdirSync(path.join(target, "dist", "ui"), { recursive: true });
     fs.writeFileSync(path.join(target, "dist", "ui", "side-panel.html"), "<html>stale</html>", "utf8");
+    fs.writeFileSync(
+      path.join(target, "dist", "ui", "cockpit-widget.js"),
+      "window.GeminIronCockpit = {};\n",
+      "utf8",
+    );
     fs.writeFileSync(path.join(target, "dist", "ui", "dashboard.html"), "<html>stale</html>", "utf8");
     for (const stale of ["src", "tests", "ui", "server", "scripts"]) {
       fs.mkdirSync(path.join(target, stale), { recursive: true });
@@ -704,11 +708,13 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
     for (const stale of ["package.json", "tsconfig.json"]) {
       assert.equal(fs.existsSync(path.join(target, stale)), false, `target ${stale} must be removed`);
     }
-    assert.equal(
-      fs.existsSync(path.join(target, "dist", "ui", "side-panel.html")),
-      false,
-      "target dist/ui/side-panel.html must be removed",
-    );
+    for (const retired of ["side-panel.html", "cockpit-widget.js"]) {
+      assert.equal(
+        fs.existsSync(path.join(target, "dist", "ui", retired)),
+        false,
+        `target dist/ui/${retired} must be removed`,
+      );
+    }
 
     // …and the freshly built single artifact is what remains.
     const dashboard = path.join(target, "dist", "ui", "dashboard.html");
@@ -752,9 +758,10 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
     assert.doesNotMatch(published, /STALE-BUNDLE-MARKER/, "publish must rebuild a stale UI bundle");
     assert.ok(published.includes("<style>"), "published dashboard must be a real single-file bundle");
     assert.ok(published.includes("GeminIron"));
-    assert.ok(
-      fs.statSync(path.join(target, "dist", "ui", "cockpit-widget.js")).size > 0,
-      "publish must ship the cockpit widget",
+    assert.equal(
+      fs.existsSync(path.join(target, "dist", "ui", "cockpit-widget.js")),
+      false,
+      "publish must not ship the retired cockpit widget",
     );
     assert.equal(fs.existsSync(path.join(target, "dist", "ui", "side-panel.html")), false);
     // The repo-side duplicate is cleared too, so the next checkout stays clean.
