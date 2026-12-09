@@ -289,7 +289,7 @@ test("an explicit conversation id pins and wins over hook-active tracking", () =
     const host = cockpit(fixture, { hostConversationId: OLD_CONVERSATION });
     assert.equal(host.session.conversation_id, OLD_CONVERSATION);
     assert.equal(host.session.source, "host");
-    assert.equal(host.session.pinned, true);
+    assert.equal(host.session.pinned, false, "host opens stay in follow mode");
   } finally {
     cleanup(fixture.base);
   }
@@ -486,8 +486,11 @@ test("session switcher UI, host context and stale-cache guards are wired in the 
 
   assert.match(session, /applySessionResponseWithTransient\(/);
   assert.match(session, /conversationRequestId\(\s*selection\?\.pinnedConversationId \?\? state\.pinnedConversationId/);
-  assert.match(boot, /hostConversationIdFromContext\(/);
-  assert.match(boot, /shouldHydrateCachedSession\(/);
+  assert.doesNotMatch(
+    boot,
+    /state\.pinnedConversationId\s*=\s*hostConversationIdFromContext/,
+    "host context must not auto-pin the panel",
+  );
   assert.doesNotMatch(
     session,
     /state\.conversationId\s*=\s*next\.context\.conversationId/,
@@ -580,7 +583,7 @@ test("MCP host metadata pins the panel conversation through open_side_panel", as
     const payload = hostCall?.result?.structuredContent as Dict;
     assert.equal(payload.session.conversation_id, OLD_CONVERSATION);
     assert.equal(payload.session.source, "host");
-    assert.equal(payload.session.pinned, true);
+    assert.equal(payload.session.pinned, false, "host opens stay in follow mode");
     assert.ok(
       payload.jobs.some((job: Dict) => job.job_id === "meta-job"),
       "the host-pinned session must scope the jobs",
@@ -1167,7 +1170,7 @@ test("open_side_panel binds a model-initiated open to its fresh PreToolUse inten
     const payload = await openPanel(srv, { project_root: fixture.project });
     assert.equal(payload.session.conversation_id, CONV_A);
     assert.equal(payload.session.source, "host");
-    assert.equal(payload.session.pinned, true);
+    assert.equal(payload.session.pinned, false, "intent opens stay in follow mode");
     assert.equal(payload.session.unbound, false);
     assert.deepEqual(
       payload.jobs.map((job: Dict) => job.job_id),
@@ -1342,7 +1345,7 @@ test("unbound_since stays unbound until the tracker shows strictly newer activit
     poll = await pollCockpit();
     assert.equal(poll.session.unbound, false);
     assert.equal(poll.session.conversation_id, CONV_A);
-    assert.equal(poll.session.pinned, true);
+    assert.equal(poll.session.pinned, false);
     assert.equal(poll.session.source, "host");
     assert.deepEqual(
       poll.dashboard.jobs.map((job: Dict) => job.job_id),
@@ -1400,7 +1403,7 @@ test("the refresh poll also stays unbound and then upgrades", async () => {
     state = await refresh();
     assert.equal(state.session.unbound, false);
     assert.equal(state.session.conversation_id, CONV_A);
-    assert.equal(state.session.pinned, true);
+    assert.equal(state.session.pinned, false);
     assert.deepEqual(state.jobs.map((job: Dict) => job.job_id), ["job-a"]);
   } finally {
     cleanup(fixture.base);
@@ -1793,7 +1796,7 @@ test("Session B's open_side_panel PreToolUse + tool call + Stop never binds A's 
     );
     const bPanel = await openPanel(srv, { project_root: fixture.project });
     assert.equal(bPanel.session.conversation_id, CONV_B);
-    assert.equal(bPanel.session.pinned, true);
+    assert.equal(bPanel.session.pinned, false);
 
     // Session B's turn ends.
     decide(
@@ -1878,7 +1881,11 @@ test("wake PreInvocation is consumed and never updates panel_active_session; a h
     poll = await pollUnbound(srv, openedAt);
     assert.equal(poll.session.unbound, false);
     assert.equal(poll.session.conversation_id, CONV_A);
-    assert.equal(poll.session.pinned, true, "the manual panel is now pinned to A");
+    assert.equal(
+      poll.session.pinned,
+      false,
+      "manual activity binds in follow mode, not a permanent pin",
+    );
     assert.equal(poll.session.source, "host");
   } finally {
     cleanup(fixture.base);

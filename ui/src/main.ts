@@ -1,5 +1,5 @@
 /**
- * Agent Flow entry point — thin facade.
+ * GeminIron entry point — thin facade.
  *
  * The implementation lives in `./app/`, organized by responsibility:
  *

@@ -107,6 +107,7 @@ export function computeBrainState(input: BrainStateInput): CockpitBrain {
     return {
       state: "error",
       brain_active: brainActive,
+      subagent_active: !brainActive && activeSubagents > 0,
       active_subagents: activeSubagents,
       source,
       reason: "main_brain_fault",
@@ -118,6 +119,7 @@ export function computeBrainState(input: BrainStateInput): CockpitBrain {
     return {
       state: "error",
       brain_active: brainActive,
+      subagent_active: !brainActive && activeSubagents > 0,
       active_subagents: activeSubagents,
       source,
       reason: `context:${usedPct}%>=${criticalPct}%`,
@@ -129,6 +131,7 @@ export function computeBrainState(input: BrainStateInput): CockpitBrain {
     return {
       state: "warning",
       brain_active: brainActive,
+      subagent_active: !brainActive && activeSubagents > 0,
       active_subagents: activeSubagents,
       source,
       reason: `context:${usedPct}%>=${warnPct}%`,
@@ -140,6 +143,7 @@ export function computeBrainState(input: BrainStateInput): CockpitBrain {
     return {
       state: "working",
       brain_active: true,
+      subagent_active: false,
       active_subagents: activeSubagents,
       source,
       reason: input.activity.reason ?? "brain_active",
@@ -150,6 +154,7 @@ export function computeBrainState(input: BrainStateInput): CockpitBrain {
   return {
     state: "idle",
     brain_active: false,
+    subagent_active: activeSubagents > 0,
     active_subagents: activeSubagents,
     source,
     reason: null,
@@ -182,7 +187,22 @@ export function buildCockpitState(
           options.hostConversationId ?? options.host_conversation_id ?? null,
         );
   const binding = jobManager.boundConversationBinding();
+  // Window scope: when this MCP process knows its own conversation, that
+  // session owns the panel. A global `panel_active_session.latest` from another
+  // Antigravity window must never steal focus (auto-follow/manual picks aside).
+  const windowBinding =
+    !autoFollow &&
+    !explicitConversationId &&
+    !hostConversationId &&
+    binding?.scoped === true
+      ? binding
+      : null;
+  const windowConversationId = windowBinding?.conversationId ?? null;
   const panelState = readPanelActiveSessions(jobManager.stateDir);
+  const windowPanelEntry = windowConversationId
+    ? [...Object.values(panelState.by_project ?? {}), ...(panelState.latest ? [panelState.latest] : [])]
+        .find((entry) => entry.conversation_id === windowConversationId) ?? null
+    : null;
   // Any genuine human prompt makes the wake-routing binding ineligible to
   // override the followed session; the binding is only a last-resort fallback.
   const hasUserPromptCandidate = userPromptPanelSessions(panelState).length > 0;
@@ -212,7 +232,10 @@ export function buildCockpitState(
   // Once the panel registry shows genuinely newer activity, that conversation
   // owns the manual panel immediately; the card upgrades to a pinned session.
   const boundByProgress = requestIsUnbound
-    ? panelActivitySince(jobManager.stateDir, unboundSince)
+    ? panelActivitySince(jobManager.stateDir, unboundSince, {
+        scopeKey: jobManager.lsScopeKey(projectRoot),
+        ownerPpid: process.ppid,
+      })
     : null;
   const unbound = requestIsUnbound && boundByProgress === null;
   const openedAt =
@@ -229,7 +252,14 @@ export function buildCockpitState(
       : autoTarget?.conversationId
         ? [...Object.values(panelState.by_project ?? {}), ...(panelState.latest ? [panelState.latest] : [])]
             .find((entry) => entry.conversation_id === autoTarget.conversationId) ?? null
-        : selectPanelActiveSession(panelState, effectiveProjectRoot);
+        : windowConversationId
+          ? windowPanelEntry ?? {
+              conversation_id: windowConversationId,
+              project_root: windowBinding?.projectRoot ?? null,
+              updated_at: windowBinding?.updatedAt ?? 0,
+              source: "host" as const,
+            }
+          : selectPanelActiveSession(panelState, effectiveProjectRoot);
   const linkedConversationIds = linkedProjectConversationIds(
     jobManager,
     effectiveProjectRoot,
@@ -287,6 +317,10 @@ export function buildCockpitState(
     // Already the globally freshest live conversation across every project.
     resolvedConversationId = autoTarget.conversationId;
     sessionSource = autoTarget.source;
+  } else if (windowConversationId) {
+    // This window's own LS/conversation wins over another window's tracker.
+    resolvedConversationId = windowConversationId;
+    sessionSource = "host";
   } else {
     const candidates: Array<{
       conversation_id: string;
@@ -333,6 +367,7 @@ export function buildCockpitState(
         hostConversationId ??
         boundConversationId ??
         autoTarget?.conversationId ??
+        windowConversationId ??
         panelSession?.conversation_id ??
         null;
   const pinnedSession = sessionSource === "explicit" || sessionSource === "host";
@@ -500,7 +535,9 @@ export function buildCockpitState(
     title: unbound ? null : conversationTitle ?? (asString(sessionInfo.title) || null),
     scoped: sessionInfo.scoped === true,
     source: sessionSource,
-    pinned: sessionSource === "explicit" || sessionSource === "host",
+    // Host/model opens are scoped for this read but stay in follow mode; only
+    // an explicit conversation selection is a permanent pin.
+    pinned: sessionSource === "explicit",
     unbound,
     opened_at: unbound ? openedAt : null,
     recent_sessions: resolvedRecentSessions,

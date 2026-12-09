@@ -19,9 +19,27 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 
 import { conversationIdlePath } from "../shared/constants";
-import { readHub } from "./ls_hub";
+import {
+  captureOriginLs,
+  readHub,
+  refreshHub,
+  resolveTargetHubsForConversation,
+  normalizeHub,
+  type HubTargetResolution,
+  type LsHubInfo,
+  type LsHubInput,
+  type OriginLs,
+} from "./ls_hub";
+import {
+  conversationHeadAdvanced,
+  conversationTranscriptPath,
+  findWakeMarker,
+  readConversationStepHead,
+  type ConversationStepHead,
+} from "./conversation_store";
 import { ORPHAN_LOG_SETTLE_SEC } from "../jobs/jobs";
 import { inferOutcomeFromLog, logQuietSec, readLogTail } from "../telemetry/outcome";
 import {
@@ -42,6 +60,32 @@ import {
 } from "../shared/panel_session";
 
 type Dict = Record<string, any>;
+
+export interface WakeDeliveryAudit {
+  at: number;
+  target_hub_pid: number | null;
+  target_http_port: number | null;
+  target_ls_version: string | null;
+  /** Nested alias for readers that prefer a hub object. */
+  target_hub?: { pid: number | null; http_port: number | null; ls_version: string | null } | null;
+  resolution_reason: string | null;
+  verified: boolean;
+  verification: string;
+  attempts: number;
+  last_error: string | null;
+  next_retry_at: number | null;
+  wake_token?: string | null;
+  /** Nonce from the most recent send, rechecked before any retry. */
+  last_wake_nonce?: string | null;
+  /** True once MAX_WAKE_ATTEMPTS is reached; stops retry loops. */
+  exhausted?: boolean;
+}
+
+export const WAKE_VERIFY_TIMEOUT_MS = 9_000;
+export const WAKE_VERIFY_POLL_MS = 250;
+export const WAKE_RETRY_BASE_SEC = 35;
+export const WAKE_RETRY_MAX_SEC = 300;
+export const MAX_WAKE_ATTEMPTS = 8;
 
 export const TERMINAL_STATUSES = new Set([
   "completed",
@@ -142,6 +186,8 @@ export interface JobSnapshot {
   wake_deferred_reason?: string | null;
   loop_health?: string | null;
   timeout_reason?: string | null;
+  origin_ls?: OriginLs | null;
+  wake_delivery?: WakeDeliveryAudit | null;
 }
 
 /** Read the fields the notifier needs from one job's meta.json. */
@@ -199,6 +245,88 @@ export function readJobSnapshot(jobDir: string): JobSnapshot | null {
       typeof meta.timeout_reason === "string"
         ? meta.timeout_reason.toLowerCase()
         : null,
+    origin_ls: isDict(meta.origin_ls)
+      ? {
+          pid: Number.isInteger(meta.origin_ls.pid) ? Number(meta.origin_ls.pid) : null,
+          http_port: Number.isInteger(meta.origin_ls.http_port)
+            ? Number(meta.origin_ls.http_port)
+            : null,
+          https_port: Number.isInteger(meta.origin_ls.https_port)
+            ? Number(meta.origin_ls.https_port)
+            : null,
+          hub_file:
+            typeof meta.origin_ls.hub_file === "string" ? meta.origin_ls.hub_file : null,
+          ls_version:
+            typeof meta.origin_ls.ls_version === "string"
+              ? meta.origin_ls.ls_version
+              : null,
+          project_id:
+            typeof meta.origin_ls.project_id === "string"
+              ? meta.origin_ls.project_id
+              : null,
+          workspace:
+            typeof meta.origin_ls.workspace === "string"
+              ? meta.origin_ls.workspace
+              : null,
+          captured_at: Number(meta.origin_ls.captured_at) || 0,
+        }
+      : null,
+    wake_delivery: isDict(meta.wake_delivery)
+      ? {
+          at: Number(meta.wake_delivery.at) || 0,
+          target_hub_pid: Number.isInteger(meta.wake_delivery.target_hub_pid)
+            ? Number(meta.wake_delivery.target_hub_pid)
+            : null,
+          target_http_port: Number.isInteger(meta.wake_delivery.target_http_port)
+            ? Number(meta.wake_delivery.target_http_port)
+            : null,
+          target_ls_version:
+            typeof meta.wake_delivery.target_ls_version === "string"
+              ? meta.wake_delivery.target_ls_version
+              : null,
+          ...(isDict(meta.wake_delivery.target_hub)
+            ? {
+                target_hub: {
+                  pid: Number.isInteger(meta.wake_delivery.target_hub.pid)
+                    ? Number(meta.wake_delivery.target_hub.pid)
+                    : null,
+                  http_port: Number.isInteger(meta.wake_delivery.target_hub.http_port)
+                    ? Number(meta.wake_delivery.target_hub.http_port)
+                    : null,
+                  ls_version:
+                    typeof meta.wake_delivery.target_hub.ls_version === "string"
+                      ? meta.wake_delivery.target_hub.ls_version
+                      : null,
+                },
+              }
+            : {}),
+          resolution_reason:
+            typeof meta.wake_delivery.resolution_reason === "string"
+              ? meta.wake_delivery.resolution_reason
+              : null,
+          verified: meta.wake_delivery.verified === true,
+          verification:
+            typeof meta.wake_delivery.verification === "string"
+              ? meta.wake_delivery.verification
+              : "unknown",
+          attempts: Number(meta.wake_delivery.attempts) || 0,
+          last_error:
+            typeof meta.wake_delivery.last_error === "string"
+              ? meta.wake_delivery.last_error
+              : null,
+          next_retry_at:
+            typeof meta.wake_delivery.next_retry_at === "number"
+              ? meta.wake_delivery.next_retry_at
+              : null,
+          ...(typeof meta.wake_delivery.wake_token === "string"
+            ? { wake_token: meta.wake_delivery.wake_token }
+            : {}),
+          ...(typeof meta.wake_delivery.last_wake_nonce === "string"
+            ? { last_wake_nonce: meta.wake_delivery.last_wake_nonce }
+            : {}),
+          ...(meta.wake_delivery.exhausted === true ? { exhausted: true } : {}),
+        }
+      : null,
   };
 }
 
@@ -272,17 +400,18 @@ function statusWord(status: string): string {
  */
 export function buildNotification(
   jobs: JobSnapshot[],
-  options: { maxChars?: number } = {},
+  options: { maxChars?: number; wakeToken?: string | null } = {},
 ): string {
   const maxChars = options.maxChars ?? DEFAULT_MAX_MESSAGE_CHARS;
+  const token = typeof options.wakeToken === "string" ? options.wakeToken.trim() : "";
   const lines: string[] = [];
   if (jobs.length === 1) {
     const job = jobs[0];
     const title = job.task_title ? `「${job.task_title}」` : job.job_id;
     const exit = job.exit_code === null ? "" : `，exit ${job.exit_code}`;
-    lines.push(`[GeminIron] ${title} ${statusWord(job.status)}（${job.job_id}${exit}）`);
+    lines.push(`[GeminIron] ${title} ${statusWord(job.status)}（${job.job_id}${exit}）${token ? ` [wake:${token}]` : ""}`);
   } else {
-    lines.push(`[GeminIron] ${jobs.length} 个子任务已结束：`);
+    lines.push(`[GeminIron] ${jobs.length} 个子任务已结束${token ? ` [wake:${token}]` : ""}：`);
     for (const job of jobs) {
       const title = job.task_title ? `「${job.task_title}」` : job.job_id;
       const exit = job.exit_code === null ? "" : ` exit ${job.exit_code}`;
@@ -407,21 +536,86 @@ export function conversationIdle(
   return transcriptIdle(transcriptPath, nowSec, graceSec);
 }
 
-export function conversationTranscriptPath(
-  conversationId: string,
-  appDataDir = path.join(os.homedir(), ".gemini", "antigravity"),
-): string {
-  return path.join(
-    appDataDir,
-    "brain",
-    conversationId,
-    ".system_generated",
-    "logs",
-    "transcript.jsonl",
-  );
+export { readHub, conversationTranscriptPath };
+
+/** Short, unique wake correlation token embedded in the injected message. */
+export function createWakeToken(): string {
+  return `gmw-${randomBytes(4).toString("hex")}`;
 }
 
-export { readHub };
+/** Persist the concise delivery audit; never marks the job notified. */
+export function recordWakeDelivery(
+  jobDir: string,
+  audit: Partial<WakeDeliveryAudit> & { attempts?: number } = {},
+): WakeDeliveryAudit | null {
+  const metaPath = path.join(jobDir, "meta.json");
+  let meta: Dict;
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (!isDict(raw)) return null;
+    meta = raw;
+  } catch {
+    return null;
+  }
+  const previous: Dict = isDict(meta.wake_delivery) ? meta.wake_delivery : {};
+  const attempts = Math.max(
+    1,
+    Number(audit.attempts ?? previous.attempts ?? 0) + (audit.attempts === undefined ? 1 : 0),
+  );
+  const next: WakeDeliveryAudit = {
+    at: audit.at ?? Date.now() / 1000,
+    target_hub_pid: audit.target_hub_pid ?? null,
+    target_http_port: audit.target_http_port ?? null,
+    target_ls_version: audit.target_ls_version ?? null,
+    target_hub: audit.target_hub ?? (
+      audit.target_http_port !== null && audit.target_http_port !== undefined
+        ? {
+            pid: audit.target_hub_pid ?? null,
+            http_port: audit.target_http_port ?? null,
+            ls_version: audit.target_ls_version ?? null,
+          }
+        : null
+    ),
+    resolution_reason: audit.resolution_reason ?? null,
+    verified: audit.verified === true,
+    verification: audit.verification ?? "unknown",
+    attempts,
+    last_error: audit.last_error ?? null,
+    next_retry_at: audit.next_retry_at ?? null,
+    ...(audit.wake_token ? { wake_token: audit.wake_token } : {}),
+    ...(audit.last_wake_nonce
+      ? { last_wake_nonce: audit.last_wake_nonce }
+      : previous.last_wake_nonce
+        ? { last_wake_nonce: String(previous.last_wake_nonce) }
+        : {}),
+    ...(audit.exhausted === true || previous.exhausted === true
+      ? { exhausted: true }
+      : {}),
+  };
+  const tmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(
+      tmp,
+      `${JSON.stringify({ ...meta, wake_delivery: next }, null, 2)}\n`,
+      "utf8",
+    );
+    fs.renameSync(tmp, metaPath);
+    return next;
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best effort
+    }
+    return null;
+  }
+}
+
+/** Bounded exponential backoff for an unverified/pending wake. */
+export function wakeRetryDelaySec(attempts: number): number {
+  const exponent = Math.max(0, Math.min(5, Math.trunc(attempts) - 1));
+  return Math.min(WAKE_RETRY_MAX_SEC, WAKE_RETRY_BASE_SEC * 2 ** exponent);
+}
 
 /** Stamp `notified_at` so a job is announced exactly once, even across restarts. */
 export function markNotified(jobDir: string, nowSec: number): boolean {
@@ -555,6 +749,34 @@ export interface SendResult {
 }
 
 /**
+ * Remove CSRF material from anything that may be logged or persisted.
+ *
+ * Child processes sometimes echo the request they made, which would otherwise
+ * put a live token into `wake_delivery.last_error` or stderr logs.
+ */
+export function scrubWakeDetail(
+  text: string,
+  secrets: Array<string | null | undefined> = [],
+): string {
+  let value = String(text ?? "");
+  for (const secret of secrets) {
+    const token = typeof secret === "string" ? secret.trim() : "";
+    if (token.length >= 4) {
+      value = value.split(token).join("[redacted]");
+    }
+  }
+  value = value.replace(
+    /(ANTIGRAVITY_CSRF_TOKEN\s*[=:]\s*)[^\s"'`]+/gi,
+    "$1[redacted]",
+  );
+  value = value.replace(
+    /((?:x-antigravity-csrf-token|csrf-token|csrfToken)\s*[:=]\s*)[^\s"',;}]+/gi,
+    "$1[redacted]",
+  );
+  return value;
+}
+
+/**
  * Inject one message into an Antigravity conversation.
  *
  * `agentapi send-message` goes through the language server, so the target
@@ -564,12 +786,44 @@ export interface SendResult {
 export async function sendWake(
   conversationId: string,
   message: string,
-  options: { timeoutMs?: number; env?: Record<string, string | undefined> } = {},
+  options: {
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
+    /** Owner hub resolved for this conversation; never an arbitrary first hub. */
+    hub?: LsHubInput | null;
+    daemonDir?: string;
+    /** Injectable spawn for unit tests (child stdout/stderr redaction). */
+    spawnImpl?: typeof spawn;
+  } = {},
 ): Promise<SendResult> {
   const env = options.env ?? process.env;
-  const hub = readHub();
-  if (!hub) {
-    return { ok: false, detail: "language server hub descriptor not found" };
+  let hub: LsHubInfo | null;
+  if (options.hub) {
+    // Re-read the descriptor at wake time: tokens rotate and a stale in-memory
+    // copy must never be trusted. A dead owner is a hard failure, not a retry
+    // through another live hub (that would split the conversation's cursor).
+    hub = refreshHub(options.hub);
+    if (!hub) {
+      return { ok: false, detail: "owner language server hub is no longer alive" };
+    }
+  } else {
+    const address = String(env.ANTIGRAVITY_LS_ADDRESS ?? "").trim();
+    const token = String(env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
+    hub = address && token
+      ? {
+          httpPort: Number(address.match(/:(\d+)(?:\/)?$/)?.[1]) || 0,
+          csrfToken: token,
+          pid: null,
+          httpsPort: null,
+          lsVersion: null,
+          hubFile: null,
+          projectId: null,
+          workspace: null,
+        }
+      : readHub(options.daemonDir);
+    if (!hub || !hub.httpPort || !hub.csrfToken) {
+      return { ok: false, detail: "language server hub descriptor not found" };
+    }
   }
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -579,8 +833,9 @@ export async function sendWake(
   if (env.PATH) {
     childEnv.PATH = env.PATH;
   }
+  const runChild = options.spawnImpl ?? spawn;
   return await new Promise<SendResult>((resolve) => {
-    const child = spawn(agentapiCommand(), ["send-message", conversationId, message], {
+    const child = runChild(agentapiCommand(), ["send-message", conversationId, message], {
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -597,11 +852,20 @@ export async function sendWake(
     }, options.timeoutMs ?? 15000);
     child.on("error", (error) => {
       clearTimeout(timer);
-      resolve({ ok: false, detail: error.message });
+      resolve({
+        ok: false,
+        detail: scrubWakeDetail(error.message, [
+          hub?.csrfToken,
+          env.ANTIGRAVITY_CSRF_TOKEN,
+        ]),
+      });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      const detail = (stderr || stdout).trim().slice(0, 400);
+      const detail = scrubWakeDetail((stderr || stdout).trim().slice(0, 400), [
+        hub?.csrfToken,
+        env.ANTIGRAVITY_CSRF_TOKEN,
+      ]);
       resolve({ ok: code === 0, detail: detail || `exit ${code}` });
     });
   });
@@ -679,20 +943,61 @@ function alreadyAcknowledged(transcriptPath: string | null, jobId: string): bool
   }
 }
 
+export type WakeTargetResolver = (
+  conversationId: string,
+  context: { originLs: OriginLs[]; jobs: JobSnapshot[] },
+) =>
+  | HubTargetResolution
+  | LsHubInput
+  | null
+  | Promise<HubTargetResolution | LsHubInput | null>;
+
 export interface NotifierOptions {
   stateDir?: string;
   appDataDir?: string;
+  daemonDir?: string;
+  presenceDir?: string;
   idleGraceSec?: number;
   /** Minimum gap between wake-ups for one conversation; bursts coalesce. */
   wakeCoalesceSec?: number;
   maxMessageChars?: number;
-  /** Send the wake-up; injectable for tests. */
-  deliver?: (conversationId: string, message: string) => Promise<SendResult>;
+  /** Send the wake-up; injectable for tests. Receives the owner hub. */
+  deliver?: (
+    conversationId: string,
+    message: string,
+    hub?: LsHubInfo | null,
+    wakeToken?: string,
+  ) => Promise<SendResult>;
+  /** Override hub discovery/ownership resolution (unit tests). */
+  resolveTarget?: WakeTargetResolver;
+  /** Disable post-delivery verification (explicit opt-out only). */
+  verifyDelivery?: boolean;
+  verifyTimeoutMs?: number;
+  verifyPollMs?: number;
+  readStepHead?: (
+    conversationId: string,
+    options: { agyDataDir: string },
+  ) => ConversationStepHead;
+  isPidAlive?: (pid: number) => boolean;
+  lockOwnerResolver?: (lockFile: string) => number | number[] | null;
+  now?: () => number;
   log?: (line: string) => void;
 }
 
+export interface WakeVerificationResult {
+  verified: boolean;
+  reason: string;
+  waited_ms: number;
+}
+
 export interface NotifierTickResult {
-  sent: Array<{ conversation_id: string; job_ids: string[]; message: string }>;
+  sent: Array<{
+    conversation_id: string;
+    job_ids: string[];
+    message: string;
+    target_hub?: { pid: number | null; http_port: number; ls_version: string | null } | null;
+    verification?: string;
+  }>;
   skipped: Array<{ job_id: string; reason: string }>;
 }
 
@@ -886,17 +1191,175 @@ export function superviseRunningJob(jobDir: string, nowSec: number): "ok" | "tim
   return "timed_out";
 }
 
+function normalizeTargetResolution(
+  value: HubTargetResolution | LsHubInput | null,
+): HubTargetResolution {
+  if (!value) {
+    return {
+      hub: null,
+      hubs: [],
+      target: null,
+      reason: "no_live_hub",
+      ownerPid: null,
+      lockedByLiveHub: false,
+      liveHubCount: 0,
+      detail: null,
+    };
+  }
+  if (typeof (value as LsHubInput).httpPort === "number") {
+    const hub = normalizeHub(value as LsHubInput);
+    return {
+      hub,
+      hubs: [hub],
+      target: hub,
+      reason: "single_live",
+      ownerPid: hub.pid,
+      lockedByLiveHub: false,
+      liveHubCount: 1,
+      detail: null,
+    };
+  }
+  const resolution = value as HubTargetResolution;
+  const rawHub = resolution.hub ?? resolution.target ?? resolution.hubs?.[0] ?? null;
+  const hub = rawHub ? normalizeHub(rawHub) : null;
+  return {
+    ...resolution,
+    hub,
+    hubs: hub ? [hub] : [],
+    target: hub,
+  };
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+/** Poll the conversation for a step-head advance or the correlation marker. */
+export async function verifyWakeDelivery(options: {
+  conversationId: string;
+  wakeToken: string;
+  baseline: ConversationStepHead;
+  agyDataDir: string;
+  timeoutMs?: number;
+  pollMs?: number;
+  verifyDelivery?: boolean;
+  readStepHead?: NotifierOptions["readStepHead"];
+  readMarker?: (token: string) => boolean;
+}): Promise<WakeVerificationResult> {
+  const started = Date.now();
+  if (options.verifyDelivery === false) {
+    return { verified: true, reason: "verification_disabled", waited_ms: 0 };
+  }
+  const readHead = (): ConversationStepHead =>
+    options.readStepHead?.(options.conversationId, {
+      agyDataDir: options.agyDataDir,
+    }) ??
+    readConversationStepHead(options.conversationId, {
+      agyDataDir: options.agyDataDir,
+    });
+  const markerSeen = (): boolean =>
+    options.readMarker?.(options.wakeToken) ??
+    findWakeMarker(options.conversationId, options.wakeToken, {
+      agyDataDir: options.agyDataDir,
+    });
+
+  const dbState =
+    options.baseline.db.state ??
+    (options.baseline.db.available ? "available" : "absent");
+  if (dbState === "absent") {
+    // Synthetic environments have no AGY database at all. Keep the explicit
+    // exit-code behavior, but still prefer a real marker when one is present.
+    return {
+      verified: true,
+      reason: markerSeen() ? "marker_observed" : "no_db_baseline",
+      waited_ms: Date.now() - started,
+    };
+  }
+
+  const timeoutMs = Math.max(0, options.timeoutMs ?? WAKE_VERIFY_TIMEOUT_MS);
+  const pollMs = Math.max(1, options.pollMs ?? WAKE_VERIFY_POLL_MS);
+  const deadline = started + timeoutMs;
+  let lastHead = options.baseline;
+
+  for (;;) {
+    const head = readHead();
+    lastHead = head;
+    if (dbState === "available" && conversationHeadAdvanced(options.baseline, head)) {
+      return { verified: true, reason: "step_head_advanced", waited_ms: Date.now() - started };
+    }
+    if (
+      dbState === "unreadable" &&
+      head.transcript.available &&
+      conversationHeadAdvanced(options.baseline, head)
+    ) {
+      return {
+        verified: true,
+        reason: "transcript_advanced_after_unreadable_db",
+        waited_ms: Date.now() - started,
+      };
+    }
+    if (markerSeen()) {
+      return { verified: true, reason: "marker_observed", waited_ms: Date.now() - started };
+    }
+    if (Date.now() >= deadline) {
+      return {
+        verified: false,
+        reason:
+          dbState === "unreadable"
+            ? "db_unreadable_no_advance_or_marker"
+            : `no_step_advance_or_marker (db steps=${lastHead.db.stepCount})`,
+        waited_ms: Date.now() - started,
+      };
+    }
+    await sleepMs(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+
 /** One scan: notify every finished-but-unannounced job, batched per conversation. */
 export async function runNotifierTick(options: NotifierOptions = {}): Promise<NotifierTickResult> {
   const stateDir = options.stateDir ?? resolveStateDir();
   const appDataDir = options.appDataDir ?? path.join(os.homedir(), ".gemini", "antigravity");
+  const daemonDir = options.daemonDir ?? path.join(appDataDir, "daemon");
+  const presenceDir = options.presenceDir ?? path.join(appDataDir, "presence");
   const idleGraceSec = options.idleGraceSec ?? DEFAULT_IDLE_GRACE_SEC;
   const coalesceSec = options.wakeCoalesceSec ?? DEFAULT_WAKE_COALESCE_SEC;
+  const nowSec = options.now ? options.now() : Date.now() / 1000;
+  const result: NotifierTickResult = { sent: [], skipped: [] };
+  const readHead = (conversationId: string): ConversationStepHead =>
+    options.readStepHead?.(conversationId, { agyDataDir: appDataDir }) ??
+    readConversationStepHead(conversationId, { agyDataDir: appDataDir });
   const deliver =
     options.deliver ??
-    ((conversationId: string, message: string) => sendWake(conversationId, message));
-  const nowSec = Date.now() / 1000;
-  const result: NotifierTickResult = { sent: [], skipped: [] };
+    ((conversationId: string, message: string, hub?: LsHubInfo | null) =>
+      sendWake(conversationId, message, { hub }));
+
+  const pendingAudit = (
+    dir: string,
+    resolution: HubTargetResolution,
+    error: string,
+    now: number,
+    extra: Partial<WakeDeliveryAudit> = {},
+  ): WakeDeliveryAudit | null => {
+    const current = readJobSnapshot(dir);
+    const previousAttempts = current?.wake_delivery?.attempts ?? 0;
+    const attempts = previousAttempts + 1;
+    const cleanError = scrubWakeDetail(error, [resolution.hub?.csrfToken]);
+    const exhausted = attempts >= MAX_WAKE_ATTEMPTS;
+    return recordWakeDelivery(dir, {
+      at: now,
+      target_hub_pid: resolution.hub?.pid ?? null,
+      target_http_port: resolution.hub?.httpPort ?? null,
+      target_ls_version: resolution.hub?.lsVersion ?? null,
+      resolution_reason: resolution.reason,
+      verified: false,
+      verification: cleanError,
+      attempts,
+      last_error: cleanError,
+      next_retry_at: exhausted ? null : now + wakeRetryDelaySec(attempts),
+      exhausted,
+      ...extra,
+    });
+  };
 
   const byConversation = new Map<string, Array<{ dir: string; job: JobSnapshot }>>();
   for (const jobDir of listJobDirs(stateDir)) {
@@ -970,15 +1433,169 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
     byConversation.set(job.origin_conversation_id, bucket);
   }
 
-  for (const [conversationId, entries] of byConversation) {
+  const processGroup = async (
+    group: [string, Array<{ dir: string; job: JobSnapshot }>],
+  ): Promise<{
+    sent: NotifierTickResult["sent"];
+    skipped: NotifierTickResult["skipped"];
+  }> => {
+    const [conversationId, initialEntries] = group;
+    const sent: NotifierTickResult["sent"] = [];
+    const skipped: NotifierTickResult["skipped"] = [];
+    let entries = initialEntries;
+
+    // A previous send may have landed after its verification window closed.
+    // Re-check its nonce before injecting a duplicate.
+    const recovered: string[] = [];
+    const stillPending: typeof entries = [];
+    for (const entry of entries) {
+      const nonce = entry.job.wake_delivery?.last_wake_nonce;
+      if (
+        nonce &&
+        entry.job.wake_delivery?.verified === false &&
+        findWakeMarker(conversationId, nonce, { agyDataDir: appDataDir })
+      ) {
+        markNotified(entry.dir, nowSec);
+        const attempts = (entry.job.wake_delivery?.attempts ?? 0) + 1;
+        recordWakeDelivery(entry.dir, {
+          at: nowSec,
+          target_hub_pid: entry.job.wake_delivery?.target_hub_pid ?? null,
+          target_http_port: entry.job.wake_delivery?.target_http_port ?? null,
+          target_ls_version: entry.job.wake_delivery?.target_ls_version ?? null,
+          resolution_reason: entry.job.wake_delivery?.resolution_reason ?? null,
+          verified: true,
+          verification: "late_marker_confirmed",
+          attempts,
+          last_error: null,
+          next_retry_at: null,
+          wake_token: nonce,
+          last_wake_nonce: nonce,
+        });
+        recovered.push(entry.job.job_id);
+      } else {
+        stillPending.push(entry);
+      }
+    }
+    if (recovered.length > 0) {
+      stampWake(stateDir, conversationId, nowSec);
+      sent.push({
+        conversation_id: conversationId,
+        job_ids: recovered,
+        message: "",
+        verification: "late_marker_confirmed",
+      });
+    }
+    entries = stillPending;
+    if (entries.length === 0) {
+      return { sent, skipped };
+    }
+
     const previousWake = lastWakeAt(stateDir, conversationId);
     if (previousWake !== null && nowSec - previousWake < coalesceSec) {
-      result.skipped.push({
+      skipped.push({
         job_id: entries.map((item) => item.job.job_id).join(","),
         reason: "recent wake-up; coalescing",
       });
-      continue;
+      return { sent, skipped };
     }
+
+    // Permanently failing deliveries settle instead of looping forever.
+    const exhaustedEntries = entries.filter(
+      (entry) => (entry.job.wake_delivery?.attempts ?? 0) >= MAX_WAKE_ATTEMPTS,
+    );
+    for (const entry of exhaustedEntries) {
+      if (entry.job.wake_delivery?.exhausted !== true) {
+        recordWakeDelivery(entry.dir, {
+          at: nowSec,
+          target_hub_pid: entry.job.wake_delivery?.target_hub_pid ?? null,
+          target_http_port: entry.job.wake_delivery?.target_http_port ?? null,
+          target_ls_version: entry.job.wake_delivery?.target_ls_version ?? null,
+          resolution_reason: entry.job.wake_delivery?.resolution_reason ?? null,
+          verified: false,
+          verification: entry.job.wake_delivery?.verification ?? "max_wake_attempts",
+          attempts: entry.job.wake_delivery?.attempts ?? MAX_WAKE_ATTEMPTS,
+          last_error: entry.job.wake_delivery?.last_error ?? "max_wake_attempts",
+          next_retry_at: null,
+          exhausted: true,
+        });
+      }
+    }
+    const exhaustedIds = new Set(exhaustedEntries.map((entry) => entry.job.job_id));
+    entries = entries.filter((entry) => !exhaustedIds.has(entry.job.job_id));
+    if (exhaustedEntries.length > 0) {
+      skipped.push({
+        job_id: [...exhaustedIds].join(","),
+        reason: `max wake attempts reached (${MAX_WAKE_ATTEMPTS})`,
+      });
+    }
+    if (entries.length === 0) {
+      return { sent, skipped };
+    }
+
+    // A previous unverified delivery holds the whole conversation back until
+    // the bounded backoff expires. One wake per conversation means one shared
+    // retry clock.
+    const retryAt = Math.max(
+      ...entries.map((item) => item.job.wake_delivery?.next_retry_at ?? 0),
+    );
+    if (retryAt > nowSec) {
+      skipped.push({
+        job_id: entries.map((item) => item.job.job_id).join(","),
+        reason: `delivery retry backoff (${Math.ceil(retryAt - nowSec)}s)`,
+      });
+      return { sent, skipped };
+    }
+
+    const origins = entries
+      .map((item) => item.job.origin_ls)
+      .filter((origin): origin is OriginLs => origin !== null);
+    let resolution: HubTargetResolution;
+    try {
+      resolution = options.resolveTarget
+        ? normalizeTargetResolution(
+            await options.resolveTarget(conversationId, {
+              originLs: origins,
+              jobs: entries.map((item) => item.job),
+            }),
+          )
+        : await resolveTargetHubsForConversation(conversationId, {
+            daemonDir,
+            presenceDir,
+            originLs: origins,
+            isPidAlive: options.isPidAlive,
+            lockOwnerResolver: options.lockOwnerResolver,
+            now: () => nowSec,
+          });
+    } catch (error) {
+      resolution = normalizeTargetResolution(null);
+      resolution.detail = error instanceof Error ? error.message : String(error);
+    }
+    if (!resolution.hub) {
+      // No proven owner: queue as pending. Never guess another window's hub —
+      // writing through a second LS overwrites the conversation cursor.
+      for (const item of entries) {
+        pendingAudit(
+          item.dir,
+          resolution,
+          resolution.lockedByLiveHub
+            ? "owner_hub_missing"
+            : resolution.reason === "ambiguous"
+              ? "ambiguous_hub_ownership"
+              : resolution.reason === "owner_unknown"
+                ? "presence_lock_indeterminate"
+                : "no_owner_hub",
+          nowSec,
+        );
+      }
+      skipped.push({
+        job_id: entries.map((item) => item.job.job_id).join(","),
+        reason: `queued pending: ${resolution.reason}${
+          resolution.lockedByLiveHub ? " (live presence owner, no route)" : ""
+        }`,
+      });
+      return { sent, skipped };
+    }
+
     const claimed: Array<{ dir: string; job: JobSnapshot; lock: string | null }> = [];
     for (const entry of entries) {
       const lock = acquireLock(entry.dir);
@@ -987,50 +1604,161 @@ export async function runNotifierTick(options: NotifierOptions = {}): Promise<No
       claimed.push({ ...entry, job: { ...entry.job, summary }, lock });
     }
     if (claimed.length === 0) {
-      continue;
+      skipped.push({
+        job_id: entries.map((item) => item.job.job_id).join(","),
+        reason: "notification lock held",
+      });
+      return { sent, skipped };
     }
+
+    const wakeToken = createWakeToken();
     const message = buildNotification(
       claimed.map((item) => item.job),
-      { maxChars: options.maxMessageChars },
+      { maxChars: options.maxMessageChars, wakeToken },
     );
+    // Capture the DB step head BEFORE delivery. `agentapi` exiting 0 only means
+    // the prompt was accepted; the step head/marker proves it actually landed.
+    const baseline = readHead(conversationId);
     // Mark the wake as in-flight BEFORE delivery: its PreInvocation hook must
     // not be mistaken for a human prompt that could hijack a manual `+` panel.
-    const wakeToken = beginWakeInflight(stateDir, conversationId);
+    const inflightToken = beginWakeInflight(stateDir, conversationId, nowSec);
     let delivered: SendResult;
     try {
-      delivered = await deliver(conversationId, message);
+      delivered = await deliver(conversationId, message, resolution.hub, wakeToken);
     } catch (error) {
-      cancelWakeInflight(stateDir, conversationId, wakeToken);
-      for (const item of claimed) releaseLock(item.lock);
-      result.skipped.push({
+      cancelWakeInflight(stateDir, conversationId, inflightToken);
+      const detail = scrubWakeDetail(
+        error instanceof Error ? error.message : String(error),
+        [resolution.hub.csrfToken],
+      );
+      for (const item of claimed) {
+        pendingAudit(item.dir, resolution, detail, nowSec, {
+          wake_token: wakeToken,
+          last_wake_nonce: wakeToken,
+        });
+        releaseLock(item.lock);
+      }
+      skipped.push({
         job_id: claimed.map((item) => item.job.job_id).join(","),
-        reason: `delivery failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `delivery failed: ${detail}`,
       });
-      continue;
+      return { sent, skipped };
     }
     if (!delivered.ok) {
       // Nothing was injected: drop the marker so a later genuine prompt is
       // never consumed as a wake-up.
-      cancelWakeInflight(stateDir, conversationId, wakeToken);
-      for (const item of claimed) releaseLock(item.lock);
-      result.skipped.push({
+      cancelWakeInflight(stateDir, conversationId, inflightToken);
+      const detail = scrubWakeDetail(delivered.detail, [resolution.hub.csrfToken]);
+      for (const item of claimed) {
+        pendingAudit(item.dir, resolution, detail, nowSec, {
+          wake_token: wakeToken,
+        });
+        releaseLock(item.lock);
+      }
+      skipped.push({
         job_id: claimed.map((item) => item.job.job_id).join(","),
-        reason: `delivery failed: ${delivered.detail}`,
+        reason: `delivery failed: ${detail}`,
       });
-      options.log?.(`[geminiron] wake-up failed for ${conversationId}: ${delivered.detail}`);
-      continue;
+      options.log?.(`[geminiron] wake-up failed for ${conversationId}: ${detail}`);
+      return { sent, skipped };
     }
+
+    const verification = await verifyWakeDelivery({
+      conversationId,
+      wakeToken,
+      baseline,
+      agyDataDir: appDataDir,
+      verifyDelivery: options.verifyDelivery,
+      timeoutMs: options.verifyTimeoutMs,
+      pollMs: options.verifyPollMs,
+      readStepHead: options.readStepHead,
+    });
+    if (!verification.verified) {
+      // Exit 0 without an observed step/marker: do not mark notified. Clear the
+      // inflight token so a later genuine prompt cannot be mistaken for this
+      // wake, and retry after a bounded backoff.
+      cancelWakeInflight(stateDir, conversationId, inflightToken);
+      for (const item of claimed) {
+        pendingAudit(item.dir, resolution, verification.reason, nowSec, {
+          wake_token: wakeToken,
+          last_wake_nonce: wakeToken,
+          verification: verification.reason,
+        });
+        releaseLock(item.lock);
+      }
+      skipped.push({
+        job_id: claimed.map((item) => item.job.job_id).join(","),
+        reason: `delivery unverified: ${verification.reason}`,
+      });
+      options.log?.(
+        `[geminiron] wake-up unverified for ${conversationId}: ${verification.reason}`,
+      );
+      return { sent, skipped };
+    }
+
     for (const item of claimed) {
       markNotified(item.dir, nowSec);
+      const current = readJobSnapshot(item.dir);
+      const attempts = (current?.wake_delivery?.attempts ?? 0) + 1;
+      recordWakeDelivery(item.dir, {
+        at: nowSec,
+        target_hub_pid: resolution.hub.pid,
+        target_http_port: resolution.hub.httpPort,
+        target_ls_version: resolution.hub.lsVersion,
+        resolution_reason: resolution.reason,
+        verified: true,
+        verification: verification.reason,
+        attempts,
+        last_error: null,
+        next_retry_at: null,
+        wake_token: wakeToken,
+        last_wake_nonce: wakeToken,
+      });
       releaseLock(item.lock);
     }
     stampWake(stateDir, conversationId, nowSec);
-    result.sent.push({
+    sent.push({
       conversation_id: conversationId,
       job_ids: claimed.map((item) => item.job.job_id),
       message,
+      target_hub: {
+        pid: resolution.hub.pid,
+        http_port: resolution.hub.httpPort,
+        ls_version: resolution.hub.lsVersion,
+      },
+      verification: verification.reason,
     });
+    return { sent, skipped };
+  };
+
+  // Independent conversations (windows) progress concurrently so one 9s
+  // verification cannot delay every other wake-up. Bounded to 4 at a time.
+  const groups = [...byConversation.entries()];
+  const CONCURRENCY = 4;
+  for (let index = 0; index < groups.length; index += CONCURRENCY) {
+    const chunk = groups.slice(index, index + CONCURRENCY);
+    const settled = await Promise.allSettled(chunk.map((group) => processGroup(group)));
+    for (let offset = 0; offset < settled.length; offset += 1) {
+      const outcome = settled[offset];
+      if (outcome.status === "fulfilled") {
+        result.sent.push(...outcome.value.sent);
+        result.skipped.push(...outcome.value.skipped);
+      } else {
+        const conversationId = chunk[offset]?.[0] ?? "unknown";
+        const detail = scrubWakeDetail(
+          outcome.reason instanceof Error
+            ? outcome.reason.message
+            : String(outcome.reason),
+        );
+        options.log?.(`[geminiron] notifier group failed for ${conversationId}: ${detail}`);
+        result.skipped.push({
+          job_id: chunk[offset]?.[1].map((item) => item.job.job_id).join(",") ?? "",
+          reason: `notifier group error: ${detail}`,
+        });
+      }
+    }
   }
+
   return result;
 }
 
@@ -1047,8 +1775,18 @@ export async function reportPendingCompletions(options: {
   /** Exact inbox ids to report in one merged wake-up. */
   ids?: readonly string[] | null;
   jobId?: string | null;
-  deliver?: (conversationId: string, message: string) => Promise<SendResult>;
+  deliver?: (
+    conversationId: string,
+    message: string,
+    hub?: LsHubInfo | null,
+  ) => Promise<SendResult>;
   nowSec?: number;
+  appDataDir?: string;
+  daemonDir?: string;
+  presenceDir?: string;
+  resolveTarget?: WakeTargetResolver;
+  isPidAlive?: (pid: number) => boolean;
+  lockOwnerResolver?: (lockFile: string) => number | number[] | null;
 }): Promise<{ ok: boolean; reported: PendingCompletion[]; detail: string }> {
   const conversationId = options.conversationId;
   if (!conversationId) {
@@ -1080,15 +1818,53 @@ export async function reportPendingCompletions(options: {
     .map((item) => item.message)
     .filter(Boolean)
     .join("\n\n");
+  const appDataDir =
+    options.appDataDir ?? path.join(os.homedir(), ".gemini", "antigravity");
+  const daemonDir = options.daemonDir ?? path.join(appDataDir, "daemon");
+  const presenceDir = options.presenceDir ?? path.join(appDataDir, "presence");
+  let resolution: HubTargetResolution;
+  try {
+    resolution = options.resolveTarget
+      ? normalizeTargetResolution(
+          await options.resolveTarget(conversationId, { originLs: [], jobs: [] }),
+        )
+      : await resolveTargetHubsForConversation(conversationId, {
+          daemonDir,
+          presenceDir,
+          originLs: captureOriginLs({
+            env: process.env,
+            conversationId,
+            daemonDir,
+            agyDataDir: appDataDir,
+          }),
+          isPidAlive: options.isPidAlive,
+          lockOwnerResolver: options.lockOwnerResolver,
+          now: () => (options.nowSec ?? Date.now() / 1000),
+        });
+  } catch (error) {
+    return {
+      ok: false,
+      reported: [],
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!resolution.hub) {
+    return {
+      ok: false,
+      reported: [],
+      detail: `no owner language server hub (${resolution.reason})`,
+    };
+  }
   const deliver =
     options.deliver ??
-    ((conversation: string, text: string) => sendWake(conversation, text));
+    ((conversation: string, text: string, hub?: LsHubInfo | null) =>
+      sendWake(conversation, text, { hub }));
   // Same pre-delivery marker as the background wake path: the target's
   // PreInvocation hook must not treat this injected prompt as human activity.
   const wakeToken = beginWakeInflight(options.stateDir, conversationId);
   let delivered: SendResult;
   try {
-    delivered = await deliver(conversationId, message);
+    delivered = await deliver(conversationId, message, resolution.hub);
   } catch (error) {
     cancelWakeInflight(options.stateDir, conversationId, wakeToken);
     return {

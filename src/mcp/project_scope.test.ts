@@ -1177,7 +1177,7 @@ test("auto_follow ignores host _meta and never pins the originating conversation
       { cascadeId: CONV_A },
     );
     assert.equal(pinned.session.conversation_id, CONV_A);
-    assert.equal(pinned.session.pinned, true);
+    assert.equal(pinned.session.pinned, false, "host _meta stays follow mode");
     assert.equal(pinned.project_root, fixture.projectA);
 
     const pinnedDashboard = await callTool(
@@ -1187,7 +1187,7 @@ test("auto_follow ignores host _meta and never pins the originating conversation
       { cascadeId: CONV_A },
     );
     assert.equal(pinnedDashboard.session.conversation_id, CONV_A);
-    assert.equal(pinnedDashboard.session.pinned, true);
+    assert.equal(pinnedDashboard.session.pinned, false);
     assert.equal(pinnedDashboard.active_project.project_root, fixture.projectA);
   } finally {
     cleanup(fixture.base);

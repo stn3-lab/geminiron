@@ -56,7 +56,7 @@ export const STAGE_LABEL_KEYS: Record<OrbStage, string> = {
   blocked: "main.stage.blocked",
 };
 
-export const app = new App({ name: "Agent Flow", version: "0.3.0" }, {}, { autoResize: false });
+export const app = new App({ name: "GeminIron", version: "0.3.0" }, {}, { autoResize: false });
 export const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) throw new Error("Missing #app root");
 export const root: HTMLDivElement = rootElement;

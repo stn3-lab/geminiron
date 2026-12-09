@@ -36,6 +36,31 @@ import {
 // ---------------------------------------------------------------------------
 // v6_backend.test.ts
 // ---------------------------------------------------------------------------
+const TEST_HUB = {
+  httpPort: 57334,
+  csrfToken: "test-csrf-never-persisted",
+  pid: process.pid,
+  httpsPort: 57333,
+  lsVersion: "2.39.0",
+  hubFile: null,
+  projectId: null,
+  workspace: null,
+};
+
+function testTarget() {
+  return {
+    hub: TEST_HUB,
+    hubs: [TEST_HUB],
+    target: TEST_HUB,
+    reason: "single_live" as const,
+    ownerPid: TEST_HUB.pid,
+    lockedByLiveHub: false,
+    liveHubCount: 1,
+    detail: null,
+  };
+}
+
+
 (() => {
 type Dict = Record<string, any>;
 
@@ -279,6 +304,7 @@ async function runWake(
   const sends: string[] = [];
   try {
     const result = await runNotifierTick({
+    resolveTarget: testTarget,
       stateDir,
       appDataDir,
       deliver: async (_to, message) => {
@@ -296,6 +322,7 @@ async function runWake(
     cleanup(stateDir, appDataDir);
   }
 }
+
 
 test("failed/timed-out/loop-guard jobs bypass user_moved_on deferral", async () => {
   const failed = await runWake("failed");

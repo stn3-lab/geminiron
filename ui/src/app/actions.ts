@@ -271,17 +271,40 @@ export function adoptOpenResultSession(
   if (Object.keys(session).length === 0) return;
   const unbound =
     session.unbound === true || asString(session.source) === "unbound";
+  const conversationId = asString(
+    first(session.conversation_id, session.conversationId),
+  ).trim();
   if (unbound) {
+    // A bare `+` open is authoritative over a stale pin: clear it so the next
+    // poll cannot keep showing the previously pinned conversation.
+    state.pinnedConversationId = "";
+    state.sessionProjectRoot = "";
+    state.sessionGeneration += 1;
+    state.displayedConversationId = "";
     if (state.unboundSince === null) {
-      state.unboundSince = asNumber(first(session.opened_at, session.openedAt)) ?? Date.now() / 1000;
+      state.unboundSince =
+        asNumber(first(session.opened_at, session.openedAt)) ?? Date.now() / 1000;
       if (options.refresh !== false) void refreshTelemetryAndDashboard();
     }
     return;
   }
-  if (session.pinned !== true) return;
-  const conversationId = asString(
-    first(session.conversation_id, session.conversationId),
-  ).trim();
+  if (session.pinned !== true) {
+    // Follow-mode opens still resolve an owner; clear the manual `+` wait
+    // clock and display that conversation without permanently pinning it.
+    state.unboundSince = null;
+    state.unboundPending = false;
+    // A fresh host/bound open always supersedes an older explicit pin, even
+    // when it has not resolved a conversation yet. The next poll must be an
+    // auto-follow request rather than replaying the stale pin.
+    const hadPin = state.pinnedConversationId !== "";
+    const changedConversation =
+      conversationId !== state.displayedConversationId;
+    state.pinnedConversationId = "";
+    state.sessionProjectRoot = "";
+    state.displayedConversationId = conversationId;
+    if (hadPin || changedConversation) state.sessionGeneration += 1;
+    return;
+  }
   if (!conversationId) return;
   const projectRoot = asString(
     first(payload.project_root, nested.project_root, session.project_root),

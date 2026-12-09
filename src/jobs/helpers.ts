@@ -300,7 +300,7 @@ function gitCommonRepoRoot(cwd: string): string | null {
   return null;
 }
 
-/** Resolve the stable project root/name used to isolate Agent Flow project views. */
+/** Resolve the stable project root/name used to isolate GeminIron project views. */
 export function resolveProjectIdentity(
   cwdPath: string | null | undefined,
   worktreeInput?: Dict | null,

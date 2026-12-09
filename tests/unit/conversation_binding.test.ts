@@ -1,0 +1,393 @@
+import { test } from "vitest";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { JobManager } from "../../src/jobs/jobs";
+import {
+  inferBindingScopeKey,
+  readConversationBinding,
+  recordScopedConversationBinding,
+  writeConversationBinding,
+} from "../../src/wake/conversation_binding";
+
+const CONV_A = "aaaaaaaa-1111-4111-8111-111111111111";
+const CONV_B = "bbbbbbbb-2222-4222-8222-222222222222";
+
+function tmp(prefix = "geminiron-binding-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function manager(
+  stateDir: string,
+  scopeKey: string,
+  now = 5000,
+  env: Record<string, string | undefined> = {},
+): JobManager {
+  return new JobManager(stateDir, {
+    now: () => now,
+    env,
+    lsIdentity: { scopeKey, pid: scopeKey.includes(":") ? Number(scopeKey.split(":")[1]) : null },
+  });
+}
+
+test("active_conversation is isolated per LS scope across concurrent windows", () => {
+  const stateDir = tmp();
+  try {
+    const a = manager(stateDir, "ls:111:6111");
+    const b = manager(stateDir, "ls:222:6222");
+    assert.equal(writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:111:6111",
+      lsPid: 111,
+      lsPort: 6111,
+    })?.conversation_id, CONV_A);
+    assert.equal(writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4001,
+      scopeKey: "ls:222:6222",
+      lsPid: 222,
+      lsPort: 6222,
+    })?.conversation_id, CONV_B);
+
+    assert.equal(a.currentConversationId(), CONV_A);
+    assert.equal(b.currentConversationId(), CONV_B);
+    assert.equal(a.boundConversationBinding()?.conversationId, CONV_A);
+    assert.equal(b.boundConversationBinding()?.conversationId, CONV_B);
+    assert.equal(a.boundConversationBinding()?.scoped, true);
+
+    // The legacy top-level record still points at the newest writer, but a
+    // scoped read must never fall through to another window's conversation.
+    const raw = JSON.parse(fs.readFileSync(a.conversationBindingPath, "utf8"));
+    assert.equal(raw.conversation_id, CONV_B);
+    assert.equal(raw.by_scope["ls:111:6111"].conversation_id, CONV_A);
+    assert.equal(readConversationBinding(a.conversationBindingPath, {
+      scopeKey: "ls:333:6333",
+    }), null);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("legacy active_conversation.json remains readable and lowest fallback", () => {
+  const stateDir = tmp();
+  try {
+    fs.writeFileSync(
+      path.join(stateDir, "active_conversation.json"),
+      JSON.stringify({ conversation_id: CONV_A, at: 4000 }),
+    );
+    const scoped = manager(stateDir, "ls:777:6777");
+    assert.equal(scoped.currentConversationId(), CONV_A);
+    assert.equal(scoped.boundConversationBinding()?.scoped, false);
+
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4002,
+      scopeKey: "ls:777:6777",
+    });
+    assert.equal(scoped.currentConversationId(), CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("different host LS addresses isolate bindings even without hub files", () => {
+  const stateDir = tmp();
+  try {
+    const envA = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" };
+    const envB = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6222" };
+    assert.ok(recordScopedConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      env: envA,
+    }));
+    assert.ok(recordScopedConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4001,
+      env: envB,
+    }));
+    const a = new JobManager(stateDir, { now: () => 5000, env: envA });
+    const b = new JobManager(stateDir, { now: () => 5000, env: envB });
+    assert.equal(a.currentConversationId(), CONV_A);
+    assert.equal(b.currentConversationId(), CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("windows sharing a project root never override each other's scope", () => {
+  const stateDir = tmp();
+  const sharedProject = path.join(stateDir, "shared-project");
+  try {
+    // Both windows work in the same repo: a project-wide `by_project` entry
+    // must not outrank either window's exact `by_scope` identity.
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:555:6555",
+      projectRoot: sharedProject,
+    });
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4001,
+      scopeKey: "ls:666:6666",
+      projectRoot: sharedProject,
+    });
+    const a = new JobManager(stateDir, {
+      now: () => 5000,
+      env: { ANTIGRAVITY_PROJECT_ID: sharedProject },
+      lsIdentity: { scopeKey: "ls:555:6555" },
+    });
+    const b = new JobManager(stateDir, {
+      now: () => 5000,
+      env: { ANTIGRAVITY_PROJECT_ID: sharedProject },
+      lsIdentity: { scopeKey: "ls:666:6666" },
+    });
+    assert.equal(a.currentConversationId(), CONV_A);
+    assert.equal(b.currentConversationId(), CONV_B);
+    assert.equal(
+      readConversationBinding(a.conversationBindingPath, {
+        scopeKey: "ls:555:6555",
+        projectRoot: sharedProject,
+      })?.conversation_id,
+      CONV_A,
+    );
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("by_scope and by_ppid always beat a shared by_project entry", () => {
+  const stateDir = tmp();
+  const sharedProject = path.join(stateDir, "shared");
+  try {
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:111:6111",
+      projectRoot: sharedProject,
+      ownerPpid: 1111,
+    });
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4001,
+      scopeKey: "ls:222:6222",
+      projectRoot: sharedProject,
+      ownerPpid: 2222,
+    });
+    const withScope = readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+      scopeKey: "ls:111:6111",
+      projectRoot: sharedProject,
+      ownerPpid: 1111,
+    });
+    assert.equal(withScope?.conversation_id, CONV_A);
+    const withPpid = readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+      ownerPpid: 2222,
+      projectRoot: sharedProject,
+    });
+    assert.equal(withPpid?.conversation_id, CONV_B);
+    // No identity at all: by_project is a safe fallback.
+    const projectOnly = readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+      projectRoot: sharedProject,
+    });
+    assert.equal(projectOnly?.conversation_id, CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("one scoped entry is never inherited by an unmatched window", () => {
+  const stateDir = tmp();
+  try {
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:111:6111",
+      ownerPpid: 1111,
+    });
+    assert.equal(
+      readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+        scopeKey: "ls:222:6222",
+        ownerPpid: 2222,
+      }),
+      null,
+    );
+    const unmatched = new JobManager(stateDir, {
+      now: () => 5000,
+      env: {},
+      lsIdentity: { scopeKey: "ls:222:6222" },
+    });
+    assert.equal(unmatched.currentConversationId(), null);
+    assert.equal(
+      inferBindingScopeKey(path.join(stateDir, "active_conversation.json"), {
+        ownerPpid: 2222,
+      }),
+      null,
+    );
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("a shared active_context.json never overrides this window's scoped project", () => {
+  const stateDir = tmp();
+  const projectA = path.join(stateDir, "project-a");
+  const projectB = path.join(stateDir, "project-b");
+  try {
+    fs.writeFileSync(
+      path.join(stateDir, "active_context.json"),
+      JSON.stringify({ project_root: projectB, project_name: "b" }),
+    );
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:111:6111",
+      projectRoot: projectA,
+    });
+    const a = new JobManager(stateDir, {
+      now: () => 5000,
+      env: { ANTIGRAVITY_PROJECT_ID: projectA },
+      lsIdentity: { scopeKey: "ls:111:6111" },
+    });
+    assert.equal(a.currentConversationId(), CONV_A);
+    assert.equal(a.boundConversationBinding()?.projectRoot, projectA);
+
+    // Even without host project env, the scoped binding's project wins over
+    // the globally shared active_context file.
+    const scopedOnly = new JobManager(stateDir, {
+      now: () => 5000,
+      env: {},
+      lsIdentity: { scopeKey: "ls:111:6111" },
+    });
+    assert.equal(scopedOnly.currentConversationId(), CONV_A);
+    assert.equal(scopedOnly.boundConversationBinding()?.projectRoot, projectA);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("concurrent binding writes keep both scoped entries", async () => {
+  const stateDir = tmp();
+  try {
+    await Promise.all([
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          writeConversationBinding(stateDir, {
+            conversationId: CONV_A,
+            at: 4000,
+            scopeKey: "ls:111:6111",
+          });
+          resolve();
+        }),
+      ),
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          writeConversationBinding(stateDir, {
+            conversationId: CONV_B,
+            at: 4001,
+            scopeKey: "ls:222:6222",
+          });
+          resolve();
+        }),
+      ),
+    ]);
+    const document = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "active_conversation.json"), "utf8"),
+    );
+    assert.equal(document.by_scope["ls:111:6111"].conversation_id, CONV_A);
+    assert.equal(document.by_scope["ls:222:6222"].conversation_id, CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("by_ppid aliases are pruned on write for dead and stale windows", () => {
+  const stateDir = tmp();
+  try {
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 4000,
+      scopeKey: "ls:111:6111",
+      ownerPpid: 999999,
+      isPidAlive: (pid) => pid !== 999999,
+    });
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 4001,
+      scopeKey: "ls:222:6222",
+      ownerPpid: 888888,
+      isPidAlive: (pid) => pid !== 999999,
+    });
+    let raw = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "active_conversation.json"), "utf8"),
+    );
+    assert.equal(raw.by_ppid["999999"], undefined);
+    assert.equal(raw.by_ppid["888888"].conversation_id, CONV_B);
+
+    // An alive but stale alias is pruned once a newer write arrives.
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 1000,
+      scopeKey: "ls:333:6333",
+      ownerPpid: 777777,
+    });
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_B,
+      at: 1000 + 8 * 24 * 3600,
+      scopeKey: "ls:444:6444",
+      ownerPpid: 666666,
+    });
+    raw = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "active_conversation.json"), "utf8"),
+    );
+    assert.equal(raw.by_ppid["777777"], undefined);
+    assert.equal(raw.by_ppid["666666"].conversation_id, CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("host ANTIGRAVITY_CONVERSATION_ID is authoritative for the window", () => {
+  const stateDir = tmp();
+  try {
+    fs.writeFileSync(
+      path.join(stateDir, "active_conversation.json"),
+      JSON.stringify({ conversation_id: CONV_B, at: 4000 }),
+    );
+    const m = manager(stateDir, "ls:888:6888", 5000, {
+      ANTIGRAVITY_CONVERSATION_ID: CONV_A,
+    });
+    assert.equal(m.currentConversationId(), CONV_A);
+    assert.equal(m.boundConversationBinding()?.conversationId, CONV_A);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("stale scoped bindings expire for wake routing but not panel display", () => {
+  const stateDir = tmp();
+  try {
+    writeConversationBinding(stateDir, {
+      conversationId: CONV_A,
+      at: 1000,
+      scopeKey: "ls:999:6999",
+    });
+    const m = manager(stateDir, "ls:999:6999", 100_000);
+    assert.equal(m.currentConversationId(), null);
+    assert.equal(m.boundConversationBinding()?.conversationId, CONV_A);
+  } finally {
+    cleanup(stateDir);
+  }
+});

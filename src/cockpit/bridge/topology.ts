@@ -124,7 +124,9 @@ export function brainNode(
       ? brain.brain_active
         ? "思考中 · 0 Token"
         : pulse.label
-      : pulse.label;
+      : brain.state === "idle" && brain.active_subagents > 0
+        ? "主脑空闲 · 子任务运行中"
+        : pulse.label;
   return {
     id: "brain",
     kind: "brain",

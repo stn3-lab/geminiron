@@ -131,7 +131,7 @@ test("plugin manifest", () => {
   assert.match(manifest.description, /local coding agents/i);
   assert.equal(manifest.suggestedPrompts.length, 3);
   assert.ok(manifest.suggestedPrompts.every((prompt: string) => prompt.includes("GeminIron")));
-  assert.ok(manifest.suggestedPrompts.some((prompt: string) => prompt.includes("Agent Flow")));
+  assert.ok(manifest.suggestedPrompts.some((prompt: string) => prompt.includes("GeminIron")));
   assert.ok(!JSON.stringify(manifest).includes("open_context_monitor"));
   assert.ok(
     !manifest.suggestedPrompts.some((prompt: string) => /Context & Usage monitor/i.test(prompt)),
@@ -212,7 +212,7 @@ test("server name and uris", () => {
 test("single unified side panel title", () => {
   assert.equal(
     server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints[0].title,
-    "Agent Flow",
+    "GeminIron",
   );
   assert.equal(server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints.length, 1);
   assert.equal(server.SIDE_PANEL_META["com.google.antigravity/ui"].entrypoints[0].type, "aux_pane");

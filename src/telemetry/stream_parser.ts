@@ -1009,7 +1009,7 @@ export interface OrbOptions {
   idleSec?: number | null;
 }
 
-/** Collapse raw job signals into an explicit Agent Flow orb state. */
+/** Collapse raw job signals into an explicit GeminIron orb state. */
 export function orbState(status: string | null | undefined, options: OrbOptions = {}): string {
   const normalized = toStr(status).trim().toLowerCase().replace(/-/g, "_");
   const { idleState = null, stage = null, phase = null, role = null, loopHealth = null } = options;

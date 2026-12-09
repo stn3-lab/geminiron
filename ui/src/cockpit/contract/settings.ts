@@ -150,19 +150,24 @@ export function normalizeBrain(
     0,
     num(pick(raw, "active_subagents", "activeSubagents")) ?? fallback.activeSubagents,
   );
-  // Phase 1 decouples the Brain Orb from subagent failures/attention and from
-  // cache-TTL expiry: only main-brain activity or main context pressure moves
-  // the state. Those other signals get their own badges/pills.
+  // Main-brain active and delegated work are deliberately separate. Active
+  // subagents must NEVER make the orb claim "主脑 · 工作中"; they surface as the
+  // distinct idle-with-delegated-work state instead.
+  const subagentActive = !brainActive && activeSubagents > 0;
   const derived: CockpitBrainState =
-    brainActive || activeSubagents > 0
+    brainActive
       ? "working"
       : fallback.usedPct >= fallback.warnPct
         ? "warning"
         : "idle";
-  // Working always wins: either the main brain or any active subagent keeps
-  // the orb in the luminous indigo state, even if an older payload says idle.
   const state: CockpitBrainState =
-    brainActive || activeSubagents > 0 ? "working" : explicit ?? derived;
+    explicit === "error" || explicit === "warning"
+      ? explicit
+      : brainActive
+        ? "working"
+        : explicit === "idle"
+          ? "idle"
+          : derived;
   const cacheTtlAlert =
     pick(raw, "cache_ttl_alert", "cacheTtlAlert") === undefined
       ? fallback.ttlRisk
@@ -191,9 +196,11 @@ export function normalizeBrain(
     state,
     brain_active: brainActive,
     brainActive,
+    subagent_active: subagentActive,
+    subagentActive,
     active_subagents: activeSubagents,
     activeSubagents,
-    source: firstText(pick(raw, "source"), brainActive ? "brain_active" : activeSubagents > 0 ? "subagents" : "idle"),
+    source: firstText(pick(raw, "source"), brainActive ? "brain_active" : subagentActive ? "subagents" : "idle"),
     reason: firstText(pick(raw, "reason")) || null,
     cache_ttl_alert: cacheTtlAlert,
     health_summary,

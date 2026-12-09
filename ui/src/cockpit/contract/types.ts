@@ -33,6 +33,8 @@ export interface CockpitBrain {
   /** Backend-compatible snake_case flag (the payload emits `brain_active`). */
   brain_active: boolean;
   brainActive: boolean;
+  subagent_active: boolean;
+  subagentActive: boolean;
   active_subagents: number;
   activeSubagents: number;
   source: string;

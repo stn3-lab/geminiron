@@ -71,7 +71,7 @@ test("mcp handshake and tools list", async () => {
     const sideMeta = toolsByName.open_side_panel._meta;
     assert.equal(sideMeta.ui.resourceUri, server.SIDE_PANEL_URI);
     assert.deepEqual(sideMeta["com.google.antigravity/ui"].entrypoints, [
-      { type: "aux_pane", title: "Agent Flow" },
+      { type: "aux_pane", title: "GeminIron" },
     ]);
     assert.deepEqual(toolsByName.open_side_panel.inputSchema.required ?? [], []);
     assert.deepEqual(toolsByName.app_get_dashboard_state._meta, {
@@ -144,7 +144,7 @@ test("resources list and read", async () => {
     const listResp = response(await srv.handleRequest({ jsonrpc: "2.0", id: 1, method: "resources/list" }));
     const resource = listResp.result.resources[0];
     assert.equal(resource.uri, server.DASHBOARD_URI);
-    assert.equal(resource.name, "Agent Flow");
+    assert.equal(resource.name, "GeminIron");
     assert.equal(resource.mimeType, "text/html;profile=mcp-app");
     assert.deepEqual(resource._meta, { ui: { prefersBorder: false } });
     assert.deepEqual(

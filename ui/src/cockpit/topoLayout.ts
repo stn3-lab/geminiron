@@ -5,7 +5,7 @@
  * ambient halo / running pulse, the model badge, and the timer/attempt labels
  * below it all count toward the node's bounding box. Keeping this calculation
  * DOM-free makes the safe-area guarantees unit-testable at both the narrow
- * side-panel width (~360-520px) and the wide Agent Flow width (~680-1000px).
+ * side-panel width (~360-520px) and the wide GeminIron width (~680-1000px).
  */
 
 export interface TopoNodeMetrics {

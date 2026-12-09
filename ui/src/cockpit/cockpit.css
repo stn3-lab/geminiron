@@ -3831,6 +3831,12 @@ canvas.gi-orb-16 {
   color: var(--gi-p3-accent);
 }
 
+/* Idle Main Brain + running subagents: a distinct delegated state, not work. */
+.gi-graph-status.is-brain.is-delegated {
+  color: var(--gi-sky, #7dd3fc);
+  background: color-mix(in srgb, var(--gi-sky, #7dd3fc) 10%, transparent);
+}
+
 .gi-graph-status.is-brain.is-warn {
   color: #e0a84f;
 }

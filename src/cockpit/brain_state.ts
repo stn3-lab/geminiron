@@ -18,6 +18,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { resolveStateDir } from "../shared/constants";
+import {
+  listHubs,
+  resolveConversationOwnerHub,
+  type LsHubInfo,
+} from "../wake/ls_hub";
+import { readConversationStepHead } from "../wake/conversation_store";
 
 type Dict = Record<string, any>;
 
@@ -26,6 +32,9 @@ export const BRAIN_HOOK_FRESH_SEC = 10 * 60;
 export const BRAIN_TRANSCRIPT_FRESH_SEC = 180;
 export const BRAIN_RPC_TIMEOUT_MS = 400;
 export const BRAIN_RPC_CACHE_MS = 1_500;
+/** LS may keep reporting RUNNING after a cancelled/stale turn. Kept above a
+ * legitimate long reasoning pause (2–4 minutes between DB/transcript writes). */
+export const BRAIN_RPC_STALE_SEC = 300;
 
 export type BrainHookStatus = "running" | "idle";
 export type BrainActivitySource = "ls_rpc" | "hook" | "transcript" | "none";
@@ -55,6 +64,15 @@ export interface BrainActivityOptions {
   now?: number;
   /** Pre-fetched authoritative RPC verdict (mainly for tests/async callers). */
   rpcResult?: boolean | null;
+  /** Antigravity data root used for hub/presence and DB freshness probes. */
+  agyDataDir?: string | null;
+  agy_data_dir?: string | null;
+  daemonDir?: string | null;
+  presenceDir?: string | null;
+  lockOwnerResolver?: (lockFile: string) => number | number[] | null;
+  isPidAlive?: (pid: number) => boolean;
+  /** No local movement for this long downgrades a stale RUN_STATE_RUNNING. */
+  rpcStaleSec?: number;
 }
 
 interface RpcCacheEntry {
@@ -388,13 +406,61 @@ function rpcUrl(address: string): string {
   return `${base}/product.v1.ConversationService/GetConversation`;
 }
 
-function rpcConfig(env: Record<string, string | undefined>): {
-  url: string;
-  token: string;
-  key: string;
-} | null {
+function dataDirFor(options: BrainActivityOptions): string {
+  return (
+    asString(
+      options.agyDataDir ??
+        options.agy_data_dir ??
+        options.antigravityDir ??
+        options.antigravity_dir,
+    ) ||
+    path.join(process.env.HOME || process.env.USERPROFILE || "", ".gemini", "antigravity")
+  );
+}
+
+function rpcConfig(
+  env: Record<string, string | undefined>,
+  conversationId: string,
+  options: BrainActivityOptions,
+): { url: string; token: string; key: string } | null {
   const address = asString(env.ANTIGRAVITY_LS_ADDRESS);
   const token = asString(env.ANTIGRAVITY_CSRF_TOKEN);
+  const agyDataDir = dataDirFor(options);
+  const discovery = {
+    daemonDir:
+      asString(options.daemonDir) || path.join(agyDataDir, "daemon"),
+    presenceDir:
+      asString(options.presenceDir) || path.join(agyDataDir, "presence"),
+    agyDataDir,
+    isPidAlive: options.isPidAlive,
+    lockOwnerResolver: options.lockOwnerResolver,
+  };
+  // Owner-first: a conversation's presence lock identifies the one LS that may
+  // answer. Querying a different hub can show another window's stale run state.
+  const owner = conversationId
+    ? resolveConversationOwnerHub(conversationId, discovery)
+    : { hub: null, lockedByLiveHub: false, defer: false };
+  let hub: LsHubInfo | null = owner.hub;
+  // An indeterminate/unprovable owner is a hard no: do not fall through to a
+  // single visible hub, which may belong to a different window.
+  if (owner.defer) return null;
+  if (!hub && !owner.lockedByLiveHub && conversationId) {
+    // No lock: a single live hub is unambiguous. Multiple hubs are not.
+    const hubs = listHubs(discovery);
+    if (hubs.length === 1) hub = hubs[0];
+  }
+  if (hub) {
+    const hubAddress = `http://127.0.0.1:${hub.httpPort}`;
+    return {
+      url: rpcUrl(hubAddress),
+      token: hub.csrfToken,
+      key: `${hubAddress}|${hub.csrfToken}`,
+    };
+  }
+  // A live lock owner whose descriptor is missing, or an unreadable presence
+  // lock with several live hubs, is a hard no: never fall back to an arbitrary
+  // hub. With no owner, host env is this window's own LS.
+  if (owner.defer || owner.lockedByLiveHub) return null;
   if (!address || !token) {
     return null;
   }
@@ -445,7 +511,7 @@ export async function queryConversationRunState(
   }
   const id = asString(conversationId);
   const env = options.env ?? process.env;
-  const config = rpcConfig(env);
+  const config = rpcConfig(env, id, options);
   if (!id || !config) {
     return null;
   }
@@ -556,7 +622,7 @@ function hookVerdict(
   conversationId: string,
   transcript: TranscriptTail | null,
   now: number,
-): { status: BrainHookStatus; reason: string } | null {
+): { status: BrainHookStatus; reason: string; updated_at: number } | null {
   if (!stateDir) {
     return null;
   }
@@ -582,14 +648,14 @@ function hookVerdict(
     if (transcript && transcript.mtime > hook.updated_at + 1 && !transcript.pending) {
       return null;
     }
-    return { status: "running", reason: "hook:PreInvocation" };
+    return { status: "running", reason: "hook:PreInvocation", updated_at: hook.updated_at };
   }
   // Stop is authoritative unless a newer transcript row arrived after it (the
   // user started another turn and PreInvocation has not fired yet).
   if (transcript && transcript.mtime > hook.updated_at + 1) {
     return null;
   }
-  return { status: "idle", reason: "hook:Stop" };
+  return { status: "idle", reason: "hook:Stop", updated_at: hook.updated_at };
 }
 
 function finish(
@@ -598,6 +664,71 @@ function finish(
   reason: string | null,
 ): BrainActivityResult {
   return { brain_active: brainActive, source, reason };
+}
+
+function localBrainSignals(
+  options: BrainActivityOptions,
+  conversationId: string,
+  now: number,
+  stateDir: string,
+  transcript: TranscriptTail | null,
+): {
+  result: BrainActivityResult;
+  hook: { status: BrainHookStatus; reason: string; updated_at: number } | null;
+  lastActivity: number;
+  hasLocal: boolean;
+} {
+  const hook = hookVerdict(stateDir, conversationId, transcript, now);
+  const head = readConversationStepHead(conversationId, {
+    agyDataDir: dataDirFor(options),
+  });
+  const lastActivity = Math.max(
+    transcript?.mtime ?? 0,
+    head.db.activityAt,
+    head.transcript.mtime,
+    hook?.updated_at ?? 0,
+  );
+  const hasLocal =
+    Boolean(transcript) || head.db.available || head.transcript.available || hook !== null;
+  if (hook?.status === "running") {
+    return {
+      result: finish(true, "hook", hook.reason),
+      hook,
+      lastActivity,
+      hasLocal,
+    };
+  }
+  if (hook?.status === "idle") {
+    return {
+      result: finish(false, "hook", hook.reason),
+      hook,
+      lastActivity,
+      hasLocal,
+    };
+  }
+  if (transcript && transcript.pending && transcript.age_sec <= BRAIN_TRANSCRIPT_FRESH_SEC) {
+    return {
+      result: finish(true, "transcript", transcript.reason ?? "transcript_pending"),
+      hook,
+      lastActivity,
+      hasLocal,
+    };
+  }
+  if (transcript) {
+    return {
+      result: finish(
+        false,
+        "transcript",
+        transcript.age_sec > BRAIN_TRANSCRIPT_FRESH_SEC
+          ? "transcript_stale"
+          : "transcript_idle",
+      ),
+      hook,
+      lastActivity,
+      hasLocal,
+    };
+  }
+  return { result: finish(false, "none", "no_signal"), hook, lastActivity, hasLocal };
 }
 
 function detectFromSyncSources(
@@ -609,41 +740,43 @@ function detectFromSyncSources(
   const conversationId = asString(
     options.conversationId ?? options.conversation_id,
   );
-  const stateDir =
-    asString(options.stateDir) || resolveStateDir(env);
-  if (rpcResult !== null) {
+  const stateDir = asString(options.stateDir) || resolveStateDir(env);
+  if (!conversationId) {
     return rpcResult
       ? finish(true, "ls_rpc", "RUN_STATE_RUNNING")
-      : finish(false, "ls_rpc", "RUN_STATE_IDLE");
-  }
-  if (!conversationId) {
-    return finish(false, "none", "no_conversation");
+      : rpcResult === false
+        ? finish(false, "ls_rpc", "RUN_STATE_IDLE")
+        : finish(false, "none", "no_conversation");
   }
   const transcript = resolveTranscript(options, conversationId).tail;
-  const hook = hookVerdict(stateDir, conversationId, transcript, now);
-  if (hook?.status === "running") {
-    return finish(true, "hook", hook.reason);
+  const local = localBrainSignals(
+    options,
+    conversationId,
+    now,
+    stateDir,
+    transcript,
+  );
+  if (rpcResult === false) {
+    return finish(false, "ls_rpc", "RUN_STATE_IDLE");
   }
-  if (hook?.status === "idle") {
-    return finish(false, "hook", hook.reason);
-  }
-  if (transcript && transcript.pending && transcript.age_sec <= BRAIN_TRANSCRIPT_FRESH_SEC) {
-    return finish(
-      true,
-      "transcript",
-      transcript.reason ?? "transcript_pending",
+  if (rpcResult === true) {
+    // LS RPC can keep reporting RUNNING after a cancelled/stuck turn. Only
+    // trust it while some local source (hook/transcript/DB) is still moving.
+    if (local.result.brain_active) {
+      return finish(true, "ls_rpc", "RUN_STATE_RUNNING");
+    }
+    const staleSec = Math.max(
+      1,
+      Number(options.rpcStaleSec) > 0
+        ? Number(options.rpcStaleSec)
+        : BRAIN_RPC_STALE_SEC,
     );
+    if (local.hasLocal && now - local.lastActivity > staleSec) {
+      return finish(false, "ls_rpc", "rpc_stale");
+    }
+    return finish(true, "ls_rpc", "RUN_STATE_RUNNING");
   }
-  if (transcript) {
-    return finish(
-      false,
-      "transcript",
-      transcript.age_sec > BRAIN_TRANSCRIPT_FRESH_SEC
-        ? "transcript_stale"
-        : "transcript_idle",
-    );
-  }
-  return finish(false, "none", "no_signal");
+  return local.result;
 }
 
 /**
@@ -687,7 +820,7 @@ export function detectBrainActivitySync(
   if (options.rpcResult !== undefined) {
     rpcResult = options.rpcResult;
   } else if (conversationId) {
-    const config = rpcConfig(env);
+    const config = rpcConfig(env, conversationId, options);
     if (config) {
       try {
         rpcResult = syncRpcProbe(conversationId, config);

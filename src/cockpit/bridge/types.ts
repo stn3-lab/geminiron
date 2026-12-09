@@ -27,6 +27,8 @@ export interface CockpitBrainHealthSummary {
 export interface CockpitBrain {
   state: CockpitBrainState;
   brain_active: boolean;
+  /** Main-brain idle while delegated jobs are running (never "working"). */
+  subagent_active: boolean;
   active_subagents: number;
   source: BrainActivitySource | "subagents";
   reason: string | null;

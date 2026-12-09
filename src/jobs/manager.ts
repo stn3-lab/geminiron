@@ -28,6 +28,12 @@ import { safeRealpath } from "../shared/utils";
 import { autoConfirmPendingForJob } from "../wake/pending_completions";
 import { antigravityDataDir } from "../wake/wake_anchor";
 import {
+  inferBindingScopeKey,
+  readConversationBinding,
+  resolveBindingScope,
+} from "../wake/conversation_binding";
+import type { LsIdentity } from "../wake/ls_hub";
+import {
   VALID_DELEGATION_GRANULARITIES,
   VALID_EXECUTORS,
   type AppJobActionOptions,
@@ -97,6 +103,8 @@ export class JobManager implements JobManagerHost {
   readonly conversationBindingPath: string;
   readonly pluginRoot: string;
   readonly appDataDir: string;
+  readonly lsIdentityOverride: Partial<LsIdentity> | null;
+  readonly hostConversationId: string | null;
 
   readonly clock: () => number;
   readonly cliBuilder: CliCommandBuilder;
@@ -120,6 +128,14 @@ export class JobManager implements JobManagerHost {
     this.pluginRoot = options.pluginRoot ?? options.plugin_root ?? PLUGIN_ROOT;
     this.appDataDir =
       options.appDataDir ?? options.app_data_dir ?? antigravityDataDir();
+    this.lsIdentityOverride = options.lsIdentity ?? null;
+    const configuredConversation = String(
+      options.conversationId ??
+        options.conversation_id ??
+        (options.env ?? process.env).ANTIGRAVITY_CONVERSATION_ID ??
+        "",
+    ).trim();
+    this.hostConversationId = configuredConversation || null;
     this.clock = options.now ?? (() => Date.now() / 1000);
     this.cliBuilder =
       options.buildCliCommand ?? options.build_cli_command ?? buildCliCommand;
@@ -163,24 +179,138 @@ export class JobManager implements JobManagerHost {
    * to deliver the completion wake-up.
    */
   currentConversationId(): string | null {
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.conversationBindingPath, "utf8"));
-      if (!isDict(raw)) {
-        return null;
-      }
-      const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
-      const at = typeof raw.at === "number" ? raw.at : 0;
-      if (!id || !UUID_RE.test(id)) {
-        return null;
-      }
-      // A stale binding from an abandoned session must not receive wake-ups.
-      if (this.clock() - at > CONVERSATION_BINDING_TTL_SEC) {
-        return null;
-      }
-      return id;
-    } catch {
+    const direct = this.hostConversationId;
+    if (direct && UUID_RE.test(direct)) {
+      return direct;
+    }
+    const binding = this.readWindowBinding();
+    if (!binding) {
       return null;
     }
+    const id = binding.conversation_id;
+    if (!UUID_RE.test(id)) {
+      return null;
+    }
+    // A stale binding from an abandoned session must not receive wake-ups.
+    if (this.clock() - binding.at > CONVERSATION_BINDING_TTL_SEC) {
+      return null;
+    }
+    return id;
+  }
+
+  /**
+   * Project this window last worked in.
+   *
+   * `active_context.json` is a single global file shared by every window, so
+   * it must never override host project metadata, this window's scoped
+   * binding, or the process workspace. It remains the last-resort fallback for
+   * legacy hook-only launches.
+   */
+  private currentProjectRoot(): string | null {
+    const envProject = this.env.ANTIGRAVITY_PROJECT_ID;
+    if (typeof envProject === "string" && envProject.trim()) {
+      return envProject.trim();
+    }
+    // The scoped binding already records the project for this exact LS/ppid.
+    try {
+      const identity = resolveBindingScope({
+        env: this.env,
+        conversationId: this.hostConversationId,
+        projectRoot: null,
+        agyDataDir: this.appDataDir,
+        identity: this.lsIdentityOverride,
+      });
+      const binding = readConversationBinding(this.conversationBindingPath, {
+        scopeKey: identity.scopeKey,
+        ownerPpid: process.ppid,
+      });
+      if (binding?.project_root) {
+        return binding.project_root;
+      }
+    } catch {
+      // A missing/scoped binding is normal before the first tool call.
+    }
+    try {
+      const cwd = process.cwd();
+      if (cwd && cwd !== this.stateDir && cwd !== path.dirname(this.stateDir)) {
+        return cwd;
+      }
+    } catch {
+      // process.cwd() can throw after the workspace was deleted.
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.activeContextPath, "utf8"));
+      if (isDict(raw)) {
+        const candidate =
+          typeof raw.project_root === "string" && raw.project_root.trim()
+            ? raw.project_root.trim()
+            : typeof raw.projectRoot === "string" && raw.projectRoot.trim()
+              ? raw.projectRoot.trim()
+              : "";
+        return candidate || null;
+      }
+    } catch {
+      // A missing active context is normal before the first dispatch.
+    }
+    return null;
+  }
+
+  /**
+   * Stable key identifying this MCP window's Language Server.
+   *
+   * Host-provided `ANTIGRAVITY_CONVERSATION_ID` is preferred; otherwise the
+   * live hub matched by env address / `process.ppid` / project is used, with a
+   * deterministic pid fallback. Multiple windows therefore keep separate
+   * `active_conversation.json` entries instead of clobbering one global slot.
+   */
+  lsScopeKey(projectRootOverride?: string | null): string {
+    const override =
+      typeof projectRootOverride === "string" && projectRootOverride.trim()
+        ? projectRootOverride.trim()
+        : null;
+    const projectRoot = override ?? this.currentProjectRoot();
+    const identity = resolveBindingScope({
+      env: this.env,
+      conversationId: this.hostConversationId,
+      projectRoot,
+      agyDataDir: this.appDataDir,
+      identity: this.lsIdentityOverride,
+    });
+    if (identity.scopeKey && identity.scopeKey !== "ls:unknown") {
+      return identity.scopeKey;
+    }
+    const inferred = inferBindingScopeKey(this.conversationBindingPath, {
+      conversationId: this.hostConversationId,
+      projectRoot,
+      ownerPpid: process.ppid,
+    });
+    return inferred ?? identity.scopeKey ?? "ls:unknown";
+  }
+
+  /** Read this window's scoped binding (never another window's). */
+  private readWindowBinding(): ReturnType<typeof readConversationBinding> {
+    const projectRoot = this.currentProjectRoot();
+    const scopeKey = this.lsScopeKey();
+    let binding = readConversationBinding(this.conversationBindingPath, {
+      scopeKey,
+      projectRoot,
+      ownerPpid: process.ppid,
+    });
+    if (!binding) {
+      const inferred = inferBindingScopeKey(this.conversationBindingPath, {
+        conversationId: this.hostConversationId,
+        projectRoot,
+        ownerPpid: process.ppid,
+      });
+      if (inferred && inferred !== scopeKey) {
+        binding = readConversationBinding(this.conversationBindingPath, {
+          scopeKey: inferred,
+          projectRoot,
+          ownerPpid: process.ppid,
+        });
+      }
+    }
+    return binding;
   }
 
   /**
@@ -191,21 +321,31 @@ export class JobManager implements JobManagerHost {
    * the hook write time (epoch seconds) so session resolution can compare it
    * with the hook-active tracker and transcript freshness.
    */
-  boundConversationBinding(): { conversationId: string; updatedAt: number } | null {
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.conversationBindingPath, "utf8"));
-      if (!isDict(raw)) {
-        return null;
-      }
-      const id = typeof raw.conversation_id === "string" ? raw.conversation_id.trim() : "";
-      if (!id || !UUID_RE.test(id)) {
-        return null;
-      }
-      const at = typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0;
-      return { conversationId: id, updatedAt: at };
-    } catch {
+  boundConversationBinding(): {
+    conversationId: string;
+    updatedAt: number;
+    projectRoot?: string | null;
+    scoped?: boolean;
+  } | null {
+    if (this.hostConversationId && UUID_RE.test(this.hostConversationId)) {
+      return {
+        conversationId: this.hostConversationId,
+        updatedAt: this.clock(),
+        projectRoot: this.currentProjectRoot(),
+        scoped: true,
+      };
+    }
+    const binding = this.readWindowBinding();
+    if (!binding || !UUID_RE.test(binding.conversation_id)) {
       return null;
     }
+    return {
+      conversationId: binding.conversation_id,
+      updatedAt:
+        typeof binding.at === "number" && Number.isFinite(binding.at) ? binding.at : 0,
+      projectRoot: binding.project_root ?? null,
+      scoped: binding.scoped === true,
+    };
   }
 
   boundConversationId(): string | null {

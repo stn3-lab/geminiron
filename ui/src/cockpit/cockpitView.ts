@@ -383,6 +383,8 @@ function emptyState(): CockpitState {
       state: "idle",
       brain_active: false,
       brainActive: false,
+      subagent_active: false,
+      subagentActive: false,
       active_subagents: 0,
       activeSubagents: 0,
       source: "idle",

@@ -245,3 +245,62 @@ test("importing render.ts does not register itself and registerPainter() is idem
 
   setPainter(null);
 });
+
+test("a follow-mode or unbound open supersedes a stale explicit pin", async () => {
+  const app = await setup();
+  const state = app.stateModule.state;
+
+  state.pinnedConversationId = "pinned-a";
+  state.displayedConversationId = "pinned-a";
+  state.sessionProjectRoot = "/projects/a";
+  app.actions.adoptOpenResultSession(
+    {
+      session: {
+        conversation_id: "follow-b",
+        source: "host",
+        pinned: false,
+      },
+    },
+    { refresh: false },
+  );
+  assert.equal(state.pinnedConversationId, "", "follow mode clears the old pin");
+  assert.equal(state.displayedConversationId, "follow-b");
+  assert.equal(state.sessionProjectRoot, "");
+
+  state.pinnedConversationId = "pinned-a";
+  state.displayedConversationId = "pinned-a";
+  app.actions.adoptOpenResultSession(
+    {
+      session: {
+        conversation_id: null,
+        source: "host",
+        pinned: false,
+      },
+    },
+    { refresh: false },
+  );
+  assert.equal(
+    state.pinnedConversationId,
+    "",
+    "follow mode without a resolved session still clears the old pin",
+  );
+  assert.equal(state.displayedConversationId, "");
+
+  state.pinnedConversationId = "pinned-a";
+  state.displayedConversationId = "pinned-a";
+  state.unboundSince = null;
+  app.actions.adoptOpenResultSession(
+    {
+      session: {
+        conversation_id: null,
+        source: "unbound",
+        unbound: true,
+        opened_at: 1234,
+      },
+    },
+    { refresh: false },
+  );
+  assert.equal(state.pinnedConversationId, "", "a bare + open clears the old pin");
+  assert.equal(state.displayedConversationId, "");
+  assert.equal(state.unboundSince, 1234);
+});

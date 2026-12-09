@@ -757,7 +757,13 @@ test("fixture brain states normalize to idle/working/warning/error", async () =>
       attentionOpenCount: 0,
     },
   );
-  assert.equal(override.state, "working", "active_subagents always wins over a stale idle label");
+  assert.equal(
+    override.state,
+    "idle",
+    "active subagents must never be reported as the Main Brain working",
+  );
+  assert.equal(override.subagent_active, true);
+  assert.equal(override.brain_active, false);
 });
 
 /* ------------------------------------------------------------------ *
@@ -1047,12 +1053,14 @@ test("Git Graph renders newest-at-top while a child stays above every parent", (
 test("Git Graph main session badge follows state.brain.state", () => {
   setLanguage("zh");
   assert.equal(brainGraphStatus("idle").label, "主脑 · 空闲");
+  assert.equal(brainGraphStatus("idle", 2).label, "主脑 · 空闲（子任务运行中）");
   assert.equal(brainGraphStatus("working").label, "主脑 · 工作中");
   assert.equal(brainGraphStatus("warning").label, "主脑 · 预警");
   assert.equal(brainGraphStatus("error").label, "主脑 · 待处理");
 
   setLanguage("en");
   assert.equal(brainGraphStatus("idle").label, "Brain · Idle");
+  assert.equal(brainGraphStatus("idle", 2).label, "Brain · Idle (subagents running)");
   assert.equal(brainGraphStatus("working").label, "Brain · Working");
   assert.equal(brainGraphStatus("warning").label, "Brain · Warning");
   assert.equal(brainGraphStatus("error").label, "Brain · Attention");

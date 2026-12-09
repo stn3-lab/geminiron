@@ -44,7 +44,12 @@ export async function dispatchAppTool(
         : null;
     const requestIsUnbound = unboundSince !== null && !requestedConversationId;
     const boundPanel = requestIsUnbound
-      ? panelActivitySince(host.manager.stateDir, unboundSince)
+      ? panelActivitySince(host.manager.stateDir, unboundSince, {
+        scopeKey: host.manager.lsScopeKey(
+          args.project_root || args.cwd || undefined,
+        ),
+        ownerPpid: process.ppid,
+      })
       : null;
     const unbound = requestIsUnbound && boundPanel === null;
     const dashboardSource = explicitConversationId
@@ -94,7 +99,7 @@ export async function dispatchAppTool(
         : dashboardSource ??
           autoTarget?.source ??
           (state.session.conversation_id ? "bound" : "none");
-      state.session.pinned = !unbound && dashboardSource !== null;
+      state.session.pinned = !unbound && dashboardSource === "explicit";
       state.session.unbound = unbound;
       state.session.opened_at = unbound ? unboundSince : null;
       state.session.auto_follow = !unbound && autoFollow && dashboardSource === null;

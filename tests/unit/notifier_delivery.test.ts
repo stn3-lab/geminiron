@@ -1,0 +1,519 @@
+import { test } from "vitest";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { EventEmitter } from "node:events";
+
+import * as notifier from "../../src/wake/notifier";
+import { consumeWakeInflight } from "../../src/shared/panel_session";
+
+const CONVERSATION = "eeeeeeee-1111-4111-8111-111111111111";
+
+const HUB = {
+  httpPort: 6555,
+  csrfToken: "runtime-csrf",
+  pid: process.pid,
+  httpsPort: 6556,
+  lsVersion: "2.39.0",
+  hubFile: null,
+  projectId: null,
+  workspace: null,
+};
+
+function target() {
+  return {
+    hub: HUB,
+    hubs: [HUB],
+    target: HUB,
+    reason: "origin_ls" as const,
+    ownerPid: HUB.pid,
+    lockedByLiveHub: false,
+    liveHubCount: 1,
+    detail: null,
+  };
+}
+
+function tmp(prefix = "geminiron-delivery-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(...dirs: string[]): void {
+  for (const dir of dirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function createConversationDb(appDataDir: string): string {
+  const dir = path.join(appDataDir, "conversations");
+  fs.mkdirSync(dir, { recursive: true });
+  const dbPath = path.join(dir, `${CONVERSATION}.db`);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("CREATE TABLE steps (idx integer, step_payload blob, PRIMARY KEY (idx))");
+    db.exec("INSERT INTO steps (idx, step_payload) VALUES (0, 'baseline')");
+  } finally {
+    db.close();
+  }
+  return dbPath;
+}
+
+function appendStep(dbPath: string, marker: string): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const row = db.prepare("SELECT MAX(idx) AS m FROM steps").get() as
+      | { m?: number | null }
+      | undefined;
+    const next = (row?.m ?? -1) + 1;
+    db.prepare("INSERT INTO steps (idx, step_payload) VALUES (?, ?)").run(
+      next,
+      marker,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function writeJob(
+  stateDir: string,
+  options: { jobId?: string; notifiedAt?: number | null; withOrigin?: boolean } = {},
+): { jobDir: string; metaPath: string } {
+  const jobId = options.jobId ?? "codex-delivery-0001";
+  const jobDir = path.join(stateDir, "jobs", jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  const metaPath = path.join(jobDir, "meta.json");
+  fs.writeFileSync(
+    metaPath,
+    JSON.stringify({
+      job_id: jobId,
+      status: "completed",
+      exit_code: 0,
+      task_title: "delivery probe",
+      origin_conversation_id: CONVERSATION,
+      origin_ls: options.withOrigin === false
+        ? null
+        : {
+            pid: HUB.pid,
+            http_port: HUB.httpPort,
+            https_port: HUB.httpsPort,
+            hub_file: null,
+            ls_version: HUB.lsVersion,
+            project_id: null,
+            workspace: null,
+            captured_at: 1000,
+          },
+      notified_at: options.notifiedAt ?? null,
+      finished_at: 1000,
+    }),
+    "utf8",
+  );
+  return { jobDir, metaPath };
+}
+
+function readMeta(metaPath: string): Record<string, any> {
+  return JSON.parse(fs.readFileSync(metaPath, "utf8"));
+}
+
+test("verified step advancement marks notified and records the target hub", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    const dbPath = createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    let deliveredToken = "";
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 80,
+      verifyPollMs: 5,
+      deliver: async (_conversation, message, hub, token) => {
+        assert.equal(hub?.httpPort, HUB.httpPort);
+        deliveredToken = String(token);
+        assert.ok(message.includes(`wake:${token}`));
+        appendStep(dbPath, `wake landed ${token}`);
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(result.sent.length, 1);
+    assert.equal(result.sent[0].verification, "step_head_advanced");
+    assert.ok(deliveredToken.startsWith("gmw-"));
+    const meta = readMeta(metaPath);
+    assert.ok(typeof meta.notified_at === "number");
+    assert.equal(meta.wake_delivery.verified, true);
+    assert.equal(meta.wake_delivery.target_http_port, HUB.httpPort);
+    assert.equal(meta.wake_delivery.resolution_reason, "origin_ls");
+    assert.equal(meta.wake_delivery.attempts, 1);
+    assert.ok(!fs.readFileSync(metaPath, "utf8").includes("runtime-csrf"));
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("exit 0 without a step advance never marks notified and backs off", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    let deliveries = 0;
+    const first = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 30,
+      verifyPollMs: 5,
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: true, detail: "accepted but queued" };
+      },
+    });
+    assert.equal(deliveries, 1);
+    assert.equal(first.sent.length, 0);
+    assert.ok(first.skipped.some((item) => /unverified/.test(item.reason)));
+    let meta = readMeta(metaPath);
+    assert.equal(meta.notified_at, null);
+    assert.equal(meta.wake_delivery.verified, false);
+    assert.equal(meta.wake_delivery.attempts, 1);
+    assert.ok(meta.wake_delivery.next_retry_at > 0);
+
+    // A second immediate tick is held by the bounded backoff.
+    const held = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 30,
+      verifyPollMs: 5,
+      now: () => Date.now() / 1000,
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(deliveries, 1);
+    assert.ok(held.skipped.some((item) => /backoff/.test(item.reason)));
+
+    // After the backoff expires a verified retry succeeds.
+    const dbPath = path.join(appDataDir, "conversations", `${CONVERSATION}.db`);
+    const retried = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 80,
+      verifyPollMs: 5,
+      now: () => Date.now() / 1000 + 3600,
+      deliver: async (_conversation, _message, _hub, token) => {
+        deliveries += 1;
+        appendStep(dbPath, `retry ${token}`);
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(retried.sent.length, 1);
+    meta = readMeta(metaPath);
+    assert.equal(meta.wake_delivery.verified, true);
+    assert.equal(meta.wake_delivery.attempts, 2);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("a correlation marker in the transcript also verifies delivery", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    const transcript = notifier.conversationTranscriptPath(CONVERSATION, appDataDir);
+    fs.mkdirSync(path.dirname(transcript), { recursive: true });
+    fs.writeFileSync(transcript, "");
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 80,
+      verifyPollMs: 5,
+      idleGraceSec: 0,
+      deliver: async (_conversation, message, _hub, token) => {
+        assert.ok(message.includes(String(token)));
+        fs.appendFileSync(
+          transcript,
+          `${JSON.stringify({ type: "USER_INPUT", content: message })}\n`,
+        );
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(result.sent.length, 1);
+    assert.equal(result.sent[0].verification, "marker_observed");
+    assert.ok(typeof readMeta(metaPath).notified_at === "number");
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("missing owner hub queues pending without delivering or notifying", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    let deliveries = 0;
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: () => ({
+        hub: null,
+        hubs: [],
+        target: null,
+        reason: "ambiguous" as const,
+        ownerPid: null,
+        lockedByLiveHub: false,
+        liveHubCount: 2,
+        detail: "two windows",
+      }),
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(deliveries, 0);
+    assert.equal(result.sent.length, 0);
+    assert.ok(result.skipped.some((item) => /queued pending/.test(item.reason)));
+    const meta = readMeta(metaPath);
+    assert.equal(meta.notified_at, null);
+    assert.equal(meta.wake_delivery.verified, false);
+    assert.equal(meta.wake_delivery.resolution_reason, "ambiguous");
+    assert.match(String(meta.wake_delivery.last_error), /ambiguous/);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("wake message carries a compact correlation token without bloating", () => {
+  const message = notifier.buildNotification(
+    [
+      {
+        job_id: "codex-token-1",
+        status: "completed",
+        task_title: "t",
+        exit_code: 0,
+        summary: null,
+        worktree_branch: null,
+        batch_id: null,
+        origin_conversation_id: CONVERSATION,
+        notified_at: null,
+      },
+    ],
+    { maxChars: 500, wakeToken: "gmw-deadbeef" },
+  );
+  assert.ok(message.includes("[wake:gmw-deadbeef]"));
+  assert.ok(message.length <= 500);
+});
+
+test("retry delay is at least the inflight TTL and clears the inflight token", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    const now = 100_000;
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      now: () => now,
+      verifyTimeoutMs: 20,
+      verifyPollMs: 5,
+      deliver: async () => ({ ok: true, detail: "" }),
+    });
+    assert.equal(result.sent.length, 0);
+    const meta = readMeta(metaPath);
+    assert.ok(meta.wake_delivery.next_retry_at - now >= 35);
+    assert.equal(consumeWakeInflight(stateDir, CONVERSATION), false);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("a late-arriving previous wake is recovered instead of duplicated", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    const dbPath = createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    let deliveries = 0;
+    await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      verifyTimeoutMs: 25,
+      verifyPollMs: 5,
+      deliver: async (_conversation, _message, _hub, token) => {
+        deliveries += 1;
+        // The wake lands after the first verification window closed.
+        setTimeout(() => appendStep(dbPath, `late ${token}`), 80);
+        return { ok: true, detail: "" };
+      },
+    });
+    let meta = readMeta(metaPath);
+    assert.equal(meta.notified_at, null);
+    assert.equal(meta.wake_delivery.verified, false);
+    const nonce = meta.wake_delivery.last_wake_nonce;
+    assert.ok(nonce);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const second = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      now: () => Date.now() / 1000 + 60,
+      verifyTimeoutMs: 25,
+      verifyPollMs: 5,
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(deliveries, 1, "the recovered wake must not be injected again");
+    assert.equal(second.sent.length, 1);
+    assert.equal(second.sent[0].verification, "late_marker_confirmed");
+    meta = readMeta(metaPath);
+    assert.ok(typeof meta.notified_at === "number");
+    assert.equal(meta.wake_delivery.verified, true);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("permanent failures stop at MAX_WAKE_ATTEMPTS", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    const meta = readMeta(metaPath);
+    meta.wake_delivery = {
+      attempts: notifier.MAX_WAKE_ATTEMPTS,
+      verified: false,
+      next_retry_at: 0,
+      last_wake_nonce: "gmw-never",
+      last_error: "still failing",
+    };
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+    let deliveries = 0;
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(deliveries, 0);
+    assert.ok(result.skipped.some((item) => /max wake attempts/.test(item.reason)));
+    const updated = readMeta(metaPath);
+    assert.equal(updated.notified_at, null);
+    assert.equal(updated.wake_delivery.exhausted, true);
+    assert.equal(updated.wake_delivery.next_retry_at, null);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("independent conversations are verified concurrently", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  try {
+    const a = "aaaaaaaa-1111-4111-8111-111111111111";
+    const b = "bbbbbbbb-2222-4222-8222-222222222222";
+    const write = (jobId: string, conversation: string) => {
+      const jobDir = path.join(stateDir, "jobs", jobId);
+      fs.mkdirSync(jobDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(jobDir, "meta.json"),
+        JSON.stringify({
+          job_id: jobId,
+          status: "completed",
+          exit_code: 0,
+          origin_conversation_id: conversation,
+          notified_at: null,
+          finished_at: 1000,
+        }),
+      );
+    };
+    write("a", a);
+    write("b", b);
+    let active = 0;
+    let maxActive = 0;
+    const result = await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      idleGraceSec: 0,
+      deliver: async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        active -= 1;
+        return { ok: true, detail: "" };
+      },
+    });
+    assert.equal(result.sent.length, 2);
+    assert.equal(maxActive, 2, "independent conversations must overlap");
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("CSRF tokens are scrubbed from persisted errors and logs", async () => {
+  const stateDir = tmp();
+  const appDataDir = tmp();
+  const logs: string[] = [];
+  try {
+    createConversationDb(appDataDir);
+    const { metaPath } = writeJob(stateDir);
+    await notifier.runNotifierTick({
+      stateDir,
+      appDataDir,
+      resolveTarget: target,
+      deliver: async () => ({
+        ok: false,
+        detail: `request failed: x-antigravity-csrf-token: ${HUB.csrfToken}`,
+      }),
+      log: (line) => logs.push(line),
+    });
+    const serialized = fs.readFileSync(metaPath, "utf8");
+    assert.ok(!serialized.includes(HUB.csrfToken));
+    assert.ok(!logs.join("\n").includes(HUB.csrfToken));
+    assert.match(String(readMeta(metaPath).wake_delivery.last_error), /\[redacted\]/);
+  } finally {
+    cleanup(stateDir, appDataDir);
+  }
+});
+
+test("sendWake redacts a child process echoing the CSRF token", async () => {
+  const fake = new EventEmitter() as Record<string, any>;
+  fake.stdout = new EventEmitter();
+  fake.stderr = new EventEmitter();
+  fake.kill = () => undefined;
+  const result = await notifier.sendWake(CONVERSATION, "hello", {
+    hub: { httpPort: 6555, csrfToken: "super-secret-csrf" },
+    spawnImpl: (() => {
+      process.nextTick(() => {
+        fake.stderr.emit(
+          "data",
+          "connect failed ANTIGRAVITY_CSRF_TOKEN=super-secret-csrf csrf-token: super-secret-csrf",
+        );
+        fake.emit("close", 0);
+      });
+      return fake;
+    }) as any,
+  });
+  assert.equal(result.ok, true);
+  assert.ok(!result.detail.includes("super-secret-csrf"));
+  assert.match(result.detail, /\[redacted\]/);
+});

@@ -4,9 +4,14 @@
 
 import { ALL_PROJECTS_ROOT, JobManager } from "../jobs/jobs";
 import { ContextMonitor } from "../cockpit/context_monitor";
+import {
+  conversationJobCounts,
+  recentSessionsFor,
+} from "../cockpit/bridge/session_view";
 import { normalizeConversationId } from "../shared/conversation_id";
 import {
   freshPanelOpenIntent,
+  readPanelActiveSessions,
   UNBOUND_CONVERSATION_SENTINEL,
 } from "../shared/panel_session";
 import {
@@ -139,18 +144,40 @@ export function resolveOpenPanelOwner(
   args: Dict,
   explicit: string | null,
   host: string | null,
-): { conversationId: string | null; source: "explicit" | "host" | "none" } {
+): {
+  conversationId: string | null;
+  source: "explicit" | "host" | "bound" | "none";
+} {
   if (explicit) return { conversationId: explicit, source: "explicit" };
   if (host) return { conversationId: host, source: "host" };
-  if (!hasPanelOpenArguments(args)) {
+  // This window's own strict binding is a safe fallback for a bare `+` open
+  // (and for model-initiated opens whose PreToolUse intent was missed). A
+  // legacy/global binding is deliberately not used: another window's session
+  // must never bind this pane.
+  const own = manager.boundConversationBinding();
+  const ownScoped =
+    own?.scoped === true ? own.conversationId : null;
+  const wantsAutoFollow =
+    args.auto_follow === true || args.autoFollow === true;
+  if (wantsAutoFollow) {
     return { conversationId: null, source: "none" };
+  }
+  if (!hasPanelOpenArguments(args)) {
+    return ownScoped
+      ? { conversationId: ownScoped, source: "bound" }
+      : { conversationId: null, source: "none" };
   }
   const intent = freshPanelOpenIntent(manager.stateDir, {
     now: manager.now(),
     projectRoot: args.project_root ?? args.projectRoot ?? args.cwd ?? null,
     batchId: args.batch_id ?? args.batchId ?? null,
+    scopeKey: manager.lsScopeKey(
+      args.project_root || args.projectRoot || args.cwd,
+    ),
+    ownerPpid: process.ppid,
   });
   if (intent) return { conversationId: intent.conversation_id, source: "host" };
+  if (ownScoped) return { conversationId: ownScoped, source: "bound" };
   return { conversationId: null, source: "none" };
 }
 
@@ -184,6 +211,8 @@ export function dashboardPayload(
     conversationId?: string | null;
     /** How `conversationId` was chosen; echoed so the UI knows not to re-pin. */
     conversationSource?: "explicit" | "host" | "bound" | "none";
+    /** Context monitor used to resolve the real title/recent sessions. */
+    monitor?: ContextMonitor | null;
     autoFollow?: boolean;
     /** A manual `+` open with no owner yet: paint "waiting to bind". */
     unbound?: boolean;
@@ -200,7 +229,9 @@ export function dashboardPayload(
   // session so another conversation's jobs can never leak into the panel.
   const pinnedScope =
     options.scope === null || options.scope === undefined
-      ? conversationSource === "explicit" || conversationSource === "host"
+      ? conversationSource === "explicit" ||
+        conversationSource === "host" ||
+        conversationSource === "bound"
         ? "session"
         : null
       : options.scope;
@@ -226,15 +257,66 @@ export function dashboardPayload(
   const conversationId = unbound
     ? ""
     : state.session?.conversation_id ?? manager.currentConversationId();
+  let conversationTitle =
+    !unbound && state.session && typeof state.session.title === "string"
+      ? state.session.title
+      : null;
+  if (!unbound && conversationId && options.monitor) {
+    try {
+      const snapshot = options.monitor.snapshotWithWindows(conversationId, null, null);
+      const primary = snapshot.primary as Dict;
+      const conversations = Array.isArray(primary.conversations)
+        ? (primary.conversations as Dict[])
+        : [];
+      const match = conversations.find(
+        (entry) => entry.conversation_id === conversationId,
+      );
+      const context = isRecord(primary.context) ? primary.context : {};
+      conversationTitle =
+        (match && typeof match.title === "string" && match.title.trim()
+          ? match.title.trim()
+          : typeof context.title === "string" && context.title.trim()
+            ? context.title.trim()
+            : conversationTitle) ?? null;
+      if (state.session && typeof state.session === "object") {
+        const recent = recentSessionsFor(
+          conversations,
+          conversationId,
+          projectArg,
+          conversationJobCounts(manager),
+          {
+            allProjects: !projectArg || projectArg === ALL_PROJECTS_ROOT,
+            panelState: readPanelActiveSessions(manager.stateDir),
+            jobManager: manager,
+          },
+        );
+        state.session.recent_sessions = recent;
+        if (!conversationTitle) {
+          const own = recent.find(
+            (entry) => entry.conversation_id === conversationId,
+          );
+          conversationTitle = own?.title ?? null;
+        }
+      }
+    } catch {
+      // Title/recent enrichment is best effort and must never break an open.
+    }
+  }
+  if (state.session && typeof state.session === "object") {
+    state.session.title = unbound ? null : conversationTitle;
+    if (!Array.isArray(state.session.recent_sessions)) {
+      state.session.recent_sessions = [];
+    }
+  }
   const resolvedSource = unbound
     ? "unbound"
     : conversationSource ??
       (options.conversationId ? "explicit" : conversationId ? "bound" : "none");
   if (state.session && typeof state.session === "object") {
     state.session.source = resolvedSource;
-    state.session.pinned =
-      !unbound &&
-      (resolvedSource === "explicit" || resolvedSource === "host");
+    // Automatic host/model opens stay in follow mode; only an explicit
+    // conversation argument (or a user picker pin) is permanent.
+    state.session.pinned = !unbound && resolvedSource === "explicit";
     state.session.unbound = unbound;
     state.session.opened_at = unbound ? options.openedAt ?? manager.now() : null;
     if (unbound) {

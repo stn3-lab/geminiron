@@ -115,7 +115,12 @@ export function applyCockpitSession(
   state.unboundPending = false;
   if (unbound && state.unboundSince === null) {
     state.unboundSince = next.session.openedAt ?? Date.now() / 1000;
-  } else if (!unbound && response.pinnedConversationId) {
+  } else if (
+    !unbound &&
+    (response.pinnedConversationId || next.session.conversationId)
+  ) {
+    // A follow-mode bind also ends the manual `+` wait: future polls should
+    // auto-follow normally instead of replaying `unbound_since`.
     state.unboundSince = null;
   }
   state.pinnedConversationId = response.pinnedConversationId;

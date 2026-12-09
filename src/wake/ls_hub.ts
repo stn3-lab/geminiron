@@ -1,23 +1,127 @@
-// Antigravity Language Server discovery shared by the notifier and the
-// conversation-title sync. The running LS writes a loopback hub descriptor
-// (`daemon/hub_*.json`) containing its HTTP port and CSRF token; environment
-// variables remain an explicit override for tests and advanced launches.
+// Antigravity Language Server discovery shared by the notifier, the cockpit
+// brain detector, and conversation binding.
+//
+// Every running LS writes a loopback hub descriptor (`daemon/hub_*.json`)
+// containing its pid, HTTP/HTTPS ports, version, and CSRF token. Multiple
+// Antigravity windows mean multiple live hubs; picking the first file is a
+// split-brain bug. This module discovers *all* hubs, drops descriptors whose
+// pid is dead, and resolves the one hub that actually owns a conversation via
+// the `presence/<conversationId>.lock` flock held by that LS process.
+//
+// A hub's CSRF token is intentionally never persisted outside the descriptor:
+// callers must re-read it at the moment of use.
 
 import * as fs from "node:fs";
+import * as http from "node:http";
+import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 
 export interface LsHubInfo {
   httpPort: number;
   csrfToken: string;
+  pid: number | null;
+  httpsPort: number | null;
+  lsVersion: string | null;
+  hubFile: string | null;
+  projectId: string | null;
+  workspace: string | null;
 }
+
+/** Minimal hub shape accepted from tests/embedding hosts. */
+export type LsHubInput = Pick<LsHubInfo, "httpPort" | "csrfToken"> &
+  Partial<Omit<LsHubInfo, "httpPort" | "csrfToken">>;
 
 export interface LsConnection {
   address: string;
   token: string;
 }
 
+/** The exact shape persisted in a job's `origin_ls` (never a CSRF token). */
+export interface OriginLs {
+  pid: number | null;
+  http_port: number | null;
+  https_port: number | null;
+  hub_file: string | null;
+  ls_version: string | null;
+  project_id: string | null;
+  workspace: string | null;
+  captured_at: number;
+}
+
+export type HubResolutionReason =
+  | "presence_lock"
+  | "origin_ls"
+  | "workspace"
+  | "single_live"
+  | "ambiguous"
+  | "no_live_hub"
+  | "owner_hub_missing"
+  | "owner_unknown";
+
+export interface HubTargetResolution {
+  /** The one hub that may be used; null means "queue as pending". */
+  hub: LsHubInfo | null;
+  /** Alias kept for callers that treat this as a list. */
+  hubs: LsHubInfo[];
+  target: LsHubInfo | null;
+  reason: HubResolutionReason;
+  /** Pid holding the presence lock (may be dead). */
+  ownerPid: number | null;
+  /** True when a *live* hub was proven to hold the presence lock. */
+  lockedByLiveHub: boolean;
+  liveHubCount: number;
+  detail: string | null;
+}
+
+export interface LsHubDiscoveryOptions {
+  daemonDir?: string;
+  /** Liveness probe, injectable for unit tests. */
+  isPidAlive?: (pid: number) => boolean;
+  /** Include descriptors whose pid is dead (diagnostics/tests). */
+  includeDead?: boolean;
+}
+
+export interface LsPresenceOptions {
+  /** Antigravity data root (`~/.gemini/antigravity`). */
+  agyDataDir?: string | null;
+  presenceDir?: string | null;
+  /** Override the `lsof` based owner resolver (tests / restricted hosts). */
+  lockOwnerResolver?: (lockFile: string) => number | number[] | null;
+  /** Detailed override returning every holder pid and probe success. */
+  lockOwnerPidsResolver?: (
+    lockFile: string,
+  ) => { ok: boolean; pids: number[]; error?: string | null };
+  isPidAlive?: (pid: number) => boolean;
+}
+
+export interface ResolveHubTargetOptions extends LsHubDiscoveryOptions, LsPresenceOptions {
+  /** Inject discovered hubs directly (tests/embedding hosts). */
+  liveHubs?: LsHubInput[] | null;
+  conversationId?: string | null;
+  originLs?: OriginLs | OriginLs[] | null;
+  projectRoot?: string | null;
+  projectId?: string | null;
+  workspace?: string | null;
+  /** Probe each candidate's HTTP port before treating it as live. */
+  probeHttp?: boolean | ((hub: LsHubInfo) => Promise<boolean> | boolean);
+  probeTimeoutMs?: number;
+  now?: () => number;
+}
+
+export interface LsIdentity {
+  scopeKey: string;
+  pid: number | null;
+  httpPort: number | null;
+  httpsPort: number | null;
+  lsVersion: string | null;
+  hubFile: string | null;
+}
+
 export const LS_RPC_TIMEOUT_MS = 2000;
+export const DEFAULT_HUB_PROBE_TIMEOUT_MS = 400;
+const DEFAULT_LSOF_TIMEOUT_MS = 1200;
 
 function isDict(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -27,32 +131,903 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function positiveInt(value: unknown): number | null {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 /** Default Antigravity daemon directory (`~/.gemini/antigravity/daemon`). */
 export function defaultDaemonDir(): string {
   return path.join(os.homedir(), ".gemini", "antigravity", "daemon");
 }
 
-/** Read the running language server's loopback hub descriptor. */
-export function readHub(daemonDir = defaultDaemonDir()): LsHubInfo | null {
+/** Default Antigravity data root (`~/.gemini/antigravity`). */
+export function defaultAgyDataDir(): string {
+  return path.join(os.homedir(), ".gemini", "antigravity");
+}
+
+/** PID liveness with the usual EPERM-is-alive semantics. */
+export function pidAlive(pid: number | null | undefined): boolean {
+  if (!Number.isInteger(pid) || (pid ?? 0) <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid as number, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function hubFromDescriptor(raw: unknown, hubFile: string): LsHubInfo | null {
+  if (!isDict(raw)) return null;
+  const httpPort = positiveInt(raw.httpPort ?? raw.http_port);
+  const csrfToken = asString(raw.csrfToken ?? raw.csrf_token);
+  if (httpPort === null || !csrfToken) return null;
+  return {
+    httpPort,
+    csrfToken,
+    pid: positiveInt(raw.pid),
+    httpsPort: positiveInt(raw.httpsPort ?? raw.https_port),
+    lsVersion: asString(raw.lsVersion ?? raw.ls_version) || null,
+    hubFile,
+    projectId:
+      asString(raw.projectId ?? raw.project_id ?? raw.project_root) || null,
+    workspace:
+      asString(
+        raw.workspace ??
+          raw.workspacePath ??
+          raw.workspace_path ??
+          raw.cwd ??
+          raw.projectRoot,
+      ) || null,
+  };
+}
+
+/** Parse one descriptor file; returns null for half-written/invalid files. */
+export function readHubFile(hubFile: string): LsHubInfo | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(hubFile, "utf8"));
+    return hubFromDescriptor(raw, hubFile);
+  } catch {
+    return null;
+  }
+}
+
+/** Numeric-aware version comparison (`2.39.0` > `2.9.0`). */
+export function compareLsVersion(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): number {
+  const parse = (value: string | null | undefined): number[] =>
+    asString(value)
+      .split(/[^0-9]+/)
+      .filter(Boolean)
+      .map((part) => Number(part) || 0);
+  const a = parse(left);
+  const b = parse(right);
+  const length = Math.max(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    const delta = (a[index] ?? 0) - (b[index] ?? 0);
+    if (delta !== 0) return delta;
+  }
+  return 0;
+}
+
+function hubMtime(hub: LsHubInfo): number {
+  if (!hub.hubFile) return 0;
+  try {
+    return fs.statSync(hub.hubFile).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Newest LS version first, then newest descriptor. */
+export function compareHubsFreshness(left: LsHubInfo, right: LsHubInfo): number {
+  const version = compareLsVersion(right.lsVersion, left.lsVersion);
+  if (version !== 0) return version;
+  return hubMtime(right) - hubMtime(left);
+}
+
+function normalizeListArgs(
+  daemonDirOrOptions: string | LsHubDiscoveryOptions,
+  maybeOptions: LsHubDiscoveryOptions,
+): LsHubDiscoveryOptions {
+  if (typeof daemonDirOrOptions === "string") {
+    return { ...maybeOptions, daemonDir: daemonDirOrOptions };
+  }
+  return { ...daemonDirOrOptions, ...maybeOptions };
+}
+
+/**
+ * Discover every hub descriptor and keep only live processes by default.
+ *
+ * The result is ordered newest-first so a caller that must choose one
+ * unambiguous hub prefers the freshest LS version / descriptor.
+ */
+export function listHubs(
+  daemonDirOrOptions: string | LsHubDiscoveryOptions = {},
+  maybeOptions: LsHubDiscoveryOptions = {},
+): LsHubInfo[] {
+  const options = normalizeListArgs(daemonDirOrOptions, maybeOptions);
+  const daemonDir = options.daemonDir ?? defaultDaemonDir();
+  const isAlive = options.isPidAlive ?? pidAlive;
   let names: string[];
   try {
     names = fs
       .readdirSync(daemonDir)
       .filter((name) => name.startsWith("hub_") && name.endsWith(".json"));
   } catch {
-    return null;
+    return [];
   }
-  for (const name of names) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(path.join(daemonDir, name), "utf8"));
-      if (!isDict(raw)) continue;
-      const httpPort = Number(raw.httpPort);
-      const csrfToken = typeof raw.csrfToken === "string" ? raw.csrfToken : "";
-      if (!Number.isInteger(httpPort) || httpPort <= 0 || !csrfToken) continue;
-      return { httpPort, csrfToken };
-    } catch {
-      // A half-written descriptor is retried on the next tick.
+  const hubs: LsHubInfo[] = [];
+  for (const name of names.sort()) {
+    const hub = readHubFile(path.join(daemonDir, name));
+    if (!hub) continue;
+    // A descriptor without a pid predates pid metadata; it cannot be proven
+    // dead, so keep it but never let it win a pid-specific ownership match.
+    if (hub.pid !== null && !isAlive(hub.pid) && options.includeDead !== true) {
+      continue;
     }
+    hubs.push(hub);
+  }
+  hubs.sort(compareHubsFreshness);
+  return hubs;
+}
+
+/** Resolve one descriptor by pid/port identity (deduplicated). */
+export function findLiveHub(
+  identity: { pid?: number | null; httpPort?: number | null; httpsPort?: number | null } | null | undefined,
+  hubs: LsHubInfo[],
+): LsHubInfo | null {
+  if (!identity) return null;
+  const pid = positiveInt(identity.pid);
+  if (pid !== null) {
+    // A recorded PID is a hard identity. Falling back to a reused port when
+    // that pid is dead would deliver into a different window's conversation.
+    return hubs.find((hub) => hub.pid === pid) ?? null;
+  }
+  const httpPort = positiveInt(identity.httpPort);
+  if (httpPort !== null) {
+    const byHttp = hubs.find((hub) => hub.httpPort === httpPort);
+    if (byHttp) return byHttp;
+  }
+  const httpsPort = positiveInt(identity.httpsPort);
+  if (httpsPort !== null) {
+    const byHttps = hubs.find((hub) => hub.httpsPort === httpsPort);
+    if (byHttps) return byHttps;
+  }
+  return null;
+}
+
+/** Backwards-compatible first-live-hub reader (with pid filtering). */
+export function readHub(daemonDir = defaultDaemonDir()): LsHubInfo | null {
+  return listHubs({ daemonDir })[0] ?? null;
+}
+
+/** Fast HTTP reachability probe: any HTTP response means the port is bound. */
+export function probeHubReachable(
+  hub: LsHubInfo,
+  timeoutMs = DEFAULT_HUB_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    let request: http.ClientRequest;
+    try {
+      const transport = hub.httpsPort && !hub.httpPort ? https : http;
+      request = transport.request(
+        {
+          host: "127.0.0.1",
+          port: hub.httpPort,
+          path: "/",
+          method: "GET",
+          timeout: Math.max(50, timeoutMs),
+        },
+        (response) => {
+          response.resume();
+          finish(true);
+        },
+      );
+    } catch {
+      finish(false);
+      return;
+    }
+    request.on("timeout", () => {
+      try {
+        request.destroy();
+      } catch {
+        // ignore
+      }
+      finish(false);
+    });
+    request.on("error", () => finish(false));
+    request.end();
+  });
+}
+
+/** PID-filtered hubs, then optional HTTP reachability filtering. */
+export async function listLiveHubs(
+  options: ResolveHubTargetOptions = {},
+): Promise<LsHubInfo[]> {
+  const hubs = listHubs(options);
+  const probe = options.probeHttp;
+  if (!probe) return hubs;
+  const timeout = options.probeTimeoutMs ?? DEFAULT_HUB_PROBE_TIMEOUT_MS;
+  const results = await Promise.all(
+    hubs.map(async (hub) => {
+      const reachable =
+        typeof probe === "function"
+          ? await probe(hub)
+          : await probeHubReachable(hub, timeout);
+      return reachable ? hub : null;
+    }),
+  );
+  return results.filter((hub): hub is LsHubInfo => hub !== null);
+}
+
+/** `<agyDataDir>/presence` directory. */
+export function defaultPresenceDir(
+  agyDataDir = defaultAgyDataDir(),
+): string {
+  return path.join(agyDataDir, "presence");
+}
+
+export function presenceLockPath(
+  conversationId: string,
+  agyDataDir = defaultAgyDataDir(),
+): string {
+  return path.join(defaultPresenceDir(agyDataDir), `${conversationId}.lock`);
+}
+
+interface LsofProbeResult {
+  ok: boolean;
+  pids: number[];
+  error: string | null;
+}
+
+function lsofOwners(lockFile: string): LsofProbeResult {
+  try {
+    const result = spawnSync("lsof", ["-t", "--", lockFile], {
+      encoding: "utf8",
+      timeout: DEFAULT_LSOF_TIMEOUT_MS,
+      maxBuffer: 64 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    if (result.error) {
+      return { ok: false, pids: [], error: result.error.message };
+    }
+    const stdout = String(result.stdout ?? "");
+    if (result.status === 1 && stdout.trim() === "") {
+      // lsof completed and confirmed the file is not open by any process.
+      return { ok: true, pids: [], error: null };
+    }
+    if (result.status !== 0) {
+      return {
+        ok: false,
+        pids: [],
+        error: `lsof exited ${result.status ?? "unknown"}`,
+      };
+    }
+    const pids: number[] = [];
+    for (const line of stdout.split(/\s+/)) {
+      const pid = positiveInt(line);
+      if (pid !== null && !pids.includes(pid)) pids.push(pid);
+    }
+    return { ok: true, pids, error: null };
+  } catch (error) {
+    // lsof missing/timeout: ownership is unknown, not absent.
+    return {
+      ok: false,
+      pids: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export type PresenceLockState = "absent" | "unheld" | "held" | "indeterminate";
+
+export interface PresenceLockInspection {
+  conversationId: string;
+  lockFile: string;
+  state: PresenceLockState;
+  exists: boolean;
+  /** First holder, kept for backwards compatibility. */
+  ownerPid: number | null;
+  /** Every pid holding the lock file open. */
+  ownerPids: number[];
+  aliveOwnerPids: number[];
+  ownerAlive: boolean;
+  error: string | null;
+}
+
+/**
+ * Inspect `presence/<cid>.lock` and resolve every pid holding it open.
+ *
+ * Four explicit states keep a failed `lsof` from looking like "no owner":
+ *   absent        -> no lock file
+ *   unheld        -> lsof ran cleanly, no process holds it
+ *   held          -> one or more holder pids (all captured)
+ *   indeterminate -> lock file exists but lsof failed/timed out/was missing
+ *
+ * Callers must fail closed on `indeterminate` when multiple hubs are live.
+ */
+export function inspectPresenceLock(
+  conversationId: string,
+  options: LsPresenceOptions = {},
+): PresenceLockInspection {
+  const id = asString(conversationId);
+  const presetDir = options.presenceDir;
+  const lockFile = presetDir
+    ? path.join(presetDir, `${id}.lock`)
+    : presenceLockPath(id, options.agyDataDir ?? defaultAgyDataDir());
+  let exists = false;
+  try {
+    exists = fs.existsSync(lockFile);
+  } catch {
+    exists = false;
+  }
+  if (!exists) {
+    return {
+      conversationId: id,
+      lockFile,
+      state: "absent",
+      exists: false,
+      ownerPid: null,
+      ownerPids: [],
+      aliveOwnerPids: [],
+      ownerAlive: false,
+      error: null,
+    };
+  }
+  let probe: LsofProbeResult;
+  if (options.lockOwnerPidsResolver) {
+    try {
+      const result = options.lockOwnerPidsResolver(lockFile);
+      probe = {
+        ok: result.ok,
+        pids: (Array.isArray(result.pids) ? result.pids : [])
+          .map((pid) => positiveInt(pid))
+          .filter((pid): pid is number => pid !== null),
+        error: result.error ?? null,
+      };
+    } catch (error) {
+      probe = {
+        ok: false,
+        pids: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  } else if (options.lockOwnerResolver) {
+    try {
+      const raw = options.lockOwnerResolver(lockFile);
+      const candidates = Array.isArray(raw) ? raw : [raw];
+      const pids = candidates
+        .map((pid) => positiveInt(pid))
+        .filter((pid): pid is number => pid !== null);
+      probe = { ok: true, pids, error: null };
+    } catch (error) {
+      probe = {
+        ok: false,
+        pids: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  } else {
+    probe = lsofOwners(lockFile);
+  }
+  const isAlive = options.isPidAlive ?? pidAlive;
+  const aliveOwnerPids = probe.pids.filter((pid) => isAlive(pid));
+  const state: PresenceLockState = !probe.ok
+    ? "indeterminate"
+    : probe.pids.length === 0
+      ? "unheld"
+      : "held";
+  return {
+    conversationId: id,
+    lockFile,
+    state,
+    exists: true,
+    ownerPid: probe.pids[0] ?? null,
+    ownerPids: probe.pids,
+    aliveOwnerPids,
+    ownerAlive: aliveOwnerPids.length > 0,
+    error: probe.error,
+  };
+}
+
+function normalizeOrigins(
+  origin: OriginLs | OriginLs[] | null | undefined,
+): OriginLs[] {
+  if (!origin) return [];
+  return (Array.isArray(origin) ? origin : [origin]).filter(
+    (entry): entry is OriginLs => isDict(entry),
+  );
+}
+
+function originIdentity(origin: OriginLs): {
+  pid: number | null;
+  httpPort: number | null;
+  httpsPort: number | null;
+} {
+  return {
+    pid: positiveInt(origin.pid),
+    httpPort: positiveInt(origin.http_port),
+    httpsPort: positiveInt(origin.https_port),
+  };
+}
+
+function hubMatchesProject(
+  hub: LsHubInfo,
+  projectId: string | null,
+  workspace: string | null,
+): boolean {
+  const wanted = [projectId, workspace].filter(
+    (value): value is string => Boolean(value && value.trim()),
+  );
+  if (wanted.length === 0) return false;
+  const have = [hub.projectId, hub.workspace].filter(
+    (value): value is string => Boolean(value && value.trim()),
+  );
+  if (have.length === 0) return false;
+  for (const want of wanted) {
+    const normalizedWant = path.normalize(want).replace(/\\/g, "/").replace(/\/+$/, "");
+    for (const value of have) {
+      const normalizedHave = path.normalize(value).replace(/\\/g, "/").replace(/\/+$/, "");
+      if (
+        normalizedHave === normalizedWant ||
+        normalizedHave.startsWith(`${normalizedWant}/`) ||
+        normalizedWant.startsWith(`${normalizedHave}/`)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function decorateResolution(
+  resolution: Omit<HubTargetResolution, "hubs" | "target">,
+): HubTargetResolution {
+  const hubs = resolution.hub ? [resolution.hub] : [];
+  return { ...resolution, hubs, target: resolution.hub };
+}
+
+/**
+ * Resolve the only hub allowed to receive a conversation's wake/RPC.
+ *
+ * Priority:
+ *   1. live hub holding `presence/<cid>.lock` (strict, no cross-write)
+ *   2. live hub matching the job's recorded `origin_ls`
+ *   3. live hub matching workspace/project (freshest `lsVersion`)
+ *   4. an unambiguous single live hub
+ *
+ * Multiple unrelated live hubs with no ownership evidence return no target;
+ * the caller must queue the work as pending rather than guess.
+ */
+function injectedLiveHubs(
+  options: ResolveHubTargetOptions,
+): LsHubInfo[] | null {
+  if (!Array.isArray(options.liveHubs)) return null;
+  // Explicitly injected hubs are already declared live by the caller.
+  return options.liveHubs.map((hub) => normalizeHub(hub)).sort(compareHubsFreshness);
+}
+
+export async function resolveTargetHubsForConversation(
+  conversationId: string,
+  options: ResolveHubTargetOptions = {},
+): Promise<HubTargetResolution> {
+  const cid = asString(conversationId);
+  const liveHubs = injectedLiveHubs(options) ?? (await listLiveHubs(options));
+  const lock = cid ? inspectPresenceLock(cid, options) : null;
+
+  if (lock?.state === "indeterminate") {
+    // The lock file exists but lsof failed/timed out. Ownership is unknown, so
+    // never fall through to a single/other hub: defer until it is provable.
+    return decorateResolution({
+      hub: null,
+      reason: "owner_unknown",
+      ownerPid: lock.ownerPid,
+      lockedByLiveHub: false,
+      liveHubCount: liveHubs.length,
+      detail: lock.error ?? "presence lock ownership indeterminate",
+    });
+  }
+
+  if (lock?.state === "held" && lock.aliveOwnerPids.length > 0) {
+    const ownerHubs: LsHubInfo[] = [];
+    for (const pid of lock.aliveOwnerPids) {
+      const hub = liveHubs.find((entry) => entry.pid === pid);
+      if (
+        hub &&
+        !ownerHubs.some(
+          (entry) => entry.pid === hub.pid && entry.httpPort === hub.httpPort,
+        )
+      ) {
+        ownerHubs.push(hub);
+      }
+    }
+    if (ownerHubs.length === 1) {
+      return decorateResolution({
+        hub: ownerHubs[0],
+        reason: "presence_lock",
+        ownerPid: ownerHubs[0].pid ?? lock.ownerPid,
+        lockedByLiveHub: true,
+        liveHubCount: liveHubs.length,
+        detail: lock.lockFile,
+      });
+    }
+    if (ownerHubs.length === 0) {
+      // A live process holds the flock but its descriptor is gone/unreadable.
+      // Routing anywhere else could write through a second LS: defer instead.
+      return decorateResolution({
+        hub: null,
+        reason: "owner_hub_missing",
+        ownerPid: lock.aliveOwnerPids[0] ?? lock.ownerPid,
+        lockedByLiveHub: true,
+        liveHubCount: liveHubs.length,
+        detail: lock.lockFile,
+      });
+    }
+    return decorateResolution({
+      hub: null,
+      reason: "ambiguous",
+      ownerPid: lock.aliveOwnerPids[0] ?? lock.ownerPid,
+      lockedByLiveHub: true,
+      liveHubCount: liveHubs.length,
+      detail: "presence lock held by multiple live hubs",
+    });
+  }
+  // absent/unheld, or a stale lock whose holders are all dead: fall through to
+  // origin_ls/workspace/single-live resolution.
+
+  const origins = normalizeOrigins(options.originLs);
+  const originHubs: LsHubInfo[] = [];
+  for (const origin of origins) {
+    const match = findLiveHub(originIdentity(origin), liveHubs);
+    if (match && !originHubs.some((hub) => hub.pid === match.pid && hub.httpPort === match.httpPort)) {
+      originHubs.push(match);
+    }
+  }
+  if (originHubs.length === 1) {
+    return decorateResolution({
+      hub: originHubs[0],
+      reason: "origin_ls",
+      ownerPid: lock?.ownerPid ?? null,
+      lockedByLiveHub: false,
+      liveHubCount: liveHubs.length,
+      detail: null,
+    });
+  }
+  if (originHubs.length > 1) {
+    return decorateResolution({
+      hub: null,
+      reason: "ambiguous",
+      ownerPid: lock?.ownerPid ?? null,
+      lockedByLiveHub: false,
+      liveHubCount: liveHubs.length,
+      detail: "origin_ls matched multiple live hubs",
+    });
+  }
+
+  const projectId =
+    asString(options.projectId ?? origins.find((entry) => entry.project_id)?.project_id) ||
+    null;
+  const workspace =
+    asString(
+      options.workspace ??
+        options.projectRoot ??
+        origins.find((entry) => entry.workspace)?.workspace,
+    ) || null;
+  const projectHubs = liveHubs.filter((hub) =>
+    hubMatchesProject(hub, projectId, workspace),
+  );
+  if (projectHubs.length > 0) {
+    return decorateResolution({
+      hub: projectHubs[0],
+      reason: "workspace",
+      ownerPid: lock?.ownerPid ?? null,
+      lockedByLiveHub: false,
+      liveHubCount: liveHubs.length,
+      detail: projectHubs.length > 1 ? "multiple hubs for workspace; freshest version" : null,
+    });
+  }
+
+  if (liveHubs.length === 1) {
+    return decorateResolution({
+      hub: liveHubs[0],
+      reason: "single_live",
+      ownerPid: lock?.ownerPid ?? null,
+      lockedByLiveHub: false,
+      liveHubCount: 1,
+      detail: null,
+    });
+  }
+  if (liveHubs.length === 0) {
+    return decorateResolution({
+      hub: null,
+      reason: "no_live_hub",
+      ownerPid: lock?.ownerPid ?? null,
+      lockedByLiveHub: false,
+      liveHubCount: 0,
+      detail: null,
+    });
+  }
+  return decorateResolution({
+    hub: null,
+    reason: "ambiguous",
+    ownerPid: lock?.ownerPid ?? null,
+    lockedByLiveHub: false,
+    liveHubCount: liveHubs.length,
+    detail: "multiple live hubs without ownership evidence",
+  });
+}
+
+/**
+ * Presence-only owner lookup used by the synchronous cockpit path.
+ * HTTP reachability is intentionally skipped (it must not block a poll).
+ */
+export function resolveConversationOwnerHub(
+  conversationId: string,
+  options: ResolveHubTargetOptions = {},
+): {
+  hub: LsHubInfo | null;
+  lockedByLiveHub: boolean;
+  ownerPid: number | null;
+  liveHubCount: number;
+  ownerState: PresenceLockState;
+  /** True when ownership exists but cannot be proven; callers must not fall back. */
+  defer: boolean;
+} {
+  const liveHubs = injectedLiveHubs(options) ?? listHubs(options);
+  const lock = inspectPresenceLock(conversationId, options);
+  if (lock.state === "indeterminate") {
+    return {
+      hub: null,
+      lockedByLiveHub: false,
+      ownerPid: lock.ownerPid,
+      liveHubCount: liveHubs.length,
+      ownerState: lock.state,
+      defer: true,
+    };
+  }
+  if (lock.state === "held" && lock.aliveOwnerPids.length > 0) {
+    const ownerHubs: LsHubInfo[] = [];
+    for (const pid of lock.aliveOwnerPids) {
+      const hub = liveHubs.find((entry) => entry.pid === pid);
+      if (
+        hub &&
+        !ownerHubs.some(
+          (entry) => entry.pid === hub.pid && entry.httpPort === hub.httpPort,
+        )
+      ) {
+        ownerHubs.push(hub);
+      }
+    }
+    if (ownerHubs.length === 1) {
+      return {
+        hub: ownerHubs[0],
+        lockedByLiveHub: true,
+        ownerPid: ownerHubs[0].pid ?? lock.ownerPid,
+        liveHubCount: liveHubs.length,
+        ownerState: lock.state,
+        defer: false,
+      };
+    }
+    return {
+      hub: null,
+      lockedByLiveHub: true,
+      ownerPid: lock.aliveOwnerPids[0] ?? lock.ownerPid,
+      liveHubCount: liveHubs.length,
+      ownerState: lock.state,
+      defer: true,
+    };
+  }
+  return {
+    hub: null,
+    lockedByLiveHub: false,
+    ownerPid: lock.ownerPid,
+    liveHubCount: liveHubs.length,
+    ownerState: lock.state,
+    defer: false,
+  };
+}
+
+function parseAddressPort(address: string): number | null {
+  const value = asString(address);
+  if (!value) return null;
+  const match = value.match(/:(\d+)(?:\/)?$/);
+  return match ? positiveInt(match[1]) : null;
+}
+
+/**
+ * Resolve this process's LS instance identity.
+ *
+ * Order: explicit conversation ownership, host-provided LS address, a live hub
+ * whose pid matches our parent, a unique workspace hub, then a deterministic
+ * pid fallback. `scopeKey` is the stable key used to isolate the
+ * `active_conversation.json` binding per LS/project.
+ */
+export function resolveLsIdentity(
+  options: ResolveHubTargetOptions & {
+    env?: Record<string, string | undefined>;
+    ppid?: number;
+    allowPresenceOwner?: boolean;
+  } = {},
+): LsIdentity {
+  const env = options.env ?? process.env;
+  const hubs = injectedLiveHubs(options) ?? listHubs(options);
+  const envPort = parseAddressPort(asString(env.ANTIGRAVITY_LS_ADDRESS));
+  const envPid = positiveInt(env.ANTIGRAVITY_LS_PID);
+  const ppid = positiveInt(options.ppid) ?? process.ppid;
+  const projectRoot = asString(options.projectRoot ?? env.ANTIGRAVITY_PROJECT_ID) || null;
+  const conversationId =
+    asString(options.conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID) || null;
+
+  let hub: LsHubInfo | null = null;
+  let ownerDeferred = false;
+  if (conversationId && options.allowPresenceOwner !== false) {
+    const owner = resolveConversationOwnerHub(conversationId, options);
+    hub = owner.hub;
+    ownerDeferred = owner.defer;
+  }
+  if (!hub && ownerDeferred) {
+    // Ownership is unprovable (lock held by an unknown PID or lsof failed).
+    // Only an explicit self identity may be trusted; never another hub.
+    hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+    if (!hub && ppid) {
+      hub = hubs.find((entry) => entry.pid === ppid) ?? null;
+    }
+    if (!hub) {
+      const fallbackPid = ppid ?? null;
+      return {
+        scopeKey: fallbackPid ? `pid:${fallbackPid}` : "ls:unknown",
+        pid: fallbackPid,
+        httpPort: null,
+        httpsPort: null,
+        lsVersion: null,
+        hubFile: null,
+      };
+    }
+  }
+  if (!hub && (envPort !== null || envPid !== null)) {
+    hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+  }
+  if (!hub && ppid) {
+    hub = hubs.find((entry) => entry.pid === ppid) ?? null;
+  }
+  if (!hub && projectRoot) {
+    const matches = hubs.filter((entry) =>
+      hubMatchesProject(entry, projectRoot, projectRoot),
+    );
+    if (matches.length === 1) hub = matches[0];
+  }
+  if (!hub && hubs.length === 1) {
+    hub = hubs[0];
+  }
+
+  if (hub) {
+    const scopeKey =
+      hub.httpPort > 0
+        ? `ls:${hub.pid ?? "unknown"}:${hub.httpPort}`
+        : `pid:${hub.pid ?? ppid}`;
+    return {
+      scopeKey,
+      pid: hub.pid,
+      httpPort: hub.httpPort,
+      httpsPort: hub.httpsPort,
+      lsVersion: hub.lsVersion,
+      hubFile: hub.hubFile,
+    };
+  }
+  const fallbackPid = envPid ?? ppid ?? null;
+  // The host env explicitly names this window's LS; use it even when its hub
+  // descriptor is not (yet) visible. Two windows with different addresses must
+  // never share a binding slot.
+  // No LS env/hub: the parent pid is the stable window identity. Project
+  // roots are intentionally not part of this key — a window that switches
+  // projects must keep the same binding scope.
+  const scopeKey = envPort !== null
+    ? `ls:${envPid ?? ppid ?? "unknown"}:${envPort}`
+    : envPid !== null
+      ? `pid:${envPid}`
+      : fallbackPid
+        ? `pid:${fallbackPid}`
+        : projectRoot
+          ? `project:${projectRoot}`
+          : "ls:unknown";
+  return {
+    scopeKey,
+    pid: fallbackPid,
+    httpPort: envPort,
+    httpsPort: null,
+    lsVersion: null,
+    hubFile: null,
+  };
+}
+
+/**
+ * Capture the dispatch-time LS identity for a job.
+ *
+ * The CSRF token is deliberately absent from `OriginLs`: it must be re-read
+ * from the live hub descriptor when a wake is actually delivered.
+ */
+export function captureOriginLs(
+  options: ResolveHubTargetOptions & {
+    env?: Record<string, string | undefined>;
+    ppid?: number;
+    now?: () => number;
+  } = {},
+): OriginLs | null {
+  const env = options.env ?? process.env;
+  const now = options.now ?? (() => Date.now() / 1000);
+  const hubs = injectedLiveHubs(options) ?? listHubs(options);
+  const envPort = parseAddressPort(asString(env.ANTIGRAVITY_LS_ADDRESS));
+  const envPid = positiveInt(env.ANTIGRAVITY_LS_PID);
+  const ppid = positiveInt(options.ppid) ?? process.ppid;
+  const conversationId =
+    asString(options.conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID) || null;
+  const projectRoot =
+    asString(options.projectRoot ?? env.ANTIGRAVITY_PROJECT_ID) || null;
+  const projectId =
+    asString(options.projectId ?? env.ANTIGRAVITY_PROJECT_ID) || projectRoot;
+
+  let hub: LsHubInfo | null = null;
+  let ownerDeferred = false;
+  if (conversationId) {
+    const owner = resolveConversationOwnerHub(conversationId, options);
+    hub = owner.hub;
+    ownerDeferred = owner.defer;
+  }
+  if (!hub && ownerDeferred) {
+    // Never persist another hub's origin when ownership cannot be proven.
+    // Only the exact self identity (env address/pid or parent pid) is safe.
+    hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+    if (!hub && ppid) hub = hubs.find((entry) => entry.pid === ppid) ?? null;
+    if (!hub) return null;
+  }
+  if (!hub) hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+  if (!hub && ppid) hub = hubs.find((entry) => entry.pid === ppid) ?? null;
+  if (!hub && (projectRoot || projectId)) {
+    const matches = hubs.filter((entry) =>
+      hubMatchesProject(entry, projectId, projectRoot),
+    );
+    if (matches.length === 1) hub = matches[0];
+  }
+  if (!hub && hubs.length === 1) hub = hubs[0];
+
+  if (hub) {
+    return {
+      pid: hub.pid,
+      http_port: hub.httpPort,
+      https_port: hub.httpsPort,
+      hub_file: hub.hubFile,
+      ls_version: hub.lsVersion,
+      project_id: projectId,
+      workspace: projectRoot ?? hub.workspace,
+      captured_at: now(),
+    };
+  }
+  // Host env may not have a descriptor we can see (restricted sandbox or a
+  // just-started LS). Recording its port still lets the notifier verify that
+  // the hub is alive and re-read the token later.
+  if (envPort !== null) {
+    return {
+      pid: envPid,
+      http_port: envPort,
+      https_port: null,
+      hub_file: null,
+      ls_version: null,
+      project_id: projectId,
+      workspace: projectRoot,
+      captured_at: now(),
+    };
   }
   return null;
 }
@@ -81,4 +1056,48 @@ export function conversationServiceUrl(address: string, method: string): string 
   const trimmed = address.trim().replace(/\/+$/, "");
   const base = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
   return `${base}/product.v1.ConversationService/${method}`;
+}
+
+/** Fill in optional hub metadata for a minimal `{httpPort, csrfToken}` input. */
+export function normalizeHub(hub: LsHubInput): LsHubInfo {
+  return {
+    httpPort: positiveInt(hub.httpPort) ?? 0,
+    csrfToken: asString(hub.csrfToken),
+    pid: positiveInt(hub.pid),
+    httpsPort: positiveInt(hub.httpsPort),
+    lsVersion: asString(hub.lsVersion) || null,
+    hubFile: asString(hub.hubFile) || null,
+    projectId: asString(hub.projectId) || null,
+    workspace: asString(hub.workspace) || null,
+  };
+}
+
+/** Re-read a hub descriptor (fresh CSRF) and verify its pid is still alive. */
+export function refreshHub(
+  hub: Partial<LsHubInfo> | null | undefined,
+  options: { isPidAlive?: (pid: number) => boolean } = {},
+): LsHubInfo | null {
+  if (!hub) return null;
+  const file = asString(hub.hubFile);
+  if (file) {
+    const fresh = readHubFile(file);
+    if (!fresh) return null;
+    const alive = (options.isPidAlive ?? pidAlive)(fresh.pid ?? 0);
+    return fresh.pid !== null && !alive ? null : fresh;
+  }
+  const httpPort = positiveInt(hub.httpPort);
+  const csrfToken = asString(hub.csrfToken);
+  if (httpPort === null || !csrfToken) return null;
+  const pid = positiveInt(hub.pid);
+  if (pid !== null && !(options.isPidAlive ?? pidAlive)(pid)) return null;
+  return {
+    httpPort,
+    csrfToken,
+    pid,
+    httpsPort: positiveInt(hub.httpsPort),
+    lsVersion: asString(hub.lsVersion) || null,
+    hubFile: null,
+    projectId: null,
+    workspace: null,
+  };
 }

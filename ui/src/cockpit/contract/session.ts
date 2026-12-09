@@ -60,9 +60,7 @@ export function normalizeSession(source: Json, context: CockpitContext): Cockpit
     source: resolvedSource,
     pinned:
       !unbound &&
-      (bool(pick(session, "pinned")) ||
-        resolvedSource === "explicit" ||
-        resolvedSource === "host"),
+      (bool(pick(session, "pinned")) || resolvedSource === "explicit"),
     unbound,
     openedAt: unbound ? stamp(pick(session, "opened_at", "openedAt")) : null,
     recentSessions,

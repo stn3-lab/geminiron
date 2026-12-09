@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "GeminIron (com.stn3.geminiron) Antigravity MCP App UI for Agent Flow and Context & Usage.",
+  "description": "GeminIron (com.stn3.geminiron) Antigravity MCP App UI for GeminIron and Context & Usage.",
   "scripts": {
     "build": "node build.mjs",
     "dev": "node ../scripts/ui-dev.mjs",

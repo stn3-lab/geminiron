@@ -10,7 +10,11 @@ import * as path from "node:path";
 
 import { shlexSplit } from "../shared/utils";
 import { CONVERSATION_UUID_RE } from "../shared/conversation_id";
-import { conversationBindingPath, conversationIdlePath, resolveStateDir } from "../shared/constants";
+import { conversationIdlePath, resolveStateDir } from "../shared/constants";
+import {
+  recordScopedConversationBinding,
+  resolveBindingScope,
+} from "../wake/conversation_binding";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   normalizeBooleanSetting,
@@ -205,19 +209,14 @@ function recordConversation(
   if (!CONVERSATION_ID_RE.test(conversationId)) {
     return;
   }
-  const target = conversationBindingPath(resolveStateDir(env));
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const tmp = `${target}.${process.pid}.tmp`;
-    fs.writeFileSync(
-      tmp,
-      `${JSON.stringify({ conversation_id: conversationId, at: Math.floor(Date.now() / 1000) })}\n`,
-      { mode: 0o600 },
-    );
-    fs.renameSync(tmp, target);
-  } catch {
-    // Best-effort: a write failure only costs the completion wake-up, never the tool call.
-  }
+  // Scope the binding to this window's LS instance. Otherwise a tool call in
+  // another Antigravity window overwrites the wake target for every session.
+  recordScopedConversationBinding(resolveStateDir(env), {
+    conversationId,
+    at: Math.floor(Date.now() / 1000),
+    projectRoot: hookProjectRoot(payload),
+    env,
+  });
 }
 
 /** Conversation id carried by a hook payload. */
@@ -320,16 +319,25 @@ function recordPanelSession(
       ? options.conversationId.trim()
       : hookConversationId(payload);
   if (!conversationId) return false;
+  const panelProject =
+    typeof options.projectRoot === "string" &&
+    options.projectRoot.trim() &&
+    !isArtifactDirectoryPath(options.projectRoot)
+      ? options.projectRoot
+      : hookProjectRoot(payload);
+  const identity = resolveBindingScope({
+    env,
+    conversationId,
+    projectRoot: panelProject,
+    ppid: process.ppid,
+  });
   const entry = recordPanelActiveSession(resolveStateDir(env), {
     conversationId,
-    projectRoot:
-      typeof options.projectRoot === "string" &&
-      options.projectRoot.trim() &&
-      !isArtifactDirectoryPath(options.projectRoot)
-        ? options.projectRoot
-        : hookProjectRoot(payload),
+    projectRoot: panelProject,
     source: options.source ?? "hook",
     cause: options.cause ?? "user_prompt",
+    scopeKey: identity.scopeKey,
+    ownerPpid: process.ppid,
   });
   return entry !== null;
 }
@@ -720,7 +728,7 @@ function scheduleReason(sample: string): string {
     "loop costs far more tokens than the work it watches. Jobs you dispatch " +
     "through GeminIron now wake this conversation by themselves when they " +
     "reach a terminal state. End the turn now; do not schedule, poll, or wait " +
-    "for progress. For a live view use `open_side_panel` (the Agent Flow " +
+    "for progress. For a live view use `open_side_panel` (the GeminIron " +
     "canvas refreshes itself and costs no model tokens)."
   );
 }
@@ -1040,17 +1048,26 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
       (typeof explicitConversation === "string" && explicitConversation.trim()) ||
       hookConversation;
     if (intentConversation) {
+      const intentProject =
+        (typeof explicitArgs.project_root === "string" && explicitArgs.project_root) ||
+        (typeof explicitArgs.projectRoot === "string" && explicitArgs.projectRoot) ||
+        (typeof explicitArgs.cwd === "string" && explicitArgs.cwd) ||
+        hookProjectRoot(payload);
+      const identity = resolveBindingScope({
+        env,
+        conversationId: intentConversation,
+        projectRoot: intentProject,
+        ppid: process.ppid,
+      });
       recordPanelOpenIntent(resolveStateDir(env), {
         conversationId: intentConversation,
-        projectRoot:
-          (typeof explicitArgs.project_root === "string" && explicitArgs.project_root) ||
-          (typeof explicitArgs.projectRoot === "string" && explicitArgs.projectRoot) ||
-          (typeof explicitArgs.cwd === "string" && explicitArgs.cwd) ||
-          hookProjectRoot(payload),
+        projectRoot: intentProject,
         batchId:
           (typeof explicitArgs.batch_id === "string" && explicitArgs.batch_id) ||
           (typeof explicitArgs.batchId === "string" && explicitArgs.batchId) ||
           null,
+        scopeKey: identity.scopeKey,
+        ownerPpid: process.ppid,
       });
     }
   }

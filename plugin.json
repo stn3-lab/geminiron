@@ -7,6 +7,6 @@
   "suggestedPrompts": [
     "Use GeminIron to explore this repository and propose an implementation plan",
     "Build this feature across parallel DeepSeek Harness, Claude Code, and Codex worktrees with GeminIron, then review the diff",
-    "Open the unified GeminIron Agent Flow side panel"
+    "Open the unified GeminIron side panel"
   ]
 }

@@ -1,4 +1,4 @@
-// MCP App resource declarations and HTML bundle loading for the Agent Flow surfaces.
+// MCP App resource declarations and HTML bundle loading for the GeminIron surfaces.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -14,7 +14,7 @@ export const DASHBOARD_MIME_TYPE = "text/html;profile=mcp-app";
 export const SIDE_PANEL_META = {
   ui: { resourceUri: SIDE_PANEL_URI },
   "com.google.antigravity/ui": {
-    entrypoints: [{ type: "aux_pane", title: "Agent Flow" }],
+    entrypoints: [{ type: "aux_pane", title: "GeminIron" }],
   },
 };
 
@@ -23,7 +23,7 @@ export const DASHBOARD_FALLBACK_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Flow</title>
+  <title>GeminIron</title>
   <style>
     body { margin: 0; font: 14px/1.5 system-ui, sans-serif; color: #e5e7eb; background: #111827; }
     main { max-width: 640px; margin: 48px auto; padding: 24px; border: 1px solid #374151; border-radius: 12px; }
@@ -33,7 +33,7 @@ export const DASHBOARD_FALLBACK_HTML = `<!doctype html>
 </head>
 <body>
   <main>
-    <h1>Agent Flow</h1>
+    <h1>GeminIron</h1>
     <p>The dashboard UI bundle is not installed yet. Re-run the plugin publish step to build <code>dist/ui/dashboard.html</code>.</p>
   </main>
 </body>
@@ -92,16 +92,16 @@ export function resourceDefinitions(): Dict[] {
   return [
     {
       uri: DASHBOARD_URI,
-      name: "Agent Flow",
-      description: "Agent Flow living canvas for local executor jobs and batches.",
+      name: "GeminIron",
+      description: "GeminIron living canvas for local executor jobs and batches.",
       mimeType: DASHBOARD_MIME_TYPE,
       _meta: { ui: { prefersBorder: false } },
     },
     {
       uri: SIDE_PANEL_URI,
-      name: "Agent Flow Side Panel",
+      name: "GeminIron Side Panel",
       description:
-        "Unified Agent Flow cockpit: scheduling topology plus live Context & Usage telemetry.",
+        "Unified GeminIron cockpit: scheduling topology plus live Context & Usage telemetry.",
       mimeType: DASHBOARD_MIME_TYPE,
       _meta: { ui: { prefersBorder: false } },
     },

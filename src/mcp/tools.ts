@@ -172,7 +172,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "open_dashboard",
     description:
-      "Open the Agent Flow scheduler dashboard focused on a project. Pass project_root with the " +
+      "Open the GeminIron scheduler dashboard focused on a project. Pass project_root with the " +
       "current workspace root so the dashboard switches to and isolates that project. Pass " +
       'project_root="__all__" for the cross-project view, or omit it to keep the last active project.',
     inputSchema: {
@@ -203,7 +203,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "open_side_panel",
     description:
-      "Open the unified Agent Flow side panel (aux pane) focused on a project or batch. This is " +
+      "Open the unified GeminIron side panel (aux pane) focused on a project or batch. This is " +
       "the single Side Panel cockpit, combining the scheduling topology with live Context & Usage " +
       "telemetry: conversations, component breakdown, alerts, per-turn cache, and historical " +
       "cost/usage windows. Every argument is optional, so the side pane's `+` menu can launch it " +
@@ -241,7 +241,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
   },
   {
     name: "app_get_dashboard_state",
-    description: "App-only dashboard data endpoint for the Agent Flow UI.",
+    description: "App-only dashboard data endpoint for the GeminIron UI.",
     inputSchema: {
       type: "object",
       properties: {
@@ -383,7 +383,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
   {
     name: "app_context_monitor_action",
     description:
-      "App-only Context & Usage telemetry endpoint for the unified Agent Flow side panel: " +
+      "App-only Context & Usage telemetry endpoint for the unified GeminIron side panel: " +
       "refresh and save settings with an optional conversation/window focus. It has no " +
       "side-panel entrypoint of its own; the panel always opens through open_side_panel.",
     inputSchema: {

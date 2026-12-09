@@ -186,7 +186,7 @@ export function normalizeDashboard(value: unknown): DashboardState {
     projectHealthSummary: normalizeHealthSummary(
       first(joined.project_health_summary, joined.projectHealthSummary),
     ),
-    // Agent Flow dashboards only ever render the inline or side-panel surfaces.
+    // GeminIron dashboards only ever render the inline or side-panel surfaces.
     surface: (() => {
       const surface = normalizeSurface(first(joined.surface, data.surface));
       return surface === "side_panel" || surface === "inline" ? surface : null;

@@ -34,6 +34,10 @@ export interface PanelActiveSession {
   updated_at: number;
   source: PanelSessionSource;
   cause?: PanelSessionCause;
+  /** Exact LS scope that wrote this human-prompt entry. */
+  scope_key?: string | null;
+  /** Parent window pid, used only when a scope key is absent. */
+  owner_ppid?: number | null;
 }
 
 export interface PanelActiveSessionState {
@@ -78,12 +82,20 @@ function readEntry(value: unknown): PanelActiveSession | null {
   // Deliberately do NOT default a missing cause to "user_prompt": legacy or
   // background writes must stay ineligible for manual-panel auto-binding.
   const cause = value.cause === "user_prompt" ? "user_prompt" : undefined;
+  const scopeKey =
+    typeof value.scope_key === "string" && value.scope_key.trim()
+      ? value.scope_key.trim()
+      : null;
   return {
     conversation_id: conversationId,
     project_root: normalizeRoot(value.project_root),
     updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
     source,
     ...(cause ? { cause } : {}),
+    ...(scopeKey ? { scope_key: scopeKey } : {}),
+    ...(Number.isInteger(value.owner_ppid)
+      ? { owner_ppid: Number(value.owner_ppid) }
+      : {}),
   };
 }
 
@@ -166,6 +178,10 @@ export function recordPanelActiveSession(
     source?: PanelSessionSource;
     /** Defaults to `user_prompt`: direct callers are explicit human writes. */
     cause?: PanelSessionCause;
+    scopeKey?: string | null;
+    scope_key?: string | null;
+    ownerPpid?: number | null;
+    owner_ppid?: number | null;
     now?: number;
   },
 ): PanelActiveSession | null {
@@ -187,6 +203,13 @@ export function recordPanelActiveSession(
     // Direct callers (hooks that already gated on a real user prompt) default
     // to the eligible cause. Background writers must pass an explicit cause.
     cause: options.cause ?? "user_prompt",
+    ...(typeof (options.scopeKey ?? options.scope_key) === "string" &&
+    String(options.scopeKey ?? options.scope_key).trim()
+      ? { scope_key: String(options.scopeKey ?? options.scope_key).trim() }
+      : {}),
+    ...(Number.isInteger(options.ownerPpid ?? options.owner_ppid)
+      ? { owner_ppid: Number(options.ownerPpid ?? options.owner_ppid) }
+      : {}),
   };
 
   const current = readPanelActiveSessions(stateDir);
@@ -218,6 +241,10 @@ export interface PanelOpenIntent {
   /** Best-effort batch hint captured from the open-call arguments. */
   batch_id: string | null;
   updated_at: number;
+  /** Exact LS identity of the window that emitted this open intent. */
+  scope_key?: string | null;
+  /** Parent (Antigravity window) pid, an additional safe identity. */
+  owner_ppid?: number | null;
 }
 
 /** Bound on retained intents; older entries are pruned oldest-first. */
@@ -233,11 +260,19 @@ function readOpenIntent(value: unknown): PanelOpenIntent | null {
     typeof value.batch_id === "string" && value.batch_id.trim()
       ? value.batch_id.trim()
       : null;
+  const scopeKey =
+    typeof value.scope_key === "string" && value.scope_key.trim()
+      ? value.scope_key.trim()
+      : null;
   return {
     conversation_id: conversationId,
     project_root: normalizeRoot(value.project_root),
     batch_id: batchId,
     updated_at: Number.isFinite(updatedAt) ? updatedAt : 0,
+    ...(scopeKey ? { scope_key: scopeKey } : {}),
+    ...(Number.isInteger(value.owner_ppid)
+      ? { owner_ppid: Number(value.owner_ppid) }
+      : {}),
   };
 }
 
@@ -284,6 +319,10 @@ function writeOpenIntentEntries(
         project_root: entry.project_root,
         batch_id: entry.batch_id,
         updated_at: entry.updated_at,
+        ...(entry.scope_key ? { scope_key: entry.scope_key } : {}),
+        ...(Number.isInteger(entry.owner_ppid)
+          ? { owner_ppid: entry.owner_ppid }
+          : {}),
       })),
     })}\n`,
     { mode: 0o600 },
@@ -339,6 +378,10 @@ export function recordPanelOpenIntent(
     batchId?: string | null;
     batch_id?: string | null;
     now?: number;
+    scopeKey?: string | null;
+    scope_key?: string | null;
+    ownerPpid?: number | null;
+    owner_ppid?: number | null;
     /** Skip the read-modify-write lock (tests only). */
     lock?: boolean;
   },
@@ -362,6 +405,13 @@ export function recordPanelOpenIntent(
         ? batchIdRaw.trim()
         : null,
     updated_at: now,
+    ...(typeof (options.scopeKey ?? options.scope_key) === "string" &&
+    String(options.scopeKey ?? options.scope_key).trim()
+      ? { scope_key: String(options.scopeKey ?? options.scope_key).trim() }
+      : {}),
+    ...(Number.isInteger(options.ownerPpid ?? options.owner_ppid)
+      ? { owner_ppid: Number(options.ownerPpid ?? options.owner_ppid) }
+      : {}),
   };
   try {
     const target = panelOpenIntentPath(stateDir);
@@ -403,6 +453,8 @@ export interface FreshPanelOpenIntentOptions {
   ttlSec?: number;
   projectRoot?: string | null;
   batchId?: string | null;
+  scopeKey?: string | null;
+  ownerPpid?: number | null;
   /**
    * Consume the matched intent atomically (default true when a selector is
    * supplied). A claimed intent can never bind a second, unrelated open.
@@ -444,11 +496,40 @@ export function freshPanelOpenIntent(
   // real open; only selector-driven claims mutate the queue.
   const consume = options.consume ?? Boolean(targetRoot || targetBatch);
 
+  const targetScope =
+    typeof options.scopeKey === "string" && options.scopeKey.trim()
+      ? options.scopeKey.trim()
+      : null;
+  const targetPpid = Number.isInteger(options.ownerPpid)
+    ? Number(options.ownerPpid)
+    : null;
+  const identityMatches = (
+    entry: PanelOpenIntent,
+    entries: readonly PanelOpenIntent[],
+  ): boolean => {
+    if (!targetScope && targetPpid === null) return true;
+    // Scope is authoritative whenever both sides have it: a shared ppid must
+    // never let a differing scope match.
+    if (targetScope && entry.scope_key) {
+      return entry.scope_key === targetScope;
+    }
+    if (targetPpid !== null && Number.isInteger(entry.owner_ppid)) {
+      return entry.owner_ppid === targetPpid;
+    }
+    // Legacy intents without identity stay eligible only when the queue has
+    // no identity at all; otherwise they could cross-bind two windows.
+    if (!entry.scope_key && !entry.owner_ppid) {
+      return !entries.some((candidate) => candidate.scope_key || candidate.owner_ppid);
+    }
+    return false;
+  };
+
   const select = (entries: readonly PanelOpenIntent[]): PanelOpenIntent | null => {
     const eligible = entries.filter(
       (entry) =>
         entry.updated_at > 0 &&
         now - entry.updated_at <= ttl &&
+        identityMatches(entry, entries) &&
         projectMatches(entry.project_root, targetRoot),
     );
     if (eligible.length === 0) return null;
@@ -545,11 +626,41 @@ export function panelActivity(stateDir: string): PanelActiveSession | null {
 export function panelActivitySince(
   stateDir: string,
   since: number | null | undefined,
+  options: {
+    scopeKey?: string | null;
+    ownerPpid?: number | null;
+  } = {},
 ): PanelActiveSession | null {
   if (typeof since !== "number" || !Number.isFinite(since)) return null;
-  const candidate = panelActivity(stateDir);
-  if (!candidate || candidate.updated_at <= since) return null;
-  return candidate;
+  const entries = userPromptPanelSessions(readPanelActiveSessions(stateDir));
+  const targetScope =
+    typeof options.scopeKey === "string" && options.scopeKey.trim()
+      ? options.scopeKey.trim()
+      : null;
+  const targetPpid = Number.isInteger(options.ownerPpid)
+    ? Number(options.ownerPpid)
+    : null;
+  const hasScoped = entries.some(
+    (entry) => Boolean(entry.scope_key) || Number.isInteger(entry.owner_ppid),
+  );
+  const matches = (entry: PanelActiveSession): boolean => {
+    if (!targetScope && targetPpid === null) return true;
+    // Scope is authoritative whenever both sides have it. A shared parent pid
+    // must never override a differing LS scope.
+    if (targetScope && entry.scope_key) {
+      return entry.scope_key === targetScope;
+    }
+    if (targetPpid !== null && Number.isInteger(entry.owner_ppid)) {
+      return entry.owner_ppid === targetPpid;
+    }
+    // Legacy entries without identity are only eligible before any scoped
+    // writer exists; otherwise they could bind a different window.
+    return !hasScoped;
+  };
+  const candidate = entries.find(
+    (entry) => entry.updated_at > since && matches(entry),
+  );
+  return candidate ?? null;
 }
 
 /* ------------------------------------------------------------------ *

@@ -441,6 +441,25 @@ test("M2/M6 report confirms only the delivered ids and merges into one wake", as
       stateDir,
       conversationId: conversation,
       ids: ["job-a", "job-b"],
+      resolveTarget: () => ({
+        hub: {
+          httpPort: 6555,
+          csrfToken: "test",
+          pid: process.pid,
+          httpsPort: 6556,
+          lsVersion: "2.39.0",
+          hubFile: null,
+          projectId: null,
+          workspace: null,
+        },
+        hubs: [],
+        target: null,
+        reason: "single_live" as const,
+        ownerPid: process.pid,
+        lockedByLiveHub: false,
+        liveHubCount: 1,
+        detail: null,
+      }),
       deliver: async (_conversation, message) => {
         sends.push(message);
         // Simulate a completion that lands while the wake-up is in flight.
@@ -483,7 +502,11 @@ test("M3/M5 confirm and server dismissal reject an unscoped wipe", async () => {
     );
     assert.equal(pending.readPendingCompletions(stateDir).length, 1);
 
-    const manager = new jobs.JobManager(stateDir);
+    // This case models a server with no host conversation binding. Passing an
+    // empty env keeps an ambient ANTIGRAVITY_CONVERSATION_ID from the shell
+    // that runs the tests out of the manager; otherwise an "unscoped" dismiss
+    // silently adopts that host conversation and hides the guard under test.
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     const response = await callTool(srv, "app_job_action", {
       action: "dismiss_pending",

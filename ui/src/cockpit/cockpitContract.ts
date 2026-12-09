@@ -25,7 +25,7 @@
  *    (`priority_state` / `pulse` / `topology` / `context` / `dashboard` /
  *    `delegation_granularity`).
  * 2. The legacy `DashboardState` payload (a `jobs` array plus health summaries),
- *    so the official Agent Flow side panel keeps working before the scheduler
+ *    so the official GeminIron side panel keeps working before the scheduler
  *    starts emitting the unified payload.
  *
  * Everything downstream consumes only the normalized, user-facing shape defined

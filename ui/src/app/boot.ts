@@ -4,12 +4,11 @@
 
 import { adoptOpenResultSession, installRootEventHandlers } from "./actions";
 import { registerPainter } from "./render";
-import { fetchCockpitState, installUnboundVisibilityGuard, readCachedCockpit, scheduleCockpitPolling } from "./session";
+import { fetchCockpitState, installUnboundVisibilityGuard, scheduleCockpitPolling } from "./session";
 import { app, asString, nodeElapsed, parseToolResult, requestFullRender, requestRefresh, root } from "./shell";
-import { graph, resetTransientPanelUi, state } from "./state";
+import { graph, state } from "./state";
 import { commitDashboard, fetchDashboard, looksLikeDashboard, schedulePolling } from "./transport";
 import { applyStoredLanguageOnBoot } from "../cockpit/firstPaint";
-import { hostConversationIdFromContext, shouldHydrateCachedSession } from "../cockpit/sessionState";
 import { formatElapsed } from "../format";
 import { i18n, t } from "../i18n";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
@@ -17,17 +16,9 @@ import type { McpUiToolResultNotification } from "@modelcontextprotocol/ext-apps
 
 export function applyHostAppearance(context?: ReturnType<App["getHostContext"]>): void {
   const current = context ?? app.getHostContext();
-  const hostConversationId = hostConversationIdFromContext(current);
-  if (hostConversationId && hostConversationId !== state.pinnedConversationId) {
-    // The host knows which conversation this pane belongs to: that is a pin,
-    // and it advances the selection generation so stale fetches are dropped.
-    state.pinnedConversationId = hostConversationId;
-    state.sessionProjectRoot = "";
-    state.sessionGeneration += 1;
-    state.displayedConversationId = "";
-    state.cockpitState = null;
-    resetTransientPanelUi();
-  }
+  // Host context identifies the conversation that opened the pane, but an
+  // automatic/host open must stay in follow mode: pinning here would keep
+  // polling the old conversation after the user switches chats in this window.
   const theme = asString(current?.theme).trim().toLowerCase();
   if (theme === "light" || theme === "dark") {
     applyDocumentTheme(theme);
@@ -61,27 +52,8 @@ export async function boot(): Promise<void> {
   // repaint) on every open. The backend snapshot then re-applies the
   // authoritative setting through the cockpit controller.
   applyStoredLanguageOnBoot();
-  // A cached snapshot is only safe to paint when the host/tool input has
-  // already pinned that exact conversation. Auto-follow must never flash
-  // another session's Star Map, so it starts from the clean loading state.
-  const cachedCockpit = readCachedCockpit();
-  const pinnedAtBoot = hostConversationIdFromContext(app.getHostContext());
-  if (pinnedAtBoot) {
-    state.pinnedConversationId = pinnedAtBoot;
-    state.sessionProjectRoot = "";
-    state.sessionGeneration += 1;
-  }
-  if (
-    cachedCockpit &&
-    !state.cockpitState &&
-    shouldHydrateCachedSession(
-      state.pinnedConversationId,
-      cachedCockpit.session?.conversationId,
-    )
-  ) {
-    state.cockpitState = cachedCockpit;
-    state.displayedConversationId = cachedCockpit.session.conversationId;
-  }
+  // Auto-follow must never flash a cached session's Star Map; the first
+  // authoritative payload resolves this window's current conversation.
   requestFullRender();
   app.ontoolinput = () => {
     state.toolError = "";

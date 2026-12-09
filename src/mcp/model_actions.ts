@@ -1,5 +1,5 @@
 // Model-facing tool handlers: dispatch, polling, resume, details, merge,
-// manage, and opening either Agent Flow surface.
+// manage, and opening either GeminIron surface.
 
 import {
   listPendingCompletions,
@@ -146,6 +146,7 @@ export async function dispatchModelTool(
       // scope is the unbound sentinel, and auto-follow only starts after the
       // user picks a session or turns on "Follow active session".
       autoFollow: unbound ? false : autoFollow,
+      monitor: host.monitor,
       limit: Number(args.limit ?? 40),
     });
   }

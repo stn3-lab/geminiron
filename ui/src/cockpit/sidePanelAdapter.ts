@@ -1,5 +1,5 @@
 /**
- * Bridges the official Agent Flow side panel to the cockpit.
+ * Bridges the official GeminIron side panel to the cockpit.
  *
  * This adapter owns every host-specific detail, so `ui/src/cockpit/` stays a
  * pure, reusable UI layer:

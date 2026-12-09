@@ -56,8 +56,31 @@ const BRAIN_GRAPH_CLASSES: Record<CockpitBrainState, string> = {
   error: " is-fail",
 };
 
-/** Keep the trunk badge in lockstep with the Brain Orb's top-level state. */
-export function brainGraphStatus(state: CockpitBrainState): { label: string; className: string } {
+/**
+ * Keep the trunk badge in lockstep with the Brain Orb's top-level state.
+ *
+ * Idle + running subagents is its own delegated state: it must not borrow
+ * "工作中" (the Main Brain is explicitly not working).
+ */
+export function brainGraphStatus(
+  stateOrBrain:
+    | CockpitBrainState
+    | {
+        state: CockpitBrainState;
+        active_subagents?: number;
+        activeSubagents?: number;
+      },
+  activeSubagents = 0,
+): { label: string; className: string } {
+  const state =
+    typeof stateOrBrain === "string" ? stateOrBrain : stateOrBrain.state;
+  const delegatedCount =
+    typeof stateOrBrain === "string"
+      ? activeSubagents
+      : (stateOrBrain.active_subagents ?? stateOrBrain.activeSubagents ?? activeSubagents);
+  if (state === "idle" && Math.max(0, Number(delegatedCount) || 0) > 0) {
+    return { label: t("graph.brainDelegated"), className: " is-delegated" };
+  }
   return {
     label: t(BRAIN_GRAPH_KEYS[state] ?? "graph.brainIdle"),
     className: BRAIN_GRAPH_CLASSES[state] ?? "",
@@ -493,7 +516,12 @@ export class GitGraphView {
     this.body.hidden = nodes.length === 0;
     this.rowsHost.innerHTML = orderedNodes
       .map((node) =>
-        this.renderRow(node, this.assignment?.byId.get(node.id)?.lane ?? 0, state.brain.state),
+        this.renderRow(
+          node,
+          this.assignment?.byId.get(node.id)?.lane ?? 0,
+          state.brain.state,
+          state.brain.active_subagents,
+        ),
       )
       .join("");
     // Re-apply open accordions after every poll.
@@ -501,7 +529,12 @@ export class GitGraphView {
     this.scheduleDraw();
   }
 
-  private renderRow(node: CockpitNode, lane: number, brainState: CockpitBrainState): string {
+  private renderRow(
+    node: CockpitNode,
+    lane: number,
+    brainState: CockpitBrainState,
+    activeSubagents = 0,
+  ): string {
     const isOpen = this.open.has(node.id);
     const view = attemptView(node, this.attempts);
     const shown = view.node;
@@ -515,7 +548,7 @@ export class GitGraphView {
     const timestampTitle = timestamp > 0 ? formatTaskTimestampTitle(timestamp) : "";
     // The trunk is the Brain, not a task: never surface a red/amber attention
     // badge there. Mirror the same top-level brain state that drives the Orb.
-    const brainStatus = isBrain ? brainGraphStatus(brainState) : null;
+    const brainStatus = isBrain ? brainGraphStatus(brainState, activeSubagents) : null;
     const status = brainStatus?.label ?? statusLabel(shown);
     const statusClasses = brainStatus
       ? `gi-graph-status is-brain${brainStatus.className}`
@@ -738,7 +771,12 @@ export class GitGraphView {
     if (!node || !row) return;
     const lane = this.assignment?.byId.get(id)?.lane ?? 0;
     const wrapper = document.createElement("div");
-    wrapper.innerHTML = this.renderRow(node, lane, this.state?.brain.state ?? "idle");
+    wrapper.innerHTML = this.renderRow(
+      node,
+      lane,
+      this.state?.brain.state ?? "idle",
+      this.state?.brain.active_subagents ?? 0,
+    );
     const next = wrapper.firstElementChild;
     if (next) {
       row.replaceWith(next);

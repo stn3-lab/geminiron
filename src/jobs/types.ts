@@ -12,6 +12,7 @@ import type {
   EnvironmentCapabilities,
 } from "./capabilities";
 import type { UnifiedSettings } from "../shared/settings";
+import type { LsIdentity, OriginLs } from "../wake/ls_hub";
 
 export type Dict = Record<string, any>;
 
@@ -119,6 +120,14 @@ export interface JobManagerOptions {
   /** Antigravity data root used to sample conversation wake anchors. */
   appDataDir?: string;
   app_data_dir?: string;
+  /**
+   * Force this manager's LS scope (multi-window tests / embedding hosts).
+   * Production resolves it from host env, live hubs, and `process.ppid`.
+   */
+  lsIdentity?: Partial<LsIdentity> | null;
+  /** Host-provided conversation id for this MCP window, if any. */
+  conversationId?: string | null;
+  conversation_id?: string | null;
 }
 
 export interface DispatchTaskOptions {
@@ -159,6 +168,9 @@ export interface DispatchTaskOptions {
   allowed_paths?: string[] | null;
   originConversationId?: string | null;
   origin_conversation_id?: string | null;
+  /** Internal: explicit dispatch-time LS origin (resume preserves it). */
+  originLs?: OriginLs | null;
+  origin_ls?: OriginLs | null;
   /**
    * Internal: inherit a resume chain's baseline instead of capturing a fresh
    * one. Public callers normally omit it.
@@ -304,7 +316,13 @@ export interface JobManagerHost {
   now(): number;
   capabilities(): EnvironmentCapabilities;
   currentConversationId(): string | null;
-  boundConversationBinding(): { conversationId: string; updatedAt: number } | null;
+  lsScopeKey(): string;
+  boundConversationBinding(): {
+    conversationId: string;
+    updatedAt: number;
+    projectRoot?: string | null;
+    scoped?: boolean;
+  } | null;
   boundConversationId(): string | null;
   resolveAutoFollowConversation(projectRoot?: string | null): string | null;
 

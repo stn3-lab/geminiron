@@ -51,6 +51,31 @@ import {
 } from "../../tests/helpers/serverHarness";
 /// <reference lib="dom" />
 
+const TEST_HUB = {
+  httpPort: 57334,
+  csrfToken: "test-csrf-never-persisted",
+  pid: process.pid,
+  httpsPort: 57333,
+  lsVersion: "2.39.0",
+  hubFile: null,
+  projectId: null,
+  workspace: null,
+};
+
+function testTarget() {
+  return {
+    hub: TEST_HUB,
+    hubs: [TEST_HUB],
+    target: TEST_HUB,
+    reason: "single_live" as const,
+    ownerPid: TEST_HUB.pid,
+    lockedByLiveHub: false,
+    liveHubCount: 1,
+    detail: null,
+  };
+}
+
+
 // ---------------------------------------------------------------------------
 // review_regressions.test.ts
 // ---------------------------------------------------------------------------
@@ -163,6 +188,7 @@ async function waitForFile(filePath: string, timeoutMs = 3000): Promise<void> {
 // ---------------------------------------------------------------------------
 // B1: explicit session scope must never be downgraded by project/batch hints
 // ---------------------------------------------------------------------------
+
 
 test("M1 wake anchors require a readable transcript and real timestamps", () => {
   const appDataDir = tmp();
@@ -439,6 +465,7 @@ test("the notifier records a wake token before delivery and a failed delivery re
     // by the target's PreInvocation hook.
     let tokenDuringDelivery = false;
     const sent = await notifier.runNotifierTick({
+    resolveTarget: testTarget,
       stateDir: fixture.state,
       appDataDir,
       deliver: async () => {
@@ -465,6 +492,7 @@ test("the notifier records a wake token before delivery and a failed delivery re
       }),
     );
     const failed = await notifier.runNotifierTick({
+    resolveTarget: testTarget,
       stateDir: fixture.state,
       appDataDir,
       deliver: async () => ({ ok: false, detail: "language server down" }),

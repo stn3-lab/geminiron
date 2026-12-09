@@ -15,6 +15,7 @@ import { autoConfirmPendingForJob } from "../wake/pending_completions";
 import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
 import { readWakeAnchor, type WakeAnchor } from "../wake/wake_anchor";
 import { safeRealpath } from "../shared/utils";
+import { captureOriginLs, type OriginLs } from "../wake/ls_hub";
 import {
   normalizeAllowedPaths,
   normalizeMaxConsecutiveErrors,
@@ -138,6 +139,19 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     [resolvedRoot, resolvedName] = resolveProjectIdentity(baseCwd, worktreeInfo);
   }
   const isGit = git_ops.isGitRepo(effectiveCwd);
+  // Record which LS/window dispatched this job. The CSRF token is deliberately
+  // never written: wake-time delivery re-reads it from the live hub file.
+  const originLs: OriginLs | null =
+    opts.originLs ??
+    opts.origin_ls ??
+    captureOriginLs({
+      env: host.env,
+      conversationId: originConversationId,
+      projectRoot: resolvedRoot,
+      daemonDir: path.join(host.appDataDir, "daemon"),
+      agyDataDir: host.appDataDir,
+      now: () => host.clock(),
+    });
   const fullPrompt = resumeSessionId ? prompt : `${ROLE_PREAMBLES[role]}\n\n${prompt}`;
 
   const stdoutPath = path.join(jobDir, "stdout.log");
@@ -201,6 +215,7 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     max_turns: maxTurns,
     allowed_paths: allowedPaths,
     origin_conversation_id: originConversationId,
+    origin_ls: originLs,
     workspace_baseline: workspaceBaseline,
     wake_anchor: wakeAnchor,
     loop_health: "ok",
@@ -367,6 +382,23 @@ export function resumeTask(host: JobManagerHost, opts: ResumeTaskOptions): Dict 
       opts.origin_conversation_id ??
       host.currentConversationId() ??
       prev.origin_conversation_id ??
+      null,
+    // A resume normally happens in a window: prefer that live origin, but keep
+    // the previous one when nothing can be discovered (headless retries).
+    originLs:
+      captureOriginLs({
+        env: host.env,
+        conversationId:
+          opts.originConversationId ??
+          opts.origin_conversation_id ??
+          prev.origin_conversation_id ??
+          null,
+        projectRoot: prev.project_root ?? effCwd,
+        daemonDir: path.join(host.appDataDir, "daemon"),
+        agyDataDir: host.appDataDir,
+        now: () => host.clock(),
+      }) ??
+      (prev.origin_ls as OriginLs | null) ??
       null,
     workspaceBaseline: inheritedBaseline,
   });

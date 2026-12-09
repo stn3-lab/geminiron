@@ -370,7 +370,12 @@ export async function runAppJobAction(
   // after the open. Until then it must return zero jobs, never another
   // session's dashboard (that was the whole cross-session leak).
   const boundPanel = requestIsUnbound
-    ? panelActivitySince(host.manager.stateDir, unboundSince)
+    ? panelActivitySince(host.manager.stateDir, unboundSince, {
+        scopeKey: host.manager.lsScopeKey(
+          args.project_root || args.cwd || undefined,
+        ),
+        ownerPpid: process.ppid,
+      })
     : null;
   const unbound = requestIsUnbound && boundPanel === null;
   const autoTarget =
@@ -421,15 +426,15 @@ export async function runAppJobAction(
         dashboardState.session.unbound = true;
         dashboardState.session.opened_at = unboundSince;
       } else {
-        // Bound by fresh tracker activity: pin it so the panel stops
-        // showing the "waiting to bind" card on the very next paint.
+        // Bound by fresh tracker activity: show it immediately in follow
+        // mode. A manual `+` bind is not an explicit user pin.
         dashboardState.session.unbound = false;
         dashboardState.session.opened_at = null;
         if (boundPanel) {
           dashboardState.session.conversation_id =
             boundPanel.conversation_id;
           dashboardState.session.source = "host";
-          dashboardState.session.pinned = true;
+          dashboardState.session.pinned = false;
         }
       }
     }
