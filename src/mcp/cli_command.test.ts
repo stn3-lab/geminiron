@@ -46,6 +46,9 @@ test("build cli command claude and codex", () => {
       lastMsg,
       "claude-sonnet",
       "sess-123",
+      true,
+      null,
+      { PATH: "", GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
     );
     assert.equal(cStdin, null);
     assert.ok(cCmd.includes("stream-json"));
@@ -65,12 +68,34 @@ test("build cli command claude and codex", () => {
     );
     assert.ok(cCmd.some((arg) => arg.startsWith("Task:\n-")));
 
-    const [cwCmd] = jobs.buildCliCommand("claude", "edit", dir, "workspace_write", lastMsg);
+    const [cwCmd] = jobs.buildCliCommand(
+      "claude",
+      "edit",
+      dir,
+      "workspace_write",
+      lastMsg,
+      null,
+      null,
+      true,
+      null,
+      { PATH: "", GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
+    );
     assert.ok(cwCmd.includes("acceptEdits"));
     assert.ok(cwCmd.includes("--allowedTools"));
     assert.ok(cwCmd.includes("--disallowedTools"));
 
-    const [xCmd, xStdin] = jobs.buildCliCommand("codex", "fix bug", dir, "workspace_write", lastMsg, null, null, false);
+    const [xCmd, xStdin] = jobs.buildCliCommand(
+      "codex",
+      "fix bug",
+      dir,
+      "workspace_write",
+      lastMsg,
+      null,
+      null,
+      false,
+      null,
+      { PATH: "", GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
+    );
     assert.equal(xStdin, "fix bug");
     assert.deepEqual(xCmd.slice(0, 4), ["codex", "-a", "never", "exec"]);
     assert.ok(xCmd.includes("workspace-write"));
@@ -86,10 +111,55 @@ test("build cli command claude and codex", () => {
       null,
       "thread-999",
       true,
+      null,
+      { PATH: "", GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
     );
     assert.equal(xrStdin, "follow up");
     assert.deepEqual(xrCmd.slice(0, 6), ["codex", "-a", "never", "exec", "resume", "thread-999"]);
     assert.ok(!xrCmd.includes("-C"));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("executor builders use the resolved executable path", () => {
+  const dir = tmp();
+  try {
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const name of ["claude", "codex"]) {
+      const executable = path.join(binDir, name);
+      fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.chmodSync(executable, 0o755);
+    }
+    const env = { PATH: binDir, HOME: dir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" };
+    const lastMsg = path.join(dir, "last.md");
+    const [claudeCmd] = jobs.buildCliCommand(
+      "claude",
+      "hello",
+      dir,
+      "workspace_write",
+      lastMsg,
+      null,
+      null,
+      true,
+      null,
+      env,
+    );
+    assert.equal(claudeCmd[0], path.join(binDir, "claude"));
+    const [codexCmd] = jobs.buildCliCommand(
+      "codex",
+      "hello",
+      dir,
+      "workspace_write",
+      lastMsg,
+      null,
+      null,
+      true,
+      null,
+      env,
+    );
+    assert.equal(codexCmd[0], path.join(binDir, "codex"));
   } finally {
     cleanup(dir);
   }

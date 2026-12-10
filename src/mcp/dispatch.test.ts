@@ -1,6 +1,7 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as dsh from "../jobs/dsh";
@@ -50,7 +51,7 @@ test("omitted executor dispatches dsh and resumes with dsh", async () => {
   fs.chmodSync(bin, 0o755);
   try {
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: bin, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       buildCliCommand: () => sleepCommand(0.02),
     });
     const first = manager.dispatchTask({ prompt: "default executor", cwd: projectDir });
@@ -81,7 +82,7 @@ test("default executor config selects claude when explicitly configured", async 
   try {
     writeFile(path.join(stateDir, "config.json"), JSON.stringify({ default_executor: "claude" }));
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: "" },
+      env: { PATH: binDir, HOME: binDir, GEMINIRON_DSH_BIN: "", GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       buildCliCommand: () => sleepCommand(0.02),
     });
     const job = manager.dispatchTask({ prompt: "configured executor", cwd: projectDir });
@@ -134,6 +135,7 @@ test("end-to-end dsh dispatch finalizes session, summary, and dsh executor", asy
       env: {
         PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter),
         HOME: binDir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
         GEMINIRON_DSH_BIN: bin,
       },
     });
@@ -180,7 +182,7 @@ test("dsh semantic failure is finalized as failed despite exit code 0", async ()
       )}\n`,
     );
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1", GEMINIRON_DSH_BIN: bin },
     });
     const job = manager.dispatchTask({ executor: "dsh", prompt: "fail", cwd: projectDir, taskTitle: "semantic fail" });
     const [polled] = await manager.waitOrPoll([job.job_id], 5);
@@ -210,7 +212,7 @@ test("dsh AUTO_REVIEW_DENIED is finalized as failed despite a completed final", 
       )}\n`,
     );
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1", GEMINIRON_DSH_BIN: bin },
     });
     const job = manager.dispatchTask({ executor: "dsh", prompt: "denied", cwd: projectDir, taskTitle: "review denied" });
     await manager.waitOrPoll([job.job_id], 5);
@@ -246,7 +248,7 @@ test("dsh finalizes completed when tool output merely contains AUTO_REVIEW_DENIE
       )}\n`,
     );
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1", GEMINIRON_DSH_BIN: bin },
     });
     const job = manager.dispatchTask({ executor: "dsh", prompt: "run tests", cwd: projectDir, taskTitle: "string in output" });
     const [polled] = await manager.waitOrPoll([job.job_id], 5);
@@ -277,7 +279,7 @@ test("dsh recovers from a failing tool result and finalizes completed", async ()
       )}\n`,
     );
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1", GEMINIRON_DSH_BIN: bin },
     });
     const job = manager.dispatchTask({ executor: "dsh", prompt: "recover", cwd: projectDir, taskTitle: "recovered" });
     await manager.waitOrPoll([job.job_id], 5);
@@ -319,7 +321,7 @@ test("completed job refreshes a diff cached while it was running", async () => {
     fs.chmodSync(bin, 0o755);
 
     const manager = new jobs.JobManager(stateDir, {
-      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: [binDir, "/bin", "/usr/bin"].join(path.delimiter), HOME: binDir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1", GEMINIRON_DSH_BIN: bin },
     });
     const job = manager.dispatchTask({
       executor: "dsh",
@@ -353,7 +355,115 @@ test("completed job refreshes a diff cached while it was running", async () => {
   }
 });
 
-test("strict missing dsh error is not silently replaced by another executor", () => {
+function writeFakeClaude(binDir: string): string {
+  const bin = path.join(binDir, "claude");
+  fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.chmodSync(bin, 0o755);
+  return bin;
+}
+
+test("omitted executor falls back from dsh to claude when dsh is missing", async () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    writeFakeClaude(binDir);
+    const manager = new jobs.JobManager(stateDir, {
+      env: {
+        PATH: binDir,
+        HOME: binDir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
+        GEMINIRON_DSH_BIN: path.join(binDir, "missing-dsh"),
+      },
+    });
+    const job = manager.dispatchTask({ prompt: "fallback", cwd: projectDir });
+    assert.equal(job.executor, "claude");
+    assert.equal(job.executor_requested, "dsh");
+    assert.deepEqual(job.executor_fallback, { requested: "dsh", selected: "claude" });
+    const meta = manager.loadMeta(job.job_id);
+    assert.equal(meta.executor, "claude");
+    assert.equal(meta.executor_requested, "dsh");
+    assert.deepEqual(meta.executor_fallback, { requested: "dsh", selected: "claude" });
+    await manager.waitOrPoll([job.job_id], 5);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("explicit executor is never silently replaced by a fallback", () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    writeFakeClaude(binDir);
+    const manager = new jobs.JobManager(stateDir, {
+      env: {
+        PATH: binDir,
+        HOME: binDir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
+        GEMINIRON_DSH_BIN: path.join(binDir, "missing-dsh"),
+      },
+    });
+    assert.throws(
+      () => manager.dispatchTask({ executor: "dsh", prompt: "x", cwd: projectDir }),
+      /`dsh` CLI was not found on PATH/,
+    );
+    assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("an env-pinned default executor fails instead of falling back", () => {
+  const stateDir = tmp();
+  const projectDir = tmp();
+  const binDir = tmp();
+  try {
+    writeFakeClaude(binDir);
+    const manager = new jobs.JobManager(stateDir, {
+      env: {
+        PATH: binDir,
+        HOME: binDir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
+        GEMINIRON_DEFAULT_EXECUTOR: "dsh",
+        GEMINIRON_DSH_BIN: path.join(binDir, "missing-dsh"),
+      },
+    });
+    assert.throws(
+      () => manager.dispatchTask({ prompt: "x", cwd: projectDir }),
+      /`dsh` CLI was not found on PATH/,
+    );
+    assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
+  } finally {
+    cleanup(stateDir, projectDir, binDir);
+  }
+});
+
+test("failed worktree creation leaves no empty job directory", () => {
+  const stateDir = tmp();
+  const repo = tmp();
+  try {
+    spawnSync("git", ["init", "-q"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "first.txt"), "first\n", "utf8");
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => sleepCommand(0.02),
+    });
+    assert.throws(
+      () =>
+        manager.dispatchTask({
+          prompt: "needs a worktree",
+          cwd: repo,
+          useWorktree: true,
+        }),
+      /no commits yet|unborn HEAD/i,
+    );
+    assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
+  } finally {
+    cleanup(stateDir, repo);
+  }
+});
+
+test("omitted executor with no installed CLI lists every supported option", () => {
   const stateDir = tmp();
   const projectDir = tmp();
   const binDir = tmp();
@@ -362,12 +472,20 @@ test("strict missing dsh error is not silently replaced by another executor", ()
       env: {
         PATH: binDir,
         HOME: binDir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
         GEMINIRON_DSH_BIN: path.join(binDir, "missing-dsh"),
       },
     });
     assert.throws(
       () => manager.dispatchTask({ prompt: "x", cwd: projectDir }),
-      /DeepSeek Harness|`dsh` CLI was not found/,
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        assert.match(message, /none of the supported executor CLIs/i);
+        assert.match(message, /`dsh`/);
+        assert.match(message, /`claude`/);
+        assert.match(message, /`codex`/);
+        return true;
+      },
     );
     assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
   } finally {

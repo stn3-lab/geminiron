@@ -5,6 +5,7 @@
 // writes, and process-group termination.
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -94,6 +95,23 @@ export function safeRealpath(targetPath: string): string {
       current = parent;
     }
   }
+}
+
+/**
+ * Expand a leading `~` using the OS home directory.
+ *
+ * Both `~/...` and `~\...` are supported so Windows-style configured paths work
+ * unchanged. `os.homedir()` is used instead of `process.env.HOME` because HOME
+ * is frequently unset on Windows while USERPROFILE is always available.
+ */
+export function expandHomePath(input: string, homeDir: string = os.homedir()): string {
+  if (input === "~") {
+    return homeDir;
+  }
+  if (input.startsWith("~/") || input.startsWith("~\\")) {
+    return path.join(homeDir, input.slice(2));
+  }
+  return input;
 }
 
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
@@ -289,7 +307,7 @@ export function atomicWriteText(filePath: string, content: string): void {
   );
   try {
     fs.writeFileSync(tempPath, content, "utf8");
-    fs.renameSync(tempPath, filePath);
+    renameWithRetry(tempPath, filePath);
   } catch (error) {
     try {
       fs.unlinkSync(tempPath);
@@ -385,6 +403,205 @@ export function shlexSplit(input: string): string[] {
   }
   flush();
   return tokens;
+}
+
+/** A fully resolved child-process invocation. */
+export interface SpawnCommand {
+  command: string;
+  args: string[];
+  shell: false;
+  windowsVerbatimArguments?: boolean;
+}
+
+const WINDOWS_CMD_META_RE = /([()\][%!^"`<>&|;, *?])/g;
+const NPM_SHIM_JS_RE = /%[~]?dp0%?[\\/]+([^"'\r\n]+?\.(?:js|mjs|cjs))(?=["'\s]|$)/i;
+const NODE_SHIM_INVOCATION_RE =
+  /(?:^|[\s&|(])@?(?:"(?:[^"]*[\\/])?node(?:\.exe)?"|"%_prog%"|node(?:\.exe)?|%_prog%)(?=\s|$)/i;
+const NON_INVOCATION_SHIM_LINE_RE = /^\s*(?:@?set\b|echo\b|rem\b|::|goto\b)/i;
+// Markers emitted by npm, yarn, pnpm, and corepack Windows shims. Without one
+// of these, a batch file that happens to invoke node is a custom wrapper, not
+// a package-manager shim, and must not be unwrapped.
+const PACKAGE_MANAGER_SHIM_RE =
+  /(?:%_prog%|IF\s+EXIST\s+"%[~]?dp0%?[\\/][^"]*node\.exe"|PATHEXT\s*=\s*%PATHEXT:[^%\r\n]*\.JS)/i;
+const MAX_SHIM_BYTES = 256 * 1024;
+
+/**
+ * Quote the batch wrapper path for the `cmd.exe /c` fallback.
+ *
+ * Spaces must be protected by quotes, not caret escapes: cmd treats a caret
+ * before a space as an escaped literal space and then fails to find
+ * `C:\Program^ Files\...`. `/s` strips the outer pair of quotes, leaving the
+ * executable token quoted exactly as Windows expects.
+ */
+function quoteWindowsExecutable(value: string): string {
+  if (/["\r\n]/.test(value)) {
+    throw new Error(
+      `Refusing to invoke a batch file with quotes or line breaks in its path: ${JSON.stringify(value)}`,
+    );
+  }
+  // Percent expansion still applies inside double quotes; a caret neutralizes
+  // it without touching the path's spaces.
+  return `"${value.replace(/%/g, "^%")}"`;
+}
+
+/**
+ * Quote one argument for `CommandLineToArgvW` and then escape the characters
+ * that `cmd.exe` would otherwise interpret as redirection, chaining, or
+ * expansion. cmd re-parses the completed line, hence the second escape pass.
+ */
+function escapeWindowsCmdArgument(value: string): string {
+  let escaped = String(value)
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\*)$/, "$1$1");
+  escaped = `"${escaped}"`;
+  escaped = escaped.replace(WINDOWS_CMD_META_RE, "^$1");
+  escaped = escaped.replace(WINDOWS_CMD_META_RE, "^$1");
+  return escaped;
+}
+
+function resolveNpmShimScript(shimPath: string, content: string): string | null {
+  if (!PACKAGE_MANAGER_SHIM_RE.test(content)) {
+    return null;
+  }
+  for (const line of content.split(/\r?\n/)) {
+    // A genuine package-manager shim forwards its arguments with `%*` from a
+    // node (or `%_prog%`) invocation. SET/ECHO/REM lines merely mentioning a
+    // JS file, and custom wrappers using their own commands, are not shims.
+    if (!line.includes("%*") || NON_INVOCATION_SHIM_LINE_RE.test(line)) {
+      continue;
+    }
+    const match = NPM_SHIM_JS_RE.exec(line);
+    if (!match) {
+      continue;
+    }
+    if (!NODE_SHIM_INVOCATION_RE.test(line.slice(0, match.index))) {
+      continue;
+    }
+    const relative = match[1].replace(/[\\/]+/g, path.sep);
+    const resolved = path.resolve(path.dirname(shimPath), relative);
+    try {
+      if (fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch {
+      // Try the next candidate: some shims reference optional entrypoints.
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve how to spawn a command without ever passing `shell: true`.
+ *
+ * On Windows, `.cmd`/`.bat` files cannot be spawned directly with
+ * `shell: false`. Standard npm/yarn/pnpm shims are unwrapped to the Node script
+ * they reference and run with `process.execPath`, which avoids `cmd.exe`
+ * injection, command-line length limits, and multiline prompt corruption. Any
+ * other batch wrapper is invoked through `cmd.exe` with strict metacharacter
+ * escaping. POSIX and Windows `.exe`/`.com` executables are spawned directly.
+ */
+export function resolveSpawnCommand(
+  command: string,
+  args: string[] = [],
+  platform: NodeJS.Platform = process.platform,
+): SpawnCommand {
+  if (platform !== "win32") {
+    return { command, args: [...args], shell: false };
+  }
+
+  const extension = path.win32.extname(command).toLowerCase();
+  if (extension === ".cmd" || extension === ".bat") {
+    let content = "";
+    try {
+      const stat = fs.statSync(command);
+      if (stat.isFile() && stat.size > 0 && stat.size <= MAX_SHIM_BYTES) {
+        content = fs.readFileSync(command, "utf8");
+      }
+    } catch {
+      content = "";
+    }
+    const script = content ? resolveNpmShimScript(command, content) : null;
+    if (script !== null) {
+      return {
+        command: process.execPath,
+        args: [script, ...args],
+        shell: false,
+      };
+    }
+
+    for (const arg of args) {
+      if (/[\r\n]/.test(arg)) {
+        throw new Error(
+          `Refusing to pass a newline-containing argument to cmd.exe for ${command}: ` +
+            "the batch wrapper is not an unwrappable npm/yarn/pnpm JS shim, and cmd.exe " +
+            "terminates its /c command at raw CR/LF even inside quotes.",
+        );
+      }
+    }
+    const commandLine = [
+      quoteWindowsExecutable(command),
+      ...args.map(escapeWindowsCmdArgument),
+    ].join(" ");
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return { command, args: [...args], shell: false };
+}
+
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY"]);
+
+function isTransientFsError(error: unknown): boolean {
+  return TRANSIENT_FS_CODES.has((error as NodeJS.ErrnoException)?.code ?? "");
+}
+
+export interface FsRetryOptions {
+  retries?: number;
+  delayMs?: number;
+}
+
+/** Remove a file or directory, retrying transient Windows sharing violations. */
+export function rmWithRetry(
+  target: string,
+  options: FsRetryOptions & { recursive?: boolean } = {},
+): void {
+  const retries = options.retries ?? 6;
+  const recursive = options.recursive ?? true;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.rmSync(target, { recursive, force: true, maxRetries: 0 });
+      return;
+    } catch (error) {
+      if (!isTransientFsError(error) || attempt >= retries) {
+        throw error;
+      }
+      sleepSync((options.delayMs ?? 50) * (attempt + 1));
+    }
+  }
+}
+
+/** Rename a file or directory, retrying transient Windows sharing violations. */
+export function renameWithRetry(
+  from: string,
+  to: string,
+  options: FsRetryOptions = {},
+): void {
+  const retries = options.retries ?? 6;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!isTransientFsError(error) || attempt >= retries) {
+        throw error;
+      }
+      sleepSync((options.delayMs ?? 50) * (attempt + 1));
+    }
+  }
 }
 
 /** `process.kill(pid, 0)`, treating EPERM as alive and ESRCH as dead. */

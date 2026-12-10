@@ -8,6 +8,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
+import {
+  executableEnvValue,
+  findExecutableInPath,
+  isExecutableFile,
+} from "../shared/executable";
 import { safeRealpath } from "../shared/utils";
 
 type Dict = Record<string, any>;
@@ -30,49 +35,13 @@ function trimmedEnv(
   return trimmed || null;
 }
 
-function isExecutableFile(filePath: string): boolean {
-  try {
-    if (!fs.statSync(filePath).isFile()) {
-      return false;
-    }
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function executableNames(command: string, platform: NodeJS.Platform): string[] {
-  if (platform !== "win32") {
-    return [command];
-  }
-  return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
-}
-
 function findOnPath(
   command: string,
   env: Record<string, string | undefined>,
   platform: NodeJS.Platform,
+  homeDir: string,
 ): string | null {
-  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
-  if (!pathValue) {
-    return null;
-  }
-  const pathApi = platform === "win32" ? path.win32 : path.posix;
-  const delimiter = platform === "win32" ? ";" : ":";
-  for (const rawDir of pathValue.split(delimiter)) {
-    const dir = rawDir.trim();
-    if (!dir) {
-      continue;
-    }
-    for (const name of executableNames(command, platform)) {
-      const candidate = pathApi.join(dir, name);
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
+  return findExecutableInPath(command, env, { platform, homeDir });
 }
 
 /** Fallback locations used by the macOS DeepSeek Harness app bundle. */
@@ -103,23 +72,23 @@ export function resolveDshBin(options: DshResolveOptions = {}): string | null {
   const env = options.env ?? (process.env as Record<string, string | undefined>);
   const platform = options.platform ?? process.platform;
   const homeDir =
-    options.homeDir ?? env.HOME ?? env.USERPROFILE ?? os.homedir();
+    options.homeDir || executableEnvValue(env, "HOME", "USERPROFILE") || os.homedir();
 
   for (const key of ["GEMINIRON_DSH_BIN", "DSH_BIN"]) {
     const override = trimmedEnv(env, key);
     if (override) {
-      return isExecutableFile(override) ? override : null;
+      return isExecutableFile(override, platform) ? override : null;
     }
   }
 
-  const onPath = findOnPath("dsh", env, platform);
+  const onPath = findOnPath("dsh", env, platform, homeDir);
   if (onPath) {
     return onPath;
   }
 
   if (platform === "darwin") {
     for (const candidate of dshBundleCandidates(homeDir)) {
-      if (isExecutableFile(candidate)) {
+      if (isExecutableFile(candidate, platform)) {
         return candidate;
       }
     }
@@ -237,6 +206,7 @@ export function resolveGitCommonDir(cwd: string): string | null {
       cwd: effective,
       encoding: "utf8",
       timeout: 10_000,
+      windowsHide: true,
     });
   } catch {
     return null;
@@ -258,6 +228,7 @@ export function resolveGitCommonDir(cwd: string): string | null {
       cwd: effective,
       encoding: "utf8",
       timeout: 10_000,
+      windowsHide: true,
     });
     if (top.status === 0) {
       topLevel = physicalPath(String(top.stdout ?? "").trim());

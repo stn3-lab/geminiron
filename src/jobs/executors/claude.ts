@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 
 import * as stream_parser from "../../telemetry/stream_parser";
-import type { EnvironmentCapabilities } from "../capabilities";
+import { findExecutable, type EnvironmentCapabilities } from "../capabilities";
 import { isDict } from "../helpers";
 import type {
   ExecutorAdapter,
@@ -18,7 +18,9 @@ function buildCommand(
   const effectivePrompt = options.prompt.startsWith("-")
     ? `Task:\n${options.prompt}`
     : options.prompt;
-  const cmd = ["claude", "-p", effectivePrompt, "--output-format", "stream-json", "--verbose"];
+  const executable =
+    findExecutable("claude", options.env ?? process.env) || "claude";
+  const cmd = [executable, "-p", effectivePrompt, "--output-format", "stream-json", "--verbose"];
   if (resumeSessionId) {
     cmd.push("--resume", resumeSessionId);
   }

@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { safeRealpath } from "../shared/utils";
+import { rmWithRetry, safeRealpath } from "../shared/utils";
 
 export interface GitResult {
   returncode: number;
@@ -30,6 +30,7 @@ function runGit(
     timeout,
     maxBuffer: 64 * 1024 * 1024,
     env: env ?? process.env,
+    windowsHide: true,
   });
   return {
     returncode: result.status ?? 1,
@@ -64,6 +65,11 @@ export function isGitRepo(cwd: string): boolean {
   return getRepoRoot(cwd) !== null;
 }
 
+/** True when the repository already has at least one commit (HEAD is born). */
+export function hasCommit(repoRoot: string): boolean {
+  return runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]).returncode === 0;
+}
+
 function relativeInside(base: string, target: string): string | null {
   const rel = path.relative(base, target);
   if (rel === "") {
@@ -92,6 +98,13 @@ export function createWorktree(
   const repoRoot = getRepoRoot(cwd);
   if (repoRoot === null) {
     throw new Error(`Cannot create worktree: ${cwd} is not inside a Git repository.`);
+  }
+
+  if (!hasCommit(repoRoot)) {
+    throw new Error(
+      `Cannot create a Git worktree because ${repoRoot} has no commits yet (unborn HEAD). ` +
+        "Make an initial commit first, or dispatch with use_worktree: false.",
+    );
   }
 
   const resolvedCwd = safeRealpath(cwd);
@@ -275,6 +288,18 @@ function collectChangedFileStats(repoRoot: string): ChangedFileStat[] {
   return [...stats.values()].sort((left, right) => left.path.localeCompare(right.path));
 }
 
+/** Minimal diffstat text for repos whose HEAD has no commit to diff against. */
+function syntheticDiffStat(stats: ChangedFileStat[]): string {
+  return stats
+    .map((stat) => {
+      const total = stat.additions + stat.deletions;
+      const additions = "+".repeat(Math.min(stat.additions, 16));
+      const deletions = "-".repeat(Math.min(stat.deletions, 16));
+      return ` ${stat.path} | ${total} ${additions}${deletions}`.trimEnd();
+    })
+    .join("\n");
+}
+
 function cloneDiffSummary(value: DiffSummary): DiffSummary {
   return {
     ...value,
@@ -303,18 +328,29 @@ export function getDiffSummary(
 
   const statusRes = runGit(repoRoot, ["status", "--short"]);
   const changedFiles = splitLines(statusRes.stdout).filter((line) => line.trim() !== "");
-  let statRes = runGit(repoRoot, ["diff", "HEAD", "--stat"]);
-  let diffStat = statRes.stdout.trim();
-  if (!diffStat) {
-    statRes = runGit(repoRoot, ["diff", "--stat"]);
-    diffStat = statRes.stdout.trim();
+  const headBorn = hasCommit(repoRoot);
+  let diffStat = "";
+  if (headBorn) {
+    diffStat = runGit(repoRoot, ["diff", "HEAD", "--stat"]).stdout.trim();
+    if (!diffStat) {
+      diffStat = runGit(repoRoot, ["diff", "--stat"]).stdout.trim();
+    }
+  } else {
+    // Unborn HEAD: `git diff HEAD` fails, so staged content is the only
+    // committed-relative view. Untracked files are added by the stats below.
+    diffStat = runGit(repoRoot, ["diff", "--cached", "--stat"]).stdout.trim();
+  }
+
+  const changedFileStats = collectChangedFileStats(repoRoot);
+  if (!diffStat && changedFileStats.length > 0) {
+    diffStat = syntheticDiffStat(changedFileStats);
   }
 
   const result: DiffSummary = {
     is_git_repo: true,
     changed_files: changedFiles.slice(0, 80),
     changed_files_total: changedFiles.length,
-    changed_file_stats: collectChangedFileStats(repoRoot),
+    changed_file_stats: changedFileStats,
     diff_stat: diffStat,
   };
 
@@ -329,7 +365,9 @@ export function getDiffSummary(
   }
 
   if (includeDiff) {
-    let patchText = runGit(repoRoot, ["diff", "HEAD"]).stdout;
+    let patchText = headBorn
+      ? runGit(repoRoot, ["diff", "HEAD"]).stdout
+      : runGit(repoRoot, ["diff", "--cached"]).stdout;
     if (!patchText) {
       patchText = runGit(repoRoot, ["diff"]).stdout;
     }
@@ -637,6 +675,7 @@ export function applyWorktreeToRepo(worktreeRoot: string, targetRepoRoot: string
         cwd: worktreeRoot,
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
       },
     );
     patchBytes = (patchRes.stdout as Buffer | null) ?? Buffer.alloc(0);
@@ -655,6 +694,7 @@ export function applyWorktreeToRepo(worktreeRoot: string, targetRepoRoot: string
     input: patchBytes,
     timeout: 30_000,
     maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
   });
   if ((checkRes.status ?? 1) !== 0) {
     const err = Buffer.isBuffer(checkRes.stderr)
@@ -672,6 +712,7 @@ export function applyWorktreeToRepo(worktreeRoot: string, targetRepoRoot: string
     input: patchBytes,
     timeout: 30_000,
     maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
   });
   if ((applyRes.status ?? 1) !== 0) {
     const err = Buffer.isBuffer(applyRes.stderr)
@@ -694,31 +735,75 @@ export interface RemoveWorktreeResult {
   messages: string[];
 }
 
-/** Force-remove a Git worktree and its temporary local branch. */
+/**
+ * Force-remove a Git worktree and its temporary local branch.
+ *
+ * `cleaned` is only true when every requested step actually succeeded. A
+ * failed `git worktree remove` falls back to a retrying directory removal
+ * (Windows antivirus/file sharing can hold a handle briefly) followed by
+ * `git worktree prune`; any remaining failure is reported verbatim.
+ */
 export function removeWorktree(
   repoRoot: string,
   worktreeRoot: string,
   branchName: string | null = null,
 ): RemoveWorktreeResult {
   const messages: string[] = [];
+  let failed = false;
+
   if (fs.existsSync(worktreeRoot)) {
     const res = runGit(repoRoot, ["worktree", "remove", "--force", worktreeRoot]);
     if (res.returncode === 0) {
       messages.push(`Removed worktree ${worktreeRoot}`);
     } else {
-      messages.push(`Worktree remove warning: ${res.stderr.trim()}`);
+      const detail = (res.stderr.trim() || res.stdout.trim() || "unknown error");
+      failed = true;
+      messages.push(`Worktree remove failed: ${detail}`);
+      try {
+        rmWithRetry(worktreeRoot);
+        if (fs.existsSync(worktreeRoot)) {
+          failed = true;
+          messages.push(`Worktree directory still exists after removal: ${worktreeRoot}`);
+        } else {
+          const prune = runGit(repoRoot, ["worktree", "prune"]);
+          if (prune.returncode === 0) {
+            messages.push("Removed worktree directory directly and pruned metadata.");
+          } else {
+            failed = true;
+            messages.push(`Worktree prune failed: ${prune.stderr.trim() || "unknown error"}`);
+          }
+        }
+      } catch (error) {
+        failed = true;
+        messages.push(
+          `Worktree directory removal failed: ${(error as Error)?.message ?? String(error)}`,
+        );
+      }
     }
   } else {
-    runGit(repoRoot, ["worktree", "prune"]);
-    messages.push("Worktree already absent; pruned metadata.");
+    const prune = runGit(repoRoot, ["worktree", "prune"]);
+    if (prune.returncode === 0) {
+      messages.push("Worktree already absent; pruned metadata.");
+    } else {
+      failed = true;
+      messages.push(`Worktree prune failed: ${prune.stderr.trim() || "unknown error"}`);
+    }
   }
 
   if (branchName) {
     const bres = runGit(repoRoot, ["branch", "-D", branchName]);
     if (bres.returncode === 0) {
       messages.push(`Deleted branch ${branchName}`);
+    } else {
+      failed = true;
+      messages.push(
+        `Branch delete failed for ${branchName}: ${bres.stderr.trim() || bres.stdout.trim() || "unknown error"}`,
+      );
     }
   }
 
-  return { cleaned: true, messages };
+  return {
+    cleaned: !failed && !fs.existsSync(worktreeRoot),
+    messages,
+  };
 }

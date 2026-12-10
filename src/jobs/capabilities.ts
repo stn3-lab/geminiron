@@ -10,11 +10,16 @@
 // missing/broken executable never fails the whole probe.
 
 import { spawn, spawnSync } from "node:child_process";
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import { resolveStateDir } from "../shared/constants";
+import {
+  executableEnvValue,
+  findExecutableInPath,
+  isExecutableFile,
+} from "../shared/executable";
+import { resolveSpawnCommand, terminateProcessGroup } from "../shared/utils";
 import { resolveDshBin } from "./dsh";
 import {
   EXECUTOR_NAMES,
@@ -63,63 +68,18 @@ const DEFAULT_CACHE_TTL_MS = 30_000;
 const VERSION_PROBE_TIMEOUT_MS = 2_000;
 const defaultCache = new Map<string, { at: number; value: EnvironmentCapabilities }>();
 
-function envValue(env: Record<string, string | undefined>, ...keys: string[]): string {
-  for (const key of keys) {
-    const value = env[key];
-    if (typeof value === "string" && value) {
-      return value;
-    }
-  }
-  return "";
-}
-
 function homeDirFor(env: Record<string, string | undefined>, platform: NodeJS.Platform): string {
-  return envValue(env, "HOME", "USERPROFILE") || os.homedir();
+  return executableEnvValue(env, "HOME", "USERPROFILE") || os.homedir();
 }
 
-function isExecutableFile(filePath: string): boolean {
-  try {
-    if (!fs.statSync(filePath).isFile()) {
-      return false;
-    }
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function executableNames(command: string, platform: NodeJS.Platform): string[] {
-  if (platform !== "win32") {
-    return [command];
-  }
-  return [command, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
-}
-
+/** Find an executable by name using path.delimiter, PATHEXT, and GUI fallbacks. */
 export function findExecutable(
   command: string,
   env: Record<string, string | undefined>,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
-  const pathValue = envValue(env, "PATH", "Path", "path");
-  if (!pathValue) {
-    return null;
-  }
-  const pathApi = platform === "win32" ? path.win32 : path.posix;
-  const delimiter = platform === "win32" ? ";" : ":";
-  for (const rawDir of pathValue.split(delimiter)) {
-    const dir = rawDir.trim();
-    if (!dir) {
-      continue;
-    }
-    for (const name of executableNames(command, platform)) {
-      const candidate = pathApi.join(dir, name);
-      if (isExecutableFile(candidate)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
+  const homeDir = homeDirFor(env, platform);
+  return findExecutableInPath(command, env, { platform, homeDir });
 }
 
 function hasAgentapi(
@@ -129,8 +89,8 @@ function hasAgentapi(
 ): boolean {
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   const bundled = pathApi.join(homeDir, ".gemini", "antigravity", "bin");
-  for (const name of executableNames("agentapi", platform)) {
-    if (isExecutableFile(pathApi.join(bundled, name))) {
+  for (const name of ["agentapi", "agentapi.exe", "agentapi.cmd"]) {
+    if (isExecutableFile(pathApi.join(bundled, name), platform)) {
       return true;
     }
   }
@@ -164,10 +124,14 @@ function probeVersionSync(
   env: Record<string, string | undefined>,
 ): { ok: boolean; version: string | null } {
   try {
-    const result = spawnSync(bin, ["--version"], {
+    const invocation = resolveSpawnCommand(bin, ["--version"]);
+    const result = spawnSync(invocation.command, invocation.args, {
       env: env as NodeJS.ProcessEnv,
       encoding: "utf8",
       timeout: VERSION_PROBE_TIMEOUT_MS,
+      windowsHide: true,
+      shell: false,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
     return {
       ok: result.status === 0,
@@ -199,22 +163,24 @@ function probeVersionAsync(
     };
     let child;
     try {
-      child = spawn(bin, ["--version"], {
+      const invocation = resolveSpawnCommand(bin, ["--version"]);
+      child = spawn(invocation.command, invocation.args, {
         env: env as NodeJS.ProcessEnv,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        detached: process.platform !== "win32",
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
     } catch {
       resolve({ ok: false, version: null });
       return;
     }
     timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // best effort
-      }
       finish(false);
+      if (child.pid) {
+        void terminateProcessGroup(child.pid);
+      }
     }, VERSION_PROBE_TIMEOUT_MS);
     child.stdout?.on("data", (chunk) => {
       if (stdout.length < 4_000) {
@@ -282,10 +248,10 @@ function cacheKey(
   homeDir: string,
   defaultExecutor: ExecutorName,
 ): string {
-  const pathValue = envValue(env, "PATH", "Path", "path");
+  const pathValue = executableEnvValue(env, "PATH", "Path", "path");
   const overrides = [
-    envValue(env, "GEMINIRON_DSH_BIN"),
-    envValue(env, "DSH_BIN"),
+    executableEnvValue(env, "GEMINIRON_DSH_BIN"),
+    executableEnvValue(env, "DSH_BIN"),
   ].join("\u0000");
   return `${platform}\u0000${homeDir}\u0000${pathValue}\u0000${overrides}\u0000${defaultExecutor}`;
 }
@@ -357,9 +323,10 @@ export function probeEnvironmentCapabilities(
         };
       }
       const probe = probeVersionSync(spec.path, env);
-      // `dsh` requires a successful `--version` (stale overrides are common);
-      // claude/codex only need an executable on PATH.
-      const available = spec.name === "dsh" ? probe.ok : true;
+      // A file that exists but cannot answer `--version` is a broken/stale
+      // shim, not a usable executor: marking it available would prevent the
+      // smart default from falling through to a working CLI.
+      const available = probe.ok;
       return {
         name: spec.name,
         available,
@@ -405,7 +372,7 @@ export async function probeEnvironmentCapabilitiesAsync(
       const probe = await probeVersionAsync(spec.path, env);
       return {
         name: spec.name,
-        available: spec.name === "dsh" ? probe.ok : true,
+        available: probe.ok,
         path: spec.path,
         version: probe.version,
         is_default: spec.name === defaultExecutor,

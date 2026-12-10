@@ -11,7 +11,11 @@ import * as git_ops from "./git_ops";
 import { inferOutcomeFromLog, logQuietSec } from "../telemetry/outcome";
 import * as telemetry from "../telemetry/telemetry";
 import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
-import { isPidAlive, terminateProcessGroup as terminatePidGroup } from "../shared/utils";
+import {
+  isPidAlive,
+  resolveSpawnCommand,
+  terminateProcessGroup as terminatePidGroup,
+} from "../shared/utils";
 import {
   IDLE_POLL_INTERVAL_SEC,
   LOOP_CHECK_INTERVAL_SEC,
@@ -201,11 +205,15 @@ export async function spawnWorker(
       let settled = false;
       let childProcess: ChildProcess;
       try {
-        childProcess = spawn(cmd[0], cmd.slice(1), {
+        const invocation = resolveSpawnCommand(cmd[0], cmd.slice(1));
+        childProcess = spawn(invocation.command, invocation.args, {
           cwd: effectiveCwd,
           env: spawnEnv,
           stdio: [stdinText !== null ? "pipe" : "ignore", outFd, errFd],
-          detached: true,
+          detached: process.platform !== "win32",
+          windowsHide: true,
+          shell: false,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
         });
       } catch (error) {
         resolve({ ok: false, error: error as NodeJS.ErrnoException });

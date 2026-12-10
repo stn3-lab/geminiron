@@ -35,6 +35,7 @@ import {
   type ResumeTaskOptions,
   type WorkspaceBaseline,
 } from "./types";
+import { EXECUTOR_NAMES, defaultExecutorPinnedByEnv } from "../shared/settings";
 import {
   expandUser,
   inferMode,
@@ -47,7 +48,24 @@ import {
 } from "./helpers";
 import { saveActiveContext } from "./store";
 import { createDoneEvent, spawnWorker } from "./runner";
-import { getExecutorAdapter, missingExecutorMessage } from "./executors/registry";
+import {
+  getExecutorAdapter,
+  missingAnyExecutorsMessage,
+  missingExecutorMessage,
+} from "./executors/registry";
+
+/** Executors whose adapter reports them as installed in this environment. */
+function availableExecutors(host: JobManagerHost): Set<string> {
+  const capabilities = host.capabilities();
+  const available = new Set<string>();
+  for (const name of EXECUTOR_NAMES) {
+    const adapter = getExecutorAdapter(name);
+    if (adapter !== null && adapter.isAvailable(capabilities)) {
+      available.add(name);
+    }
+  }
+  return available;
+}
 
 /** Normalize both supported `dispatchTask` call shapes. */
 export function dispatchTaskWithArgs(
@@ -69,13 +87,31 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     typeof opts.executor === "string" && opts.executor.trim()
       ? opts.executor.trim().toLowerCase()
       : undefined;
-  const executor =
+  if (requestedExecutor !== undefined && !EXECUTOR_SET.has(requestedExecutor)) {
+    throw new Error(
+      `Invalid executor '${requestedExecutor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`,
+    );
+  }
+  let executor =
     requestedExecutor ?? resolveDefaultExecutor(host.pluginRoot, host.stateDir, host.env);
+  let executorFallback: { requested: string; selected: string } | null = null;
+  const available = host.usesDefaultCliBuilder ? availableExecutors(host) : null;
+  if (requestedExecutor === undefined && available !== null && !available.has(executor)) {
+    // An explicit GEMINIRON_DEFAULT_EXECUTOR pin must fail instead of silently
+    // running a different CLI; an unpinned configured default may fall back.
+    if (defaultExecutorPinnedByEnv(host.env)) {
+      throw new Error(missingExecutorMessage(executor));
+    }
+    const fallback = EXECUTOR_NAMES.find((name) => available.has(name));
+    if (fallback === undefined) {
+      throw new Error(missingAnyExecutorsMessage());
+    }
+    executorFallback = { requested: executor, selected: fallback };
+    executor = fallback;
+  }
+  const executorRequested = executorFallback?.requested ?? executor;
   const prompt = opts.prompt;
   const role = opts.role ?? "implementer";
-  if (!EXECUTOR_SET.has(executor)) {
-    throw new Error(`Invalid executor '${executor}'. Expected one of ${JSON.stringify(VALID_EXECUTORS)}.`);
-  }
   if (!ROLE_SET.has(role)) {
     throw new Error(`Invalid role '${role}'. Expected one of ${JSON.stringify(VALID_ROLES)}.`);
   }
@@ -105,11 +141,7 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
   const projectName = opts.projectName ?? opts.project_name ?? null;
 
   const baseCwd = validateCwd(opts.cwd);
-  const adapter = getExecutorAdapter(executor);
-  if (
-    host.usesDefaultCliBuilder &&
-    !(adapter !== null && adapter.isAvailable(host.capabilities()))
-  ) {
+  if (available !== null && !available.has(executor)) {
     throw new Error(missingExecutorMessage(executor));
   }
   const stamp = new Date(host.clock() * 1000);
@@ -118,9 +150,6 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     String(stamp.getMinutes()).padStart(2, "0") +
     String(stamp.getSeconds()).padStart(2, "0");
   const jobId = `${executor}-${hhmmss}-${randomBytes(3).toString("hex")}`;
-  const jobDir = path.join(host.jobsDir, jobId);
-  fs.mkdirSync(jobDir, { recursive: true });
-
   let worktreeInfo: Dict | null = null;
   let effectiveCwd = baseCwd;
   if (useWorktree && !resumeSessionId) {
@@ -129,6 +158,11 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     worktreeInfo = git_ops.createWorktree(baseCwd, wtRoot, branchName) as Dict;
     effectiveCwd = String(worktreeInfo.effective_cwd);
   }
+
+  // Create the job directory only after worktree preparation succeeds so a
+  // failed dispatch cannot leave an empty `jobs/<id>` behind.
+  const jobDir = path.join(host.jobsDir, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
 
   let resolvedRoot: string;
   let resolvedName: string;
@@ -200,6 +234,8 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     depends_on: normalizedDependsOn,
     assignment_reason: assignmentReason,
     executor,
+    executor_requested: executorRequested,
+    executor_fallback: executorFallback,
     role,
     mode: resolvedMode,
     project_root: resolvedRoot,
@@ -266,6 +302,8 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
     job_id: jobId,
     status: "running",
     executor,
+    executor_requested: executorRequested,
+    executor_fallback: executorFallback,
     role,
     mode: resolvedMode,
     effective_cwd: effectiveCwd,

@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { safeRealpath } from "./utils";
+import { expandHomePath, safeRealpath } from "./utils";
 
 export const PACKAGE_ID = "com.stn3.geminiron";
 export const PLUGIN_ID = "geminiron";
@@ -104,10 +104,7 @@ export function resolveStateDir(env: Record<string, string | undefined> = proces
   for (const key of ["PLUGIN_DATA", "GEMINIRON_STATE_DIR"]) {
     const value = env[key];
     if (value && !value.includes("${")) {
-      const expanded = value.startsWith("~")
-        ? path.join(os.homedir(), value.slice(1).replace(/^[/\\]/, ""))
-        : value;
-      return safeRealpath(path.resolve(expanded));
+      return safeRealpath(path.resolve(expandHomePath(value)));
     }
   }
   return canonicalDefaultStateDir();

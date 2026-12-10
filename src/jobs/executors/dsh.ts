@@ -28,10 +28,7 @@ function buildCommand(
   resumeSessionId: string | null,
 ): [string[], string | null] {
   const env = options.env ?? process.env;
-  const dshBin = dsh.resolveDshBin({ env });
-  if (!dshBin) {
-    throw new Error(missingDshMessage());
-  }
+  const dshBin = dsh.resolveDshBin({ env }) || "dsh";
   const profile = dsh.resolveDshProfile({ env });
   const cmd = [dshBin, "--profile", profile];
 

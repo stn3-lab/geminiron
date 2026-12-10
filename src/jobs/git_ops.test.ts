@@ -141,6 +141,83 @@ test("git_ops applies worktree changes (including untracked) back to the repo", 
   }
 });
 
+test("createWorktree rejects an unborn HEAD with an actionable error", () => {
+  const repo = tmpDir("geminiron-git-unborn-");
+  const worktreeParent = tmpDir("geminiron-wt-");
+  const worktreePath = path.join(worktreeParent, "wt");
+  try {
+    git(repo, ["init", "-q"]);
+    fs.writeFileSync(path.join(repo, "first.txt"), "first\n", "utf8");
+    assert.throws(
+      () => createWorktree(repo, worktreePath, "geminiron/unborn"),
+      /no commits yet|unborn HEAD/i,
+    );
+    assert.equal(fs.existsSync(worktreePath), false);
+  } finally {
+    cleanup(repo, worktreeParent);
+  }
+});
+
+test("getDiffSummary handles an unborn HEAD without reporting no changes", () => {
+  const repo = tmpDir("geminiron-git-unborn-");
+  try {
+    git(repo, ["init", "-q"]);
+    git(repo, ["config", "user.email", "tests@geminiron.local"]);
+    git(repo, ["config", "user.name", "GeminIron Tests"]);
+    fs.writeFileSync(path.join(repo, "hello.txt"), "hello\nworld\n", "utf8");
+
+    const untracked = getDiffSummary(repo, true);
+    assert.equal(untracked.is_git_repo, true);
+    assert.equal(untracked.changed_files_total, 1);
+    assert.ok(untracked.changed_files.some((line) => line.includes("hello.txt")));
+    assert.ok(untracked.diff_stat.length > 0);
+    assert.ok(untracked.changed_file_stats?.some((stat) => stat.path === "hello.txt"));
+
+    git(repo, ["add", "hello.txt"]);
+    const staged = getDiffSummary(repo, true);
+    assert.equal(staged.is_git_repo, true);
+    assert.ok(staged.changed_files.some((line) => line.includes("hello.txt")));
+    assert.match(staged.diff_stat, /hello\.txt/);
+    assert.ok(String(staged.diff).includes("+hello"));
+  } finally {
+    cleanup(repo);
+  }
+});
+
+test("removeWorktree reports branch cleanup failures honestly", () => {
+  const repo = initRepo();
+  const worktreeParent = tmpDir("geminiron-wt-");
+  const worktreePath = path.join(worktreeParent, "wt");
+  const branch = `geminiron/honest-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+  try {
+    const created = createWorktree(repo, worktreePath, branch);
+    const removed = removeWorktree(
+      created.repo_root,
+      created.worktree_root,
+      "geminiron/does-not-exist",
+    );
+    assert.equal(removed.cleaned, false);
+    assert.ok(removed.messages.some((message) => /Branch delete failed/.test(message)));
+    assert.equal(fs.existsSync(worktreePath), false);
+  } finally {
+    spawnSync("git", ["worktree", "prune"], { cwd: repo });
+    cleanup(repo, worktreeParent);
+  }
+});
+
+test("removeWorktree reports a failed git worktree removal", () => {
+  const repo = initRepo();
+  const plainDir = tmpDir("geminiron-not-a-worktree-");
+  try {
+    const removed = removeWorktree(repo, plainDir, null);
+    assert.equal(removed.cleaned, false);
+    assert.ok(removed.messages.some((message) => /Worktree remove failed/.test(message)));
+    assert.equal(fs.existsSync(plainDir), false);
+  } finally {
+    cleanup(repo, plainDir);
+  }
+});
+
 test("getDiffSummary reports non-repos", () => {
   const dir = tmpDir();
   try {

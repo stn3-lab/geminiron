@@ -33,7 +33,7 @@ import {
   IDLE_TIMEOUT_MIN_SEC,
   IDLE_TIMEOUT_MAX_SEC,
 } from "../telemetry/limits";
-import { parseIsoTimestamp, safeRealpath } from "../shared/utils";
+import { expandHomePath, parseIsoTimestamp, safeRealpath } from "../shared/utils";
 import {
   BLOCKED_ROOTS,
   IDLE_STATE_STALL_SEC,
@@ -57,13 +57,7 @@ export function delayMs(ms: number): Promise<void> {
 }
 
 export function expandUser(value: string): string {
-  if (value === "~") {
-    return os.homedir();
-  }
-  if (value.startsWith("~/")) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return value;
+  return expandHomePath(value, os.homedir());
 }
 
 /** Count Unicode code points rather than UTF-16 code units. */
@@ -268,6 +262,7 @@ function gitCommonRepoRoot(cwd: string): string | null {
       cwd,
       encoding: "utf8",
       timeout: 10_000,
+      windowsHide: true,
     });
   } catch {
     return null;

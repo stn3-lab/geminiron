@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { PLUGIN_ROOT } from "../shared/constants";
+import { expandHomePath } from "../shared/utils";
 
 type Dict = Record<string, any>;
 
@@ -64,7 +65,7 @@ function injectSurfaceMeta(html: string, surface: string): string {
 export function loadDashboardHtml(surface: string = "inline"): string {
   const override = process.env.GEMINIRON_DASHBOARD_HTML;
   const htmlPath = override
-    ? path.resolve(expandHome(override))
+    ? path.resolve(expandHomePath(override))
     : path.join(PLUGIN_ROOT, "dist", "ui", "dashboard.html");
   let html = DASHBOARD_FALLBACK_HTML;
   try {
@@ -75,16 +76,6 @@ export function loadDashboardHtml(surface: string = "inline"): string {
     // Missing/unreadable bundles fall back to the inline placeholder.
   }
   return injectSurfaceMeta(html, surface);
-}
-
-function expandHome(value: string): string {
-  if (value === "~") {
-    return process.env.HOME ?? value;
-  }
-  if (value.startsWith("~/")) {
-    return path.join(process.env.HOME ?? "~", value.slice(2));
-  }
-  return value;
 }
 
 /** Fresh resource declarations served by `resources/list`. */

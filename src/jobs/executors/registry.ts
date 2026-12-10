@@ -73,6 +73,18 @@ export function missingExecutorMessage(executor: string): string {
   return adapter.missingMessage();
 }
 
+/** Actionable error when none of the supported executor CLIs is installed. */
+export function missingAnyExecutorsMessage(): string {
+  return (
+    "Cannot start a job because none of the supported executor CLIs were found: " +
+    "`dsh` (DeepSeek Harness), `claude` (Claude Code), or `codex` (Codex). " +
+    "Install at least one of them and restart Antigravity: " +
+    "DeepSeek Harness (`dsh`, or set GEMINIRON_DSH_BIN / DSH_BIN), " +
+    "npm install -g @anthropic-ai/claude-code, or npm install -g @openai/codex. " +
+    "GeminIron's Context & Usage monitor and dashboard still work standalone without external CLIs."
+  );
+}
+
 /** Parse an executor log through its adapter. */
 export function extractExecutorResult(
   executor: string,

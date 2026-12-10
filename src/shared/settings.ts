@@ -323,6 +323,20 @@ export function resolveDefaultExecutor(
 }
 
 /**
+ * True when the user explicitly pinned a default executor through the
+ * environment. Auto-fallback to another installed CLI is disabled in that case
+ * so `GEMINIRON_DEFAULT_EXECUTOR` always means exactly what it says.
+ */
+export function defaultExecutorPinnedByEnv(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    typeof env.GEMINIRON_DEFAULT_EXECUTOR === "string" &&
+    env.GEMINIRON_DEFAULT_EXECUTOR.trim() !== ""
+  );
+}
+
+/**
  * Best-effort variant used by every read-only surface (cockpit, dashboard,
  * monitor, settings). A malformed env override is reported to stderr once and
  * ignored so the persisted/plugin/default choice still wins.

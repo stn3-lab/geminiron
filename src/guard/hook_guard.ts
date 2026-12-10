@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { shlexSplit } from "../shared/utils";
+import { expandHomePath, shlexSplit } from "../shared/utils";
 import { CONVERSATION_UUID_RE } from "../shared/conversation_id";
 import { conversationIdlePath, resolveStateDir } from "../shared/constants";
 import {
@@ -91,7 +91,7 @@ const LOG_PATH_RE =
 const BRAIN_RE = /\/\.gemini\/antigravity[^/]*\/brain\//;
 const SHELL_METACHARACTERS = [";", "&&", "||", "|", "`", "$(", "<", ">", "\n", "\r"];
 const PYTHON_EXECUTABLES = new Set(["python", "python3"]);
-const NODE_EXECUTABLES = new Set(["node", "agy-node"]);
+const NODE_EXECUTABLES = new Set(["node", "node.exe", "nodejs", "nodejs.exe", "agy-node", "agy-node.exe"]);
 
 function isDict(value: unknown): value is Dict {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -127,13 +127,7 @@ function firstPyTruthy(...values: unknown[]): unknown {
 }
 
 function expandUserString(value: string): string {
-  if (value === "~") {
-    return os.homedir();
-  }
-  if (value.startsWith("~/")) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return value;
+  return expandHomePath(value, os.homedir());
 }
 
 function deny(reason: string): Dict {
@@ -552,6 +546,21 @@ function normPath(value: unknown): string {
   return text.replace(/\\/g, "/");
 }
 
+/**
+ * Separator-normalized path key. Case is folded only on case-insensitive
+ * filesystems (Windows and the macOS default), so Linux artifact containment
+ * cannot be bypassed by changing a path's case.
+ */
+export function pathKey(
+  value: unknown,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = normPath(value).replace(/\/+$/, "");
+  return platform === "win32" || platform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
 function* stringValues(value: unknown): Generator<string> {
   if (typeof value === "string") {
     yield value;
@@ -668,18 +677,75 @@ export function toolParts(payload: Dict): [string, Dict] {
 }
 
 function underBrain(normalizedPath: string, payload: Dict): boolean {
-  const norm = normPath(normalizedPath).replace(/\/+$/, "");
+  // Compare lower-cased, separator-normalized keys so `C:\...` and `c:/...`
+  // describe the same location on Windows.
+  const norm = pathKey(normalizedPath);
   if (BRAIN_RE.test(`/${norm.replace(/^\/+/, "")}/`)) {
     return true;
   }
   const artifact = firstPyTruthy(payload.artifactDirectoryPath, payload.artifact_directory_path);
   if (typeof artifact === "string" && artifact.trim()) {
-    const art = normPath(artifact).replace(/\/+$/, "");
+    const art = pathKey(artifact);
     if (norm === art || norm.startsWith(`${art}/`)) {
       return true;
     }
   }
   return false;
+}
+
+function splitWindowsCommandLine(command: string): string[] {
+  const tokens: string[] = [];
+  let token = "";
+  let started = false;
+  let inQuotes = false;
+  for (const ch of command) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      started = true;
+      continue;
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (started) {
+        tokens.push(token);
+        token = "";
+        started = false;
+      }
+      continue;
+    }
+    token += ch;
+    started = true;
+  }
+  // An unclosed quote has ambiguous shell semantics; refuse to treat it as the
+  // sanctioned waiter rather than guessing.
+  if (inQuotes) {
+    return [];
+  }
+  if (started) {
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+/**
+ * Split a command line without mangling Windows paths.
+ *
+ * POSIX `shlexSplit` treats `\` as an escape, which turns
+ * `C:\Users\alice\project` into `C:Usersaliceproject`. Windows-style command
+ * lines therefore use quote-aware whitespace splitting with literal
+ * backslashes.
+ */
+export function splitCommandLine(command: string): string[] {
+  const windowsStyle =
+    /(?:^|[\s"'])[A-Za-z]:[\\/]/.test(command) || command.includes("\\\\");
+  if (windowsStyle) {
+    return splitWindowsCommandLine(command);
+  }
+  return shlexSplit(command);
+}
+
+function executableBase(value: string): string {
+  const base = path.basename(value.replace(/\\/g, "/")).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat)$/, "");
 }
 
 export function isSanctionedWaiter(command: string): boolean {
@@ -688,17 +754,17 @@ export function isSanctionedWaiter(command: string): boolean {
   }
   let parts: string[];
   try {
-    parts = shlexSplit(command);
+    parts = splitCommandLine(command);
   } catch {
     return false;
   }
   if (parts.length < 2) {
     return false;
   }
-  const executable = path.basename(parts[0]).toLowerCase();
-  const script = parts[1].replace(/\\/g, "/");
+  const executable = executableBase(parts[0].replace(/^"|"$/g, ""));
+  const script = parts[1].replace(/\\/g, "/").replace(/^"|"$/g, "");
 
-  if (NODE_EXECUTABLES.has(executable)) {
+  if (NODE_EXECUTABLES.has(executable) || executable === "node") {
     return script.endsWith("dist/wait-jobs.mjs") || script.endsWith("wait-jobs.mjs");
   }
   if (PYTHON_EXECUTABLES.has(executable)) {

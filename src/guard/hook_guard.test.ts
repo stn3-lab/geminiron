@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { PLUGIN_ROOT } from "../../tests/helpers/pluginRoot";
+import { isSanctionedWaiter, pathKey } from "../../src/guard/hook_guard";
 
 /// <reference lib="dom" />
 const PLUGIN_DIR = PLUGIN_ROOT;
@@ -230,6 +231,51 @@ test("allows agy-node wait-jobs waiter with bare script name", () => {
     }),
   );
   assertAllowed(payload("run_command", { CommandLine: "node /opt/geminiron/wait-jobs.mjs job-id" }));
+});
+
+test("allows Windows node.exe and python.exe waiter paths without mangling backslashes", () => {
+  assert.equal(
+    isSanctionedWaiter("node.exe C:\\Users\\alice\\project\\dist\\wait-jobs.mjs job-id"),
+    true,
+  );
+  assert.equal(
+    isSanctionedWaiter(
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\alice\\project\\dist\\wait-jobs.mjs" job-id',
+    ),
+    true,
+  );
+  assert.equal(
+    isSanctionedWaiter("python.exe C:\\Users\\alice\\tools\\wait_jobs.py job-id"),
+    true,
+  );
+  assert.equal(
+    isSanctionedWaiter("node.exe C:\\Users\\alice\\project\\src\\evil.ts"),
+    false,
+  );
+});
+
+test("denies direct Windows backslash source edits outside the artifact brain", () => {
+  assertDenied(payload("edit_file", { Path: "C:\\Users\\alice\\project\\src\\file.ts" }));
+});
+
+test("pathKey folds case only on case-insensitive platforms", () => {
+  const upper = "/tmp/Project/Brain/File.py";
+  const lower = "/tmp/project/brain/file.py";
+  assert.notEqual(pathKey(upper, "linux"), pathKey(lower, "linux"));
+  assert.equal(pathKey(upper, "win32"), pathKey(lower, "win32"));
+  assert.equal(pathKey(upper, "darwin"), pathKey(lower, "darwin"));
+  assert.equal(pathKey("C:\\Users\\Alice\\Project", "win32"), "c:/users/alice/project");
+  assert.equal(pathKey("C:\\Users\\Alice\\Project", "linux"), "C:/Users/Alice/Project");
+});
+
+test("allows Windows drive-letter brain artifacts with different casing", () => {
+  const brain = "C:\\Users\\Alice\\.gemini\\antigravity\\brain\\0f1e2d3c-aaaa-bbbb-cccc-ddddeeeeffff";
+  assertAllowed(
+    payload("write_to_file", {
+      Path: `${brain}\\scratch\\fix.py`.replace("C:\\Users\\Alice", "c:/Users/alice"),
+      artifactDirectoryPath: brain,
+    }),
+  );
 });
 
 test("denies chained node waiter that also reads a log", () => {

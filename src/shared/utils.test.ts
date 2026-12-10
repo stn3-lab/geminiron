@@ -6,11 +6,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   atomicWriteJson,
+  expandHomePath,
   fileStatSig,
   formatCommaInt,
   formatLocalIso,
   isPidAlive,
   parseIsoTimestamp,
+  renameWithRetry,
+  resolveSpawnCommand,
+  rmWithRetry,
   roundHalfEven,
   safeRealpath,
   shlexSplit,
@@ -138,6 +142,199 @@ test("shlexSplit handles quotes, escapes, and unclosed quotes", () => {
   assert.deepEqual(shlexSplit(""), []);
   assert.throws(() => shlexSplit("'unclosed"));
   assert.throws(() => shlexSplit("trailing\\"));
+});
+
+test("expandHomePath handles POSIX and Windows separators", () => {
+  const home = "/home/alice";
+  assert.equal(expandHomePath("~", home), home);
+  assert.equal(expandHomePath("~/project", home), path.join(home, "project"));
+  assert.equal(expandHomePath("~\\project", home), path.join(home, "project"));
+  assert.equal(expandHomePath("/absolute/path", home), "/absolute/path");
+  assert.equal(expandHomePath("relative/path", home), "relative/path");
+  assert.equal(expandHomePath("~other/path", home), "~other/path");
+});
+
+test("expandHomePath never returns a relative path when HOME is unset", () => {
+  const saved = process.env.HOME;
+  try {
+    delete process.env.HOME;
+    const expanded = expandHomePath("~");
+    assert.ok(expanded.length > 0);
+    assert.equal(path.isAbsolute(expanded), true);
+  } finally {
+    if (saved === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = saved;
+    }
+  }
+});
+
+test("resolveSpawnCommand runs POSIX and Windows executables directly", () => {
+  assert.deepEqual(resolveSpawnCommand("/usr/bin/node", ["a"], "linux"), {
+    command: "/usr/bin/node",
+    args: ["a"],
+    shell: false,
+  });
+  assert.deepEqual(resolveSpawnCommand("C:\\Tools\\node.exe", ["-v"], "win32"), {
+    command: "C:\\Tools\\node.exe",
+    args: ["-v"],
+    shell: false,
+  });
+});
+
+test("resolveSpawnCommand unwraps npm .cmd shims and allows multiline args", () => {
+  const dir = tmpDir();
+  try {
+    const script = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(script, "console.log('cli')\n", "utf8");
+
+    const placeholders = ["%dp0%", "%~dp0%", "%~dp0"];
+    for (let index = 0; index < placeholders.length; index += 1) {
+      const placeholder = placeholders[index];
+      const shim = path.join(dir, `claude-${index}.cmd`);
+      fs.writeFileSync(
+        shim,
+        [
+          "@ECHO off",
+          "SETLOCAL",
+          'SET "_prog=node"',
+          `"%_prog%" "${placeholder}\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*`,
+          "",
+        ].join("\r\n"),
+        "utf8",
+      );
+      const multiline = "line one\r\nline two";
+      const resolved = resolveSpawnCommand(shim, ["-p", multiline], "win32");
+      assert.equal(resolved.command, process.execPath);
+      assert.deepEqual(resolved.args, [script, "-p", multiline]);
+      assert.equal(resolved.shell, false);
+      assert.equal(resolved.windowsVerbatimArguments, undefined);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSpawnCommand does not unwrap custom batch files that merely mention a JS file", () => {
+  const dir = tmpDir();
+  try {
+    const helper = path.join(dir, "helper.js");
+    fs.writeFileSync(helper, "console.log('helper')\n", "utf8");
+    const shim = path.join(dir, "custom.cmd");
+    fs.writeFileSync(
+      shim,
+      [
+        "@ECHO off",
+        'SET "HELPER=%~dp0\\helper.js"',
+        'echo "%~dp0\\helper.js" %*',
+        'call custom-wrapper "%~dp0\\helper.js" %*',
+        "",
+      ].join("\r\n"),
+      "utf8",
+    );
+    const resolved = resolveSpawnCommand(shim, ["-p", "hello"], "win32");
+    assert.equal(resolved.command, process.env.ComSpec || "cmd.exe");
+    assert.deepEqual(resolved.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.equal(resolved.windowsVerbatimArguments, true);
+
+    // A multi-step custom batch that invokes node twice is still not a
+    // package-manager shim: unwrapping the final command would skip the step.
+    const multiStep = path.join(dir, "multi-step.cmd");
+    fs.writeFileSync(
+      multiStep,
+      [
+        "@ECHO off",
+        `node "%~dp0\\prepare.js"`,
+        `node "%~dp0\\helper.js" %*`,
+        "",
+      ].join("\r\n"),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(dir, "prepare.js"), "console.log('prepare')\n", "utf8");
+    const multi = resolveSpawnCommand(multiStep, ["-p", "hello"], "win32");
+    assert.equal(multi.command, process.env.ComSpec || "cmd.exe");
+    assert.deepEqual(multi.args.slice(0, 3), ["/d", "/s", "/c"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSpawnCommand rejects CR/LF for non-shim cmd.exe fallback only", () => {
+  const dir = tmpDir();
+  try {
+    const shim = path.join(dir, "native-tool.cmd");
+    fs.writeFileSync(shim, "@ECHO off\r\ncall tool.exe %*\r\n", "utf8");
+    assert.throws(
+      () => resolveSpawnCommand(shim, ["line one\r\nline two"], "win32"),
+      /newline-containing argument to cmd\.exe|CR\/LF/i,
+    );
+
+    const exe = resolveSpawnCommand("C:\\Tools\\node.exe", ["line one\r\nline two"], "win32");
+    assert.equal(exe.command, "C:\\Tools\\node.exe");
+    assert.deepEqual(exe.args, ["line one\r\nline two"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSpawnCommand quotes a spaced batch executable without caret-escaping spaces", () => {
+  const dir = tmpDir();
+  try {
+    const spacedDir = path.join(dir, "Program Files", "My Tool");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const shim = path.join(spacedDir, "cli.cmd");
+    fs.writeFileSync(shim, "@ECHO off\r\ncall tool.exe %*\r\n", "utf8");
+
+    const resolved = resolveSpawnCommand(shim, ["hello"], "win32");
+    const line = resolved.args[3];
+    assert.ok(line.includes(`"${shim}"`), line);
+    assert.ok(!line.includes("Program^ Files"), line);
+    assert.doesNotMatch(line, /My\^ Tool/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSpawnCommand escapes cmd metacharacters for native .cmd wrappers", () => {
+  const dir = tmpDir();
+  try {
+    const shim = path.join(dir, "native-tool.cmd");
+    fs.writeFileSync(shim, "@ECHO off\r\ncall tool.exe %*\r\n", "utf8");
+    const resolved = resolveSpawnCommand(shim, ["a & b", "c | d", 'say "hi"'], "win32");
+    assert.equal(resolved.command, process.env.ComSpec || "cmd.exe");
+    assert.deepEqual(resolved.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.equal(resolved.args.length, 4);
+    assert.equal(resolved.shell, false);
+    assert.equal(resolved.windowsVerbatimArguments, true);
+    const line = resolved.args[3];
+    assert.match(line, /\^+&/);
+    assert.match(line, /\^+\|/);
+    assert.match(line, /\^+"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("filesystem retry helpers remove and rename paths", () => {
+  const dir = tmpDir();
+  try {
+    const nested = path.join(dir, "nested", "deeper");
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(nested, "file.txt"), "x", "utf8");
+    rmWithRetry(path.join(dir, "nested"));
+    assert.equal(fs.existsSync(path.join(dir, "nested")), false);
+
+    const from = path.join(dir, "from.txt");
+    const to = path.join(dir, "to.txt");
+    fs.writeFileSync(from, "x", "utf8");
+    renameWithRetry(from, to);
+    assert.equal(fs.existsSync(from), false);
+    assert.equal(fs.readFileSync(to, "utf8"), "x");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("atomicWriteJson writes atomically without leftover temp files", () => {

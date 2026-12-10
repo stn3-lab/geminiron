@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 
 import * as stream_parser from "../../telemetry/stream_parser";
-import type { EnvironmentCapabilities } from "../capabilities";
+import { findExecutable, type EnvironmentCapabilities } from "../capabilities";
 import type {
   ExecutorAdapter,
   ExecutorCommandOptions,
@@ -15,12 +15,13 @@ function buildCommand(
   resumeSessionId: string | null,
 ): [string[], string | null] {
   const sandbox = options.mode === "read_only" ? "read-only" : "workspace-write";
+  const executable = findExecutable("codex", options.env ?? process.env) || "codex";
   let cmd: string[];
   if (resumeSessionId) {
-    cmd = ["codex", "-a", "never", "exec", "resume", resumeSessionId, "--json", "-o", options.lastMsgPath];
+    cmd = [executable, "-a", "never", "exec", "resume", resumeSessionId, "--json", "-o", options.lastMsgPath];
   } else {
     cmd = [
-      "codex",
+      executable,
       "-a",
       "never",
       "exec",

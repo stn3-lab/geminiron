@@ -44,8 +44,8 @@ test("findExecutable resolves executables on PATH", () => {
   try {
     const bin = path.join(dir, "bin");
     makeExecutable(path.join(bin, "claude"));
-    assert.equal(findExecutable("claude", { PATH: bin }, "linux"), path.join(bin, "claude"));
-    assert.equal(findExecutable("codex", { PATH: bin }, "linux"), null);
+    assert.equal(findExecutable("claude", { PATH: bin, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" }, "linux"), path.join(bin, "claude"));
+    assert.equal(findExecutable("codex", { PATH: bin, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" }, "linux"), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -57,7 +57,7 @@ test("findExecutable ignores non-executable files", () => {
     const candidate = path.join(dir, "codex");
     fs.writeFileSync(candidate, "not executable\n", { mode: 0o644 });
     fs.chmodSync(candidate, 0o644);
-    assert.equal(findExecutable("codex", { PATH: dir }, "linux"), null);
+    assert.equal(findExecutable("codex", { PATH: dir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" }, "linux"), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -73,7 +73,7 @@ test("probeEnvironmentCapabilities prefers bundled agentapi and caches briefly",
     makeExecutable(path.join(bin, "claude"));
     makeExecutable(path.join(home, ".gemini", "antigravity", "bin", "agentapi"));
     const first = probeEnvironmentCapabilities({
-      env: { PATH: bin, HOME: home },
+      env: { PATH: bin, HOME: home, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "linux",
       homeDir: home,
       cache,
@@ -93,7 +93,7 @@ test("probeEnvironmentCapabilities prefers bundled agentapi and caches briefly",
 
     fs.rmSync(path.join(bin, "claude"));
     const cached = probeEnvironmentCapabilities({
-      env: { PATH: bin, HOME: home },
+      env: { PATH: bin, HOME: home, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "linux",
       homeDir: home,
       cache,
@@ -104,7 +104,7 @@ test("probeEnvironmentCapabilities prefers bundled agentapi and caches briefly",
 
     now += 501;
     const refreshed = probeEnvironmentCapabilities({
-      env: { PATH: bin, HOME: home },
+      env: { PATH: bin, HOME: home, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "linux",
       homeDir: home,
       cache,
@@ -126,7 +126,7 @@ test("missing executor dispatch fails before creating job state", () => {
   fs.mkdirSync(emptyPath, { recursive: true });
   try {
     const manager = new JobManager(state, {
-      env: { PATH: emptyPath, HOME: dir },
+      env: { PATH: emptyPath, HOME: dir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
     });
     assert.throws(
       () => manager.dispatchTask({ executor: "codex", prompt: "fix", cwd: project }),
@@ -159,7 +159,7 @@ test("dsh binary resolution honours env overrides, PATH, and bundle fallback", (
     const onPath = path.join(bin, "dsh");
     makeExecutable(onPath);
     assert.equal(
-      resolveDshBin({ env: { PATH: bin }, platform: "linux", homeDir: dir }),
+      resolveDshBin({ env: { PATH: bin, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" }, platform: "linux", homeDir: dir }),
       onPath,
     );
 
@@ -186,7 +186,7 @@ test("dsh binary resolution honours env overrides, PATH, and bundle fallback", (
     const bundled = dshBundleCandidates(home)[1];
     makeExecutable(bundled);
     const resolvedBundle = resolveDshBin({
-      env: { PATH: "", HOME: home },
+      env: { PATH: "", HOME: home, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "darwin",
       homeDir: home,
     });
@@ -210,7 +210,7 @@ test("capability cache invalidates when the dsh override changes", () => {
     const bin = path.join(dir, "bin");
     makeDshExecutable(path.join(bin, "dsh"));
     const cache = new Map<string, { at: number; value: { claude: boolean; codex: boolean; dsh: boolean; agentapi: boolean } }>();
-    const base = { PATH: bin, HOME: dir };
+    const base = { PATH: bin, HOME: dir, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" };
     const first = probeEnvironmentCapabilities({
       env: { ...base, GEMINIRON_DSH_BIN: path.join(bin, "dsh") },
       platform: "linux",
@@ -242,12 +242,52 @@ test("capability probe requires dsh --version to succeed", () => {
     fs.writeFileSync(bin, "#!/bin/sh\nexit 7\n", { mode: 0o755 });
     fs.chmodSync(bin, 0o755);
     const capabilities = probeEnvironmentCapabilities({
-      env: { PATH: "", HOME: dir, GEMINIRON_DSH_BIN: bin },
+      env: { PATH: "", HOME: dir, GEMINIRON_DSH_BIN: bin, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "linux",
       homeDir: dir,
       cache: new Map(),
     });
     assert.equal(capabilities.dsh, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("capability probe marks claude/codex unavailable when --version fails", async () => {
+  const dir = tmp();
+  try {
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    for (const name of ["claude", "codex"]) {
+      const executable = path.join(bin, name);
+      fs.writeFileSync(executable, "#!/bin/sh\nexit 7\n", { mode: 0o755 });
+      fs.chmodSync(executable, 0o755);
+    }
+    const env = {
+      PATH: bin,
+      HOME: dir,
+      GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
+    };
+    const sync = probeEnvironmentCapabilities({
+      env,
+      platform: "linux",
+      homeDir: dir,
+      cache: new Map(),
+      forceRefresh: true,
+    });
+    assert.equal(sync.claude, false);
+    assert.equal(sync.codex, false);
+    assert.ok(sync.executors?.every((item) => item.available === false));
+
+    const asyncProbe = await probeEnvironmentCapabilitiesAsync({
+      env,
+      platform: "linux",
+      homeDir: dir,
+      cache: new Map(),
+      forceRefresh: true,
+    });
+    assert.equal(asyncProbe.claude, false);
+    assert.equal(asyncProbe.codex, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -286,7 +326,7 @@ test("dsh missing CLI error is actionable and distinct", () => {
   assert.match(message, /GEMINIRON_DSH_BIN/);
 });
 
-test("omitted executor resolves dsh and missing dsh fails strictly", () => {
+test("omitted executor with no installed CLI reports every option", () => {
   const dir = tmp();
   const project = path.join(dir, "project");
   const emptyPath = path.join(dir, "empty-path");
@@ -297,13 +337,14 @@ test("omitted executor resolves dsh and missing dsh fails strictly", () => {
       env: {
         PATH: emptyPath,
         HOME: dir,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
         GEMINIRON_DSH_BIN: path.join(dir, "missing-dsh"),
       },
       pluginRoot: path.join(dir, "plugin"),
     });
     assert.throws(
       () => manager.dispatchTask({ prompt: "fix", cwd: project }),
-      /DeepSeek Harness|`dsh` CLI was not found/,
+      /none of the supported executor CLIs/i,
     );
     assert.deepEqual(fs.readdirSync(manager.jobsDir), []);
   } finally {
@@ -458,6 +499,7 @@ test("executor probe reports all three CLIs with paths, versions and default", a
       env: {
         PATH: bin,
         HOME: home,
+        GEMINIRON_DISABLE_PATH_FALLBACKS: "1",
         GEMINIRON_DEFAULT_EXECUTOR: "codex",
       },
       platform: "linux" as NodeJS.Platform,
@@ -501,7 +543,7 @@ test("executor probe never throws when every CLI is missing", () => {
   const base = tmp();
   try {
     const probe = probeEnvironmentCapabilities({
-      env: { PATH: "", HOME: base },
+      env: { PATH: "", HOME: base, GEMINIRON_DISABLE_PATH_FALLBACKS: "1" },
       platform: "linux",
       homeDir: base,
       cache: new Map(),
