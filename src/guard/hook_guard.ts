@@ -170,16 +170,33 @@ const PANEL_OPEN_TOOL_RE = /^(?:open_dashboard|open_side_panel)$/;
 // `call_mcp_tool` wrappers are unwrapped by `panelToolName` first.
 const DISPATCH_ORIGIN_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|resume_task)$/;
 
-function isGeminironMcpCall(tool: string, args: Dict): boolean {
-  if (!MCP_CALL_TOOLS.has(tool)) {
-    return false;
+// Orchestration tools may refresh the conversation/window binding. Passive
+// `app_*` polls must never move it: a status reader in another conversation
+// would otherwise steal completion delivery.
+const ORCHESTRATION_TOOL_RE =
+  /^(?:dispatch_task|dispatch_tasks|resume_task|open_side_panel|open_dashboard|manage_job|merge_worktree)$/;
+
+// Tools whose `conversation_id` the hook may rewrite to the authoritative
+// conversation that the host reports on stdin.
+const AUTHORITATIVE_CONVERSATION_TOOL_RE =
+  /^(?:dispatch_task|dispatch_tasks|resume_task|open_side_panel)$/;
+
+function isGeminironInvocation(tool: string, args: Dict): boolean {
+  if (MCP_CALL_TOOLS.has(tool)) {
+    const server = firstPyTruthy(args.ServerName, args.serverName, args.server_name, args.server);
+    if (typeof server === "string" && /geminiron/i.test(plainString(server))) {
+      return true;
+    }
+    const nested = firstPyTruthy(args.ToolName, args.toolName, args.tool_name, args.name);
+    return typeof nested === "string" && GEMINIRON_TOOL_RE.test(plainString(nested));
   }
-  const server = firstPyTruthy(args.ServerName, args.serverName, args.server_name, args.server);
-  if (typeof server === "string" && /geminiron/i.test(plainString(server))) {
-    return true;
-  }
-  const nested = firstPyTruthy(args.ToolName, args.toolName, args.tool_name, args.name);
-  return typeof nested === "string" && GEMINIRON_TOOL_RE.test(plainString(nested));
+  // Direct MCP tool name (`mcp__<server>__dispatch_task`) or a bare tool name.
+  return GEMINIRON_TOOL_RE.test(tool);
+}
+
+/** The argument object actually addressed by a wrapper or direct MCP call. */
+function invocationArguments(tool: string, args: Dict): Dict {
+  return MCP_CALL_TOOLS.has(tool) ? mcpArgumentBody(args) : args;
 }
 
 /**
@@ -197,17 +214,18 @@ function recordConversation(
 ): void {
   // Only GeminIron's own MCP calls may claim the wake-up target. Otherwise any
   // tool call in any other open conversation silently re-routes completions.
-  if (!isGeminironMcpCall(tool, args)) {
+  if (!isGeminironInvocation(tool, args)) {
     return;
   }
-  // Pure UI-open tools never carry wake-routing intent. A second conversation
-  // opening its side panel must not steal completion delivery from the session
-  // that actually dispatched the running jobs.
-  if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
+  const geminironTool = panelToolName(tool, args);
+  // Passive status polls (`app_get_dashboard_state`, `app_job_action`, ...) must
+  // not refresh the binding. Only actions that own a conversation may do so.
+  if (!ORCHESTRATION_TOOL_RE.test(geminironTool)) {
     return;
   }
-  const raw = firstPyTruthy(payload.conversationId, payload.conversation_id);
-  const conversationId = typeof raw === "string" ? raw.trim() : "";
+  // The host's stdin `conversationId` is authoritative; model-supplied args are
+  // advisory and may name a different (or stale) conversation.
+  const conversationId = hookConversationId(payload);
   if (!CONVERSATION_ID_RE.test(conversationId)) {
     return;
   }
@@ -224,7 +242,7 @@ function recordConversation(
   // for the life of the process, so a same-window chat switch would otherwise
   // stamp every new job with the old chat. This record is written milliseconds
   // before `dispatch_task` / `resume_task` and is consumed by that exact scope.
-  if (binding && DISPATCH_ORIGIN_TOOL_RE.test(panelToolName(tool, args))) {
+  if (binding && DISPATCH_ORIGIN_TOOL_RE.test(geminironTool)) {
     recordDispatchOrigin(stateDir, {
       conversationId,
       scopeKey: binding.scope_key ?? null,
@@ -291,6 +309,44 @@ function mcpArgumentBody(args: Dict): Dict {
 }
 
 /** True for Antigravity's internal artifact directory, never a project root. */
+/**
+ * Inject the hook's authoritative `conversation_id` into a dispatch/resume/open
+ * call.
+ *
+ * Antigravity's `PreToolUse` contract supports a top-level `overwrite` object
+ * that is shallow-merged into the tool call arguments. Returning `null` keeps
+ * the response to a plain `{"decision":"allow"}` so an already-correct call
+ * produces zero rewrite noise.
+ */
+function authoritativeConversationDecision(
+  payload: Dict,
+  tool: string,
+  args: Dict,
+): Dict | null {
+  if (!isGeminironInvocation(tool, args)) return null;
+  const geminironTool = panelToolName(tool, args);
+  if (!AUTHORITATIVE_CONVERSATION_TOOL_RE.test(geminironTool)) return null;
+  const conversationId = hookConversationId(payload);
+  if (!CONVERSATION_ID_RE.test(conversationId)) return null;
+  const body = invocationArguments(tool, args);
+  const current = body.conversation_id;
+  if (typeof current === "string" && current.trim() === conversationId) {
+    return null;
+  }
+  if (MCP_CALL_TOOLS.has(tool)) {
+    return {
+      decision: "allow",
+      overwrite: {
+        Arguments: { ...body, conversation_id: conversationId },
+      },
+    };
+  }
+  return {
+    decision: "allow",
+    overwrite: { conversation_id: conversationId },
+  };
+}
+
 function isArtifactDirectoryPath(value: string): boolean {
   const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   // `.gemini/antigravity/brain/<uuid>` (and the CLI variant). The artifact
@@ -645,6 +701,14 @@ export function normalizeTool(name: string | null | undefined): string {
   for (const prefix of ["cortex_step_type_", "cortex_step_"]) {
     if (tool.startsWith(prefix)) {
       tool = tool.slice(prefix.length);
+    }
+  }
+  // Direct MCP tool calls arrive as `mcp__<server>__<tool>`; the guard must
+  // reason about the bare GeminIron tool name, not the transport prefix.
+  if (tool.startsWith("mcp__")) {
+    const marker = tool.indexOf("__", "mcp__".length);
+    if (marker > 0 && marker + 2 < tool.length) {
+      tool = tool.slice(marker + 2);
     }
   }
   return tool;
@@ -1163,7 +1227,7 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
   // what binds a model-initiated `open_side_panel` to its owning conversation;
   // explicit conversation_id opens bind that calling panel directly in the
   // server without moving any other session's tracker.
-  const explicitArgs = mcpArgumentBody(args);
+  const explicitArgs = invocationArguments(tool, args);
   const explicitConversation = firstPyTruthy(
     explicitArgs.conversation_id,
     explicitArgs.conversationId,
@@ -1179,9 +1243,11 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
   // never for read-only `app_*` polls.
   if (PANEL_OPEN_TOOL_RE.test(panelToolName(tool, args))) {
     const hookConversation = hookConversationId(payload);
+    // The hook payload is authoritative; an explicit argument that names a
+    // different conversation is about to be overwritten below.
     const intentConversation =
-      (typeof explicitConversation === "string" && explicitConversation.trim()) ||
-      hookConversation;
+      hookConversation ||
+      (typeof explicitConversation === "string" && explicitConversation.trim());
     if (intentConversation) {
       const intentProject =
         (typeof explicitArgs.project_root === "string" && explicitArgs.project_root) ||
@@ -1229,7 +1295,7 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
   if (EDIT_TOOLS.has(tool)) {
     return checkEdit(args, payload, env);
   }
-  return null;
+  return authoritativeConversationDecision(payload, tool, args);
 }
 
 /**

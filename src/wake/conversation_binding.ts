@@ -253,11 +253,6 @@ export function readConversationBinding(
     }
     return { ...entry, scoped: true };
   }
-  // `by_project` is only safe when there is no LS identity at all (a hook that
-  // runs without ANTIGRAVITY_LS_ADDRESS/ppid metadata).
-  if (!scopeKey && !ownerPpid && root && document.by_project?.[root]) {
-    return { ...document.by_project[root], scoped: true };
-  }
   // Once any scoped entry exists, a window without a matching key must not
   // inherit another window's conversation. The top-level record is read only
   // for a file with no scoped entries.
@@ -265,19 +260,21 @@ export function readConversationBinding(
     return null;
   }
   if (options.allowLegacyFallback === false) return null;
+  // An identity-less reader must not take the global `latest`/`by_project`
+  // pointer: it could belong to any other window. Only an exact scope (handled
+  // above), a parent-pid alias, or a positively-owned flat v1 record may be
+  // inherited.
+  if (!isKnownWindowScopeKey(scopeKey)) return null;
   const latest = document.latest ?? null;
   if (!latest) return null;
-  if (isKnownWindowScopeKey(scopeKey)) {
-    if (isKnownWindowScopeKey(latest.scope_key)) {
-      return latest.scope_key === scopeKey ? latest : null;
-    }
-    // Flat v1 record: only positive proof that this LS owns the conversation
-    // makes it safe to inherit after upgrade.
-    return options.positiveOwner?.(latest.conversation_id) === true
-      ? latest
-      : null;
+  if (isKnownWindowScopeKey(latest.scope_key)) {
+    return latest.scope_key === scopeKey ? latest : null;
   }
-  return latest;
+  // Flat v1 record: only positive proof that this LS owns the conversation
+  // makes it safe to inherit after upgrade.
+  return options.positiveOwner?.(latest.conversation_id) === true
+    ? latest
+    : null;
 }
 
 /**

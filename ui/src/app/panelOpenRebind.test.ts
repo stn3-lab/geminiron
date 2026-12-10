@@ -185,3 +185,39 @@ test("a dashboard panel_open bind immediately refreshes cockpit/telemetry and re
   );
   assert.equal(h.state.state.cockpitState?.session.conversationId, "conv-a");
 });
+
+test("a background poll for conversation A never hijacks a panel bound to B", async () => {
+  const h = await setup();
+  const state = h.state.state;
+  state.activeConversationId = "conv-b";
+  state.displayedConversationId = "conv-b";
+  state.sessionProjectRoot = "/p/b";
+  state.seenPanelOpenSeq = 0;
+
+  // Conversation A calls open_side_panel(conversation_id="conv-a") in the same
+  // shared MCP server and bumps the sequence; Panel B must stay on B.
+  h.transport.commitDashboard({
+    surface: "side_panel",
+    jobs: [],
+    batches: [],
+    projects: [],
+    session: { unbound: false, conversation_id: "conv-b" },
+    panel_open: { conversation_id: "conv-a", project_root: "/p/a", seq: 1 },
+  });
+  assert.equal(state.activeConversationId, "conv-b");
+  assert.equal(state.sessionProjectRoot, "/p/b");
+  assert.equal(state.seenPanelOpenSeq, 1);
+  assert.equal(state.latestPanelOpen?.conversationId, "conv-a");
+
+  // A later open from A with an even higher sequence still cannot move B.
+  h.transport.commitDashboard({
+    surface: "side_panel",
+    jobs: [],
+    batches: [],
+    projects: [],
+    session: { unbound: false, conversation_id: "conv-b" },
+    panel_open: { conversation_id: "conv-a", project_root: "/p/a", seq: 2 },
+  });
+  assert.equal(state.activeConversationId, "conv-b");
+  assert.equal(state.seenPanelOpenSeq, 2);
+});

@@ -47,7 +47,13 @@ test("async dispatch and poll with fake cli", async () => {
         method: "tools/call",
         params: {
           name: "dispatch_task",
-          arguments: { executor: "claude", role: "explorer", prompt: "hi", cwd: projectDir },
+          arguments: {
+            executor: "claude",
+            role: "explorer",
+            prompt: "hi",
+            cwd: projectDir,
+            conversation_id: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
+          },
         },
       }),
     );

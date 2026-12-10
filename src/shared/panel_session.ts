@@ -287,10 +287,9 @@ export function selectPanelActiveSession(
   const targetKnown = isKnownWindowScopeKey(scopeKey);
   const scopeOk = (entry: PanelActiveSession): boolean => {
     if (!isKnownWindowScopeKey(entry.scope_key)) {
-      return (
-        !targetKnown ||
-        options.positiveOwnership?.(entry.conversation_id) === true
-      );
+      // An unscoped record could belong to any window. Only positive
+      // ownership proof may inherit it; a missing identity is not a match.
+      return options.positiveOwnership?.(entry.conversation_id) === true;
     }
     return targetKnown && entry.scope_key === scopeKey;
   };
@@ -307,8 +306,8 @@ export function selectPanelActiveSession(
   const latest = state.latest;
   if (!isUserPromptPanelSession(latest)) return null;
   if (!scopeOk(latest)) return null;
-  // With no target project the latest global entry is the only signal.
-  if (!target) return latest;
+  // An identity-less selector must not inherit another window's latest entry.
+  if (!target) return targetKnown ? latest : null;
   // Strict isolation: an unprojected (or different-project) latest entry must
   // never hijack a project-scoped side panel. Only entries that demonstrably
   // belong to the target project are eligible.
@@ -470,10 +469,9 @@ export function freshestPanelForScope(
       ? {}
       : lsPidOrOptions;
   if (!isKnownWindowScopeKey(scopeKey)) {
-    // Legacy / headless scope: preserve the pre-scope global behaviour, while
-    // never inheriting a known window's scoped entry. A dedicated non-human
-    // focus slot participates here without ever looking like a human prompt.
-    return freshestLegacyPanelSession(state);
+    // An identity-less process must never inherit another window's global
+    // `latest`/`by_project` pointer. Scopeless opens stay unbound.
+    return null;
   }
   // Human prompts and interactive open anchors both participate, compared by
   // recency. They are stored in separate maps so writing an anchor cannot evict

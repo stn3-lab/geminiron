@@ -30,11 +30,22 @@ export async function dispatchModelTool(
     requestedConversationId,
   } = context;
   if (name === "dispatch_task") {
-    // Zero guessing: an explicit `conversation_id` is authoritative, this
-    // call's `_meta` is next, then this window's in-memory panel open, then
-    // the scoped binding. The frozen startup env id is the last resort only.
+    // Fail closed BEFORE any job directory or worktree exists. Guessing another
+    // window's conversation silently misroutes completion wakes, so a missing
+    // or blank argument is a hard, actionable error.
+    const dispatchConversationId =
+      typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    if (!dispatchConversationId) {
+      throw new Error(
+        "dispatch_task requires conversation_id: pass the calling conversation's own id " +
+          "from <user_information>. The PreToolUse hook normally injects it; a missing value " +
+          "is rejected so a job can never inherit another window's session.",
+      );
+    }
+    // The hook and this guard make the explicit id authoritative. Fallbacks only
+    // apply to old callers that still route through the manager directly.
     const originConversationId = host.manager.resolveDispatchOriginConversationId(
-      explicitConversationId,
+      dispatchConversationId,
       hostConversationId,
     );
     const result = host.manager.dispatchTask({

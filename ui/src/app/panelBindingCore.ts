@@ -64,6 +64,15 @@ export function followPanelOpenIn(
   rememberPanelOpen(target, panelOpen);
   if (panelOpen.seq <= target.seenPanelOpenSeq) return false;
   target.seenPanelOpenSeq = panelOpen.seq;
+  const bound = target.activeConversationId.trim();
+  // A background poll may only bind an unbound panel or refresh the exact
+  // conversation it already shows. A different conversation's newer
+  // `panel_open.seq` (another window on a shared MCP server) must never hijack
+  // this panel. Explicit user picks and direct `open_side_panel` results bind
+  // through `bindActiveConversationIn`, so they still switch cleanly.
+  if (bound && panelOpen.conversationId !== bound) {
+    return false;
+  }
   return bindActiveConversationIn(
     target,
     panelOpen.conversationId,

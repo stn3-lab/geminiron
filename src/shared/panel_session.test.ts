@@ -217,19 +217,38 @@ test("B2 selectPanelActiveSession rejects unprojected/foreign latest for a targe
     latest: entry("conv-unprojected", null),
     by_project: { "/work/a": entry("conv-a", "/work/a") },
   };
-  assert.equal(selectPanelActiveSession(unprojected, "/work/a")?.conversation_id, "conv-a");
+  const ownScope = {
+    scopeKey: "ls:111:6111",
+    positiveOwnership: () => true,
+  };
   assert.equal(
-    selectPanelActiveSession({ latest: entry("conv-unprojected", null), by_project: {} } as any, "/work/a"),
+    selectPanelActiveSession(unprojected, "/work/a", ownScope)?.conversation_id,
+    "conv-a",
+  );
+  assert.equal(
+    selectPanelActiveSession(
+      { latest: entry("conv-unprojected", null), by_project: {} } as any,
+      "/work/a",
+      ownScope,
+    ),
     null,
     "an unprojected latest must not claim a project-scoped panel",
   );
   const foreign: any = { latest: entry("conv-b", "/work/b"), by_project: {} };
-  assert.equal(selectPanelActiveSession(foreign, "/work/a"), null);
+  assert.equal(selectPanelActiveSession(foreign, "/work/a", ownScope), null);
   assert.equal(
-    selectPanelActiveSession({ latest: entry("conv-unprojected", null), by_project: {} } as any, null)
-      ?.conversation_id,
+    selectPanelActiveSession({ latest: entry("conv-unprojected", null), by_project: {} } as any, null),
+    null,
+    "an identity-less selector must not inherit the global latest entry",
+  );
+  assert.equal(
+    selectPanelActiveSession(
+      { latest: entry("conv-unprojected", null), by_project: {} } as any,
+      null,
+      ownScope,
+    )?.conversation_id,
     "conv-unprojected",
-    "without a target project the latest global entry is still valid",
+    "a positively owned unscoped latest remains valid for its own window",
   );
 });
 

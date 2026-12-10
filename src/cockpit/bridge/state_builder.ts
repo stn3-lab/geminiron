@@ -339,10 +339,7 @@ export function buildCockpitState(
   const sessionInfo = isDict(dashboard.session) ? dashboard.session : {};
   const scopedConversationId = unbound
     ? null
-    : requestedConversationId ??
-      (asString(sessionInfo.conversation_id) ||
-        asString(primary.active_conversation_id) ||
-        null);
+    : requestedConversationId ?? (asString(sessionInfo.conversation_id) || null);
   const context = cockpitContext(
     contextMonitor,
     resolvedRoot,

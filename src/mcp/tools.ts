@@ -2,6 +2,7 @@
 
 import {
   DISPATCH_PROPERTIES,
+  DISPATCH_REQUIRED,
   LOOP_PROPERTIES,
   UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
 } from "./tool_schemas";
@@ -45,7 +46,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
     inputSchema: {
       type: "object",
       properties: { ...DISPATCH_PROPERTIES, ...LOOP_PROPERTIES },
-      required: ["prompt", "cwd"],
+      required: [...DISPATCH_REQUIRED],
     },
   },
   {

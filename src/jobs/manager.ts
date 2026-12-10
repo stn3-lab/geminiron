@@ -350,9 +350,10 @@ export class JobManager implements JobManagerHost {
    *
    * Priority is explicit and deterministic:
    *   1. the `conversation_id` tool argument (or `_meta` from this exact call),
-   *   2. this window's in-memory `activePanelOpen` (the last panel it opened),
-   *   3. the freshest scoped window conversation, ignoring the wake TTL,
-   *   4. startup `ANTIGRAVITY_CONVERSATION_ID` only when nothing else exists.
+   *   2. the fresh per-scope hook dispatch origin (~30s),
+   *   3. this window's in-memory `activePanelOpen` (the last panel it opened),
+   *   4. the freshest scoped window conversation, ignoring the wake TTL,
+   *   5. startup `ANTIGRAVITY_CONVERSATION_ID` only when nothing else exists.
    */
   resolveDispatchOriginConversationId(
     explicitConversationId?: string | null,
@@ -364,9 +365,8 @@ export class JobManager implements JobManagerHost {
     if (perCall && this.conversationOwnedByThisWindow(perCall)) {
       return perCall;
     }
-    if (this.activePanelOpen?.conversationId) {
-      return this.activePanelOpen.conversationId;
-    }
+    // A fresh hook origin is written milliseconds before the call and always
+    // outranks a stale in-memory panel open from an earlier conversation.
     const windowScope = this.windowScope();
     const origin = readDispatchOrigin(this.stateDir, {
       scopeKey: windowScope.known ? windowScope.scopeKey : null,
@@ -375,6 +375,9 @@ export class JobManager implements JobManagerHost {
     });
     if (origin && this.conversationOwnedByThisWindow(origin.conversation_id)) {
       return origin.conversation_id;
+    }
+    if (this.activePanelOpen?.conversationId) {
+      return this.activePanelOpen.conversationId;
     }
     const scoped = this.freshestScopedWindowConversation();
     if (scoped) return scoped.conversationId;
@@ -541,30 +544,33 @@ export class JobManager implements JobManagerHost {
   /**
    * True when this window may trust a host-supplied conversation id.
    *
-   * Policy is intentionally fail-open: only a lock that is provably HELD by
-   * another live LS pid rejects the id. An absent lock (conversation not open
-   * yet / legacy host), an unheld lock (stale file), and an indeterminate probe
-   * (lsof missing/timed out) all carry no ownership proof, so host metadata
-   * stays usable. That preserves legacy/headless hosts while still blocking
-   * the concrete cross-window case.
+   * Fails closed when ownership cannot be verified: an unknown window scope, a
+   * Windows advisory lock, an indeterminate probe, or a thrown probe all
+   * reject the id. An absent/unheld lock means no live window holds it, so the
+   * id is accepted; a held lock is accepted only for this window's own LS pid.
    */
   conversationOwnedByThisWindow(conversationId: string | null | undefined): boolean {
     const id = typeof conversationId === "string" ? conversationId.trim() : "";
-    if (!id) return true;
+    if (!id) return false;
     const windowScope = this.windowScope();
-    if (!windowScope.known) return true;
+    if (!windowScope.known) return false;
     try {
       const lock = this.presenceLockInspector
         ? this.presenceLockInspector(id)
         : inspectPresenceLock(id, { agyDataDir: this.appDataDir });
+      // An unobservable lock (Windows advisory) or a failed probe cannot prove
+      // ownership; fail closed instead of trusting an arbitrary host id.
+      if (lock.state === "advisory" || lock.state === "indeterminate") {
+        return false;
+      }
+      // Absent/unheld means no other live window holds the conversation.
       if (lock.state !== "held") return true;
       const alive = lock.aliveOwnerPids;
       if (alive.length === 0) return true;
       const owner = windowScope.lsPid ?? process.ppid;
       return Number.isInteger(owner) && alive.includes(owner);
     } catch {
-      // A failed probe must not make a normal host id unusable.
-      return true;
+      return false;
     }
   }
 

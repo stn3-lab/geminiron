@@ -159,7 +159,11 @@ export const DISPATCH_PROPERTIES = {
   conversation_id: {
     type: "string",
     description:
-      "The calling conversation's own id (from <user_information>). Pass it on every " +
-      "dispatch so job provenance is exact even with parallel chats or long idle sessions.",
+      "Required. The calling conversation's own id (from <user_information>). The " +
+      "PreToolUse hook overwrites this with the host's authoritative conversation id; " +
+      "a missing value is rejected instead of guessing another window's session.",
   },
 };
+
+/** Mandatory dispatch arguments; `conversation_id` keeps provenance exact. */
+export const DISPATCH_REQUIRED = ["prompt", "cwd", "conversation_id"] as const;

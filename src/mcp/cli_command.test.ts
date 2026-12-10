@@ -299,13 +299,13 @@ test("dsh model patch quotes provider and model safely", () => {
   assert.match(patch, /model: "deepseek-\\"quoted\\""/);
 });
 
-test("dispatch_task schema defaults to dsh and requires only prompt and cwd", () => {
+test("dispatch_task schema defaults to dsh and requires explicit provenance", () => {
   const tool = server.TOOL_DEFINITIONS.find((item) => item.name === "dispatch_task");
   assert.ok(tool);
   const schema = tool.inputSchema;
   assert.deepEqual(schema.properties.executor.enum, ["dsh", "claude", "codex"]);
   assert.equal(schema.properties.executor.default, "dsh");
-  assert.deepEqual(schema.required, ["prompt", "cwd"]);
+  assert.deepEqual(schema.required, ["prompt", "cwd", "conversation_id"]);
   assert.match(tool.description, /DeepSeek Harness/);
   assert.match(tool.description, /Claude Code/);
   assert.match(tool.description, /Codex CLI/);

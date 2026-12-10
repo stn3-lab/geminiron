@@ -213,11 +213,12 @@ test("by_scope and by_ppid always beat a shared by_project entry", () => {
       projectRoot: sharedProject,
     });
     assert.equal(withPpid?.conversation_id, CONV_B);
-    // No identity at all: by_project is a safe fallback.
+    // No identity at all: the global by_project pointer must not be inherited,
+    // because it could belong to any other window in the same repository.
     const projectOnly = readConversationBinding(path.join(stateDir, "active_conversation.json"), {
       projectRoot: sharedProject,
     });
-    assert.equal(projectOnly?.conversation_id, CONV_B);
+    assert.equal(projectOnly, null);
   } finally {
     cleanup(stateDir);
   }

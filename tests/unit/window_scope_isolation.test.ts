@@ -182,49 +182,56 @@ test("dispatch_task uses the explicit conversation even with a stale startup id 
   }
 });
 
-test("dispatch_task prefers this call's _meta and then this window's panel open over the stale startup id", async () => {
+test("dispatch_task fails closed without an explicit conversation_id", async () => {
   const fixture = setup({ ANTIGRAVITY_CONVERSATION_ID: CONV_DOUYIN });
   try {
     const srv = new MCPServer(fixture.managerA, fixture.monitor);
+    const jobsBefore = fs.readdirSync(fixture.managerA.jobsDir).sort();
+    const worktreesBefore = fs.readdirSync(fixture.managerA.worktreesDir).sort();
 
-    const fromMeta = await callWithMeta(
-      srv,
-      "dispatch_task",
-      {
-        prompt: "meta work",
-        cwd: fixture.projectA,
-        task_title: "meta",
-        batch_id: "b",
-        phase: "execute",
-        assignment_reason: "meta id",
+    const bare = await callTool(srv, "dispatch_task", {
+      prompt: "must not guess",
+      cwd: fixture.projectA,
+      task_title: "no provenance",
+    });
+    assert.equal(bare.result.isError, true, JSON.stringify(bare.result));
+    assert.match(String(bare.result.content?.[0]?.text), /conversation_id/);
+
+    // A host `_meta` cascade id and an in-memory panel open are not substitutes
+    // for the required argument: neither may silently supply provenance.
+    const metaOnly = await srv.handleRequest({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "dispatch_task",
+        arguments: { prompt: "meta cannot guess", cwd: fixture.projectA },
+        _meta: { cascadeId: CONV_DANCE },
       },
-      { cascadeId: CONV_DANCE },
-    );
-    assert.equal(
-      fixture.managerA.loadMeta(fromMeta.job_id).origin_conversation_id,
-      CONV_DANCE,
-    );
-    await settle(fixture.managerA, fromMeta.job_id);
+    });
+    assert.equal(metaOnly?.result?.isError, true, JSON.stringify(metaOnly?.result));
+    assert.match(String(metaOnly?.result?.content?.[0]?.text), /conversation_id/);
 
-    // No id and no _meta: this window's in-memory panel open wins over the
-    // frozen startup env id.
     await open(srv, {
       conversation_id: CONV_CHAT_B,
       project_root: fixture.projectA,
     });
-    const fromPanel = await call(srv, "dispatch_task", {
-      prompt: "panel work",
+    const panelOnly = await callTool(srv, "dispatch_task", {
+      prompt: "panel cannot guess",
       cwd: fixture.projectA,
-      task_title: "panel",
-      batch_id: "b",
-      phase: "execute",
-      assignment_reason: "panel fallback",
     });
-    assert.equal(
-      fixture.managerA.loadMeta(fromPanel.job_id).origin_conversation_id,
-      CONV_CHAT_B,
+    assert.equal(panelOnly.result.isError, true, JSON.stringify(panelOnly.result));
+
+    assert.deepEqual(
+      fs.readdirSync(fixture.managerA.jobsDir).sort(),
+      jobsBefore,
+      "a rejected dispatch must create zero job directories",
     );
-    await settle(fixture.managerA, fromPanel.job_id);
+    assert.deepEqual(
+      fs.readdirSync(fixture.managerA.worktreesDir).sort(),
+      worktreesBefore,
+      "a rejected dispatch must create zero worktrees",
+    );
   } finally {
     cleanup(fixture.base);
   }
@@ -267,6 +274,48 @@ test("resume_task inherits the parent origin or accepts an explicit conversation
       CONV_DOUYIN,
     );
     await settle(fixture.managerA, explicit.job_id);
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
+test("an unbound panel never inherits global active_context or latest/by_project", async () => {
+  const fixture = setup();
+  try {
+    const now = Math.floor(NOW_SEC);
+    fs.writeFileSync(
+      path.join(fixture.state, "active_context.json"),
+      JSON.stringify({ project_root: fixture.projectA, project_name: "project-a", batch_id: null, updated_at: now }),
+    );
+    const leaked = {
+      conversation_id: CONV_DANCE,
+      at: now,
+      scope_key: SCOPE_A,
+      project_root: fixture.projectA,
+    };
+    fs.writeFileSync(
+      path.join(fixture.state, "active_conversation.json"),
+      JSON.stringify({
+        version: 2,
+        conversation_id: CONV_DANCE,
+        at: now,
+        latest: leaked,
+        by_project: { [fixture.projectA]: leaked },
+      }),
+    );
+
+    const srvB = new MCPServer(fixture.managerB, fixture.monitor);
+    const opened = await open(srvB, {});
+    assert.equal(opened.session.unbound, true);
+    assert.equal(opened.session.conversation_id, null);
+    assert.equal(opened.panel_open, null);
+
+    const poll = await call(srvB, "app_job_action", {
+      action: "get_cockpit_state",
+      scope: "session",
+    });
+    assert.equal(poll.session.unbound, true);
+    assert.equal(poll.session.conversation_id, null);
   } finally {
     cleanup(fixture.base);
   }

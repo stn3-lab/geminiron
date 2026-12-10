@@ -188,14 +188,22 @@ test("panel_open binds only newer sequences and a user pick owns the panel", () 
   );
   assert.equal(target.activeConversationId, "conv-a");
 
-  // A newer trigger still owns the panel: the local pick never freezes it, but
-  // it only moves when this window's main session explicitly opens again.
+  // A different conversation's newer sequence must NOT hijack a bound panel;
+  // the sequence is consumed so the stale trigger cannot retry forever.
   assert.equal(
     followPanelOpenIn(target, { conversationId: "conv-c", projectRoot: "/p/c", seq: 2 }),
+    false,
+  );
+  assert.equal(target.activeConversationId, "conv-a");
+  assert.equal(target.seenPanelOpenSeq, 2);
+
+  // Once the user clears to the unbound picker, a newer open can bind it.
+  clearActiveConversationIn(target);
+  assert.equal(
+    followPanelOpenIn(target, { conversationId: "conv-d", projectRoot: "/p/d", seq: 3 }),
     true,
   );
-  assert.equal(target.activeConversationId, "conv-c");
-  assert.equal(target.seenPanelOpenSeq, 2);
+  assert.equal(target.activeConversationId, "conv-d");
 });
 
 test("a manual pick and a bare open update the active conversation locally", () => {

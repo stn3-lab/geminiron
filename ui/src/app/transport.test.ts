@@ -192,7 +192,8 @@ test("commitDashboard refuses inline downgrade and binds from panel_open", async
   });
   assert.equal(state.activeConversationId, "conv-a");
 
-  // Only a newer panel_open from this window switches the panel.
+  // A different conversation's newer panel_open from a background poll must
+  // not hijack Panel A; it consumes the sequence but keeps the binding.
   h.transport.commitDashboard({
     surface: "side_panel",
     jobs: [],
@@ -201,9 +202,24 @@ test("commitDashboard refuses inline downgrade and binds from panel_open", async
     session: { unbound: false, conversation_id: "conv-a" },
     panel_open: { conversation_id: "conv-b", project_root: "/p/b", seq: 2 },
   });
-  assert.equal(state.activeConversationId, "conv-b");
+  assert.equal(state.activeConversationId, "conv-a");
   assert.equal(state.seenPanelOpenSeq, 2);
   assert.equal(state.latestPanelOpen?.seq, 2);
+
+  // An unbound panel still adopts a newer open from this window.
+  state.activeConversationId = "";
+  state.sessionProjectRoot = "";
+  state.displayedConversationId = "";
+  state.sessionGeneration += 1;
+  h.transport.commitDashboard({
+    surface: "side_panel",
+    jobs: [],
+    batches: [],
+    projects: [],
+    session: { unbound: false, conversation_id: "conv-b" },
+    panel_open: { conversation_id: "conv-c", project_root: "/p/c", seq: 3 },
+  });
+  assert.equal(state.activeConversationId, "conv-c");
 });
 
 test("commitDashboard refreshes only when the dashboard signature actually changes", async () => {

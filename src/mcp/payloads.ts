@@ -119,29 +119,6 @@ export function resolvePanelConversation(
   return { explicit, host };
 }
 
-/** True when `open_side_panel` was called with real (non-empty) arguments. */
-export function hasPanelOpenArguments(args: Dict): boolean {
-  for (const key of [
-    "project_root",
-    "projectRoot",
-    "cwd",
-    "batch_id",
-    "batchId",
-    "job_id",
-    "jobId",
-    "conversation_id",
-    "conversationId",
-    "cascade_id",
-    "cascadeId",
-    "session_id",
-    "sessionId",
-  ]) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return true;
-  }
-  return false;
-}
-
 /**
  * Resolve the conversation that owns a model-initiated `open_side_panel`.
  *
@@ -183,8 +160,6 @@ export function resolveOpenPanelOwner(
     return { conversationId: host, source: "host" };
   }
   const windowScope = manager.windowScope();
-  const own = manager.boundConversationBinding();
-  const ownScoped = own?.scoped === true ? own.conversationId : null;
   // A fresh PreToolUse intent is the only reliable owner for an aux-pane call
   // that carries no explicit/meta id. The hook saw the exact conversation and
   // the intent carries the emitting window's scope, so Window A's intent can
@@ -203,18 +178,9 @@ export function resolveOpenPanelOwner(
   if (intent) {
     return { conversationId: intent.conversation_id, source: "host" };
   }
-  // A bare `+`-menu open (`{}`) deliberately resolves nothing: it becomes an
-  // honest `unbound` panel instead of reopening whatever chat last owned this
-  // window or another window's session.
-  if (!hasPanelOpenArguments(args)) {
-    return { conversationId: null, source: "none" };
-  }
-  // This window's own strict binding remains a safe fallback for a
-  // model-initiated open that carries real arguments but missed its hook
-  // intent. The global binding is deliberately not used.
-  if (ownScoped) {
-    return { conversationId: ownScoped, source: "bound" };
-  }
+  // An omitted `conversation_id` stays cleanly unbound: project/batch hints
+  // must never latch this panel onto whatever conversation the window last
+  // bound, let alone another window's session.
   return { conversationId: null, source: "none" };
 }
 

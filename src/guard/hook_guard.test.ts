@@ -830,3 +830,129 @@ test("B4 project_root comes from workspace fields and exact values are preserved
   );
   assert.equal(readPanelSession(stateDir)?.latest?.project_root, null);
 });
+
+/* ------------------------------------------------------------------ *
+ * Authoritative PreToolUse conversation_id injection
+ * ------------------------------------------------------------------ */
+
+const AUTHORITATIVE_CONVERSATION = "aaaaaaaa-1111-4111-8111-111111111111";
+const FOREIGN_CONVERSATION = "bbbbbbbb-2222-4222-8222-222222222222";
+
+function geminironWrapper(
+  toolName: string,
+  args: Record<string, unknown>,
+  conversationId: string,
+  serverName = "geminiron_geminiron_bridge",
+): Record<string, unknown> {
+  return {
+    ...lockPayload("call_mcp_tool", {
+      ServerName: serverName,
+      ToolName: toolName,
+      Arguments: args,
+    }),
+    conversationId,
+  };
+}
+
+test("PreToolUse injects authoritative conversation_id into a wrapped dispatch", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    geminironWrapper(
+      "dispatch_task",
+      { executor: "codex", prompt: "do work", cwd: "/srv/work/example-project" },
+      AUTHORITATIVE_CONVERSATION,
+    ),
+    env,
+  );
+  assert.equal(output.decision, "allow");
+  assert.deepEqual(output.overwrite, {
+    Arguments: {
+      executor: "codex",
+      prompt: "do work",
+      cwd: "/srv/work/example-project",
+      conversation_id: AUTHORITATIVE_CONVERSATION,
+    },
+  });
+});
+
+test("PreToolUse overwrites a mismatched conversation_id on dispatch, resume, and open", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  for (const toolName of ["dispatch_task", "resume_task", "open_side_panel"]) {
+    const output = assertAllowed(
+      geminironWrapper(
+        toolName,
+        { conversation_id: FOREIGN_CONVERSATION, prompt: "continue", job_id: "job-1" },
+        AUTHORITATIVE_CONVERSATION,
+      ),
+      env,
+    );
+    assert.equal(output.decision, "allow", toolName);
+    assert.equal(
+      output.overwrite?.Arguments?.conversation_id,
+      AUTHORITATIVE_CONVERSATION,
+      toolName,
+    );
+    assert.equal(output.overwrite.Arguments.prompt, "continue", toolName);
+    assert.equal(output.overwrite.Arguments.job_id, "job-1", toolName);
+  }
+});
+
+test("PreToolUse emits a plain allow when conversation_id already matches", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    geminironWrapper(
+      "dispatch_task",
+      { conversation_id: AUTHORITATIVE_CONVERSATION, prompt: "do work" },
+      AUTHORITATIVE_CONVERSATION,
+    ),
+    env,
+  );
+  assert.deepEqual(output, { decision: "allow" });
+});
+
+test("PreToolUse injects a top-level conversation_id for a direct MCP dispatch", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    {
+      ...payload("mcp__geminiron_geminiron_bridge__dispatch_task", {
+        executor: "codex",
+        prompt: "direct call",
+      }),
+      conversationId: AUTHORITATIVE_CONVERSATION,
+    },
+    env,
+  );
+  assert.equal(output.decision, "allow");
+  assert.deepEqual(output.overwrite, {
+    conversation_id: AUTHORITATIVE_CONVERSATION,
+  });
+});
+
+test("app_* polls never overwrite the conversation binding", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  assertAllowed(
+    geminironWrapper("dispatch_task", { prompt: "do work" }, AUTHORITATIVE_CONVERSATION),
+    env,
+  );
+  assert.equal(readBinding(stateDir), AUTHORITATIVE_CONVERSATION);
+
+  const output = assertAllowed(
+    geminironWrapper(
+      "app_job_action",
+      { action: "refresh", conversation_id: FOREIGN_CONVERSATION },
+      FOREIGN_CONVERSATION,
+    ),
+    env,
+  );
+  assert.deepEqual(output, { decision: "allow" });
+  assert.equal(
+    readBinding(stateDir),
+    AUTHORITATIVE_CONVERSATION,
+    "an app_* poll must not move the wake-routing binding",
+  );
+});
