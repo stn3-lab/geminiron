@@ -21,6 +21,7 @@ import {
   normalizeLoopbackUrl,
   resolveAntigravityDaemonDir,
   resolveAntigravityDataDir,
+  resolveDiscoveryPlatform,
   resolveFileOwnerPids,
   type ProbeCommandRunner,
 } from "./platform_discovery";
@@ -641,10 +642,14 @@ export function inspectPresenceLockOwnersBatch(
   options: LsPresenceOptions = {},
 ): Map<string, PresenceLockInspection> {
   const result = new Map<string, PresenceLockInspection>();
-  // Windows has no `lsof`; a batch probe there would report every held lock as
-  // indeterminate forever. Delegate to the platform-aware single-lock probe,
-  // which surfaces the explicit `advisory` degradation state instead.
-  if (options.platform === "win32" || options.commandRunner !== undefined) {
+  const effectivePlatform = resolveDiscoveryPlatform(
+    options.platform ?? process.platform,
+  );
+  // A raw `lsof` batch is only valid where `lsof` is the native probe. Windows
+  // and injected runners must go through the platform-aware single-lock path so
+  // an advisory state (Windows) or a `/proc` fallback (minimal Linux) is never
+  // misreported as `indeterminate`.
+  if (effectivePlatform === "win32" || options.commandRunner !== undefined) {
     for (const raw of conversationIds) {
       const id = asString(raw);
       if (!id || result.has(id)) continue;
@@ -720,6 +725,17 @@ export function inspectPresenceLockOwnersBatch(
     }
   } catch (error) {
     probeError = error instanceof Error ? error.message : String(error);
+  }
+
+  if (!pidsByFile && effectivePlatform === "linux") {
+    // `lsof` is absent or unusable: re-probe each lock through the platform
+    // resolver, which scans `/proc/<pid>/fd` before giving up. Treating this
+    // as `indeterminate` would permanently block wake delivery on minimal
+    // images that have a perfectly readable proc filesystem.
+    for (const entry of pending) {
+      result.set(entry.id, inspectPresenceLock(entry.id, options));
+    }
+    return result;
   }
 
   const isAlive = options.isPidAlive ?? pidAlive;
