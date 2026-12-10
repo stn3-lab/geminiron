@@ -212,9 +212,14 @@ export function topologyFor(
     const attemptCount = Math.max(ordered.length, explicitCount, 1);
     const attempts = ordered.map((attempt, index) => attemptFromJob(attempt, index));
     const node = nodeFromJob(latest, { id: root, attemptIndex: ordered.length - 1, attemptCount, attempts });
+    // A retry chain may have recorded dependencies only on an earlier attempt.
+    // Aggregate the whole chain so resumed reviewers keep their original edges.
     node.depends_on = [
       ...new Set(
-        (Array.isArray(latest.depends_on) ? latest.depends_on : [])
+        ordered
+          .flatMap((attempt) =>
+            Array.isArray(attempt.depends_on) ? attempt.depends_on : [],
+          )
           .map(String)
           .map((dep) => originalToNode.get(dep) ?? dep)
           .filter((dep) => dep !== root),
@@ -249,28 +254,17 @@ export function topologyFor(
     });
   };
 
-  for (const [root, latest] of foldedJobs) {
+  for (const root of foldedJobs.keys()) {
     const node = nodeById.get(root);
     if (!node) continue;
-    const deps = [
-      ...new Set(
-        (Array.isArray(latest.depends_on) ? latest.depends_on : [])
-          .map(String)
-          .map((dep) => originalToNode.get(dep) ?? dep)
-          .filter((dep) => dep !== root && nodeById.has(dep)),
-      ),
-    ];
+    const deps = (node.depends_on ?? []).filter(
+      (dep) => dep !== root && nodeById.has(dep),
+    );
     if (deps.length > 0) {
       for (const dep of deps) addEdge(dep, root);
       continue;
     }
-    if (node.kind === "reviewer" && workerNodes.length > 0) {
-      for (const worker of workerNodes) {
-        addEdge(worker.id, root);
-      }
-    } else {
-      addEdge("brain", root);
-    }
+    addEdge("brain", root);
   }
 
   return { batch_id: batchId, nodes, edges };

@@ -402,6 +402,17 @@ export function resumeTask(host: JobManagerHost, opts: ResumeTaskOptions): Dict 
     (opts.allowedPaths ?? opts.allowed_paths) != null
       ? (opts.allowedPaths ?? opts.allowed_paths)
       : prev.allowed_paths ?? null;
+  // A resumed attempt represents the same logical task, so its downstream
+  // dependency edges must survive the chain instead of becoming root nodes.
+  const dependsOn = Array.isArray(prev.depends_on)
+    ? [
+        ...new Set(
+          prev.depends_on
+            .map((item) => String(item).trim())
+            .filter((item) => item.length > 0),
+        ),
+      ]
+    : [];
 
   // A retry chain measures the whole chain against the first attempt's
   // pre-task snapshot, so earlier attempts' edits are not re-reported as new.
@@ -427,6 +438,7 @@ export function resumeTask(host: JobManagerHost, opts: ResumeTaskOptions): Dict 
     maxConsecutiveErrors,
     maxTurns,
     allowedPaths,
+    dependsOn,
     originConversationId:
       opts.originConversationId ??
       opts.origin_conversation_id ??

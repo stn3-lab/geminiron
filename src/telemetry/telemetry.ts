@@ -676,27 +676,48 @@ function reviewIsBlocking(summary: string): boolean {
 export function computeReview(jobMeta: Dict, peers: Dict[] | null | undefined): Dict {
   const jobId = jobMeta.job_id;
   const batchId = jobMeta.batch_id;
-  const candidates: Dict[] = [];
-  for (const peer of peers ?? []) {
-    if (!isDict(peer) || peer.job_id === jobId) {
-      continue;
-    }
-    if (peer.role !== "reviewer") {
-      continue;
-    }
-    const dependsOn = peer.depends_on || [];
-    if (!Array.isArray(dependsOn) || !dependsOn.includes(jobId)) {
-      continue;
-    }
-    const peerBatch = peer.batch_id;
-    if (batchId && peerBatch && peerBatch !== batchId) {
-      continue;
-    }
-    candidates.push(peer);
+  const peerList = (peers ?? []).filter((peer): peer is Dict => isDict(peer));
+  const byId = new Map<string, Dict>();
+  for (const peer of peerList) {
+    const id = typeof peer.job_id === "string" ? peer.job_id : "";
+    if (id) byId.set(id, peer);
   }
 
-  if (candidates.length === 0) {
-    return notRequiredReview();
+  // A reviewer retry chain is one logical reviewer. Dependencies may have been
+  // recorded only on an earlier attempt, while the latest attempt owns the
+  // verdict, so group attempts by chain root before matching targets.
+  const chainRoot = (peer: Dict): string => {
+    const startId = typeof peer.job_id === "string" ? peer.job_id : "";
+    let current = peer;
+    const seen = new Set<string>([startId]);
+    while (true) {
+      const parentId =
+        typeof current.parent_job_id === "string" ? current.parent_job_id : "";
+      if (!parentId || seen.has(parentId)) break;
+      const parent = byId.get(parentId);
+      if (!parent) break;
+      seen.add(parentId);
+      current = parent;
+    }
+    const explicit =
+      (typeof current.root_job_id === "string" && current.root_job_id) ||
+      (typeof peer.root_job_id === "string" && peer.root_job_id) ||
+      "";
+    return explicit && byId.has(explicit)
+      ? explicit
+      : typeof current.job_id === "string"
+        ? current.job_id
+        : "";
+  };
+
+  const attemptsByChain = new Map<string, Dict[]>();
+  for (const peer of peerList) {
+    if (peer.job_id === jobId || peer.role !== "reviewer") continue;
+    const chainId = chainRoot(peer);
+    if (!chainId) continue;
+    const attempts = attemptsByChain.get(chainId) ?? [];
+    attempts.push(peer);
+    attemptsByChain.set(chainId, attempts);
   }
 
   const createdAt = (item: Dict): number => {
@@ -704,13 +725,38 @@ export function computeReview(jobMeta: Dict, peers: Dict[] | null | undefined): 
     return Number.isFinite(value) ? value : 0;
   };
 
+  const candidates: Array<{ latest: Dict; dependsOn: Set<string> }> = [];
+  for (const attempts of attemptsByChain.values()) {
+    const ordered = [...attempts].sort(
+      (left, right) => createdAt(left) - createdAt(right),
+    );
+    const latest = ordered[ordered.length - 1];
+    const dependsOn = new Set<string>();
+    for (const attempt of ordered) {
+      if (Array.isArray(attempt.depends_on)) {
+        for (const dep of attempt.depends_on) dependsOn.add(String(dep));
+      }
+    }
+    if (!dependsOn.has(String(jobId))) continue;
+    const peerBatch = latest.batch_id;
+    if (batchId && peerBatch && peerBatch !== batchId) {
+      continue;
+    }
+    candidates.push({ latest, dependsOn });
+  }
+
+  if (candidates.length === 0) {
+    return notRequiredReview();
+  }
+
   // Ties keep the earliest candidate: a strict `>` preserves the first maximum.
-  let reviewer = candidates[0];
-  for (const candidate of candidates.slice(1)) {
-    if (createdAt(candidate) > createdAt(reviewer)) {
-      reviewer = candidate;
+  let candidate = candidates[0];
+  for (const entry of candidates.slice(1)) {
+    if (createdAt(entry.latest) > createdAt(candidate.latest)) {
+      candidate = entry;
     }
   }
+  const reviewer = candidate.latest;
   const reviewerStatus = String(reviewer.status ?? "").trim().toLowerCase().replace(/-/g, "_");
   const summary = peerSummary(reviewer);
   const exitCode = reviewer.exit_code;

@@ -231,6 +231,35 @@ test("resume inherits the chain root's workspace baseline", async () => {
     cleanup(stateDir, root);
   }
 });
+
+test("resume inherits the parent's deduplicated depends_on", async () => {
+  const stateDir = tmp();
+  const root = tmp();
+  try {
+    const manager = new jobs.JobManager(stateDir, {
+      buildCliCommand: () => [[process.execPath, "-e", "process.exit(0)"], null],
+    });
+    const first = manager.dispatchTask({
+      executor: "codex",
+      prompt: "review",
+      cwd: root,
+      role: "reviewer",
+      dependsOn: ["worker-a", "worker-a", "worker-b"],
+    });
+    await manager.waitOrPoll([first.job_id], 10);
+    const firstMeta = manager.loadMeta(first.job_id);
+    assert.deepEqual(firstMeta.depends_on, ["worker-a", "worker-a", "worker-b"]);
+    firstMeta.session_id = "session-review";
+    manager._save_meta(firstMeta);
+
+    const resumed = manager.resumeTask(first.job_id, "re-review");
+    const resumedMeta = manager.loadMeta(resumed.job_id);
+    assert.deepEqual(resumedMeta.depends_on, ["worker-a", "worker-b"]);
+    await manager.waitOrPoll([resumed.job_id], 10);
+  } finally {
+    cleanup(stateDir, root);
+  }
+});
 })();
 
 (() => {

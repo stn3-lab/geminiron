@@ -172,4 +172,4 @@ export const DISPATCH_REQUIRED = ["prompt", "cwd", "conversation_id"] as const;
 export const RESUME_CONVERSATION_ID_DESCRIPTION =
   "Optional calling conversation id. PreToolUse binds a model-initiated resume to the " +
   "calling conversation automatically; a direct non-hook caller that omits it inherits " +
-  "the parent job's origin conversation.";
+  "the parent job's origin conversation and dependency edges.";

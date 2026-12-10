@@ -832,6 +832,148 @@ test("topology derives brain -> workers -> reviewer edges from depends_on", () =
   }
 });
 
+test("resumed reviewer topology aggregates dependencies across its chain", () => {
+  const fixture = setup();
+  try {
+    seedJob(fixture, {
+      job_id: "worker-a",
+      role: "implementer",
+      executor: "codex",
+      batch_id: "batch-r",
+      depends_on: [],
+    });
+    seedJob(fixture, {
+      job_id: "worker-b",
+      role: "implementer",
+      executor: "codex",
+      batch_id: "batch-r",
+      depends_on: [],
+    });
+    seedJob(fixture, {
+      job_id: "review-root",
+      role: "reviewer",
+      executor: "claude",
+      batch_id: "batch-r",
+      status: "completed",
+      depends_on: ["worker-a"],
+      created_at: NOW_SEC - 60,
+    });
+    seedJob(fixture, {
+      job_id: "review-retry",
+      role: "reviewer",
+      executor: "claude",
+      batch_id: "batch-r",
+      status: "completed",
+      parent_job_id: "review-root",
+      depends_on: [],
+      created_at: NOW_SEC - 30,
+    });
+
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: fixture.project,
+      batchId: "batch-r",
+    });
+    const reviewer = state.topology.nodes.find((node) => node.id === "review-root");
+    assert.ok(reviewer);
+    assert.deepEqual(reviewer.depends_on, ["worker-a"]);
+    const edges = new Set(state.topology.edges.map((edge) => `${edge.from}->${edge.to}`));
+    assert.ok(edges.has("worker-a->review-root"));
+    assert.ok(!edges.has("worker-b->review-root"));
+    assert.ok(!edges.has("worker-a->review-retry"));
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
+test("reviewer with empty dependencies across its chain attaches to brain", () => {
+  const fixture = setup();
+  try {
+    seedJob(fixture, {
+      job_id: "worker-a",
+      role: "implementer",
+      batch_id: "batch-empty-r",
+      depends_on: [],
+    });
+    seedJob(fixture, {
+      job_id: "worker-b",
+      role: "implementer",
+      batch_id: "batch-empty-r",
+      depends_on: [],
+    });
+    seedJob(fixture, {
+      job_id: "review-empty",
+      role: "reviewer",
+      executor: "claude",
+      batch_id: "batch-empty-r",
+      depends_on: [],
+    });
+
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: fixture.project,
+      batchId: "batch-empty-r",
+    });
+    const edges = new Set(state.topology.edges.map((edge) => `${edge.from}->${edge.to}`));
+    assert.ok(edges.has("brain->review-empty"));
+    assert.ok(!edges.has("worker-a->review-empty"));
+    assert.ok(!edges.has("worker-b->review-empty"));
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
+test("resumed reviewer still records its cross-review on the target implementer", () => {
+  const fixture = setup();
+  try {
+    seedJob(fixture, {
+      job_id: "impl-target",
+      role: "implementer",
+      executor: "codex",
+      batch_id: "batch-xr",
+      status: "completed",
+      depends_on: [],
+    });
+    seedJob(
+      fixture,
+      {
+        job_id: "cross-review-root",
+        role: "reviewer",
+        executor: "claude",
+        batch_id: "batch-xr",
+        status: "completed",
+        depends_on: ["impl-target"],
+        created_at: NOW_SEC - 60,
+      },
+      { summary: "Approved." },
+    );
+    seedJob(
+      fixture,
+      {
+        job_id: "cross-review-retry",
+        role: "reviewer",
+        executor: "claude",
+        batch_id: "batch-xr",
+        status: "completed",
+        parent_job_id: "cross-review-root",
+        depends_on: [],
+        created_at: NOW_SEC - 30,
+      },
+      { summary: "Changes requested: missing tests." },
+    );
+
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      projectRoot: fixture.project,
+      batchId: "batch-xr",
+    });
+    const implementer = state.topology.nodes.find((node) => node.id === "impl-target");
+    assert.ok(implementer?.review, "the implementer must keep its review");
+    assert.equal(implementer.review.status, "changes_requested");
+    assert.equal(implementer.review.cross_reviewed, true);
+    assert.equal(implementer.review.reviewer_job_id, "cross-review-retry");
+  } finally {
+    cleanup(fixture.base);
+  }
+});
+
 test("resume chains fold into one topology node with attempts and remapped edges", () => {
   const fixture = setup();
   try {
