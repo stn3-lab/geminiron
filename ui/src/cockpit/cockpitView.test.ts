@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  formatSanitizedDiagnostics,
   normalizeCockpitState,
   normalizeBrain,
   type CockpitNode,
@@ -451,7 +452,7 @@ test("settings exposes every section and switches zh/en live", async () => {
   setLanguage("zh");
   const zh = renderSettingsMarkup(state);
   for (const key of SETTINGS_SECTION_KEYS) assert.ok(key.length > 0);
-  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 10);
+  assert.equal((zh.match(/class="gi-settings-section"/g) ?? []).length, 11);
   assert.match(zh, /外观/);
   assert.match(zh, /调度粒度/);
   assert.match(zh, /Hook 安全护栏/);
@@ -461,6 +462,10 @@ test("settings exposes every section and switches zh/en live", async () => {
   assert.match(zh, /上下文预警/);
   assert.match(zh, /TTL 缓存预警/);
   assert.match(zh, /本地 Agent 状态/);
+  assert.match(zh, /环境自检/);
+  assert.match(zh, /data-cleanup/);
+  assert.match(zh, /data-copy-diagnostics/);
+  assert.match(zh, /data-health-executor="dsh"/);
   assert.match(zh, /界面语言/);
   assert.match(zh, /data-gran-opt="coarse"/);
   assert.match(zh, /data-range="warn"/);
@@ -494,11 +499,124 @@ test("settings exposes every section and switches zh/en live", async () => {
   assert.match(en, /Context alerts/);
   assert.match(en, /Cache TTL alert \(Est\.\)/);
   assert.match(en, /Local agents/);
+  assert.match(en, /Environment &amp; Health/);
+  assert.match(en, /Copy diagnostics/);
+  assert.match(en, /Clean up/);
   assert.match(en, /Language/);
   assert.match(en, /Developer Tools/);
   assert.match(en, /Show Trajectory &amp; Statistics tabs/);
   assert.match(en, /Re-check/);
   setLanguage("auto");
+});
+
+test("environment card renders doctor health and copies sanitized diagnostics", async () => {
+  const state = await fixtureState();
+  assert.ok(state.doctor, "fixture must include realistic doctor data");
+  setLanguage("zh");
+  const zh = renderSettingsMarkup(state);
+  assert.match(zh, /环境自检/);
+  assert.match(zh, /data-health-row="0"/);
+  assert.match(zh, /data-health-executor="claude"/);
+  assert.match(zh, /孤儿工作树/);
+  setLanguage("en");
+  const en = renderSettingsMarkup(state);
+  assert.match(en, /Environment &amp; Health/);
+  assert.match(en, /orphan worktrees/);
+  assert.match(en, /data-copy-diagnostics/);
+  assert.match(en, /data-cleanup/);
+
+  const report = formatSanitizedDiagnostics(state.doctor, {
+    version: "0.2.0",
+    git_sha: "deadbeef",
+    built_at: "2026-11-29T09:30:00Z",
+    build_id: "fixture",
+  });
+  assert.match(report, /## GeminIron Environment Diagnostics/);
+  assert.match(report, /Platform/);
+  assert.match(report, /Orphan worktrees/);
+  assert.doesNotMatch(report, /alice|csrf|api[_-]?key/i);
+  setLanguage("auto");
+});
+
+test("cleanup storage posts the 0-token action and returns the reclaimed report", async () => {
+  const snapshot = structuredClone(await (async () => {
+    const { createFixtureResponder } = await import(pathToFileURL(path.resolve("ui/dev/fixtures.mjs")).href);
+    const respond = createFixtureResponder();
+    return respond("complex_swarm", "side_panel", "app_job_action", { action: "get_cockpit_state" }).structuredContent;
+  })()) as Record<string, any>;
+  snapshot.doctor.storage = { total_bytes: 0, jobs_count: 40, orphan_worktrees_count: 0 };
+  let captured: Record<string, unknown> | null = null;
+  const applied: CockpitState[] = [];
+  const host = {
+    app: {
+      callServerTool: async (request: { arguments: Record<string, unknown> }) => {
+        captured = request.arguments;
+        return {
+          isError: false,
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              action: "cleanup_storage",
+              removed_jobs: 3,
+              removed_worktrees: 2,
+              reclaimed_bytes: 4096,
+              partial: true,
+              skipped_worktrees: ["dirty-worktree"],
+            }),
+          }],
+          structuredContent: snapshot,
+        };
+      },
+    },
+    dashboard: () => null,
+    hostCapabilities: () => ({ serverTools: true }),
+    refresh: () => undefined,
+    applyCockpitState: (next: CockpitState) => applied.push(next),
+    notify: () => undefined,
+    scope: () => ({}),
+    openFullPanel: () => undefined,
+  } as unknown as SidePanelCockpitHost;
+  const adapter = new SidePanelCockpitAdapter(host);
+  const result = await adapter.cleanupStorage();
+  assert.equal(result.removedJobs, 3);
+  assert.equal(result.removedWorktrees, 2);
+  assert.equal(result.reclaimedBytes, 4096);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.skippedWorktrees, ["dirty-worktree"]);
+  assert.equal((captured as unknown as Record<string, unknown>).action, "cleanup_storage");
+  assert.equal((captured as unknown as Record<string, unknown>).confirm_cleanup, true);
+  assert.equal(applied[0]?.doctor?.storage.total_bytes, 0, "cleanup response is authoritative");
+});
+
+test("environment card escapes hostile doctor fields and disables cleanup while busy", async () => {
+  const state = await fixtureState();
+  assert.ok(state.doctor);
+  const hostile = {
+    ...state.doctor,
+    platform: "<img src=x onerror=alert(1)>",
+    arch: "\"><script>alert(2)</script>",
+    wake_detail: "<svg onload=alert(3)>",
+    executors: [
+      {
+        name: "dsh" as const,
+        available: true,
+        version: "<b onmouseover=alert(4)>",
+        path_redacted: "<iframe src=javascript:alert(5)>",
+      },
+    ],
+  };
+  const html = renderSettingsMarkup({ ...state, doctor: hostile });
+  assert.doesNotMatch(html, /<img src=x|<script>alert|<svg onload|<b onmouseover|<iframe src=javascript/);
+  assert.match(html, /&lt;img src=x/);
+  assert.match(html, /&lt;svg onload/);
+
+  const busy = renderSettingsMarkup(state, "", null, { cleanupBusy: true });
+  assert.match(busy, /data-cleanup disabled/);
+  assert.match(busy, /Cleaning…/);
+  const settingsView = read("ui/src/cockpit/settingsView.ts");
+  assert.match(settingsView, /if \(this\.cleanupBusy\) return;/);
+  assert.match(settingsView, /navigator\.clipboard\?\.writeText/);
 });
 
 test("auto language follows host locale then falls back to zh for Chinese", () => {

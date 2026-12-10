@@ -33,7 +33,15 @@ import {
   IDLE_TIMEOUT_MIN_SEC,
   IDLE_TIMEOUT_MAX_SEC,
 } from "../telemetry/limits";
-import { expandHomePath, parseIsoTimestamp, safeRealpath } from "../shared/utils";
+import {
+  PRIVATE_DIR_MODE,
+  PRIVATE_FILE_MODE,
+  applyPrivateDirMode,
+  applyPrivateFileMode,
+  expandHomePath,
+  parseIsoTimestamp,
+  safeRealpath,
+} from "../shared/utils";
 import {
   BLOCKED_ROOTS,
   IDLE_STATE_STALL_SEC,
@@ -138,7 +146,8 @@ export function toReturnCode(code: number | null | undefined, signal: string | n
 /** Create the state dir and stamp its package id when it is writable. */
 export function ensureStateDir(stateDir: string): string {
   try {
-    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+    applyPrivateDirMode(stateDir);
     const marker = path.join(stateDir, ".package-id");
     let current: string | null = null;
     try {
@@ -147,7 +156,11 @@ export function ensureStateDir(stateDir: string): string {
       current = null;
     }
     if (current !== PACKAGE_ID) {
-      fs.writeFileSync(marker, `${PACKAGE_ID}\n`, "utf8");
+      fs.writeFileSync(marker, `${PACKAGE_ID}\n`, {
+        encoding: "utf8",
+        mode: PRIVATE_FILE_MODE,
+      });
+      applyPrivateFileMode(marker);
     }
   } catch {
     // Read-only state dirs (tests, shared mounts) must never abort startup.

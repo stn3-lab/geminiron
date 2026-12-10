@@ -12,6 +12,7 @@ import { inferOutcomeFromLog, logQuietSec } from "../telemetry/outcome";
 import * as telemetry from "../telemetry/telemetry";
 import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
 import {
+  PRIVATE_FILE_MODE,
   isPidAlive,
   resolveSpawnCommand,
   terminateProcessGroup as terminatePidGroup,
@@ -167,8 +168,14 @@ export async function spawnWorker(
   let outFd: number;
   let errFd: number;
   try {
-    outFd = fs.openSync(stdoutPath, "w");
-    errFd = fs.openSync(stderrPath, "w");
+    outFd = fs.openSync(stdoutPath, "w", PRIVATE_FILE_MODE);
+    errFd = fs.openSync(stderrPath, "w", PRIVATE_FILE_MODE);
+    try {
+      fs.fchmodSync(outFd, PRIVATE_FILE_MODE);
+      fs.fchmodSync(errFd, PRIVATE_FILE_MODE);
+    } catch {
+      // Windows ignores POSIX modes; the open mode already handled creation.
+    }
   } catch {
     // Cannot even open logs: record a failed meta and bail.
     try {

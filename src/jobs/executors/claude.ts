@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as stream_parser from "../../telemetry/stream_parser";
 import { findExecutable, type EnvironmentCapabilities } from "../capabilities";
 import { isDict } from "../helpers";
+import { PRIVATE_FILE_MODE, applyPrivateFileMode } from "../../shared/utils";
 import type {
   ExecutorAdapter,
   ExecutorCommandOptions,
@@ -112,7 +113,11 @@ export function extractClaudeResult(stdoutPath: string, lastMsgPath: string): [s
     summary = raw;
   }
   if (summary) {
-    fs.writeFileSync(lastMsgPath, summary, "utf8");
+    fs.writeFileSync(lastMsgPath, summary, {
+      encoding: "utf8",
+      mode: PRIVATE_FILE_MODE,
+    });
+    applyPrivateFileMode(lastMsgPath);
   }
   return [sessionId, summary];
 }

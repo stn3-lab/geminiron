@@ -45,6 +45,11 @@ export type {
   CockpitComparisonSubagents,
   CockpitContext,
   CockpitContextBucket,
+  CockpitDoctorExecutorWire,
+  CockpitDoctorSqliteMode,
+  CockpitDoctorStorageWire,
+  CockpitDoctorWakeStatus,
+  CockpitDoctorWire,
   CockpitEdge,
   CockpitEnvOverrides,
   CockpitExecutorStatus,
@@ -69,6 +74,7 @@ export type {
   CockpitSessionScorecardExecutor,
   CockpitSettingsSaveResult,
   CockpitState,
+  CockpitStorageCleanupResult,
   CockpitTone,
   CockpitTurn,
   CockpitUiSettings,
@@ -102,3 +108,4 @@ export {
   normalizeSettingsPatch,
 } from "./contract/settings";
 export { normalizeCockpitState } from "./contract/state";
+export { formatSanitizedDiagnostics } from "../../../shared/contracts/cockpit";

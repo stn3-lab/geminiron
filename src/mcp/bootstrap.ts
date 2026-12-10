@@ -223,6 +223,7 @@ export async function main(): Promise<void> {
   // Any throw here rejects `main()`; the entrypoint logs it and sets exit
   // code 1 instead of leaving a half-wired process running.
   const manager = new JobManager(ensureStateDir(resolveStateDir()));
+  manager.startRetentionSweeper();
   const server = new MCPServer(manager);
   let notifier: NotifierHandle | null = null;
   // Same boolean vocabulary as the hook guard (`1/true/on/yes` vs
@@ -255,6 +256,7 @@ export async function main(): Promise<void> {
     runtimeGuard?.dispose();
     runtimeGuard = null;
     sidebarReconciler?.stop();
+    manager.stopRetentionSweeper();
     notifier?.stop();
     process.exit(requestedExitCode !== 0 ? requestedExitCode : code);
   };

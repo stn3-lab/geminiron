@@ -235,6 +235,10 @@ export interface MonitorSettings {
   interjected_wake_mode: "auto_after_grace" | "manual";
   /** Quiet grace window, integer seconds 0..300. */
   interjected_wake_grace_sec: number;
+  /** Terminal jobs kept on disk before retention pruning. */
+  retention_max_jobs?: number;
+  /** Terminal job age (days) after which retention prunes. */
+  retention_max_days?: number;
 }
 
 export interface GeminiUsageWindow {

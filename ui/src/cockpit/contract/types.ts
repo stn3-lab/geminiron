@@ -10,6 +10,7 @@
 import type {
   Brain,
   BrainHealthSummary,
+  CockpitDoctorWire,
   CockpitFailureDiagnostics,
   CockpitLifecycle,
   CockpitSessionSource,
@@ -24,6 +25,11 @@ export type {
   BrainHealthSummary,
   CockpitBrainHealthSummary,
   CockpitBrainState,
+  CockpitDoctorExecutorWire,
+  CockpitDoctorSqliteMode,
+  CockpitDoctorStorageWire,
+  CockpitDoctorWakeStatus,
+  CockpitDoctorWire,
   CockpitFailureCode,
   CockpitFailureDiagnostics,
   CockpitLifecycle,
@@ -384,6 +390,19 @@ export interface CockpitSettingsSaveResult {
   state?: CockpitState | null;
 }
 
+/** Result returned by the Settings "Clean up" action. */
+export interface CockpitStorageCleanupResult {
+  removedJobs: number;
+  removedWorktrees: number;
+  reclaimedBytes: number;
+  /** Some worktrees were preserved (dirty/unmerged/unreadable). */
+  partial?: boolean;
+  status?: "complete" | "partial";
+  errors?: string[];
+  skippedWorktrees?: string[];
+  state?: CockpitState | null;
+}
+
 export interface CockpitLedger {
   brainTokens: number | null;
   brainTurns: number | null;
@@ -461,6 +480,8 @@ export interface CockpitState {
   settings: CockpitUiSettings;
   /** Backend build identity; null when the payload omitted it. */
   buildInfo: CockpitBuildInfo | null;
+  /** Compact environment health snapshot; null when the payload omitted it. */
+  doctor: CockpitDoctorWire | null;
   executors: CockpitExecutorStatus[];
   attentionOpenCount: number;
   projectRoot: string;
@@ -480,6 +501,8 @@ export interface CockpitAdapter {
   cancelJob(jobId: string): Promise<void>;
   getJobDetails(jobId: string): Promise<CockpitJobDetails | null>;
   updateMonitorSettings(patch: Record<string, unknown>): Promise<void>;
+  /** Remove aged terminal jobs and orphan worktrees from plugin storage. */
+  cleanupStorage?(): Promise<CockpitStorageCleanupResult>;
   /** Forward deferred completions to the brain / dismiss them (0-Token actions). */
   reportPending?(ids: readonly string[]): Promise<void>;
   dismissPending?(ids: readonly string[]): Promise<void>;

@@ -11,7 +11,13 @@ import * as path from "node:path";
 
 import * as git_ops from "./git_ops";
 import * as telemetry from "../telemetry/telemetry";
-import { fileStatSig } from "../shared/utils";
+import {
+  PRIVATE_DIR_MODE,
+  PRIVATE_FILE_MODE,
+  applyPrivateDirMode,
+  applyPrivateFileMode,
+  fileStatSig,
+} from "../shared/utils";
 import {
   ALL_PROJECTS_NAME,
   ALL_PROJECTS_ROOT,
@@ -90,10 +96,17 @@ export function saveMeta(host: JobManagerHost, meta: Dict): void {
   }
   const withIdentity = ensureProjectIdentity(meta);
   const jobDir = path.join(host.jobsDir, String(withIdentity.job_id));
-  fs.mkdirSync(jobDir, { recursive: true });
+  fs.mkdirSync(jobDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  applyPrivateDirMode(jobDir);
   const tmp = path.join(jobDir, "meta.json.tmp");
-  fs.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), "utf8");
-  fs.renameSync(tmp, path.join(jobDir, "meta.json"));
+  fs.writeFileSync(tmp, JSON.stringify(withIdentity, null, 2), {
+    encoding: "utf8",
+    mode: PRIVATE_FILE_MODE,
+  });
+  applyPrivateFileMode(tmp);
+  const target = path.join(jobDir, "meta.json");
+  fs.renameSync(tmp, target);
+  applyPrivateFileMode(target);
   host.metaCache.delete(path.join(jobDir, "meta.json"));
 }
 
@@ -262,10 +275,16 @@ export function saveActiveContext(
     batch_id: batchId ?? null,
     updated_at: host.clock(),
   };
-  fs.mkdirSync(host.stateDir, { recursive: true });
+  fs.mkdirSync(host.stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  applyPrivateDirMode(host.stateDir);
   const tmp = path.join(host.stateDir, "active_context.json.tmp");
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), {
+    encoding: "utf8",
+    mode: PRIVATE_FILE_MODE,
+  });
+  applyPrivateFileMode(tmp);
   fs.renameSync(tmp, host.activeContextPath);
+  applyPrivateFileMode(host.activeContextPath);
   return payload;
 }
 

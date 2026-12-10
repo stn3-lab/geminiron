@@ -1,6 +1,7 @@
 // `app_job_action`: the side-panel/dashboard action multiplexer.
 
 import { buildCockpitState } from "../cockpit/cockpit_bridge";
+import { getDoctorSnapshotAsync } from "../cockpit/doctor";
 import { ALL_PROJECTS_ROOT } from "../jobs/types";
 import { probeEnvironmentCapabilitiesAsync } from "../jobs/capabilities";
 import { dismissAttention } from "../wake/attention";
@@ -393,6 +394,7 @@ export async function runAppJobAction(
     granularity: args.granularity ?? null,
     includeDiff: Boolean(args.include_diff ?? true),
     cleanup: Boolean(args.cleanup ?? false),
+    confirmCleanup: args.confirm_cleanup === true || args.confirmCleanup === true,
     diffMaxLines: Number(args.diff_max_lines ?? 250),
     logTailLines: Number(args.log_tail_lines ?? 80),
     surface: args.surface ?? "inline",
@@ -409,6 +411,28 @@ export async function runAppJobAction(
     nodeId: args.node_id ?? null,
     forceRefresh: args.force_refresh !== false,
   });
+  if (args.action === "cleanup_storage" && isRecord(result?._structured)) {
+    // `cleanup_storage` invalidated the cache inside the manager; rebuild the
+    // doctor now so the Settings card gets fresh byte totals immediately.
+    try {
+      const doctor = await getDoctorSnapshotAsync({
+        stateDir: host.manager.stateDir,
+        jobsDir: host.manager.jobsDir,
+        worktreesDir: host.manager.worktreesDir,
+        appDataDir: host.manager.appDataDir,
+        env: host.manager.environment(),
+        defaultExecutor: host.manager.getDefaultExecutor(),
+        forceRefresh: true,
+      });
+      (result._structured as Dict).doctor = doctor;
+      if (isRecord(result.storage)) result.storage = doctor.storage;
+      if (isRecord(result._content) && isRecord(result._content.storage)) {
+        result._content.storage = doctor.storage;
+      }
+    } catch {
+      // The cleanup itself already succeeded; a doctor refresh is best-effort.
+    }
+  }
   if (isRecord(result?._structured)) {
     const dashboardState = result._structured as Dict;
     dashboardState.panel_open = panelOpenWire(host.manager.panelOpenState());

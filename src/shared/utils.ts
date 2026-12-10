@@ -9,6 +9,31 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
+/** Owner-only directory mode for plugin state (ignored by Node on Windows). */
+export const PRIVATE_DIR_MODE = 0o700;
+/** Owner-only file mode for prompts, logs, settings, and job metadata. */
+export const PRIVATE_FILE_MODE = 0o600;
+
+/** Apply the private directory mode on platforms that support POSIX modes. */
+export function applyPrivateDirMode(target: string): void {
+  if (process.platform === "win32") return;
+  try {
+    fs.chmodSync(target, PRIVATE_DIR_MODE);
+  } catch {
+    // Best effort: FAT/exotic mounts may not expose POSIX modes.
+  }
+}
+
+/** Apply the private file mode on platforms that support POSIX modes. */
+export function applyPrivateFileMode(target: string): void {
+  if (process.platform === "win32") return;
+  try {
+    fs.chmodSync(target, PRIVATE_FILE_MODE);
+  } catch {
+    // Best effort: FAT/exotic mounts may not expose POSIX modes.
+  }
+}
+
 /** Round to the nearest value at `decimals`, ties to even. */
 export function roundHalfEven(value: number, decimals = 0): number {
   if (!Number.isFinite(value)) {
@@ -243,13 +268,14 @@ export function __testReclaimStaleLock(
  */
 export function withFileLock<T>(filePath: string, action: () => T): T {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  applyPrivateDirMode(dir);
   const lockPath = `${filePath}.lock`;
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
   const deadline = Date.now() + LOCK_WAIT_DEADLINE_MS;
   for (;;) {
     try {
-      const fd = fs.openSync(lockPath, "wx");
+      const fd = fs.openSync(lockPath, "wx", PRIVATE_FILE_MODE);
       try {
         fs.writeFileSync(fd, `${token}\n`, "utf8");
       } finally {
@@ -300,14 +326,20 @@ export function withFileLock<T>(filePath: string, action: () => T): T {
 /** Write text atomically via a unique sibling temp file + rename. */
 export function atomicWriteText(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  applyPrivateDirMode(dir);
   const tempPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
   );
   try {
-    fs.writeFileSync(tempPath, content, "utf8");
+    fs.writeFileSync(tempPath, content, {
+      encoding: "utf8",
+      mode: PRIVATE_FILE_MODE,
+    });
+    applyPrivateFileMode(tempPath);
     renameWithRetry(tempPath, filePath);
+    applyPrivateFileMode(filePath);
   } catch (error) {
     try {
       fs.unlinkSync(tempPath);

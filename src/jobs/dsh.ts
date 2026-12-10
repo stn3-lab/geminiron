@@ -13,7 +13,11 @@ import {
   findExecutableInPath,
   isExecutableFile,
 } from "../shared/executable";
-import { safeRealpath } from "../shared/utils";
+import {
+  PRIVATE_FILE_MODE,
+  applyPrivateFileMode,
+  safeRealpath,
+} from "../shared/utils";
 
 type Dict = Record<string, any>;
 
@@ -571,7 +575,11 @@ export function extractDshResultDetailed(
   if (lastMsgPath && result.summary) {
     try {
       fs.mkdirSync(path.dirname(lastMsgPath), { recursive: true });
-      fs.writeFileSync(lastMsgPath, result.summary, "utf8");
+      fs.writeFileSync(lastMsgPath, result.summary, {
+        encoding: "utf8",
+        mode: PRIVATE_FILE_MODE,
+      });
+      applyPrivateFileMode(lastMsgPath);
     } catch {
       // Summary persistence is best-effort; parsing still returns the value.
     }

@@ -10,11 +10,13 @@ import { t, setLanguage, storeLanguage, onLanguageChange, type UiLanguage } from
 import { escapeHtml } from "../format";
 import {
   clampContextThresholds,
+  formatSanitizedDiagnostics,
   normalizeSettingsPatch,
   type CockpitBuildInfo,
   type CockpitGranularity,
   type CockpitSettingsSaveResult,
   type CockpitState,
+  type CockpitStorageCleanupResult,
   type CockpitUiSettings,
 } from "./cockpitContract";
 import { formatBuildLine, getUiBuildInfo, isBuildMismatch } from "./buildInfo";
@@ -27,6 +29,7 @@ export const SETTINGS_SECTION_KEYS = [
   "ttl",
   "interjected",
   "agents",
+  "environment",
   "language",
   "sidebar",
   "developer",
@@ -37,6 +40,8 @@ export interface SettingsViewHost {
   /** Restore every non-env-locked default; also refreshes the snapshot. */
   resetSettings?(): Promise<CockpitSettingsSaveResult | void>;
   probeExecutors?(): Promise<CockpitState["executors"]>;
+  /** Remove aged terminal jobs and orphan worktrees, then return the report. */
+  cleanupStorage?(): Promise<CockpitStorageCleanupResult | void>;
   notify?(message: string): void;
   onBack?(): void;
   /** Apply a setting locally before the next host poll lands. */
@@ -250,6 +255,97 @@ export function renderAgentsSection(state: CockpitState): string {
   );
 }
 
+function formatBytes(value: number): string {
+  const bytes = Math.max(0, Math.trunc(Number(value) || 0));
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+export interface EnvironmentCardState {
+  copyState?: "idle" | "copied" | "failed";
+  cleanupBusy?: boolean;
+  cleanupMessage?: string;
+}
+
+export function renderEnvironmentSection(
+  state: CockpitState,
+  card: EnvironmentCardState = {},
+): string {
+  const doctor = state.doctor;
+  const copyLabel =
+    card.copyState === "copied"
+      ? t("settings.environment.copied")
+      : t("settings.environment.copy");
+  const actions = `<div class="gi-health-actions">
+    <button class="gi-btn gi-settings-secondary" type="button" data-cleanup${card.cleanupBusy ? " disabled" : ""}>${escapeHtml(card.cleanupBusy ? t("settings.environment.cleaning") : t("settings.environment.cleanup"))}</button>
+    <button class="gi-btn gi-settings-secondary" type="button" data-copy-diagnostics>${escapeHtml(copyLabel)}</button>
+  </div>`;
+  if (!doctor) {
+    return sectionHeading(
+      t("settings.environment.title"),
+      `<p class="gi-settings-hint" data-health-unavailable>${escapeHtml(t("settings.environment.unavailable"))}</p>${actions}`,
+    );
+  }
+  const rows: Array<[string, string]> = [
+    [
+      t("settings.environment.platform"),
+      `${doctor.platform || t("common.unknown")} ${doctor.arch || ""}`.trim(),
+    ],
+    [t("settings.environment.node"), doctor.node_version || t("common.unknown")],
+    [
+      t("settings.environment.git"),
+      doctor.git_available
+        ? doctor.git_version || t("settings.environment.available")
+        : t("settings.agents.unavailable"),
+    ],
+    [
+      t("settings.environment.sqlite"),
+      doctor.sqlite_mode === "degraded"
+        ? t("settings.environment.unavailableExecutor")
+        : doctor.sqlite_mode,
+    ],
+    [
+      t("settings.environment.dataDir"),
+      doctor.data_dir_writable
+        ? t("settings.environment.writable")
+        : t("settings.environment.notWritable"),
+    ],
+    [
+      t("settings.environment.wake"),
+      `${doctor.wake_status}${doctor.wake_detail ? ` · ${doctor.wake_detail}` : ""}`,
+    ],
+    [
+      t("settings.environment.storage"),
+      `${formatBytes(doctor.storage.total_bytes)} · ${doctor.storage.jobs_count} ${t("settings.environment.jobs")} · ${doctor.storage.orphan_worktrees_count} ${t("settings.environment.orphans")}`,
+    ],
+  ];
+  const rowMarkup = rows
+    .map(
+      ([label, value], index) =>
+        `<div class="gi-health-row" data-health-row="${index}"><span>${escapeHtml(label)}</span><span class="mono">${escapeHtml(value)}</span></div>`,
+    )
+    .join("");
+  const executors = doctor.executors
+    .map(
+      (executor) =>
+        `<span class="gi-health-executor${executor.available ? " is-on" : ""}" data-health-executor="${escapeHtml(executor.name)}"><span class="gi-agent-dot${executor.available ? " is-on" : ""}" aria-hidden="true"></span>${escapeHtml(executor.name)}${executor.version ? ` <span class="mono">${escapeHtml(executor.version)}</span>` : ""}</span>`,
+    )
+    .join("");
+  const result = card.cleanupMessage
+    ? `<p class="gi-settings-hint" data-cleanup-result>${escapeHtml(card.cleanupMessage)}</p>`
+    : "";
+  return sectionHeading(
+    t("settings.environment.title"),
+    `<div class="gi-health-grid">${rowMarkup}</div>
+     <div class="gi-health-executors" data-health-executors>${executors || escapeHtml(t("settings.environment.unavailable"))}</div>
+     ${actions}
+     ${result}
+     <p class="gi-settings-hint">${escapeHtml(t("settings.environment.hint"))}</p>`,
+  );
+}
+
 export function renderSidebarTitleSection(settings: CockpitUiSettings): string {
   const enabled = settings.sidebarTitleStatus !== false;
   const lockedBy = settings.envOverrides?.sidebarTitleStatus;
@@ -318,6 +414,7 @@ export function renderSettingsMarkup(
   state: CockpitState | null,
   errorMessage = "",
   uiBuildInfo: CockpitBuildInfo | null = getUiBuildInfo(),
+  environment: EnvironmentCardState = {},
 ): string {
   const fallbackSettings: CockpitUiSettings = {
     delegationGranularity: "balanced",
@@ -365,6 +462,7 @@ export function renderSettingsMarkup(
       ${renderTtlSection(settings)}
       ${renderInterjectedSection(settings)}
       ${renderAgentsSection(safeState)}
+      ${renderEnvironmentSection(safeState, environment)}
       ${renderLanguageSection(settings)}
       ${renderSidebarTitleSection(settings)}
       ${renderDeveloperSection(settings)}
@@ -448,6 +546,10 @@ export class SettingsView {
   >();
   private readonly unsubscribeLanguage: () => void;
   private readonly uiBuildInfo: CockpitBuildInfo | null;
+  private copyState: "idle" | "copied" | "failed" = "idle";
+  private copyTimer: ReturnType<typeof setTimeout> | undefined;
+  private cleanupBusy = false;
+  private cleanupMessage = "";
 
   constructor(host: HTMLElement, options: SettingsViewOptions) {
     this.host = host;
@@ -467,6 +569,10 @@ export class SettingsView {
   dispose(): void {
     this.unsubscribeLanguage();
     this.disarmResetConfirmation();
+    if (this.copyTimer !== undefined) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = undefined;
+    }
   }
 
   get isOpen(): boolean {
@@ -524,8 +630,12 @@ export class SettingsView {
       settings: this.state?.settings ?? null,
       executors: this.state?.executors ?? null,
       buildInfo: this.state?.buildInfo ?? null,
+      doctor: this.state?.doctor ?? null,
       theme: typeof document !== "undefined" ? document.documentElement.dataset.theme ?? "" : "",
       error: this.errorMessage,
+      copyState: this.copyState,
+      cleanupBusy: this.cleanupBusy,
+      cleanupMessage: this.cleanupMessage,
     });
     if (signature === this.signature) return;
     this.signature = signature;
@@ -533,6 +643,11 @@ export class SettingsView {
       this.state,
       this.errorMessage,
       this.uiBuildInfo,
+      {
+        copyState: this.copyState,
+        cleanupBusy: this.cleanupBusy,
+        cleanupMessage: this.cleanupMessage,
+      },
     );
   }
 
@@ -764,6 +879,110 @@ export class SettingsView {
     });
   }
 
+  private async writeClipboard(text: string): Promise<boolean> {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall back to textarea selection copy when the Clipboard API is unavailable.
+    }
+    try {
+      if (typeof document !== "undefined" && document.body) {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(area);
+        return copied;
+      }
+    } catch {
+      // No clipboard API available in this host.
+    }
+    return false;
+  }
+
+  private async copyDiagnostics(): Promise<void> {
+    const buildInfo = this.state?.buildInfo;
+    const report = formatSanitizedDiagnostics(
+      this.state?.doctor ?? null,
+      buildInfo
+        ? {
+            version: buildInfo.version,
+            git_sha: buildInfo.gitSha,
+            built_at: buildInfo.builtAt,
+            build_id: buildInfo.buildId,
+          }
+        : null,
+    );
+    const copied = await this.writeClipboard(report);
+    this.copyState = copied ? "copied" : "failed";
+    this.options.notify?.(
+      copied
+        ? t("settings.environment.copied")
+        : t("settings.environment.copyFailed"),
+    );
+    this.signature = "";
+    this.render();
+    if (this.copyTimer !== undefined) clearTimeout(this.copyTimer);
+    this.copyTimer = setTimeout(() => {
+      this.copyState = "idle";
+      this.copyTimer = undefined;
+      this.signature = "";
+      this.render();
+    }, 2000);
+  }
+
+  private async runCleanup(): Promise<void> {
+    if (this.cleanupBusy) return;
+    const cleanup = this.options.cleanupStorage;
+    if (!cleanup) {
+      this.options.notify?.(t("settings.environment.cleanupFailed"));
+      return;
+    }
+    this.cleanupBusy = true;
+    this.cleanupMessage = "";
+    this.signature = "";
+    this.render();
+    try {
+      const result = await cleanup();
+      if (result?.state) {
+        this.state = this.guardState(result.state);
+      }
+      if (result) {
+        const preserved =
+          (result.errors?.length ?? 0) + (result.skippedWorktrees?.length ?? 0);
+        this.cleanupMessage = t(
+          result.partial || preserved > 0
+            ? "settings.environment.cleanupPartial"
+            : "settings.environment.cleanupDone",
+          {
+            jobs: result.removedJobs,
+            worktrees: result.removedWorktrees,
+            size: formatBytes(result.reclaimedBytes),
+            count: preserved,
+          },
+        );
+        this.options.notify?.(this.cleanupMessage);
+      } else {
+        this.cleanupMessage = t("settings.environment.cleanupFailed");
+        this.options.notify?.(this.cleanupMessage);
+      }
+    } catch {
+      this.cleanupMessage = t("settings.environment.cleanupFailed");
+      this.options.notify?.(this.cleanupMessage);
+    } finally {
+      this.cleanupBusy = false;
+      this.signature = "";
+      this.render();
+    }
+  }
+
   private async onChange(event: Event): Promise<void> {
     const target = event.target;
     if (!(target instanceof HTMLInputElement)) return;
@@ -858,6 +1077,16 @@ export class SettingsView {
     if (executor?.dataset.executor && !executor.disabled) {
       if (this.state?.settings.envOverrides?.defaultExecutor) return;
       await this.persist({ default_executor: executor.dataset.executor });
+      return;
+    }
+    const copy = ownControl(hostRoot, target, "button[data-copy-diagnostics]");
+    if (copy) {
+      await this.copyDiagnostics();
+      return;
+    }
+    const cleanup = ownControl<HTMLButtonElement>(hostRoot, target, "button[data-cleanup]");
+    if (cleanup) {
+      if (!cleanup.disabled) await this.runCleanup();
       return;
     }
     const probe = ownControl(hostRoot, target, "button[data-probe]");

@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 
 import * as stream_parser from "../../telemetry/stream_parser";
 import { findExecutable, type EnvironmentCapabilities } from "../capabilities";
+import { PRIVATE_FILE_MODE, applyPrivateFileMode } from "../../shared/utils";
 import type {
   ExecutorAdapter,
   ExecutorCommandOptions,
@@ -82,7 +83,11 @@ export const codexAdapter: ExecutorAdapter = {
   extractResult(stdoutPath: string, lastMsgPath: string): ExecutorResult {
     const [sessionId, , fallback] = scanCodexJsonl(stdoutPath);
     if (!fs.existsSync(lastMsgPath) && fallback) {
-      fs.writeFileSync(lastMsgPath, fallback, "utf8");
+      fs.writeFileSync(lastMsgPath, fallback, {
+        encoding: "utf8",
+        mode: PRIVATE_FILE_MODE,
+      });
+      applyPrivateFileMode(lastMsgPath);
     }
     return { sessionId };
   },

@@ -8,6 +8,7 @@ import * as git_ops from "./git_ops";
 import * as stream_parser from "../telemetry/stream_parser";
 import * as telemetry from "../telemetry/telemetry";
 import { dismissAttention } from "../wake/attention";
+import { invalidateDoctorCache } from "../cockpit/doctor";
 import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
 import { probeEnvironmentCapabilities } from "./capabilities";
 import {
@@ -69,6 +70,94 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
       running: state.dashboard?.summary?.running ?? 0,
     };
     return { _content: summary, _structured: state };
+  }
+
+  if (action === "cleanup_storage") {
+    const confirmed =
+      options.confirmCleanup === true || options.confirm_cleanup === true;
+    if (!confirmed) {
+      return {
+        ok: false,
+        action,
+        error:
+          "cleanup_storage requires confirm_cleanup: true; unmerged worktrees are always preserved.",
+        _isError: true,
+      };
+    }
+    try {
+      const report = host.runRetentionSweep?.({ immediate: true }) ?? {
+        removedJobs: 0,
+        removedWorktrees: 0,
+        reclaimedBytes: 0,
+        removedJobIds: [],
+        removedWorktreeIds: [],
+        skippedWorktrees: [],
+        errors: [],
+      };
+      let state: Dict;
+      try {
+        state = host.buildCockpitState({
+          projectRoot: projectRootOpt,
+          batchId: batchIdOpt,
+          window: options.window ?? null,
+          conversationId: options.conversationId ?? options.conversation_id ?? null,
+          scope: options.scope ?? null,
+          limit: options.limit ?? 40,
+          selectedJobId: selectedJobIdOpt || jobIdOpt,
+        });
+      } catch {
+        state = host.getDashboardState({
+          limit: options.limit ?? 40,
+          selectedJobId: selectedJobIdOpt || jobIdOpt,
+          batchId: batchIdOpt,
+          projectRoot: projectRootOpt,
+          scope: options.scope ?? null,
+          conversationId: options.conversationId ?? options.conversation_id ?? null,
+        });
+      }
+      state.surface = surface;
+      // The cached doctor is stale after deleting disk state. Keep the current
+      // snapshot object for the immediate response, overwrite its storage with
+      // the just-measured totals, then invalidate so the next poll rebuilds.
+      const usage = host.storageSummary?.();
+      const freshStorage = usage
+        ? {
+            total_bytes: usage.totalBytes,
+            jobs_count: host.metaSources().length,
+            orphan_worktrees_count: usage.orphanWorktreeCount,
+          }
+        : null;
+      if (state.doctor && freshStorage) {
+        state.doctor.storage = freshStorage;
+        state.doctor.checked_at = new Date(host.now() * 1000).toISOString();
+      }
+      invalidateDoctorCache();
+      const partial =
+        report.errors.length > 0 || report.skippedWorktrees.length > 0;
+      const summary = {
+        action,
+        surface,
+        ok: report.errors.length === 0,
+        status: report.errors.length > 0 ? "partial" : "complete",
+        partial,
+        removed_jobs: report.removedJobs,
+        removed_worktrees: report.removedWorktrees,
+        reclaimed_bytes: report.reclaimedBytes,
+        removed_job_ids: report.removedJobIds,
+        removed_worktree_ids: report.removedWorktreeIds,
+        skipped_worktrees: report.skippedWorktrees,
+        errors: report.errors,
+        storage: freshStorage ?? state.doctor?.storage ?? null,
+      };
+      return { ...summary, _content: summary, _structured: state };
+    } catch (error) {
+      return {
+        ok: false,
+        action,
+        error: error instanceof Error ? error.message : String(error),
+        _isError: true,
+      };
+    }
   }
 
   if (action === "set_granularity") {
@@ -288,7 +377,8 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
   } else {
     throw new Error(
       `Invalid action '${action}'. Expected refresh, cancel, cleanup_worktree, merge_worktree, ` +
-        "get_details, set_granularity, update_settings, probe_executors, dismiss_attention, or get_cockpit_state.",
+        "get_details, set_granularity, update_settings, probe_executors, dismiss_attention, " +
+        "cleanup_storage, or get_cockpit_state.",
     );
   }
 

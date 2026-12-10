@@ -265,6 +265,7 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
       "project_root",
       "project_name",
       "build_info",
+      "doctor",
       "capabilities",
       "executors",
       "settings",

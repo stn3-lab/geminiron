@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { rmWithRetry, safeRealpath } from "../shared/utils";
+import { PRIVATE_DIR_MODE, rmWithRetry, safeRealpath } from "../shared/utils";
 
 export interface GitResult {
   returncode: number;
@@ -110,10 +110,17 @@ export function createWorktree(
   const resolvedCwd = safeRealpath(cwd);
   const relSubpath = relativeInside(repoRoot, resolvedCwd) ?? ".";
 
-  fs.mkdirSync(path.dirname(worktreeRoot), { recursive: true });
+  fs.mkdirSync(path.dirname(worktreeRoot), { recursive: true, mode: PRIVATE_DIR_MODE });
   const res = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreeRoot, "HEAD"]);
   if (res.returncode !== 0) {
     throw new Error(`git worktree add failed: ${res.stderr.trim() || res.stdout.trim()}`);
+  }
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(worktreeRoot, PRIVATE_DIR_MODE);
+    } catch {
+      // Best-effort: a filesystem without POSIX modes still works.
+    }
   }
 
   let effectiveCwd = safeRealpath(path.join(worktreeRoot, relSubpath));
@@ -788,6 +795,14 @@ export function removeWorktree(
       failed = true;
       messages.push(`Worktree prune failed: ${prune.stderr.trim() || "unknown error"}`);
     }
+  }
+
+  // A failed force-remove can leave user edits inside the checkout. Deleting
+  // the branch then would make the only reference unrecoverable.
+  const removed = !fs.existsSync(worktreeRoot);
+  if (!removed) {
+    messages.push(`Worktree still present: ${worktreeRoot}`);
+    return { cleaned: false, messages };
   }
 
   if (branchName) {

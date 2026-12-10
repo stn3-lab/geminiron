@@ -289,12 +289,18 @@ export const TOOL_DEFINITIONS: Dict[] = [
             "reset_settings",
             "probe_executors",
             "dismiss_attention",
+            "cleanup_storage",
             "report_pending",
             "dismiss_pending",
             "hold_pending",
           ],
         },
         job_id: { type: "string" },
+        confirm_cleanup: {
+          type: "boolean",
+          description:
+            "Required for cleanup_storage. Confirms disk cleanup; unmerged isolated worktrees are always preserved.",
+        },
         pending_id: {
           type: "string",
           description:

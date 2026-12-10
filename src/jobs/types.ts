@@ -13,6 +13,7 @@ import type {
 } from "./capabilities";
 import type { UnifiedSettings } from "../shared/settings";
 import type { LsIdentity, OriginLs } from "../wake/ls_hub";
+import type { DiskUsageSummary, RetentionReport } from "./retention";
 
 export type Dict = Record<string, any>;
 
@@ -237,6 +238,9 @@ export interface AppJobActionOptions {
   includeDiff?: boolean;
   include_diff?: boolean;
   cleanup?: boolean;
+  /** Required for destructive `cleanup_storage`; the Settings UI sets it. */
+  confirmCleanup?: boolean;
+  confirm_cleanup?: boolean;
   diffMaxLines?: number;
   diff_max_lines?: number;
   logTailLines?: number;
@@ -378,4 +382,9 @@ export interface JobManagerHost {
     options?: { reason?: string | null },
   ): Dict;
   listJobsForMonitor(): Dict[];
+
+  /** Run one retention/cleanup pass; `immediate` ignores the orphan grace. */
+  runRetentionSweep?(options?: { immediate?: boolean }): RetentionReport;
+  /** Fast disk usage summary used by the environment doctor. */
+  storageSummary?(): DiskUsageSummary;
 }

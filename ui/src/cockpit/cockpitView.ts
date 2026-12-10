@@ -416,6 +416,7 @@ function emptyState(): CockpitState {
     attentionOpenCount: 0,
     projectRoot: "",
     buildInfo: null,
+    doctor: null,
   };
 }
 
@@ -580,6 +581,9 @@ export class CockpitController {
             if (this.state) this.state = { ...this.state, executors };
             return executors;
           }
+        : undefined,
+      cleanupStorage: this.adapter.cleanupStorage
+        ? () => this.adapter.cleanupStorage!()
         : undefined,
       notify: (message) => this.showToast(message),
       onBack: () => this.closeSettings(),

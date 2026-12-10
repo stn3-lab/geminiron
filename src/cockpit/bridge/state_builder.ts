@@ -8,6 +8,7 @@ import {
 import type { JobManager } from "../../jobs/jobs";
 import { ALL_PROJECTS_ROOT } from "../../jobs/types";
 import { getBackendBuildInfo } from "../../shared/build_info";
+import { getCachedDoctor } from "../doctor";
 import { normalizeConversationId } from "../../shared/conversation_id";
 import {
   readPanelActiveSessions,
@@ -425,6 +426,14 @@ export function buildCockpitState(
     project_root: resolvedRoot,
     project_name: resolvedName,
     build_info: getBackendBuildInfo(),
+    doctor: getCachedDoctor({
+      stateDir: jobManager.stateDir,
+      jobsDir: jobManager.jobsDir,
+      worktreesDir: jobManager.worktreesDir,
+      appDataDir: jobManager.appDataDir,
+      env: jobManager.environment(),
+      defaultExecutor,
+    }),
     capabilities: dashboardCapabilities,
     executors,
     settings,

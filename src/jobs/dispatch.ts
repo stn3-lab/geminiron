@@ -14,7 +14,13 @@ import { pruneStalePendingCompletions } from "../wake/pending_completions";
 import { autoConfirmPendingForJob } from "../wake/pending_completions";
 import { scheduleSidebarTitleSync } from "../cockpit/sidebar_title";
 import { readWakeAnchor, type WakeAnchor } from "../wake/wake_anchor";
-import { safeRealpath } from "../shared/utils";
+import {
+  PRIVATE_DIR_MODE,
+  PRIVATE_FILE_MODE,
+  applyPrivateDirMode,
+  applyPrivateFileMode,
+  safeRealpath,
+} from "../shared/utils";
 import { captureOriginLs, type OriginLs } from "../wake/ls_hub";
 import {
   normalizeAllowedPaths,
@@ -162,7 +168,8 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
   // Create the job directory only after worktree preparation succeeds so a
   // failed dispatch cannot leave an empty `jobs/<id>` behind.
   const jobDir = path.join(host.jobsDir, jobId);
-  fs.mkdirSync(jobDir, { recursive: true });
+  fs.mkdirSync(jobDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  applyPrivateDirMode(jobDir);
 
   let resolvedRoot: string;
   let resolvedName: string;
@@ -191,7 +198,12 @@ export function dispatchTask(host: JobManagerHost, opts: DispatchTaskOptions): D
   const stdoutPath = path.join(jobDir, "stdout.log");
   const stderrPath = path.join(jobDir, "stderr.log");
   const lastMsgPath = path.join(jobDir, "last_message.md");
-  fs.writeFileSync(path.join(jobDir, "prompt.txt"), fullPrompt, "utf8");
+  const promptPath = path.join(jobDir, "prompt.txt");
+  fs.writeFileSync(promptPath, fullPrompt, {
+    encoding: "utf8",
+    mode: PRIVATE_FILE_MODE,
+  });
+  applyPrivateFileMode(promptPath);
 
   const [cmd, stdinText] = host.cliBuilder(
     executor,

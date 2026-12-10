@@ -1,0 +1,540 @@
+import { test } from "vitest";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+
+import { JobManager } from "./jobs";
+import {
+  DEFAULT_ORPHAN_GRACE_SEC,
+  DEFAULT_RETENTION_MAX_DAYS,
+  DEFAULT_RETENTION_MAX_JOBS,
+  inspectStorage,
+  resolveRetentionPolicy,
+  runRetention,
+} from "./retention";
+
+const DAY = 24 * 60 * 60;
+
+function tempDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-retention-"));
+}
+
+function removeDir(target: string): void {
+  fs.rmSync(target, { recursive: true, force: true });
+}
+
+function git(cwd: string, ...args: string[]): void {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+}
+
+function initRepo(root: string): string {
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, "init");
+  git(repo, "config", "user.email", "test@example.com");
+  git(repo, "config", "user.name", "Tester");
+  fs.writeFileSync(path.join(repo, "README.md"), "base\n", "utf8");
+  git(repo, "add", "README.md");
+  git(repo, "commit", "-m", "init");
+  return repo;
+}
+
+function createGitWorktree(
+  root: string,
+  name: string,
+  mode: "clean" | "dirty" | "unmerged" = "clean",
+): { repo: string; wt: string; branch: string } {
+  const existing = path.join(root, "repo");
+  const repo = fs.existsSync(path.join(existing, ".git")) ? existing : initRepo(root);
+  const wt = path.join(root, "worktrees", name);
+  const branch = `geminiron/${name}`;
+  git(repo, "worktree", "add", "-b", branch, wt, "HEAD");
+  if (mode === "dirty") {
+    fs.writeFileSync(path.join(wt, "dirty.txt"), "local edit\n", "utf8");
+  } else if (mode === "unmerged") {
+    fs.writeFileSync(path.join(wt, "feature.txt"), "unmerged work\n", "utf8");
+    git(wt, "add", "feature.txt");
+    git(wt, "commit", "-m", "unmerged feature");
+  }
+  return { repo, wt, branch };
+}
+
+function writeJobAt(
+  jobsDir: string,
+  dirName: string,
+  meta: Record<string, unknown>,
+  bytes = 256,
+): string {
+  const dir = path.join(jobsDir, dirName);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+  fs.writeFileSync(path.join(dir, "stdout.log"), "x".repeat(bytes), "utf8");
+  return dir;
+}
+
+function writeJob(
+  jobsDir: string,
+  meta: Record<string, unknown>,
+  bytes = 256,
+): string {
+  return writeJobAt(jobsDir, String(meta.job_id), meta, bytes);
+}
+
+function writeWorktree(
+  worktreesDir: string,
+  jobId: string,
+  ageSec: number | null = null,
+  nowSec = Date.now() / 1000,
+): string {
+  const dir = path.join(worktreesDir, jobId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "README.md"), `${jobId}\n`, "utf8");
+  if (ageSec !== null) {
+    const stamp = nowSec - ageSec;
+    fs.utimesSync(dir, stamp, stamp);
+  }
+  return dir;
+}
+
+test("retention policy defaults to 120 jobs / 14 days and honors env overrides", () => {
+  const defaults = resolveRetentionPolicy({}, {});
+  assert.equal(defaults.maxJobs, DEFAULT_RETENTION_MAX_JOBS);
+  assert.equal(defaults.maxDays, DEFAULT_RETENTION_MAX_DAYS);
+  assert.equal(defaults.orphanGraceSec, DEFAULT_ORPHAN_GRACE_SEC);
+
+  const fromSettings = resolveRetentionPolicy(
+    { retention_max_jobs: 30, retention_max_days: 3 },
+    {},
+  );
+  assert.equal(fromSettings.maxJobs, 30);
+  assert.equal(fromSettings.maxDays, 3);
+
+  const fromEnv = resolveRetentionPolicy(
+    { retention_max_jobs: 30, retention_max_days: 3 },
+    { GEMINIRON_RETENTION_MAX_JOBS: "7", GEMINIRON_RETENTION_MAX_DAYS: "2" },
+  );
+  assert.equal(fromEnv.maxJobs, 7);
+  assert.equal(fromEnv.maxDays, 2);
+});
+
+test("old isolated worktrees and their job metadata survive automatic and immediate cleanup", () => {
+  const root = tempDir();
+  try {
+    const stateDir = path.join(root, "state");
+    const now = 1_000_000_000;
+    const { repo, wt, branch } = createGitWorktree(root, "isolated-job", "unmerged");
+    const manager = new JobManager(stateDir, {
+      env: {
+        GEMINIRON_RETENTION_MAX_JOBS: "1",
+        GEMINIRON_RETENTION_MAX_DAYS: "1",
+      },
+      now: () => now,
+    });
+    const jobDir = writeJob(manager.jobsDir, {
+      job_id: "isolated-job",
+      status: "completed",
+      created_at: now - 30 * DAY,
+      finished_at: now - 30 * DAY,
+      worktree_status: "isolated",
+      worktree: {
+        worktree_root: wt,
+        repo_root: repo,
+        branch,
+      },
+    });
+
+    const automatic = manager.maybeAutoRetentionSweep();
+    assert.ok(automatic);
+    assert.equal(automatic?.removedWorktrees, 0);
+    assert.equal(automatic?.removedJobs, 0);
+    assert.equal(fs.existsSync(wt), true);
+    assert.equal(fs.existsSync(jobDir), true);
+    assert.equal(fs.existsSync(path.join(jobDir, "meta.json")), true);
+    assert.notEqual(gitBranch(repo, branch), "", "the unmerged branch must survive");
+
+    const manual = manager.appJobAction({
+      action: "cleanup_storage",
+      confirm_cleanup: true,
+      limit: 10,
+    });
+    assert.equal(manual.ok, true);
+    assert.equal(manual.removed_worktrees, 0);
+    assert.equal(manual.removed_jobs, 0);
+    assert.equal(fs.existsSync(wt), true);
+    assert.equal(fs.existsSync(jobDir), true);
+    assert.notEqual(gitBranch(repo, branch), "", "manual cleanup must preserve the branch");
+  } finally {
+    removeDir(root);
+  }
+});
+
+function gitBranch(repo: string, branch: string): string {
+  const result = spawnSync("git", ["branch", "--list", branch], {
+    cwd: repo,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return String(result.stdout ?? "").trim();
+}
+
+test("retention preserves active jobs and prunes old/excess terminal jobs", () => {
+  const root = tempDir();
+  try {
+    const jobsDir = path.join(root, "jobs");
+    const worktreesDir = path.join(root, "worktrees");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    const now = 1_000_000_000;
+    writeJob(jobsDir, {
+      job_id: "running-old",
+      status: "running",
+      created_at: now - 30 * DAY,
+    });
+    writeJob(jobsDir, {
+      job_id: "queued-old",
+      status: "queued",
+      created_at: now - 30 * DAY,
+    });
+    writeJob(jobsDir, {
+      job_id: "terminal-new",
+      status: "completed",
+      created_at: now - 1 * DAY,
+      finished_at: now - 1 * DAY,
+    });
+    writeJob(jobsDir, {
+      job_id: "terminal-excess",
+      status: "failed",
+      created_at: now - 2 * DAY,
+      finished_at: now - 2 * DAY,
+    });
+    writeJob(jobsDir, {
+      job_id: "terminal-old",
+      status: "completed",
+      created_at: now - 30 * DAY,
+      finished_at: now - 30 * DAY,
+    });
+
+    const report = runRetention({
+      jobsDir,
+      worktreesDir,
+      nowSec: now,
+      policy: { maxJobs: 2, maxDays: 14, orphanGraceSec: 365 * DAY },
+    });
+
+    assert.equal(report.removedJobs, 1);
+    assert.deepEqual(report.removedJobIds, ["terminal-old"]);
+    assert.equal(report.removedWorktrees, 0);
+    assert.ok(report.reclaimedBytes > 0);
+    assert.equal(fs.existsSync(path.join(jobsDir, "running-old")), true);
+    assert.equal(fs.existsSync(path.join(jobsDir, "queued-old")), true);
+    assert.equal(fs.existsSync(path.join(jobsDir, "terminal-new")), true);
+    assert.equal(fs.existsSync(path.join(jobsDir, "terminal-excess")), true);
+    assert.equal(fs.existsSync(path.join(jobsDir, "terminal-old")), false);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("terminal jobs with a live pid are never pruned", () => {
+  const root = tempDir();
+  try {
+    const jobsDir = path.join(root, "jobs");
+    const worktreesDir = path.join(root, "worktrees");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    const now = 1_000_000_000;
+    const aliveWorktree = writeWorktree(worktreesDir, "canceled-alive", 30 * DAY, now);
+    writeJob(jobsDir, {
+      job_id: "canceled-alive",
+      status: "canceled",
+      pid: process.pid,
+      created_at: now - 30 * DAY,
+      finished_at: now - 30 * DAY,
+      worktree_status: "merged",
+      worktree: { worktree_root: aliveWorktree, repo_root: path.join(root, "repo") },
+    });
+    const report = runRetention({
+      jobsDir,
+      worktreesDir,
+      nowSec: now,
+      policy: { maxJobs: 1, maxDays: 1, orphanGraceSec: 1 },
+      immediate: true,
+    });
+    assert.equal(report.removedJobs, 0);
+    assert.equal(report.removedWorktrees, 0);
+    assert.equal(fs.existsSync(aliveWorktree), true);
+    assert.deepEqual(report.skippedWorktrees, ["canceled-alive"]);
+    assert.equal(fs.existsSync(path.join(jobsDir, "canceled-alive")), true);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("orphan cleanup removes safe worktrees but preserves dirty/unmerged missing owners", () => {
+  const root = tempDir();
+  try {
+    const jobsDir = path.join(root, "jobs");
+    const worktreesDir = path.join(root, "worktrees");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    const now = 1_000_000_000;
+    const runningWorktree = writeWorktree(worktreesDir, "run-wt", 10 * DAY, now);
+    const recentWorktree = writeWorktree(worktreesDir, "recent-wt", 6 * 60 * 60, now);
+    const oldWorktree = writeWorktree(worktreesDir, "old-wt", 2 * DAY, now);
+    const cleanMissing = createGitWorktree(root, "clean-missing", "clean");
+    const dirtyMissing = createGitWorktree(root, "dirty-missing", "dirty");
+    const unmergedMissing = createGitWorktree(root, "unmerged-missing", "unmerged");
+    for (const entry of [cleanMissing, dirtyMissing, unmergedMissing]) {
+      const stamp = now - 3 * DAY;
+      fs.utimesSync(entry.wt, stamp, stamp);
+    }
+    writeJob(jobsDir, {
+      job_id: "run-wt",
+      status: "running",
+      created_at: now - 10 * DAY,
+      worktree_status: "isolated",
+      worktree: { worktree_root: runningWorktree, repo_root: path.join(root, "repo") },
+    });
+    writeJob(jobsDir, {
+      job_id: "recent-wt",
+      status: "completed",
+      created_at: now - 6 * 60 * 60,
+      finished_at: now - 6 * 60 * 60,
+      worktree_status: "merged",
+      worktree: { worktree_root: recentWorktree, repo_root: path.join(root, "repo") },
+    });
+    writeJob(jobsDir, {
+      job_id: "old-wt",
+      status: "failed",
+      created_at: now - 2 * DAY,
+      finished_at: now - 2 * DAY,
+      worktree_status: "merged",
+      worktree: { worktree_root: oldWorktree, repo_root: path.join(root, "repo") },
+    });
+
+    const automatic = runRetention({
+      jobsDir,
+      worktreesDir,
+      nowSec: now,
+      policy: { maxJobs: 120, maxDays: 14, orphanGraceSec: 24 * 60 * 60 },
+    });
+    assert.equal(automatic.removedWorktrees, 2);
+    assert.deepEqual(
+      automatic.removedWorktreeIds.sort(),
+      ["clean-missing", "old-wt"],
+    );
+    assert.equal(fs.existsSync(runningWorktree), true, "running jobs keep their worktree");
+    assert.equal(fs.existsSync(recentWorktree), true, "grace protects a recent terminal worktree");
+    assert.equal(fs.existsSync(oldWorktree), false);
+    assert.equal(fs.existsSync(cleanMissing.wt), false);
+    assert.equal(fs.existsSync(dirtyMissing.wt), true, "dirty missing owners are preserved");
+    assert.equal(fs.existsSync(unmergedMissing.wt), true, "unmerged missing owners are preserved");
+    assert.deepEqual(
+      automatic.skippedWorktrees.sort(),
+      ["dirty-missing", "unmerged-missing"],
+    );
+
+    const immediate = runRetention({
+      jobsDir,
+      worktreesDir,
+      nowSec: now,
+      policy: { maxJobs: 120, maxDays: 14, orphanGraceSec: 24 * 60 * 60 },
+      immediate: true,
+    });
+    assert.equal(immediate.removedWorktrees, 1);
+    assert.deepEqual(immediate.removedWorktreeIds, ["recent-wt"]);
+    assert.equal(fs.existsSync(recentWorktree), false);
+    assert.equal(fs.existsSync(runningWorktree), true);
+    assert.equal(fs.existsSync(dirtyMissing.wt), true);
+    assert.equal(fs.existsSync(unmergedMissing.wt), true);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("job pruning trusts the directory entry name, never meta.job_id", () => {
+  const root = tempDir();
+  try {
+    const jobsDir = path.join(root, "jobs");
+    const worktreesDir = path.join(root, "worktrees");
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    const now = 1_000_000_000;
+    writeJobAt(jobsDir, "dirA", {
+      job_id: "dirB",
+      status: "completed",
+      created_at: now - 30 * DAY,
+      finished_at: now - 30 * DAY,
+    });
+    writeJobAt(jobsDir, "dirB", {
+      job_id: "dirB",
+      status: "running",
+      created_at: now - 1 * DAY,
+    });
+    const report = runRetention({
+      jobsDir,
+      worktreesDir,
+      nowSec: now,
+      policy: { maxJobs: 10, maxDays: 1, orphanGraceSec: 1 },
+    });
+    assert.deepEqual(report.removedJobIds, ["dirA"]);
+    assert.equal(fs.existsSync(path.join(jobsDir, "dirA")), false);
+    assert.equal(fs.existsSync(path.join(jobsDir, "dirB", "meta.json")), true);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("storage inspection reports bounded sizes, terminal counts and orphan candidates", () => {
+  const root = tempDir();
+  try {
+    const jobsDir = path.join(root, "jobs");
+    const worktreesDir = path.join(root, "worktrees");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    fs.mkdirSync(worktreesDir, { recursive: true });
+    const now = 1_000_000_000;
+    writeJob(jobsDir, { job_id: "done", status: "completed", created_at: now - 30 * DAY });
+    writeJob(jobsDir, { job_id: "live", status: "running", created_at: now - 30 * DAY });
+    const merged = writeWorktree(worktreesDir, "merged", 2 * DAY, now);
+    writeJob(jobsDir, {
+      job_id: "merged",
+      status: "completed",
+      created_at: now - 3 * DAY,
+      finished_at: now - 3 * DAY,
+      worktree_status: "cleaned",
+      worktree: { worktree_root: merged, repo_root: path.join(root, "repo") },
+    });
+
+    const summary = inspectStorage({ jobsDir, worktreesDir, nowSec: now });
+    assert.equal(summary.terminalJobCount, 2);
+    assert.equal(summary.orphanWorktreeCount, 1);
+    assert.ok(summary.jobsDirBytes > 0);
+    assert.ok(summary.worktreesDirBytes > 0);
+    assert.equal(summary.totalBytes, summary.jobsDirBytes + summary.worktreesDirBytes);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("JobManager auto retention is throttled and applies env policy", () => {
+  const root = tempDir();
+  try {
+    const stateDir = path.join(root, "state");
+    const now = 1_000_000_000;
+    const manager = new JobManager(stateDir, {
+      env: {
+        GEMINIRON_RETENTION_MAX_JOBS: "10",
+        GEMINIRON_RETENTION_MAX_DAYS: "1",
+      },
+      now: () => now,
+    });
+    writeJob(manager.jobsDir, {
+      job_id: "old-terminal",
+      status: "completed",
+      created_at: now - 3 * DAY,
+      finished_at: now - 3 * DAY,
+    });
+    writeJob(manager.jobsDir, {
+      job_id: "fresh-terminal",
+      status: "completed",
+      created_at: now - 1 * 60 * 60,
+      finished_at: now - 1 * 60 * 60,
+    });
+    const first = manager.maybeAutoRetentionSweep();
+    assert.ok(first);
+    assert.equal(first?.removedJobs, 1);
+    assert.equal(fs.existsSync(path.join(manager.jobsDir, "old-terminal")), false);
+    assert.equal(fs.existsSync(path.join(manager.jobsDir, "fresh-terminal")), true);
+    assert.equal(manager.maybeAutoRetentionSweep(), null, "the sweep is throttled for an hour");
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("cleanup_storage requires confirmation and reports fresh storage", () => {
+  const root = tempDir();
+  try {
+    const stateDir = path.join(root, "state");
+    const now = 1_000_000_000;
+    const manager = new JobManager(stateDir, {
+      env: {
+        GEMINIRON_RETENTION_MAX_JOBS: "10",
+        GEMINIRON_RETENTION_MAX_DAYS: "1",
+      },
+      now: () => now,
+    });
+    writeJob(manager.jobsDir, {
+      job_id: "cleanup-old",
+      status: "completed",
+      created_at: now - 3 * DAY,
+      finished_at: now - 3 * DAY,
+    }, 2048);
+
+    const rejected = manager.appJobAction({ action: "cleanup_storage", limit: 10 });
+    assert.equal(rejected.ok, false);
+    assert.match(String(rejected.error), /confirm_cleanup/);
+    assert.equal(fs.existsSync(path.join(manager.jobsDir, "cleanup-old")), true);
+
+    const result = manager.appJobAction({
+      action: "cleanup_storage",
+      confirm_cleanup: true,
+      limit: 10,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.partial, false);
+    assert.equal(result.removed_jobs, 1);
+    assert.deepEqual(result.removed_job_ids, ["cleanup-old"]);
+    assert.ok(result.reclaimed_bytes > 0);
+    assert.equal(fs.existsSync(path.join(manager.jobsDir, "cleanup-old")), false);
+    assert.ok(result.storage);
+    assert.equal(result.storage.orphan_worktrees_count, 0);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "POSIX job state uses owner-only 0700 directories and 0600 files",
+  async () => {
+    const root = tempDir();
+    try {
+      const stateDir = path.join(root, "plugin-data");
+      const project = path.join(root, "project");
+      fs.mkdirSync(project, { recursive: true });
+      fs.writeFileSync(path.join(project, "app.txt"), "v1\n", "utf8");
+      const manager = new JobManager(stateDir, {
+        env: { PATH: process.env.PATH },
+        now: () => Date.now() / 1000,
+        buildCliCommand: () => [
+          [process.execPath, "-e", "process.stdout.write('ok\\n')"],
+          null,
+        ],
+      });
+      assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(manager.jobsDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(manager.worktreesDir).mode & 0o777, 0o700);
+
+      const job = manager.dispatchTask({
+        executor: "dsh",
+        prompt: "permission probe",
+        cwd: project,
+      });
+      const results = await manager.waitOrPoll([String(job.job_id)], 10);
+      assert.equal(results[0]?.status, "completed");
+
+      const jobDir = path.join(manager.jobsDir, String(job.job_id));
+      assert.equal(fs.statSync(jobDir).mode & 0o777, 0o700);
+      for (const name of ["meta.json", "prompt.txt", "stdout.log", "stderr.log"]) {
+        assert.equal(
+          fs.statSync(path.join(jobDir, name)).mode & 0o777,
+          0o600,
+          `${name} must be owner-only`,
+        );
+      }
+    } finally {
+      removeDir(root);
+    }
+  },
+);

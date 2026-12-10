@@ -446,6 +446,8 @@ export interface CockpitStateWire {
   project_name: string | null;
   /** Present on bundled backends; older/dev payloads may omit it. */
   build_info?: CockpitBuildInfoWire;
+  /** Compact environment health snapshot for the Settings card. */
+  doctor?: CockpitDoctorWire | null;
   capabilities: CockpitCapabilitiesWire;
   executors: CockpitExecutorWire[];
   settings: CockpitSettingsWire;
@@ -495,3 +497,199 @@ export type CockpitSessionSubagentComparison = CockpitSessionSubagentComparisonW
 export type CockpitSessionComparison = CockpitSessionComparisonWire;
 export type CockpitSessionScorecard = CockpitSessionScorecardWire;
 export type CockpitState = CockpitStateWire;
+
+/* ------------------------------------------------------------------ *
+ * Environment doctor wire contract + sanitized diagnostics
+ * ------------------------------------------------------------------ */
+
+export type CockpitDoctorWakeStatus = "ready" | "degraded" | "unavailable";
+export type CockpitDoctorSqliteMode = "node:sqlite" | "sqlite3-cli" | "degraded";
+
+export interface CockpitDoctorExecutorWire {
+  name: ExecutorName;
+  available: boolean;
+  version: string | null;
+  /** Absolute path with the user's home directory collapsed to `~`. */
+  path_redacted: string | null;
+}
+
+export interface CockpitDoctorStorageWire {
+  total_bytes: number;
+  jobs_count: number;
+  orphan_worktrees_count: number;
+}
+
+/** Compact environment snapshot rendered by the Settings health card. */
+export interface CockpitDoctorWire {
+  platform: string;
+  arch: string;
+  node_version: string;
+  git_available: boolean;
+  git_version: string | null;
+  sqlite_mode: CockpitDoctorSqliteMode;
+  data_dir_writable: boolean;
+  wake_status: CockpitDoctorWakeStatus;
+  wake_detail: string;
+  default_executor: ExecutorName | null;
+  executors: CockpitDoctorExecutorWire[];
+  storage: CockpitDoctorStorageWire;
+  checked_at: string;
+}
+
+const SECRET_KEYS =
+  "(?:csrf[_-]?token|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|authorization)";
+const JSON_SECRET_DOUBLE_RE = new RegExp(
+  `("(?:${SECRET_KEYS})"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`,
+  "gi",
+);
+const JSON_SECRET_SINGLE_RE = new RegExp(
+  `('(?:${SECRET_KEYS})'\\s*:\\s*)'(?:[^'\\\\]|\\\\.)*'`,
+  "gi",
+);
+const JSON_AUTH_DOUBLE_RE =
+  /("(?:proxy-)?authorization"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+const JSON_AUTH_SINGLE_RE =
+  /('(?:proxy-)?authorization'\s*:\s*)'(?:[^'\\]|\\.)*'/gi;
+const AUTH_HEADER_RE =
+  /((?:proxy-)?authorization\s*[:=]\s*)([^\r\n]+)/gi;
+const SECRET_ASSIGNMENT_RE = new RegExp(
+  `(["']?${SECRET_KEYS}["']?\\s*[:=]\\s*)(?![A-Za-z][A-Za-z0-9_-]*\\s+<redacted>|<redacted>|"<redacted>"|'<redacted>')(?:"[^"]*"|'[^']*'|[^\\s,;}]+)`,
+  "gi",
+);
+const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const SECRET_QUERY_RE = /([?&](?:csrf|token|api_key|key|secret)=)[^&\s]+/gi;
+
+/**
+ * Collapse `/Users/<name>`, `/home/<name>`, `/root`, `X:\Users\<name>`,
+ * `X:/Users/<name>`, and `\\host\share\Users\<name>`.
+ */
+export function redactHomePath(
+  value: string,
+  homeDir: string | null | undefined = null,
+  platform: string = "",
+): string {
+  let text = String(value ?? "");
+  const home = typeof homeDir === "string" ? homeDir.trim().replace(/[\\/]+$/, "") : "";
+  if (home) {
+    const windows = platform === "win32" || /[\\/]/.test(home);
+    const normalize = (entry: string): string => (windows ? entry.replace(/\\/g, "/") : entry);
+    const haystack = windows ? normalize(text).toLowerCase() : text;
+    const needle = windows ? normalize(home).toLowerCase() : home;
+    const after = haystack.startsWith(needle) ? normalize(text).charAt(home.length) : "";
+    if (haystack === needle) {
+      text = "~";
+    } else if (after === "/" || after === "\\") {
+      // Preserve the separator style: `/Users/a/p` -> `~/p` and
+      // `C:\Users\a\p` -> `~\p` instead of `C:~/p`.
+      text = `~${text.slice(home.length)}`;
+    }
+  }
+  return text
+    .replace(/\/Users\/[^/\\\s]+/g, "~")
+    .replace(/\/home\/[^/\\\s]+/g, "~")
+    .replace(/\/root(?=[/\\\s]|$)/g, "~")
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s]+/g, "~")
+    .replace(/\\\\[^\\/\s]+[\\/][^\\/\s]+[\\/]Users[\\/][^\\/\s]+/g, "~");
+}
+
+/** Redact credentials and home paths from free-form diagnostic text. */
+export function sanitizeDiagnosticText(
+  value: string,
+  homeDir: string | null | undefined = null,
+  platform: string = "",
+): string {
+  return redactHomePath(String(value ?? ""), homeDir, platform)
+    // Authorization headers are line-delimited values: redact the entire
+    // credential material (Digest commas/quotes included), keeping the scheme.
+    .replace(JSON_AUTH_DOUBLE_RE, '$1"<redacted>"')
+    .replace(JSON_AUTH_SINGLE_RE, "$1'<redacted>'")
+    .replace(AUTH_HEADER_RE, (_match, prefix: string, rest: string) => {
+      const scheme = /^([A-Za-z][A-Za-z0-9_-]*)\s+/.exec(rest.trim());
+      return `${prefix}${scheme ? `${scheme[1]} ` : ""}<redacted>`;
+    })
+    // Single/double-quoted pseudo-JSON secret fields.
+    .replace(JSON_SECRET_DOUBLE_RE, '$1"<redacted>"')
+    .replace(JSON_SECRET_SINGLE_RE, "$1'<redacted>'")
+    // Bare Authorization schemes (outside a full header), then generic keys.
+    .replace(BEARER_RE, "Bearer <redacted>")
+    .replace(SECRET_ASSIGNMENT_RE, "$1<redacted>")
+    .replace(SECRET_QUERY_RE, "$1<redacted>");
+}
+
+function diagnosticBytes(value: unknown): string {
+  const bytes = Math.max(0, Math.trunc(Number(value) || 0));
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+/**
+ * Build a copy-pasteable GitHub issue diagnostic block.
+ *
+ * Only the fields on `CockpitDoctorWire` and compile-time build metadata are
+ * emitted: there is no prompt, transcript, CSRF token, or API key in the input
+ * shape. Free-form fields are additionally scrubbed and home paths collapse to
+ * `~` so a pasted report never leaks the user's account name.
+ */
+export function formatSanitizedDiagnostics(
+  doctor: CockpitDoctorWire | null | undefined,
+  buildInfo: CockpitBuildInfoWire | null | undefined = null,
+  options: { homeDir?: string | null; platform?: string } = {},
+): string {
+  const platform = options.platform ?? doctor?.platform ?? "";
+  const clean = (value: unknown): string =>
+    sanitizeDiagnosticText(String(value ?? ""), options.homeDir, platform);
+  const lines: string[] = ["## GeminIron Environment Diagnostics", ""];
+  if (buildInfo) {
+    lines.push(
+      `- **Build:** ${clean(buildInfo.version || "unknown")} · ${clean(buildInfo.git_sha || "unknown")}` +
+        (buildInfo.build_id ? ` · ${clean(buildInfo.build_id)}` : ""),
+    );
+    if (buildInfo.built_at) {
+      lines.push(`- **Built at:** ${clean(buildInfo.built_at)}`);
+    }
+  }
+  if (!doctor) {
+    lines.push("- **Environment snapshot:** unavailable");
+    return `${lines.join("\n")}\n`;
+  }
+  const executors = Array.isArray(doctor.executors) ? doctor.executors : [];
+  const storage = doctor.storage ?? { total_bytes: 0, jobs_count: 0, orphan_worktrees_count: 0 };
+  lines.push(
+    `- **Platform:** ${clean(doctor.platform)} ${clean(doctor.arch)}`,
+    `- **Node:** ${clean(doctor.node_version)}`,
+    `- **Git:** ${
+      doctor.git_available
+        ? clean(doctor.git_version || "available")
+        : "unavailable"
+    }`,
+    `- **SQLite:** ${clean(doctor.sqlite_mode)}`,
+    `- **Data directory:** ${doctor.data_dir_writable ? "writable" : "not writable"}`,
+    `- **Wake channel:** ${clean(doctor.wake_status)} — ${clean(doctor.wake_detail || "no detail")}`,
+    `- **Default executor:** ${clean(doctor.default_executor || "none")}`,
+    "",
+    "### Executors",
+    "",
+  );
+  if (executors.length === 0) {
+    lines.push("- none detected");
+  } else {
+    for (const executor of executors) {
+      const status = executor.available ? "available" : "unavailable";
+      const version = executor.version ? ` · ${clean(executor.version)}` : "";
+      const pathText = executor.path_redacted ? ` · \`${clean(executor.path_redacted)}\`` : "";
+      lines.push(`- **${clean(executor.name)}:** ${status}${version}${pathText}`);
+    }
+  }
+  lines.push(
+    "",
+    "### Storage",
+    "",
+    `- **Total:** ${diagnosticBytes(storage.total_bytes)} (${Math.max(0, Math.trunc(Number(storage.total_bytes) || 0))} bytes)`,
+    `- **Jobs:** ${Math.max(0, Math.trunc(Number(storage.jobs_count) || 0))}`,
+    `- **Orphan worktrees:** ${Math.max(0, Math.trunc(Number(storage.orphan_worktrees_count) || 0))}`,
+    `- **Checked at:** ${clean(doctor.checked_at)}`,
+  );
+  return `${lines.join("\n")}\n`;
+}

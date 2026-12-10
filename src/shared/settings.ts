@@ -72,6 +72,10 @@ export interface UnifiedSettings {
   interjected_wake_mode: InterjectedWakeMode;
   /** Quiet grace window in seconds before an interjected completion returns. */
   interjected_wake_grace_sec: number;
+  /** Terminal jobs kept on disk (newest-first) before retention prunes. */
+  retention_max_jobs: number;
+  /** Terminal jobs older than this many days are pruned. */
+  retention_max_days: number;
   env_overrides: SettingsEnvOverrides;
 }
 
@@ -89,6 +93,8 @@ export const DEFAULT_UNIFIED_SETTINGS: UnifiedSettings = {
   sidebar_title_status: true,
   interjected_wake_mode: "auto_after_grace",
   interjected_wake_grace_sec: 15,
+  retention_max_jobs: 120,
+  retention_max_days: 14,
   env_overrides: {},
 };
 
@@ -97,6 +103,8 @@ export const SETTINGS_LIMITS = {
   context_critical_pct: [40, 98] as const,
   ttl_warning_minutes: [1, 30] as const,
   interjected_wake_grace_sec: [0, 300] as const,
+  retention_max_jobs: [1, 10_000] as const,
+  retention_max_days: [1, 3_650] as const,
 };
 
 export interface SettingsReadOptions {
@@ -504,6 +512,25 @@ export function readUnifiedSettings(
         )
       : DEFAULT_UNIFIED_SETTINGS.interjected_wake_grace_sec;
 
+  const retentionJobsRaw = config.retention_max_jobs;
+  const retentionMaxJobs =
+    typeof retentionJobsRaw === "number" && Number.isFinite(retentionJobsRaw)
+      ? clampInt(
+          retentionJobsRaw,
+          SETTINGS_LIMITS.retention_max_jobs[0],
+          SETTINGS_LIMITS.retention_max_jobs[1],
+        )
+      : DEFAULT_UNIFIED_SETTINGS.retention_max_jobs;
+  const retentionDaysRaw = config.retention_max_days;
+  const retentionMaxDays =
+    typeof retentionDaysRaw === "number" && Number.isFinite(retentionDaysRaw)
+      ? clampInt(
+          retentionDaysRaw,
+          SETTINGS_LIMITS.retention_max_days[0],
+          SETTINGS_LIMITS.retention_max_days[1],
+        )
+      : DEFAULT_UNIFIED_SETTINGS.retention_max_days;
+
   return {
     delegation_granularity: resolveGranularity(stateDir, options),
     // A malformed GEMINIRON_DEFAULT_EXECUTOR must never break a dashboard or
@@ -533,6 +560,8 @@ export function readUnifiedSettings(
       normalizeInterjectedWakeMode(config.interjected_wake_mode) ??
       DEFAULT_UNIFIED_SETTINGS.interjected_wake_mode,
     interjected_wake_grace_sec: interjectedGrace,
+    retention_max_jobs: retentionMaxJobs,
+    retention_max_days: retentionMaxDays,
     env_overrides: settingsEnvOverrides(options.env ?? process.env),
   };
 }
@@ -551,6 +580,8 @@ export interface SettingsPatch {
   sidebar_title_status?: unknown;
   interjected_wake_mode?: unknown;
   interjected_wake_grace_sec?: unknown;
+  retention_max_jobs?: unknown;
+  retention_max_days?: unknown;
 }
 
 const UNIFIED_KEYS = new Set([
@@ -567,6 +598,8 @@ const UNIFIED_KEYS = new Set([
   "sidebar_title_status",
   "interjected_wake_mode",
   "interjected_wake_grace_sec",
+  "retention_max_jobs",
+  "retention_max_days",
 ]);
 
 const ENV_LOCKED_KEYS: Record<string, keyof SettingsEnvOverrides> = {
@@ -743,6 +776,22 @@ export function validateSettingsPatch(
       "interjected_wake_grace_sec",
       SETTINGS_LIMITS.interjected_wake_grace_sec[0],
       SETTINGS_LIMITS.interjected_wake_grace_sec[1],
+    );
+  }
+  if ("retention_max_jobs" in patch) {
+    updated.retention_max_jobs = requireIntegerInRange(
+      patch.retention_max_jobs,
+      "retention_max_jobs",
+      SETTINGS_LIMITS.retention_max_jobs[0],
+      SETTINGS_LIMITS.retention_max_jobs[1],
+    );
+  }
+  if ("retention_max_days" in patch) {
+    updated.retention_max_days = requireIntegerInRange(
+      patch.retention_max_days,
+      "retention_max_days",
+      SETTINGS_LIMITS.retention_max_days[0],
+      SETTINGS_LIMITS.retention_max_days[1],
     );
   }
   return updated;

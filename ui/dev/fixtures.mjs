@@ -800,6 +800,20 @@ function makeCockpitSnapshot(scenario, windowKey, convId, surface, runtimeState)
       { name: "dsh", available: true, path: "/usr/local/bin/dsh", version: "4.1.2", is_default: runtimeState.defaultExecutor === "dsh" }, { name: "claude", available: true, path: "/usr/local/bin/claude", version: "2.1.0", is_default: runtimeState.defaultExecutor === "claude" },
       { name: "codex", available: true, path: "/usr/local/bin/codex", version: "5.3.1", is_default: runtimeState.defaultExecutor === "codex" },
     ],
+    doctor: {
+      platform: "darwin", arch: "arm64", node_version: "v22.14.0",
+      git_available: true, git_version: "git version 2.43.0",
+      sqlite_mode: "node:sqlite", data_dir_writable: true,
+      wake_status: "ready", wake_detail: "1 live hub",
+      default_executor: runtimeState.defaultExecutor || "dsh",
+      executors: [
+        { name: "dsh", available: true, version: "4.1.2", path_redacted: "~/bin/dsh" },
+        { name: "claude", available: scenario !== "empty_standby", version: "2.1.0", path_redacted: "~/bin/claude" },
+        { name: "codex", available: scenario !== "empty_standby", version: "5.3.1", path_redacted: "~/bin/codex" },
+      ],
+      storage: { total_bytes: 184_320_000 + jobs.length * 42_000, jobs_count: 126 + jobs.length, orphan_worktrees_count: scenario === "empty_standby" ? 0 : 2 },
+      checked_at: BASE_NOW.toISOString(),
+    },
     attention_open_count: nodes.filter((node) => node.attention?.active === true).length,
     default_executor: runtimeState.defaultExecutor || "dsh",
   };
@@ -846,6 +860,16 @@ export function createFixtureResponder(customPayload = null) {
       if (args.action === "dismiss_attention" && args.job_id) {
         runtimeState.dismissed.add(args.job_id);
         return ok({ ok: true, action: "dismiss_attention", attention_open_count: 0 }, { ok: true, action: "dismiss_attention" });
+      }
+      if (args.action === "cleanup_storage") {
+        const cockpit = makeCockpitSnapshot(scenario, windowKey, convId, surface, runtimeState);
+        const reclaimed = cockpit.doctor.storage.total_bytes;
+        const removedWorktrees = cockpit.doctor.storage.orphan_worktrees_count;
+        cockpit.doctor.storage = { total_bytes: 0, jobs_count: cockpit.doctor.storage.jobs_count, orphan_worktrees_count: 0 };
+        return ok(cockpit, {
+          ok: true, action: "cleanup_storage", removed_jobs: 0, removed_worktrees: removedWorktrees,
+          reclaimed_bytes: reclaimed, storage: cockpit.doctor.storage,
+        });
       }
       if (args.action === "probe_executors") {
         const available = scenario !== "empty_standby";

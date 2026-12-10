@@ -35,6 +35,8 @@ export const DEFAULT_SETTINGS: MonitorSettingsV2 = {
   sidebar_title_status: DEFAULT_UNIFIED_SETTINGS.sidebar_title_status,
   interjected_wake_mode: DEFAULT_UNIFIED_SETTINGS.interjected_wake_mode,
   interjected_wake_grace_sec: DEFAULT_UNIFIED_SETTINGS.interjected_wake_grace_sec,
+  retention_max_jobs: DEFAULT_UNIFIED_SETTINGS.retention_max_jobs,
+  retention_max_days: DEFAULT_UNIFIED_SETTINGS.retention_max_days,
 };
 
 export type Dict = Record<string, any>;

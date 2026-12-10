@@ -24,6 +24,7 @@ import type {
   CockpitJobDetails,
   CockpitSettingsSaveResult,
   CockpitState,
+  CockpitStorageCleanupResult,
 } from "./cockpitContract";
 import { t } from "../i18n";
 import { normalizeSettingsPatch, normalizeCockpitState, normalizeExecutorStatuses } from "./cockpitContract";
@@ -454,6 +455,54 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
       /* ignore a host refresh that throws synchronously */
     }
     return executors;
+  }
+
+  async cleanupStorage(): Promise<CockpitStorageCleanupResult> {
+    const result = await this.host.app.callServerTool({
+      name: "app_job_action",
+      arguments: {
+        action: "cleanup_storage",
+        confirm_cleanup: true,
+        ...this.scopedArgs(),
+      },
+    });
+    const summary = asRecord(parseContentPayload(result));
+    if (result.isError || (summary.ok === false && summary.partial !== true)) {
+      throw new Error(describeError(summary));
+    }
+    const structured = asRecord(parsePayload(result));
+    const visible = Number(
+      structured.priority_state !== undefined ||
+        structured.scorecard !== undefined ||
+        (structured.nodes !== undefined && structured.context !== undefined),
+    );
+    const dashboard = this.host.dashboard();
+    const normalized = visible
+      ? normalizeCockpitState(dashboard ? { ...structured, dashboard } : structured)
+      : null;
+    if (normalized) {
+      this.host.applyCockpitState?.(normalized, this.host.sessionRequestToken?.());
+    }
+    try {
+      void Promise.resolve(this.host.refresh()).catch(() => undefined);
+    } catch {
+      /* ignore a host refresh that throws synchronously */
+    }
+    const errors = Array.isArray(summary.errors)
+      ? summary.errors.map((entry: unknown) => String(entry))
+      : [];
+    const skippedWorktrees = Array.isArray(summary.skipped_worktrees)
+      ? summary.skipped_worktrees.map((entry: unknown) => String(entry))
+      : [];
+    return {
+      removedJobs: Math.max(0, Number(summary.removed_jobs ?? 0) || 0),
+      removedWorktrees: Math.max(0, Number(summary.removed_worktrees ?? 0) || 0),
+      reclaimedBytes: Math.max(0, Number(summary.reclaimed_bytes ?? 0) || 0),
+      partial: summary.partial === true || errors.length > 0 || skippedWorktrees.length > 0,
+      errors,
+      skippedWorktrees,
+      state: normalized,
+    };
   }
 
   async dismissAttention(jobId: string): Promise<void> {

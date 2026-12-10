@@ -24,7 +24,11 @@ import {
   type UnifiedSettings,
 } from "../shared/settings";
 import { syncAllSidebarTitles } from "../cockpit/sidebar_title";
-import { safeRealpath } from "../shared/utils";
+import {
+  PRIVATE_DIR_MODE,
+  applyPrivateDirMode,
+  safeRealpath,
+} from "../shared/utils";
 import { autoConfirmPendingForJob } from "../wake/pending_completions";
 import { antigravityDataDir } from "../wake/wake_anchor";
 import {
@@ -89,6 +93,14 @@ import {
   terminateProcessGroup,
 } from "./runner";
 import { dispatchTaskWithArgs, resumeTaskWithArgs } from "./dispatch";
+import {
+  RETENTION_SWEEP_INTERVAL_SEC,
+  inspectStorage,
+  resolveRetentionPolicy,
+  runRetention,
+  type DiskUsageSummary,
+  type RetentionReport,
+} from "./retention";
 import { buildCliCommand } from "./executors/registry";
 import { getDashboardState as buildDashboardState } from "./dashboard";
 import { dashboardJob } from "./projection";
@@ -149,6 +161,8 @@ export class JobManager implements JobManagerHost {
   /** Monotonic per-process panel-open sequence, echoed to the side panel. */
   panelOpenSeq = 0;
   cockpitStateBuilder: ((options: Dict) => Dict) | null = null;
+  private lastRetentionSweepAt = 0;
+  private retentionSweepTimer: NodeJS.Timeout | null = null;
 
   constructor(stateDir: string, options: JobManagerOptions = {}) {
     this.stateDir = safeRealpath(expandUser(stateDir));
@@ -177,8 +191,10 @@ export class JobManager implements JobManagerHost {
     this.readOnly = Boolean(options.readOnly);
     if (!this.readOnly) {
       ensureStateDir(this.stateDir);
-      fs.mkdirSync(this.jobsDir, { recursive: true });
-      fs.mkdirSync(this.worktreesDir, { recursive: true });
+      fs.mkdirSync(this.jobsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+      fs.mkdirSync(this.worktreesDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+      applyPrivateDirMode(this.jobsDir);
+      applyPrivateDirMode(this.worktreesDir);
     }
   }
 
@@ -1088,6 +1104,97 @@ export class JobManager implements JobManagerHost {
     options: { reason?: string | null } = {},
   ): Dict {
     return this.manageJob(action, jobId, limit, options);
+  }
+
+  // -- retention -----------------------------------------------------------
+
+  /**
+   * Run one retention and orphan-worktree cleanup pass.
+   *
+   * `immediate` is the user-triggered "Clean up" path: it ignores the orphan
+   * grace window but still never touches running jobs or unmerged worktrees
+   * that belong to a live job.
+   */
+  runRetentionSweep(options: { immediate?: boolean } = {}): RetentionReport {
+    if (this.readOnly) {
+      return {
+        removedJobs: 0,
+        removedWorktrees: 0,
+        reclaimedBytes: 0,
+        removedJobIds: [],
+        removedWorktreeIds: [],
+        skippedWorktrees: [],
+        errors: ["JobManager is in read-only mode."],
+      };
+    }
+    const metas = this.loadAllMetas();
+    const policy = resolveRetentionPolicy(this.getSettings(), this.env);
+    this.lastRetentionSweepAt = this.now();
+    return runRetention({
+      jobsDir: this.jobsDir,
+      worktreesDir: this.worktreesDir,
+      metas,
+      nowSec: this.now(),
+      policy,
+      immediate: options.immediate === true,
+    });
+  }
+
+  /** Throttled, never-throwing automatic sweep (at most once per hour). */
+  maybeAutoRetentionSweep(): RetentionReport | null {
+    if (this.readOnly) {
+      return null;
+    }
+    const now = this.now();
+    if (
+      this.lastRetentionSweepAt !== 0 &&
+      now - this.lastRetentionSweepAt < RETENTION_SWEEP_INTERVAL_SEC
+    ) {
+      return null;
+    }
+    try {
+      return this.runRetentionSweep({ immediate: false });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Schedule the startup sweep and an hourly safety net. The timer is
+   * unref'd so a dormant manager never keeps the host process alive.
+   */
+  startRetentionSweeper(intervalMs = RETENTION_SWEEP_INTERVAL_SEC * 1000): void {
+    if (this.readOnly || this.retentionSweepTimer !== null) {
+      return;
+    }
+    const tick = (): void => {
+      try {
+        this.maybeAutoRetentionSweep();
+      } catch {
+        // Retention must never take down the host.
+      }
+    };
+    const startup = setTimeout(tick, 1_000);
+    startup.unref?.();
+    this.retentionSweepTimer = setInterval(tick, Math.max(60_000, intervalMs));
+    this.retentionSweepTimer.unref?.();
+  }
+
+  stopRetentionSweeper(): void {
+    if (this.retentionSweepTimer !== null) {
+      clearInterval(this.retentionSweepTimer);
+      this.retentionSweepTimer = null;
+    }
+  }
+
+  /** Fast disk usage summary used by the environment doctor. */
+  storageSummary(): DiskUsageSummary {
+    return inspectStorage({
+      jobsDir: this.jobsDir,
+      worktreesDir: this.worktreesDir,
+      metas: this.loadAllMetas(),
+      nowSec: this.now(),
+    });
   }
 
   /** Lightweight job rows for the context monitor, deduplicated by job_id. */

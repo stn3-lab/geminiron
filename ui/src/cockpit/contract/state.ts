@@ -17,9 +17,71 @@ import type { Json } from "./schemas";
 import { normalizePendingCompletions, normalizeScorecard, normalizeSession } from "./session";
 import { normalizeBrain, normalizeExecutorStatuses, normalizeSettings } from "./settings";
 import { buildNodes, edgesForNodes, foldTopologyNodes, readTopologyNodes } from "./topology";
-import type { CockpitBuildInfo, CockpitCapabilities, CockpitEdge, CockpitSegmentKey, CockpitState, CockpitTone } from "./types";
+import type { CockpitBuildInfo, CockpitCapabilities, CockpitDoctorWire, CockpitEdge, CockpitSegmentKey, CockpitState, CockpitTone } from "./types";
 import { hasDispatchExecutor } from "../../executorRegistry";
 import { t } from "../../i18n";
+
+function normalizeDoctor(value: unknown): CockpitDoctorWire | null {
+  const raw = rec(value);
+  if (Object.keys(raw).length === 0) return null;
+  const storage = rec(pick(raw, "storage"));
+  const sqliteRaw = str(pick(raw, "sqlite_mode", "sqliteMode"));
+  const sqliteMode =
+    sqliteRaw === "node:sqlite" || sqliteRaw === "sqlite3-cli" || sqliteRaw === "degraded"
+      ? sqliteRaw
+      : "degraded";
+  const wakeRaw = str(pick(raw, "wake_status", "wakeStatus"));
+  const wakeStatus =
+    wakeRaw === "ready" || wakeRaw === "degraded" || wakeRaw === "unavailable"
+      ? wakeRaw
+      : "unavailable";
+  const defaultRaw = str(pick(raw, "default_executor", "defaultExecutor")).toLowerCase();
+  const defaultExecutor =
+    defaultRaw === "dsh" || defaultRaw === "claude" || defaultRaw === "codex"
+      ? defaultRaw
+      : null;
+  const executors = arr(pick(raw, "executors"))
+    .map((entry): CockpitDoctorWire["executors"][number] | null => {
+      const item = rec(entry);
+      const name = str(pick(item, "name")).toLowerCase();
+      if (name !== "dsh" && name !== "claude" && name !== "codex") return null;
+      const version = firstText(pick(item, "version"));
+      const pathRedacted = firstText(pick(item, "path_redacted", "pathRedacted"));
+      return {
+        name,
+        available: bool(pick(item, "available")),
+        version: version || null,
+        path_redacted: pathRedacted || null,
+      };
+    })
+    .filter((executor): executor is CockpitDoctorWire["executors"][number] => executor !== null);
+  const platform = str(pick(raw, "platform"));
+  const nodeVersion = str(pick(raw, "node_version", "nodeVersion"));
+  if (!platform && !nodeVersion) return null;
+  const totalBytes = Math.max(0, num(pick(storage, "total_bytes", "totalBytes")) ?? 0);
+  return {
+    platform,
+    arch: str(pick(raw, "arch")),
+    node_version: nodeVersion,
+    git_available: bool(pick(raw, "git_available", "gitAvailable")),
+    git_version: firstText(pick(raw, "git_version", "gitVersion")) || null,
+    sqlite_mode: sqliteMode,
+    data_dir_writable: bool(pick(raw, "data_dir_writable", "dataDirWritable")),
+    wake_status: wakeStatus,
+    wake_detail: str(pick(raw, "wake_detail", "wakeDetail")),
+    default_executor: defaultExecutor,
+    executors,
+    storage: {
+      total_bytes: totalBytes,
+      jobs_count: Math.max(0, num(pick(storage, "jobs_count", "jobsCount")) ?? 0),
+      orphan_worktrees_count: Math.max(
+        0,
+        num(pick(storage, "orphan_worktrees_count", "orphanWorktreesCount")) ?? 0,
+      ),
+    },
+    checked_at: str(pick(raw, "checked_at", "checkedAt")),
+  };
+}
 
 function normalizeBuildInfo(value: unknown): CockpitBuildInfo | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
@@ -181,6 +243,7 @@ export function normalizeCockpitState(raw: unknown): CockpitState {
     brain,
     settings,
     buildInfo: normalizeBuildInfo(pick(source, "build_info", "buildInfo")),
+    doctor: normalizeDoctor(pick(source, "doctor")),
     executors,
     attentionOpenCount: Math.max(0, attentionOpenCount),
     projectRoot: firstText(pick(source, "project_root", "projectRoot"), context.activeProjectRoot),
