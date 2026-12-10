@@ -455,3 +455,49 @@ test("hub matching by origin requires a live, matching pid or port", async () =>
     cleanup(base);
   }
 });
+
+test("ancestor chain matches a wrapper-shimmed LS and never adopts a sole unrelated hub", () => {
+  const base = tmp();
+  try {
+    const hubA = { httpPort: 6111, csrfToken: "x", pid: 111 } as const;
+    const hubB = { httpPort: 6222, csrfToken: "y", pid: 222 } as const;
+    // MCP server (ppid 500) -> shell shim (333) -> language_server (111).
+    const parents: Record<number, number | null> = {
+      500: 333,
+      333: 111,
+      111: 1,
+      1: null,
+    };
+    const parentPidResolver = (pid: number): number | null =>
+      parents[pid] ?? null;
+
+    const identity = resolveLsIdentity({
+      agyDataDir: base,
+      env: {},
+      ppid: 500,
+      liveHubs: [hubA, hubB],
+      isPidAlive: () => true,
+      parentPidResolver,
+    });
+    assert.equal(identity.scopeKey, "ls:111:6111");
+    assert.equal(identity.httpPort, 6111);
+
+    // A sole live hub that is not on our ancestor chain is not proof of
+    // ownership: stay on the deterministic `pid:<ppid>` scope so hubless
+    // windows never collide on a shared `ls:unknown`.
+    const unrelated = resolveLsIdentity({
+      agyDataDir: base,
+      env: {},
+      ppid: 500,
+      liveHubs: [hubB],
+      isPidAlive: () => true,
+      parentPidResolver,
+    });
+    assert.equal(unrelated.httpPort, null);
+    assert.equal(unrelated.hubFile, null);
+    assert.equal(unrelated.scopeKey, "pid:500");
+    assert.notEqual(unrelated.scopeKey, "ls:222:6222");
+  } finally {
+    cleanup(base);
+  }
+});

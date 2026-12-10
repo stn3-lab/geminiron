@@ -253,8 +253,10 @@ test("get cockpit state action returns unified payload", async () => {
     const summary = JSON.parse(resp.result.content[0].text);
     assert.deepEqual(summary, {
       ok: true,
+      unbound: false,
       priority_state: "done",
       jobs: 1,
+      panel_open: null,
     });
   } finally {
     cleanup(stateDir, projectDir);

@@ -278,6 +278,13 @@ export interface CockpitSessionWire {
   recent_sessions: CockpitRecentSessionWire[];
 }
 
+/** This window's in-memory `open_side_panel` record. */
+export interface CockpitPanelOpenWire {
+  conversation_id: string;
+  project_root: string | null;
+  seq: number;
+}
+
 export interface CockpitSessionScorecardExecutorWire {
   tasks: number;
   tokens: number;
@@ -453,6 +460,8 @@ export interface CockpitStateWire {
   context: CockpitContextWire;
   dashboard: Dict;
   session: CockpitSessionWire;
+  /** Last explicit `open_side_panel` in this window's MCP process. */
+  panel_open: CockpitPanelOpenWire | null;
   pending_completions: Array<Record<string, any>>;
   pending_completions_count: number;
   session_scorecard: CockpitSessionScorecardWire;
@@ -479,6 +488,7 @@ export type CockpitUsageSummary = CockpitUsageSummaryWire;
 export type CockpitContext = CockpitContextWire;
 export type CockpitRecentSession = CockpitRecentSessionWire;
 export type CockpitSession = CockpitSessionWire;
+export type CockpitPanelOpen = CockpitPanelOpenWire;
 export type CockpitSessionScorecardExecutor = CockpitSessionScorecardExecutorWire;
 export type CockpitSessionMainComparison = CockpitSessionMainComparisonWire;
 export type CockpitSessionSubagentComparison = CockpitSessionSubagentComparisonWire;

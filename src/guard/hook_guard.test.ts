@@ -646,7 +646,9 @@ test("only a human PreInvocation updates panel_active_session; Stop/tool calls n
     null,
     "artifactDirectoryPath must never be recorded as project_root",
   );
-  assert.equal(readBinding(stateDir), bound, "PreInvocation must not steal wake routing");
+  // A genuine human prompt refreshes this window's scoped binding too, so a
+  // chat that only talks to MCP tools does not age past the wake TTL.
+  assert.equal(readBinding(stateDir), fresh, "human PreInvocation refreshes the scoped binding");
 
   assert.equal(
     afterPre?.latest?.cause,
@@ -657,7 +659,7 @@ test("only a human PreInvocation updates panel_active_session; Stop/tool calls n
   // Stop is lifecycle-only: it must NOT write the human-prompt tracker.
   assertAllowed({ hookEventName: "Stop", conversationId: fresh, fullyIdle: true }, env);
   assert.equal(readPanelSession(stateDir)?.latest?.conversation_id, fresh);
-  assert.equal(readBinding(stateDir), bound, "Stop must not steal wake routing");
+  assert.equal(readBinding(stateDir), fresh, "Stop leaves the human prompt's scope binding intact");
   const beforeStop = readPanelSession(stateDir)?.latest?.updated_at;
   assertAllowed(
     { hookEventName: "Stop", conversationId: bound, fullyIdle: true },
@@ -685,6 +687,59 @@ test("only a human PreInvocation updates panel_active_session; Stop/tool calls n
   );
   assert.equal(readPanelSession(stateDir)?.latest?.conversation_id, fresh);
   assert.equal(readPanelSession(stateDir)?.latest?.source, "hook");
+});
+
+test("production PreInvocation records wake activity and a human turn clears it", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-preinvoke-"));
+  const conversation = "99999999-9999-4999-8999-999999999999";
+  try {
+    const env = { PLUGIN_DATA: stateDir };
+
+    // A completion wake reaches the real bundled entrypoint with the wake
+    // header and must leave its short-lived marker.
+    const wake = runPayload(
+      {
+        hookEventName: "PreInvocation",
+        conversationId: conversation,
+        prompt: "[GeminIron] job completed",
+      },
+      env,
+    );
+    assert.equal(wake.status, 0, wake.stderr);
+    assert.deepEqual(wake.output, {});
+    const afterWake = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "wake_activity.json"), "utf8"),
+    );
+    assert.ok(
+      afterWake.entries.some(
+        (entry: Record<string, any>) => entry.conversation_id === conversation,
+      ),
+      "the production entrypoint must record wake activity",
+    );
+
+    // The next real human prompt in the same conversation clears the marker.
+    const human = runPayload(
+      {
+        hookEventName: "PreInvocation",
+        conversationId: conversation,
+        prompt: "continue with the next change",
+      },
+      env,
+    );
+    assert.equal(human.status, 0, human.stderr);
+    assert.deepEqual(human.output, {});
+    const afterHuman = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "wake_activity.json"), "utf8"),
+    );
+    assert.ok(
+      !afterHuman.entries.some(
+        (entry: Record<string, any>) => entry.conversation_id === conversation,
+      ),
+      "a human turn must clear the same conversation's wake marker",
+    );
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
 test("B4 project_root comes from workspace fields and exact values are preserved", () => {

@@ -36,14 +36,6 @@ import {
   wakeInflightPath,
 } from "../shared/panel_session";
 import {
-  advanceUnboundSince,
-  canPollUnboundAutoBind,
-  captureSessionRequest,
-  handleUnboundVisibilityReturn,
-  isSessionRequestCurrent,
-  shouldDiscardUnboundResponse,
-} from "../../ui/src/cockpit/sessionState";
-import {
   tmp,
   cleanup,
   callTool,
@@ -385,43 +377,6 @@ function panelSnapshot(stateDir: string): Dict | null {
   } catch {
     return null;
   }
-}
-
-/** A plain auto-follow poll (no manual-panel bind window). */
-async function pollAutoFollow(srv: MCPServer): Promise<Dict> {
-  const response = await srv.handleRequest({
-    jsonrpc: "2.0",
-    id: 8,
-    method: "tools/call",
-    params: {
-      name: "app_job_action",
-      arguments: { action: "get_cockpit_state", scope: "session", auto_follow: true },
-    },
-  });
-  return response?.result?.structuredContent as Dict;
-}
-
-/** Session A's unbound manual `+` panel poll. */
-async function pollUnbound(
-  srv: MCPServer,
-  openedAt: number,
-  autoFollow = true,
-): Promise<Dict> {
-  const response = await srv.handleRequest({
-    jsonrpc: "2.0",
-    id: 7,
-    method: "tools/call",
-    params: {
-      name: "app_job_action",
-      arguments: {
-        action: "get_cockpit_state",
-        scope: "session",
-        auto_follow: autoFollow,
-        unbound_since: openedAt,
-      },
-    },
-  });
-  return response?.result?.structuredContent as Dict;
 }
 
 /* ------------------------------------------------------------------ *

@@ -1,8 +1,8 @@
 /**
  * Session scope, deferred completions and the session scorecard.
  *
- * `pinned` is trust-relevant: only an authoritative backend response may carry
- * it, and the panel never echoes an auto-followed id back. The scorecard is
+ * `pinned` is backend provenance: only an authoritative response may carry
+ * it, and the panel never echoes an inferred id back. The scorecard is
  * objective accounting; a missing comparison block degrades to zeros.
  */
 
@@ -58,9 +58,8 @@ export function normalizeSession(source: Json, context: CockpitContext): Cockpit
     title: unbound ? "" : title,
     scoped: session.scoped === true,
     source: resolvedSource,
-    pinned:
-      !unbound &&
-      (bool(pick(session, "pinned")) || resolvedSource === "explicit"),
+    // Read-only backend provenance; never used to lock the UI session.
+    pinned: !unbound && bool(pick(session, "pinned")),
     unbound,
     openedAt: unbound ? stamp(pick(session, "opened_at", "openedAt")) : null,
     recentSessions,

@@ -81,17 +81,32 @@ test("active_conversation is isolated per LS scope across concurrent windows", (
   }
 });
 
-test("legacy active_conversation.json remains readable and lowest fallback", () => {
+test("legacy active_conversation.json needs positive ownership under a known scope", () => {
   const stateDir = tmp();
   try {
     fs.writeFileSync(
       path.join(stateDir, "active_conversation.json"),
       JSON.stringify({ conversation_id: CONV_A, at: 4000 }),
     );
+    const bindingPath = path.join(stateDir, "active_conversation.json");
     const scoped = manager(stateDir, "ls:777:6777");
-    assert.equal(scoped.currentConversationId(), CONV_A);
-    assert.equal(scoped.boundConversationBinding()?.scoped, false);
+    // A flat v1 record has no scope identity: a known window must not inherit
+    // it without proof that this LS owns the conversation's presence lock.
+    assert.equal(scoped.currentConversationId(), null);
+    assert.equal(scoped.boundConversationBinding(), null);
+    assert.equal(
+      readConversationBinding(bindingPath, { scopeKey: "ls:777:6777" }),
+      null,
+    );
+    assert.equal(
+      readConversationBinding(bindingPath, {
+        scopeKey: "ls:777:6777",
+        positiveOwner: () => true,
+      })?.conversation_id,
+      CONV_A,
+    );
 
+    // Once this scope writes its own entry, it is authoritative.
     writeConversationBinding(stateDir, {
       conversationId: CONV_B,
       at: 4002,
@@ -203,6 +218,42 @@ test("by_scope and by_ppid always beat a shared by_project entry", () => {
       projectRoot: sharedProject,
     });
     assert.equal(projectOnly?.conversation_id, CONV_B);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("by_ppid cannot bypass an explicitly different known scope", () => {
+  const stateDir = tmp();
+  try {
+    fs.writeFileSync(
+      path.join(stateDir, "active_conversation.json"),
+      JSON.stringify({
+        version: 2,
+        by_ppid: {
+          "555": {
+            conversation_id: CONV_B,
+            at: 4000,
+            scope_key: "ls:222:6222",
+            owner_ppid: 555,
+          },
+        },
+      }),
+    );
+    assert.equal(
+      readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+        scopeKey: "ls:111:6111",
+        ownerPpid: 555,
+      }),
+      null,
+    );
+    assert.equal(
+      readConversationBinding(path.join(stateDir, "active_conversation.json"), {
+        scopeKey: "ls:222:6222",
+        ownerPpid: 555,
+      })?.conversation_id,
+      CONV_B,
+    );
   } finally {
     cleanup(stateDir);
   }

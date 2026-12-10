@@ -34,7 +34,6 @@ export type {
   CockpitTopologyNode,
   CockpitUsageSummary,
 } from "./bridge/types";
-export type { AutoFollowTarget } from "./bridge/session_view";
 export type { BrainStateInput } from "./bridge/state_builder";
 export { lifecycleFor } from "./bridge/jobs_view";
 export { attentionForJobs, neutralAttention } from "./bridge/attention";
@@ -42,4 +41,3 @@ export {
   buildCockpitState,
   computeBrainState,
 } from "./bridge/state_builder";
-export { resolveAutoFollowTarget } from "./bridge/session_view";

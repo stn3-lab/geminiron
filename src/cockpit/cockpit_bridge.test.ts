@@ -279,6 +279,7 @@ test("buildCockpitState exposes the unified snake_case schema", () => {
       "context",
       "dashboard",
       "session",
+      "panel_open",
       "pending_completions",
       "pending_completions_count",
       "session_scorecard",
@@ -403,7 +404,10 @@ test("sidebar session scope shows every batch/round of the active conversation o
       "utf8",
     );
 
-    const state = buildCockpitState(fixture.manager, fixture.monitor);
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      conversationId: conversationA,
+      scope: "session",
+    });
     assert.equal(state.session.conversation_id, conversationA);
     assert.equal(state.session.scoped, true);
     assert.equal(state.dashboard.batch_scope, "all");
@@ -431,7 +435,10 @@ test("sidebar session scope shows every batch/round of the active conversation o
       JSON.stringify({ conversation_id: "cccccccc-3333-4444-a555-666677778888", at: NOW_SEC }),
       "utf8",
     );
-    const empty = buildCockpitState(fixture.manager, fixture.monitor);
+    const empty = buildCockpitState(fixture.manager, fixture.monitor, {
+      conversationId: "cccccccc-3333-4444-a555-666677778888",
+      scope: "session",
+    });
     assert.equal(empty.session.scoped, true);
     assert.equal(empty.dashboard.jobs.length, 0);
     assert.equal(empty.dashboard.summary.total, 0);
@@ -535,7 +542,10 @@ test("session_scorecard aggregates real job telemetry and context numbers", () =
       confirmed_by: null,
     });
 
-    const state = buildCockpitState(fixture.manager, fixture.monitor);
+    const state = buildCockpitState(fixture.manager, fixture.monitor, {
+      conversationId: conversation,
+      scope: "session",
+    });
     const card = state.session_scorecard;
     assert.equal(card.tasks_total, 3);
     assert.equal(card.tasks_completed, 1);

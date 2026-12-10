@@ -104,21 +104,136 @@ function sleepSync(milliseconds: number): void {
 }
 
 /**
+ * Stale threshold must exceed the longest legitimate synchronous critical
+ * section (a tracker/dashboard read-modify-write is milliseconds). Fifteen
+ * seconds leaves ample headroom while still recovering a crashed writer.
+ */
+const LOCK_STALE_MS = 15_000;
+const LOCK_WAIT_DEADLINE_MS = 20_000;
+const RECLAIM_GUARD_STALE_MS = 5_000;
+
+function lockOwnerPid(contents: string): number | null {
+  const first = contents.split("\n")[0]?.trim() ?? "";
+  if (!first) return null;
+  const pid = Number(first.split(":")[0]);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Create the short-lived stale-reclaim guard; returns its owner token. */
+function acquireReclaimGuard(guardPath: string): string | null {
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
+  try {
+    const fd = fs.openSync(guardPath, "wx");
+    try {
+      fs.writeFileSync(fd, `${token}\n`, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    return token;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
+    // A crashed reclaimer can leave its guard behind. Only remove it when it
+    // is old AND its owner is empty/dead; never evict a live reclaimer.
+    try {
+      const stat = fs.statSync(guardPath);
+      if (Date.now() - stat.mtimeMs > RECLAIM_GUARD_STALE_MS) {
+        const contents = fs.readFileSync(guardPath, "utf8");
+        const pid = lockOwnerPid(contents);
+        if (pid === null || !isProcessAlive(pid)) {
+          fs.unlinkSync(guardPath);
+        }
+      }
+    } catch {
+      // Vanished/inaccessible guard: the next loop iteration retries.
+    }
+    return null;
+  }
+}
+
+function releaseReclaimGuard(guardPath: string, token: string): void {
+  try {
+    const contents = fs.readFileSync(guardPath, "utf8");
+    if (contents.split("\n")[0]?.trim() === token) fs.unlinkSync(guardPath);
+  } catch {
+    // Guard already gone/replaced.
+  }
+}
+
+/**
+ * Reclaim a stale writer lock under a short reclaim guard.
+ *
+ * The guard serializes reclaimers; the inode + freshness + dead-owner checks
+ * are repeated INSIDE it so waiter B can never unlink waiter A's freshly
+ * acquired live lock after only having stat'ed the old stale file.
+ */
+function reclaimStaleLock(lockPath: string, observed: fs.Stats): boolean {
+  const guardPath = `${lockPath}.reclaim`;
+  const guard = acquireReclaimGuard(guardPath);
+  if (guard === null) return false;
+  try {
+    let current: fs.Stats;
+    try {
+      current = fs.statSync(lockPath);
+    } catch {
+      return false;
+    }
+    // Same file? A different inode means a reclaimer already replaced it.
+    if (current.ino !== observed.ino) return false;
+    if (Date.now() - current.mtimeMs <= LOCK_STALE_MS) return false;
+    let contents = "";
+    try {
+      contents = fs.readFileSync(lockPath, "utf8");
+    } catch {
+      return false;
+    }
+    const owner = lockOwnerPid(contents);
+    // Empty means the writer crashed between O_EXCL create and token write.
+    if (owner !== null && isProcessAlive(owner)) return false;
+    try {
+      fs.unlinkSync(lockPath);
+      return true;
+    } catch {
+      return false;
+    }
+  } finally {
+    releaseReclaimGuard(guardPath, guard);
+  }
+}
+
+/** Test seam: exercise the guarded reclaim against an observed stale stat. */
+export function __testReclaimStaleLock(
+  lockPath: string,
+  observed: fs.Stats,
+): boolean {
+  return reclaimStaleLock(lockPath, observed);
+}
+
+/**
  * Serialize a read-modify-write across processes with an exclusive sibling
- * lock file. The lock is released even when `action` throws; a lock older than
- * five seconds (crashed writer) is reclaimed instead of blocking forever.
+ * lock file. The lock is released even when `action` throws. Ownership is
+ * token-checked before unlinking so a process whose stale lock was reclaimed
+ * cannot delete the next writer's live lock.
  */
 export function withFileLock<T>(filePath: string, action: () => T): T {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = `${filePath}.lock`;
-  const staleMs = 5_000;
-  const deadline = Date.now() + 10_000;
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
+  const deadline = Date.now() + LOCK_WAIT_DEADLINE_MS;
   for (;;) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, "utf8");
+        fs.writeFileSync(fd, `${token}\n`, "utf8");
       } finally {
         fs.closeSync(fd);
       }
@@ -129,9 +244,14 @@ export function withFileLock<T>(filePath: string, action: () => T): T {
       }
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          continue;
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          const contents = fs.readFileSync(lockPath, "utf8");
+          const owner = lockOwnerPid(contents);
+          // Empty locks and dead owners are reclaimable; a live owner is
+          // never evicted just because its critical section is long.
+          if (owner === null || !isProcessAlive(owner)) {
+            if (reclaimStaleLock(lockPath, stat)) continue;
+          }
         }
       } catch {
         // Lock vanished between open and stat: retry immediately.
@@ -147,9 +267,14 @@ export function withFileLock<T>(filePath: string, action: () => T): T {
     return action();
   } finally {
     try {
-      fs.unlinkSync(lockPath);
+      // Only the owner may release: a reclaimed lock now belongs to someone
+      // else and deleting it would corrupt their critical section.
+      const contents = fs.readFileSync(lockPath, "utf8");
+      if (contents.split("\n")[0]?.trim() === token) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      // Another reader may have reclaimed a stale lock; never mask the result.
+      // Lock already gone/replaced; never mask the action result.
     }
   }
 }

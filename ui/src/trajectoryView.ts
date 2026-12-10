@@ -65,6 +65,8 @@ type InspectorTab = (typeof INSPECTOR_TABS)[number];
 export interface TrajectoryViewOptions {
   app: App | null;
   projectRoot: string | null;
+  /** Active cockpit session; null means the unbound picker. */
+  conversationId?: string | null;
 }
 
 function toolResultMessage(result: unknown): string {
@@ -238,6 +240,7 @@ export class TrajectoryView {
   private readonly root: HTMLElement;
   private app: App | null;
   private projectRoot: string | null;
+  private conversationId: string | null;
   private payload: TrajectoryPayload = emptyTrajectoryPayload();
   private detail: TrajectoryStepDetail | null = null;
   private executor: TrajectoryExecutorDetail | null = null;
@@ -276,6 +279,7 @@ export class TrajectoryView {
     this.root = root;
     this.app = options.app;
     this.projectRoot = options.projectRoot;
+    this.conversationId = options.conversationId ?? null;
     this.root.classList.add("tj");
     this.root.addEventListener("keydown", this.onKeyDown);
     // A live language switch must repaint the already-mounted ledger.
@@ -294,7 +298,10 @@ export class TrajectoryView {
         if (executor) this.renderInspectorExecutor(executor, this.executor, false);
       }
     });
-    const cached = TrajectoryView.readCache(options.projectRoot);
+    const cached = TrajectoryView.readCache(
+      options.projectRoot,
+      options.conversationId ?? null,
+    );
     if (cached) {
       this.payload = cached;
     }
@@ -302,12 +309,20 @@ export class TrajectoryView {
     void this.refresh();
   }
 
-  private static readCache(projectRoot: string | null): TrajectoryPayload | null {
+  private static readCache(
+    projectRoot: string | null,
+    conversationId: string | null,
+  ): TrajectoryPayload | null {
+    // Without an active conversation the panel is unbound: a cached payload
+    // belongs to whatever chat was visible last and must not be painted onto a
+    // different window/session before the scoped response.
+    if (!conversationId) return null;
     try {
       const raw = window.localStorage?.getItem(TrajectoryView.STORAGE_KEY);
       if (!raw) return null;
       const parsed = normalizeTrajectoryPayload(JSON.parse(raw));
       if (!parsed.conversation_id) return null;
+      if (parsed.conversation_id !== conversationId) return null;
       if (
         projectRoot &&
         projectRoot !== "__all__" &&
@@ -492,8 +507,13 @@ export class TrajectoryView {
         action: "refresh",
         limit: TRAJECTORY_DEFAULT_LIMIT,
       };
-      if (this.payload.conversation_id) args.conversation_id = this.payload.conversation_id;
-      if (targetRoot) args.project_root = targetRoot;
+      // Track the cockpit's own active conversation. Never reuse the previous
+      // payload's id: after a window-triggered switch it would keep showing the
+      // stale (possibly other-window) chat.
+      if (this.conversationId) {
+        args.conversation_id = this.conversationId;
+        if (targetRoot) args.project_root = targetRoot;
+      }
       if (options.older) {
         const first = this.payload.turns.find((turn) => turn.steps.length > 0)?.steps[0];
         if (!first) return;
@@ -1619,6 +1639,28 @@ export class TrajectoryView {
       </div>`;
     panel.querySelector<HTMLElement>("[data-tj-close]")?.addEventListener("click", () => this.closeInspector());
   }
+
+  /** Follow the cockpit's active session (null = unbound picker). */
+  setConversation(conversationId: string | null): void {
+    const next = conversationId && conversationId.trim() ? conversationId.trim() : null;
+    if (next === this.conversationId) return;
+    this.conversationId = next;
+    this.payload = emptyTrajectoryPayload();
+    this.detail = null;
+    this.executor = null;
+    this.selectedExecutor = null;
+    this.state.collapsedTurns.clear();
+    this.state.collapsedCalls.clear();
+    this.state.selectedStep = null;
+    this.state.error = "";
+    if (this.inflight) {
+      this.requestSeq += 1;
+      this.inflight = false;
+    }
+    this.renderAll();
+    void this.refresh();
+  }
+
 
   setProjectRoot(projectRoot: string | null): void {
     if (projectRoot === this.projectRoot) return;

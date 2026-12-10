@@ -1,9 +1,7 @@
 // `app_job_action`: the side-panel/dashboard action multiplexer.
 
-import {
-  buildCockpitState,
-  resolveAutoFollowTarget,
-} from "../cockpit/cockpit_bridge";
+import { buildCockpitState } from "../cockpit/cockpit_bridge";
+import { ALL_PROJECTS_ROOT } from "../jobs/types";
 import { probeEnvironmentCapabilitiesAsync } from "../jobs/capabilities";
 import { dismissAttention } from "../wake/attention";
 import { resetUnifiedSettings } from "../shared/settings";
@@ -14,15 +12,14 @@ import {
   holdPendingCompletions,
   pendingCompletionSummary,
 } from "../wake/pending_completions";
-import {
-  panelActivitySince,
-  UNBOUND_CONVERSATION_SENTINEL,
-} from "../shared/panel_session";
+import { UNBOUND_CONVERSATION_SENTINEL } from "../shared/panel_session";
 import {
   errorMessage,
   isRecord,
+  panelOpenWire,
   settingsSummary,
   syncSidebarTitlesIfPatched,
+  trustedRequestedConversationId,
   type Dict,
   type ToolCallContext,
   type ToolHost,
@@ -34,12 +31,14 @@ export async function runAppJobAction(
   args: Dict,
   context: ToolCallContext,
 ): Promise<any> {
-  const {
-    explicitConversationId,
-    hostConversationId,
-    requestedConversationId,
-    autoFollow,
-  } = context;
+  const { explicitConversationId, hostConversationId } = context;
+  const requestedConversationId = trustedRequestedConversationId(
+    host.manager,
+    context,
+  );
+  const ownHostConversationId = explicitConversationId
+    ? null
+    : requestedConversationId;
   if (
     args.action === "report_pending" ||
     args.action === "dismiss_pending" ||
@@ -160,31 +159,28 @@ export async function runAppJobAction(
     };
   }
   if (args.action === "get_cockpit_state") {
-    const unboundSinceRaw = args.unbound_since;
-    const unboundSince =
-      typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw)
-        ? unboundSinceRaw
-        : null;
+    const exact = requestedConversationId;
+    const projectView =
+      exact === null && Boolean(args.project_root || args.batch_id);
+    const unbound = exact === null && !projectView;
     const cockpitState = buildCockpitState(host.manager, host.monitor, {
-      projectRoot: args.project_root ?? null,
+      projectRoot: unbound ? ALL_PROJECTS_ROOT : args.project_root ?? null,
       batchId: args.batch_id ?? null,
       window: args.window ?? null,
-      conversationId: explicitConversationId,
-      hostConversationId,
-      scope: args.scope ?? null,
+      conversationId: exact,
+      scope: args.scope ?? (projectView ? null : "session"),
       limit: Number(args.limit ?? 40),
       selectedJobId: args.selected_job_id ?? null,
-      autoFollow,
-      unboundSince:
-        unboundSince !== null && !explicitConversationId && !hostConversationId
-          ? unboundSince
-          : null,
+      unbound,
     });
+    cockpitState.panel_open = panelOpenWire(host.manager.panelOpenState());
     return {
       _content: {
         ok: true,
+        unbound,
         priority_state: cockpitState.priority_state,
         jobs: cockpitState.dashboard.summary.total,
+        panel_open: cockpitState.panel_open,
       },
       _structured: cockpitState,
     };
@@ -235,7 +231,7 @@ export async function runAppJobAction(
         batchId: args.batch_id ?? null,
         window: args.window ?? null,
         conversationId: explicitConversationId,
-        hostConversationId,
+        hostConversationId: ownHostConversationId,
         scope: args.scope ?? null,
         limit: Number(args.limit ?? 40),
         selectedJobId: args.selected_job_id ?? null,
@@ -303,7 +299,7 @@ export async function runAppJobAction(
         batchId: args.batch_id ?? null,
         window: args.window ?? null,
         conversationId: explicitConversationId,
-        hostConversationId,
+        hostConversationId: ownHostConversationId,
         scope: args.scope ?? null,
         limit: Number(args.limit ?? 40),
         selectedJobId: args.selected_job_id ?? null,
@@ -343,11 +339,11 @@ export async function runAppJobAction(
       };
     }
     try {
-      // Auto-follow dismissal must target the live panel session, not the
-      // wake-routing binding (which may be stale for a new conversation).
+      // Dismiss strictly in the caller's exact session; when omitted, use the
+      // job's own recorded origin rather than guessing from another window.
+      const jobMeta = host.manager.loadMeta(jobId);
       const conversationId =
-        requestedConversationId ??
-        host.manager.resolveAutoFollowConversation(args.project_root ?? null);
+        requestedConversationId ?? jobMeta.origin_conversation_id ?? null;
       const dismissed = dismissAttention(host.manager.stateDir, {
         jobId,
         nodeId: args.node_id ?? null,
@@ -355,7 +351,7 @@ export async function runAppJobAction(
         dismissedAt: host.manager.now(),
       });
       const cockpitState = buildCockpitState(host.manager, host.monitor, {
-        projectRoot: args.project_root ?? null,
+        projectRoot: args.project_root ?? jobMeta.project_root ?? null,
         batchId: args.batch_id ?? null,
         window: args.window ?? null,
         conversationId,
@@ -385,42 +381,12 @@ export async function runAppJobAction(
       };
     }
   }
-  // `refresh` is the side panel's dashboard poll. Auto-follow must resolve
-  // against the monitor too (jobs.ts alone has no transcript scan), so a
-  // Project B hook/transcript immediately replaces the sticky Project A.
-  const unboundSinceRaw = args.unbound_since;
-  const unboundSince =
-    typeof unboundSinceRaw === "number" && Number.isFinite(unboundSinceRaw)
-      ? unboundSinceRaw
-      : null;
-  const requestIsUnbound = unboundSince !== null && !requestedConversationId;
-  // A manual `+` panel has no owner until the live tracker shows activity
-  // after the open. Until then it must return zero jobs, never another
-  // session's dashboard (that was the whole cross-session leak).
-  const boundPanel = requestIsUnbound
-    ? panelActivitySince(host.manager.stateDir, unboundSince, {
-        scopeKey: host.manager.lsScopeKey(
-          args.project_root || args.cwd || undefined,
-        ),
-        ownerPpid: process.ppid,
-      })
-    : null;
-  const unbound = requestIsUnbound && boundPanel === null;
-  const autoTarget =
-    !unbound && autoFollow && !requestedConversationId && args.action === "refresh"
-      ? resolveAutoFollowTarget(host.manager, host.monitor, {
-          fallbackProjectRoot: args.project_root ?? null,
-          window: args.window ?? null,
-        })
-      : null;
-  const effectiveProjectRoot =
-    boundPanel?.project_root ?? autoTarget?.projectRoot ?? args.project_root ?? null;
-  const effectiveConversationId = unbound
-    ? UNBOUND_CONVERSATION_SENTINEL
-    : requestedConversationId ??
-      boundPanel?.conversation_id ??
-      autoTarget?.conversationId ??
-      null;
+  // `refresh` is the side panel's dashboard poll. With an explicit
+  // conversation id it is exact; with no id AND no project/batch hint it is an
+  // unbound manual panel. A project/batch refresh stays a project view.
+  const projectView =
+    args.scope !== "session" && Boolean(args.project_root || args.batch_id);
+  const unbound = requestedConversationId === null && !projectView;
   const result = host.manager.appJobAction({
     action: args.action,
     jobId: args.job_id ?? null,
@@ -430,41 +396,36 @@ export async function runAppJobAction(
     diffMaxLines: Number(args.diff_max_lines ?? 250),
     logTailLines: Number(args.log_tail_lines ?? 80),
     surface: args.surface ?? "inline",
-    projectRoot: effectiveProjectRoot,
+    projectRoot: unbound ? ALL_PROJECTS_ROOT : args.project_root ?? null,
     batchId: args.batch_id ?? null,
     selectedJobId: args.selected_job_id ?? null,
     limit: Number(args.limit ?? 40),
     window: args.window ?? null,
-    conversationId: effectiveConversationId,
-    scope: args.scope ?? null,
+    conversationId: unbound
+      ? UNBOUND_CONVERSATION_SENTINEL
+      : requestedConversationId,
+    scope: args.scope ?? (unbound ? "session" : null),
     settings: args.settings ?? null,
     nodeId: args.node_id ?? null,
     forceRefresh: args.force_refresh !== false,
-    autoFollow: !unbound && autoFollow && !effectiveConversationId,
-    unboundSince: unbound ? unboundSince : null,
   });
   if (isRecord(result?._structured)) {
     const dashboardState = result._structured as Dict;
+    dashboardState.panel_open = panelOpenWire(host.manager.panelOpenState());
     if (isRecord(dashboardState.session)) {
-      if (unbound) {
-        dashboardState.session.conversation_id = null;
-        dashboardState.session.title = null;
-        dashboardState.session.source = "unbound";
-        dashboardState.session.pinned = false;
-        dashboardState.session.unbound = true;
-        dashboardState.session.opened_at = unboundSince;
-      } else {
-        // Bound by fresh tracker activity: show it immediately in follow
-        // mode. A manual `+` bind is not an explicit user pin.
-        dashboardState.session.unbound = false;
-        dashboardState.session.opened_at = null;
-        if (boundPanel) {
-          dashboardState.session.conversation_id =
-            boundPanel.conversation_id;
-          dashboardState.session.source = "host";
-          dashboardState.session.pinned = false;
-        }
-      }
+      dashboardState.session.conversation_id = unbound
+        ? null
+        : requestedConversationId;
+      dashboardState.session.unbound = unbound;
+      dashboardState.session.source = unbound
+        ? "unbound"
+        : explicitConversationId
+          ? "explicit"
+          : requestedConversationId
+            ? "host"
+            : "none";
+      dashboardState.session.pinned = false;
+      dashboardState.session.opened_at = null;
     }
   }
   return result;

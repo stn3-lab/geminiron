@@ -36,7 +36,6 @@ import {
   applySessionResponse,
   conversationRequestId,
   hostConversationIdFromContext,
-  selectedConversationPin,
   shouldHydrateCachedSession,
 } from "../../ui/src/cockpit/sessionState";
 
@@ -234,13 +233,11 @@ test("B2 selectPanelActiveSession rejects unprojected/foreign latest for a targe
   );
 });
 
-test("B2 a 0-message Project B conversation cannot hijack Project A's side panel", () => {
+test("B2 a 0-message Project B conversation cannot hijack Project A's project view", () => {
   const fixture = setup();
   const projectB = path.join(fixture.base, "project-b");
   try {
     fs.mkdirSync(projectB, { recursive: true });
-    // Project A owns a real conversation + job. Project B has a brand-new
-    // 0-message brain directory with a future mtime (newest candidate).
     writeTranscript(fixture, OLD_CONVERSATION, [
       plannerStep(0, NOW_MS - 20_000, 10_000, 0),
     ]);
@@ -254,7 +251,6 @@ test("B2 a 0-message Project B conversation cannot hijack Project A's side panel
     fs.mkdirSync(bDir, { recursive: true });
     const future = new Date(NOW_MS + 60_000);
     fs.utimesSync(bDir, future, future);
-    // Hook in the blank Project B conversation did not know a workspace root.
     recordPanelActiveSession(fixture.state, {
       conversationId: NEW_CONVERSATION,
       projectRoot: null,
@@ -262,9 +258,8 @@ test("B2 a 0-message Project B conversation cannot hijack Project A's side panel
       now: NOW_SEC + 120,
     });
 
-    const state = cockpit(fixture, { projectRoot: fixture.project });
-    assert.equal(state.session.conversation_id, OLD_CONVERSATION);
-    assert.notEqual(state.session.conversation_id, NEW_CONVERSATION);
+    const state = cockpit(fixture, { scope: "project" });
+    assert.equal(state.session.unbound, false);
     assert.deepEqual(
       state.dashboard.jobs.map((job: Dict) => job.job_id),
       ["b2-a-job"],
@@ -277,16 +272,13 @@ test("B2 a 0-message Project B conversation cannot hijack Project A's side panel
       "a foreign unprojected conversation must not be listed",
     );
 
-    // Same blank conversation recorded with an explicit Project B root is also
-    // rejected by the project-scoped selector.
     recordPanelActiveSession(fixture.state, {
       conversationId: NEW_CONVERSATION,
       projectRoot: projectB,
       source: "hook",
       now: NOW_SEC + 180,
     });
-    const stillA = cockpit(fixture, { projectRoot: fixture.project });
-    assert.equal(stillA.session.conversation_id, OLD_CONVERSATION);
+    const stillA = cockpit(fixture, { scope: "project" });
     assert.deepEqual(stillA.dashboard.jobs.map((job: Dict) => job.job_id), ["b2-a-job"]);
   } finally {
     cleanup(fixture.base);

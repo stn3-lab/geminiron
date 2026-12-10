@@ -202,7 +202,7 @@ test("explicit tool completion time drives tool and turn wall clocks", () => {
   });
 });
 
-test("project scope wins over a stale conversation id", () => {
+test("an explicit conversation id never falls through to another conversation", () => {
   withTemp((base) => {
     const mon = monitor(setup(base));
     const conversations = [
@@ -222,9 +222,10 @@ test("project scope wins over a stale conversation id", () => {
     const select = (conversationId: string, projectRoot: string | null): Dict =>
       (mon as any)._selectActive(conversations, conversationId, projectRoot, NOW);
 
-    assert.equal(select("old-project", "/work/new").id, "new-project");
-    assert.equal(select("old-project", "__all__").id, "new-project");
+    assert.equal(select("old-project", "/work/new").id, "old-project");
+    assert.equal(select("old-project", "__all__").id, "old-project");
     assert.equal(select("old-project", null).id, "old-project");
+    assert.equal(select("missing-id", "/work/new"), null);
 
     const historical = [
       {
@@ -245,6 +246,11 @@ test("project scope wins over a stale conversation id", () => {
       "project-old",
     );
     assert.equal((mon as any)._selectActive(historical, null, "/work/missing", NOW), null);
+    assert.equal(
+      (mon as any)._selectActive(historical, "__unbound__", "/work/new", NOW),
+      null,
+      "the unbound sentinel must never select another conversation",
+    );
   });
 });
 

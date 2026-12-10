@@ -1,20 +1,18 @@
 /**
- * Side-panel session-follow rules.
+ * Side-panel session selection rules.
  *
- * Keeping these pure makes the subtle "never self-lock" behaviour testable:
- * an auto-followed backend conversation only changes what is displayed; it can
- * never become the pinned id that future polls send back to the server.
+ * Keeping these pure makes the binding behaviour testable: an explicit user
+ * selection owns the active conversation, and a backend response may show a
+ * conversation without ever becoming the id future polls send back.
  */
 
 export interface SessionFollowState {
-  pinnedConversationId: string;
+  activeConversationId: string;
   displayedConversationId: string;
 }
 
 export interface SessionResponse {
   conversationId: string;
-  /** True only for explicit/host-pinned responses from the backend. */
-  pinned: boolean;
 }
 
 export interface SessionFollowResult extends SessionFollowState {
@@ -22,17 +20,15 @@ export interface SessionFollowResult extends SessionFollowState {
   changed: boolean;
 }
 
-/** Apply a backend session response without ever pinning an inferred id. */
+/** Apply a backend session response without ever changing the active id. */
 export function applySessionResponse(
   current: SessionFollowState,
   response: SessionResponse,
 ): SessionFollowResult {
   const nextId = response.conversationId.trim();
   const displayedConversationId = nextId || current.displayedConversationId;
-  const pinnedConversationId =
-    response.pinned && nextId ? nextId : current.pinnedConversationId;
   return {
-    pinnedConversationId,
+    activeConversationId: current.activeConversationId,
     displayedConversationId,
     changed:
       displayedConversationId !== current.displayedConversationId &&
@@ -40,47 +36,46 @@ export function applySessionResponse(
   };
 }
 
-/** Only a pinned conversation may be sent back to the backend. */
-export function conversationRequestId(pinnedConversationId: string): string | null {
-  const id = pinnedConversationId.trim();
+/** Only an active conversation may be sent back to the backend. */
+export function conversationRequestId(activeConversationId: string): string | null {
+  const id = activeConversationId.trim();
   return id || null;
 }
 
 /**
- * A cached cockpit snapshot is only safe to paint when the host/tool input has
- * already pinned that exact conversation. Auto-follow has no known target yet,
- * so it must wait for the first live payload.
+ * A cached cockpit snapshot is only safe to paint when it belongs to the exact
+ * conversation this panel is already bound to.
  */
 export function shouldHydrateCachedSession(
-  pinnedConversationId: string,
+  activeConversationId: string,
   cachedConversationId: string | null | undefined,
 ): boolean {
-  const pinned = pinnedConversationId.trim();
-  return Boolean(pinned && cachedConversationId && cachedConversationId === pinned);
+  const active = activeConversationId.trim();
+  return Boolean(active && cachedConversationId && cachedConversationId === active);
 }
 
-/** Session switcher: `null` selects auto-follow, any id pins it. */
-export function selectedConversationPin(selected: string | null): string {
+/** Session switcher: `null` clears to the unbound picker, any id binds it. */
+export function selectedConversationId(selected: string | null): string {
   return selected?.trim() ?? "";
 }
 
-export type SessionSelectionMode = "auto" | "pinned";
+export type SessionSelectionMode = "unbound" | "bound";
 
 /**
  * The user's current session selection.
  *
- * `generation` is monotonic and advances on every explicit user/host/project
- * selection change. A request captures it (plus the expected pin) and must be
- * discarded when the live generation has moved on: a slow response for a
- * previously selected conversation must never revert the switcher.
+ * `generation` is monotonic and advances on every binding change. A request
+ * captures it (plus the expected id) and must be discarded when the live
+ * generation has moved on: a slow response for a previously selected
+ * conversation must never revert the switcher.
  */
 export interface SessionSelection {
   generation: number;
-  /** Empty means auto-follow. */
-  pinnedConversationId: string;
+  /** Empty means unbound. */
+  activeConversationId: string;
   /**
-   * Project root that scopes this selection. Empty means unscoped/auto. A
-   * project change is part of the selection identity: re-selecting the same
+   * Project root that scopes this selection. Empty means unscoped. A project
+   * change is part of the selection identity: re-selecting the same
    * conversation in another project must invalidate in-flight responses.
    */
   projectRoot: string;
@@ -95,48 +90,46 @@ function normalizeProjectRoot(projectRoot: string | null | undefined): string {
 }
 
 export function createSessionSelection(
-  pinnedConversationId = "",
+  activeConversationId = "",
   projectRoot = "",
 ): SessionSelection {
   return {
     generation: 0,
-    pinnedConversationId: pinnedConversationId.trim(),
+    activeConversationId: activeConversationId.trim(),
     projectRoot: normalizeProjectRoot(projectRoot),
   };
 }
 
-/** Select a conversation (or auto-follow with `null`), bumping the generation. */
+/** Select a conversation (or clear with `null`), bumping the generation. */
 export function advanceSessionSelection(
   current: SessionSelection,
   selected: string | null,
   projectRoot?: string | null,
 ): SessionSelection {
-  const pin = selectedConversationPin(selected);
-  // An unspecified root keeps the current one only when the pin itself is
-  // unchanged; switching to another conversation without a root clears it.
+  const next = selectedConversationId(selected);
   const root =
     projectRoot === undefined
-      ? pin === current.pinnedConversationId
+      ? next === current.activeConversationId
         ? current.projectRoot
         : ""
       : normalizeProjectRoot(projectRoot);
-  if (pin === current.pinnedConversationId && root === current.projectRoot) {
+  if (next === current.activeConversationId && root === current.projectRoot) {
     return current;
   }
   return {
     generation: current.generation + 1,
-    pinnedConversationId: pin,
+    activeConversationId: next,
     projectRoot: root,
   };
 }
 
 export function captureSessionRequest(selection: SessionSelection): SessionRequestToken {
-  const pin = selection.pinnedConversationId.trim();
+  const active = selection.activeConversationId.trim();
   return {
     generation: selection.generation,
-    pinnedConversationId: pin,
+    activeConversationId: active,
     projectRoot: normalizeProjectRoot(selection.projectRoot),
-    mode: pin ? "pinned" : "auto",
+    mode: active ? "bound" : "unbound",
   };
 }
 
@@ -146,14 +139,14 @@ export function isSessionRequestCurrent(
 ): boolean {
   return (
     token.generation === selection.generation &&
-    token.pinnedConversationId === selection.pinnedConversationId.trim() &&
+    token.activeConversationId === selection.activeConversationId.trim() &&
     normalizeProjectRoot(token.projectRoot) === normalizeProjectRoot(selection.projectRoot)
   );
 }
 
 /**
  * Transient panel selections that belong to the *displayed* conversation and
- * must be cleared when a switch lands (including auto-follow changes).
+ * must be cleared when a switch lands.
  */
 export interface TransientUiSelection {
   sideDetailOpen: boolean;
@@ -196,7 +189,7 @@ export interface SessionTransitionResult extends SessionFollowResult {
 
 /**
  * Apply a session response and clear transient UI selections when the visible
- * conversation changed (e.g. Auto-follow moving from A to B).
+ * conversation changed (e.g. a new panel-open trigger bound another chat).
  */
 export function applySessionResponseWithTransient<
   T extends SessionFollowState & TransientUiSelection,
@@ -236,85 +229,4 @@ export function hostConversationIdFromContext(
     }
   }
   return null;
-}
-
-/* ------------------------------------------------------------------ *
- * Unbound (`+`) manual panel: tab-visibility guard
- *
- * An unbound panel binds to whatever conversation shows human activity after
- * `unbound_since`. If the user leaves this tab hidden, chats in another
- * session, and comes back, that message is newer than the original open and
- * would otherwise hijack this panel. Advancing the clock on hidden→visible
- * makes the bind window start when the user actually returns.
- * ------------------------------------------------------------------ */
-
-/** Unbound auto-bind polls must never run while the tab is hidden. */
-export function canPollUnboundAutoBind(hidden: boolean): boolean {
-  return !hidden;
-}
-
-/**
- * Reconcile the manual-panel bind clock with tab visibility.
- *
- * `null` stays `null` (not an unbound panel). On a hidden→visible return while
- * unbound, the clock advances to `nowSec`; otherwise it is left untouched.
- */
-export function advanceUnboundSince(
-  unboundSince: number | null,
-  nowSec: number,
-  options: { returnedFromHidden?: boolean } = {},
-): number | null {
-  if (unboundSince === null) return null;
-  if (options.returnedFromHidden !== true) return unboundSince;
-  const now =
-    Number.isFinite(nowSec) && nowSec > 0 ? nowSec : Date.now() / 1000;
-  return Math.max(unboundSince, now);
-}
-
-/** True when an unbound panel must ignore a response that landed while hidden. */
-export function shouldDiscardUnboundResponse(
-  hidden: boolean,
-  unboundSince: number | null,
-): boolean {
-  return hidden && unboundSince !== null;
-}
-
-export interface UnboundVisibilityState {
-  unboundSince: number | null;
-  sessionGeneration: number;
-}
-
-export interface UnboundVisibilityReturnResult extends UnboundVisibilityState {
-  /** True when the hidden→visible guard actually advanced the bind window. */
-  advanced: boolean;
-}
-
-/**
- * Apply a hidden→visible return for an unbound manual (`+`) panel.
- *
- * Advances the bind clock AND bumps the session generation. Bumping the
- * generation makes any cockpit/dashboard request token captured before the
- * return fail `isSessionRequestCurrent()`, so a stale poll cannot bind the
- * panel using another session's activity while the tab was hidden.
- */
-export function handleUnboundVisibilityReturn(
-  state: UnboundVisibilityState,
-  options: {
-    returnedFromHidden: boolean;
-    unbound: boolean;
-    nowSec: number;
-  },
-): UnboundVisibilityReturnResult {
-  if (!options.returnedFromHidden || !options.unbound) {
-    return { ...state, advanced: false };
-  }
-  const now =
-    Number.isFinite(options.nowSec) && options.nowSec > 0
-      ? options.nowSec
-      : Date.now() / 1000;
-  return {
-    unboundSince: Math.max(state.unboundSince ?? 0, now),
-    sessionGeneration: state.sessionGeneration + 1,
-    advanced: true,
-  };
 }

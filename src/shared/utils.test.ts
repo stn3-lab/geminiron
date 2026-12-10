@@ -15,6 +15,7 @@ import {
   safeRealpath,
   shlexSplit,
   withFileLock,
+  __testReclaimStaleLock,
 } from "./utils";
 import {
   probeEnvironmentCapabilities,
@@ -342,6 +343,63 @@ test("M5 atomic writes create missing dirs and locks recover stale writers", () 
       ok: true,
       locked: true,
     });
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("an empty stale lock is reclaimed instead of deadlocking writers", () => {
+  const base = tmp();
+  try {
+    const target = path.join(base, "state.json");
+    const lock = `${target}.lock`;
+    fs.writeFileSync(lock, "", "utf8");
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    const started = Date.now();
+    const value = withFileLock(target, () => 42);
+    assert.equal(value, 42);
+    assert.ok(Date.now() - started < 5_000, "reclaim must not wait for the deadline");
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(fs.existsSync(`${lock}.reclaim`), false);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("a second reclaimer cannot unlink a freshly acquired live lock", () => {
+  const base = tmp();
+  try {
+    const target = path.join(base, "state.json");
+    const lock = `${target}.lock`;
+    // Waiter B observed this stale empty file...
+    fs.writeFileSync(lock, "", "utf8");
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    const observed = fs.statSync(lock);
+    // ...but waiter A already reclaimed it and acquired a fresh live lock.
+    fs.unlinkSync(lock);
+    fs.writeFileSync(lock, `${process.pid}:fresh-owner\n`, "utf8");
+    assert.equal(__testReclaimStaleLock(lock, observed), false);
+    assert.ok(fs.existsSync(lock), "the fresh live lock must survive");
+    assert.match(fs.readFileSync(lock, "utf8"), /^\d+:fresh-owner/);
+    assert.equal(fs.existsSync(`${lock}.reclaim`), false);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("the file lock never unlinks a lock reclaimed by another owner", () => {
+  const base = tmp();
+  try {
+    const target = path.join(base, "state.json");
+    const lock = `${target}.lock`;
+    withFileLock(target, () => {
+      // Simulate a stale-lock reclaimer: another writer now owns the path.
+      fs.writeFileSync(lock, "other-owner\n999\n", "utf8");
+    });
+    assert.ok(fs.existsSync(lock), "a foreign lock must survive our release");
+    assert.match(fs.readFileSync(lock, "utf8"), /^other-owner/);
   } finally {
     cleanup(base);
   }

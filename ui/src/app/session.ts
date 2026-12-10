@@ -1,15 +1,24 @@
 /**
  * Cockpit session application, selection and side-panel view.
+ *
+ * The panel's binding is deliberately simple: an explicit `activeConversationId`
+ * (empty while unbound) and the last `open_side_panel` sequence seen from this
+ * window's MCP process.
  */
 
-import { POLL_MS, app, asRecord, basename, first, parseToolResult, requestFullRender, requestRefresh } from "./shell";
+import { POLL_MS, UNBOUND_POLL_MS, app, asRecord, first, parseToolResult, requestFullRender, requestRefresh } from "./shell";
 import { activeBatchScopeId, disarmAction, resetTransientPanelUi, selectedJob, setNotice, state, ui, visibleJobs } from "./state";
-import { commitDashboard, fetchDashboard, schedulePolling, unboundAutoBindAllowed } from "./transport";
+import { commitDashboard, fetchDashboard, schedulePolling, setPanelOpenRebindHandler } from "./transport";
+import {
+  bindActiveConversation,
+  clearActiveConversation,
+  followPanelOpen,
+} from "./panelBinding";
 import { normalizeCockpitState } from "../cockpit/cockpitContract";
 import type { CockpitState } from "../cockpit/cockpitContract";
 import { createFetchCoordinator } from "../cockpit/fetchCoordinator";
 import { sanitizeCachedCockpit } from "../cockpit/firstPaint";
-import { applySessionResponseWithTransient, captureSessionRequest, conversationRequestId, handleUnboundVisibilityReturn, isSessionRequestCurrent, selectedConversationPin, shouldDiscardUnboundResponse } from "../cockpit/sessionState";
+import { applySessionResponseWithTransient, captureSessionRequest, conversationRequestId, isSessionRequestCurrent } from "../cockpit/sessionState";
 import type { SessionRequestToken } from "../cockpit/sessionState";
 import { SidePanelCockpitAdapter } from "../cockpit/sidePanelAdapter";
 import type { Json } from "../model";
@@ -22,7 +31,7 @@ export function cockpitAdapter(): SidePanelCockpitAdapter {
       dashboard: () => state.dashboard,
       scope: () => ({
         projectRoot: state.activeProject.projectRoot,
-        conversationId: conversationRequestId(state.pinnedConversationId),
+        conversationId: conversationRequestId(state.activeConversationId),
         window: "5h",
         limit: 40,
         scope: "session",
@@ -48,12 +57,12 @@ export function cockpitAdapter(): SidePanelCockpitAdapter {
 /** Snapshot of the user's current selection for request generation checks. */
 export function currentSessionSelection(): {
   generation: number;
-  pinnedConversationId: string;
+  activeConversationId: string;
   projectRoot: string;
 } {
   return {
     generation: state.sessionGeneration,
-    pinnedConversationId: state.pinnedConversationId,
+    activeConversationId: state.activeConversationId,
     projectRoot: state.sessionProjectRoot,
   };
 }
@@ -62,21 +71,19 @@ export function applyCockpitSession(
   next: CockpitState,
   token?: SessionRequestToken,
 ): boolean {
-  // A response that lands while the tab is hidden must never auto-bind a manual
-  // panel. The user may be typing in another session elsewhere; binding here
-  // would hijack this panel before they return.
-  if (
-    state.unboundSince !== null &&
-    shouldDiscardUnboundResponse(document.hidden, state.unboundSince)
-  ) {
+  if (token && !isSessionRequestCurrent(token, currentSessionSelection())) {
     return false;
   }
-  if (token && !isSessionRequestCurrent(token, currentSessionSelection())) {
+  // This window's main session opened the panel after the poll started: bind
+  // first and re-read with the new exact conversation id instead of painting
+  // the old session's snapshot.
+  if (followPanelOpen(next.panelOpen)) {
+    void refreshTelemetryAndDashboard();
     return false;
   }
   const transition = applySessionResponseWithTransient(
     {
-      pinnedConversationId: state.pinnedConversationId,
+      activeConversationId: state.activeConversationId,
       displayedConversationId: state.displayedConversationId,
       sideDetailOpen: state.sideDetailOpen,
       selectedJobId: state.selectedJobId,
@@ -85,7 +92,6 @@ export function applyCockpitSession(
     },
     {
       conversationId: next.session.conversationId || next.context.conversationId,
-      pinned: next.session.pinned === true,
     },
   );
   const response = transition.result;
@@ -94,36 +100,11 @@ export function applyCockpitSession(
   state.drawerOpen = transition.state.drawerOpen;
   state.sideTab = transition.state.sideTab as InspectorTab;
   if (transition.result.resetTransient) {
-    // Auto-follow moved to another conversation: clear graph/star hover state
-    // and any armed one-click action belonging to the previous session.
+    // The visible session changed: clear graph/star hover state and any armed
+    // one-click action belonging to the previous session.
     ui.sidePanel?.resetTransient();
     disarmAction(false);
   }
-  if (response.pinnedConversationId !== state.pinnedConversationId) {
-    // A host/pinned response is authoritative; advancing the generation makes
-    // any other in-flight request unable to revert it. The pinned session also
-    // contributes its project root to the selection identity.
-    state.sessionGeneration += 1;
-    state.sessionProjectRoot = response.pinnedConversationId
-      ? next.projectRoot?.trim() ?? ""
-      : "";
-  }
-  // A manual `+` open has no owner yet: start/keep the unbound wait clock (the
-  // backend echoes `opened_at` so every poll uses the same `unbound_since`).
-  // Once a pinned conversation arrives, the panel is owned and the clock clears.
-  const unbound = next.session.unbound === true;
-  state.unboundPending = false;
-  if (unbound && state.unboundSince === null) {
-    state.unboundSince = next.session.openedAt ?? Date.now() / 1000;
-  } else if (
-    !unbound &&
-    (response.pinnedConversationId || next.session.conversationId)
-  ) {
-    // A follow-mode bind also ends the manual `+` wait: future polls should
-    // auto-follow normally instead of replaying `unbound_since`.
-    state.unboundSince = null;
-  }
-  state.pinnedConversationId = response.pinnedConversationId;
   state.displayedConversationId = response.displayedConversationId;
   state.cockpitState = next;
   writeCachedCockpit(next);
@@ -131,57 +112,39 @@ export function applyCockpitSession(
 }
 
 /**
- * Pin (or unpin, with `null`) the panel session and force a fresh read.
+ * Bind one conversation from the picker or the top SessionSwitcher.
  *
- * A cross-project recent-session click also adopts that session's project root,
- * so the pinned poll resolves context/jobs in the right project. Auto-follow
- * (`null`) clears that pin and lets the backend pick the freshest project.
+ * This is local state only: every later poll sends the exact id, so no backend
+ * focus anchor or disk write is needed. Matching the latest panel-open
+ * sequence prevents an older trigger from re-binding right after the pick.
  */
-export function selectPanelSession(
+export function focusPanelSession(
   conversationId: string | null,
   projectRoot?: string | null,
 ): void {
-  const pin = selectedConversationPin(conversationId);
-  const requestedRoot = projectRoot?.trim() ?? "";
-  if (pin) {
-    if (requestedRoot) {
-      state.activeProject = {
-        projectRoot: requestedRoot,
-        projectName: basename(requestedRoot) || state.activeProject.projectName,
-      };
-      state.projectPinned = true;
-    }
-  } else {
-    state.projectPinned = false;
-  }
-  // A project change is a real session transition even when the pin is the
-  // same: the previous conversation's jobs/context no longer belong to this scope.
-  const nextRoot = pin ? state.activeProject.projectRoot?.trim() ?? "" : "";
-  // Leaving the unbound card is always a real transition, even when the target
-  // pin happened to equal the last one (the card may have replaced that paint).
-  const wasUnbound = state.unboundSince !== null;
-  const selectionChanged =
-    wasUnbound ||
-    pin !== state.pinnedConversationId ||
-    nextRoot !== state.sessionProjectRoot;
-  if (!selectionChanged) {
-    if (pin) void refreshTelemetryAndDashboard();
+  if (conversationId && conversationId.trim()) {
+    bindActiveConversation(conversationId, projectRoot ?? "");
+    state.seenPanelOpenSeq =
+      state.latestPanelOpen?.seq ?? state.seenPanelOpenSeq;
+    state.cockpitState = null;
+    resetTransientPanelUi();
+    requestFullRender();
+    void refreshTelemetryAndDashboard();
     return;
   }
-  state.unboundSince = null;
-  state.unboundPending = false;
-  state.pinnedConversationId = pin;
-  state.sessionProjectRoot = nextRoot;
-  // A user switch is an explicit new generation: an in-flight response for the
-  // previous session must be ignored completely, not committed then corrected.
-  state.sessionGeneration += 1;
-  state.displayedConversationId = "";
-  // Drop the previous session's paint and every transient graph/star selection before
-  // the forced refresh returns.
+  clearActiveConversation();
   state.cockpitState = null;
   resetTransientPanelUi();
   requestFullRender();
   void refreshTelemetryAndDashboard();
+}
+
+/** Backward-compatible alias for the picker entrypoint. */
+export function selectPanelSession(
+  conversationId: string | null,
+  projectRoot?: string | null,
+): void {
+  focusPanelSession(conversationId, projectRoot);
 }
 
 export function sidePanelView(): SidePanelView {
@@ -205,9 +168,9 @@ export function sidePanelView(): SidePanelView {
     // cached Star Map.
     cockpitState: state.cockpitState,
     cockpitAdapter: cockpitAdapter(),
-    pinnedConversationId: state.pinnedConversationId,
+    activeConversationId: state.activeConversationId,
     onSelectConversation: (conversationId, projectRoot) =>
-      selectPanelSession(conversationId, projectRoot),
+      focusPanelSession(conversationId, projectRoot),
     activeTab: state.sidePanelTab,
     onTabChange: (tab) => {
       state.sidePanelTab = tab;
@@ -236,7 +199,7 @@ export function writeCachedCockpit(cockpitState: CockpitState): void {
   }
 }
 
-export function cockpitRequestArgs(selection?: { pinnedConversationId: string }): Json {
+export function cockpitRequestArgs(selection?: { activeConversationId: string }): Json {
   const args: Json = {
     action: "get_cockpit_state",
     window: "5h",
@@ -246,28 +209,18 @@ export function cockpitRequestArgs(selection?: { pinnedConversationId: string })
     // Poll the same conversation-wide domain as the first paint: no batch
     // hints, so a completed batch can never redefine the scorecard.
     args.scope = "session";
-    const pin = conversationRequestId(
-      selection?.pinnedConversationId ?? state.pinnedConversationId,
+    const active = conversationRequestId(
+      selection?.activeConversationId ?? state.activeConversationId,
     );
-    if (pin) {
-      // A pinned session carries its own project so context/jobs resolve
-      // cleanly even when the display root changed after the click.
-      if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
-      args.conversation_id = pin;
-    } else if (state.unboundSince !== null || state.unboundPending) {
-      // A manual `+` panel waits for its owner. The backend keeps it unbound
-      // (zero jobs) until the hook tracker reports activity after this instant.
-      if (state.unboundSince === null) {
-        state.unboundSince = Date.now() / 1000;
+    if (active) {
+      // Exact binding: every poll names the conversation it is showing.
+      args.conversation_id = active;
+      if (state.activeProject.projectRoot) {
+        args.project_root = state.activeProject.projectRoot;
       }
-      args.unbound_since = state.unboundSince;
-      args.auto_follow = true;
-    } else {
-      // Auto-follow is cross-project. The previous session's project_root is a
-      // sticky display value; sending it would trap every later poll in the stale
-      // project, so explicitly ask the backend to follow the freshest session.
-      args.auto_follow = true;
     }
+    // Unbound (`+` open): send no conversation id. The backend paints the
+    // waiting card with recent_sessions and never hijacks another session.
   } else {
     if (state.projectPinned && state.activeProject.projectRoot) {
       args.project_root = state.activeProject.projectRoot;
@@ -284,15 +237,15 @@ export const cockpitFetcher = createFetchCoordinator<CockpitState>({
   run: async (context) => {
     // Capture the selection together with the request arguments. The follow-up
     // read after a queued force calls `run` again, so it re-captures whatever
-    // the user selected in the meantime (B or auto-follow), never a reverted A.
+    // the user selected in the meantime, never a reverted selection.
     const token = captureSessionRequest(currentSessionSelection());
     const result = await app.callServerTool({
       name: "app_job_action",
       arguments: cockpitRequestArgs(token),
     });
     if (context.superseded() || !isSessionRequestCurrent(token, currentSessionSelection())) {
-      // Ignore the superseded response completely: no pin/displayed/cache
-      // mutation is allowed to leak out of an older selection generation.
+      // Ignore the superseded response completely: no binding/cache mutation
+      // is allowed to leak out of an older selection generation.
       return state.cockpitState;
     }
     if (result.isError) return state.cockpitState;
@@ -321,6 +274,35 @@ export async function refreshTelemetryAndDashboard(): Promise<void> {
   scheduleCockpitPolling();
 }
 
+/**
+ * Cadence for the cockpit poll.
+ *
+ * An unbound manual panel is actively waiting for this window's main session
+ * to trigger `open_side_panel`, so it polls briskly. Once bound it returns to
+ * the normal idle cadence.
+ */
+export function cockpitPollIntervalMs(): number {
+  if (state.surface === "side_panel" && !state.activeConversationId.trim()) {
+    return UNBOUND_POLL_MS;
+  }
+  return POLL_MS;
+}
+
+/**
+ * Wire the dashboard rebind path to the cockpit/telemetry refresh.
+ *
+ * A dashboard poll can observe a newer `panel_open.seq` before the cockpit
+ * poll does. Binding there must immediately repaint the new exact session and
+ * restore `POLL_MS`; otherwise the unbound cockpit read is rejected by the
+ * generation guard and the panel stays on the unbound card for another tick.
+ */
+export function installPanelOpenRebindHandler(): void {
+  setPanelOpenRebindHandler(() => {
+    scheduleCockpitPolling();
+    void refreshTelemetryAndDashboard();
+  });
+}
+
 export function scheduleCockpitPolling(): void {
   if (state.cockpitPollTimer) window.clearInterval(state.cockpitPollTimer);
   const shouldPoll =
@@ -329,53 +311,42 @@ export function scheduleCockpitPolling(): void {
     state.connected &&
     Boolean(state.hostCapabilities?.serverTools);
   state.cockpitPollTimer = shouldPoll
-    ? window.setInterval(() => void cockpitPollTick(), POLL_MS)
+    ? window.setInterval(() => void cockpitPollTick(), cockpitPollIntervalMs())
     : undefined;
 }
 
 export async function cockpitPollTick(): Promise<void> {
-  if (!state.autoRefresh || document.hidden) return;
-  // Defense-in-depth: even if a timer fires while hidden, an unbound panel
-  // never advances its auto-bind window from background activity.
-  if (state.unboundSince !== null && !unboundAutoBindAllowed()) return;
+  if (!state.autoRefresh) return;
+  // A bound panel may pause while hidden, but an unbound one must keep looking:
+  // a freshly remounted host webview can briefly report hidden while the user
+  // is already waiting on the "Waiting to bind" card.
+  const unbound = !state.activeConversationId.trim();
+  if (document.hidden && !unbound) return;
+  // `applyCockpitSession` checks `panel_open.seq` during this very fetch and
+  // starts the exact-session refresh immediately, so the bind never waits for
+  // a second timer tick.
   const next = await fetchCockpitState();
   if (next) requestRefresh();
 }
 
-export function installUnboundVisibilityGuard(): void {
-  if (typeof document === "undefined") return;
-  let wasHidden = document.visibilityState === "hidden";
-  const onChange = (): void => {
-    const hidden = document.visibilityState === "hidden";
-    if (hidden) {
-      wasHidden = true;
-      return;
-    }
-    const returnedFromHidden = wasHidden;
-    wasHidden = false;
-    if (!returnedFromHidden) return;
-    const unbound = state.unboundSince !== null;
-    if (!unbound) return;
-    const transition = handleUnboundVisibilityReturn(
-      {
-        unboundSince: state.unboundSince,
-        sessionGeneration: state.sessionGeneration,
-      },
-      {
-        returnedFromHidden,
-        unbound,
-        nowSec: Date.now() / 1000,
-      },
-    );
-    state.unboundSince = transition.unboundSince;
-    // Invalidate every in-flight cockpit/dashboard token started while hidden.
-    state.sessionGeneration = transition.sessionGeneration;
-    // Resume polling from the new window in the foreground only.
+let cockpitVisibilityInstalled = false;
+
+/**
+ * Refresh immediately when the pane becomes visible again.
+ *
+ * The host may remount or hide the side-panel webview while another chat calls
+ * `open_side_panel`; without this, an unbound panel would wait for the next
+ * interval after the user returns instead of picking the trigger up right away.
+ */
+export function installCockpitVisibilityRefresh(): void {
+  if (typeof document === "undefined" || cockpitVisibilityInstalled) return;
+  cockpitVisibilityInstalled = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || !state.autoRefresh) return;
     schedulePolling();
     scheduleCockpitPolling();
-    if (state.autoRefresh && !document.hidden) {
+    if (state.connected && state.hostCapabilities?.serverTools) {
       void refreshTelemetryAndDashboard();
     }
-  };
-  document.addEventListener("visibilitychange", onChange);
+  });
 }

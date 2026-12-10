@@ -24,6 +24,7 @@ import type { CockpitAdapter, CockpitState } from "./cockpit/cockpitContract";
 import { StatsView } from "./statsView";
 import { onLanguageChange, t } from "./i18n";
 import { TrajectoryView } from "./trajectoryView";
+import { SIDE_SETTINGS_ICON } from "./sidePanelIcons";
 import type { App } from "@modelcontextprotocol/ext-apps";
 
 export type InspectorTab = "overview" | "files" | "logs";
@@ -54,9 +55,9 @@ export interface SidePanelView {
   onTabChange?: (tab: SidePanelTab) => void;
   /** The connected host app, used to mount the shared Context & Usage body. */
   app?: App;
-  /** Explicit/host/user pinned conversation; empty means auto-follow. */
-  pinnedConversationId?: string;
-  /** Session switcher selection: an id pins it, null returns to auto-follow. */
+  /** Exact active conversation; empty means this manual panel is unbound. */
+  activeConversationId?: string;
+  /** Session switcher/card selection: focus an id, null returns to unbound. */
   onSelectConversation?: (
     conversationId: string | null,
     projectRoot?: string | null,
@@ -412,7 +413,7 @@ function shellMarkup(): string {
       <header class="side-topbar">
         <div class="side-session" data-session-switcher data-session-title></div>
         <div class="side-topbar-right">
-          <button class="side-gear" type="button" data-side-settings aria-label="${t("view.settings")}" title="${t("view.settings")}">⚙</button>
+          <button class="side-gear" type="button" data-side-settings aria-label="${t("view.settings")}" title="${t("view.settings")}">${SIDE_SETTINGS_ICON}</button>
         </div>
       </header>
       <nav class="side-tabs" data-side-tabs role="tablist" aria-label="${t("view.settings")}" hidden>
@@ -452,7 +453,8 @@ export class SidePanel {
   /** Shared host app for trajectory/stats; context telemetry lives on the Brain Orb. */
   private panelApp: App | null = null;
   private panelRoot: string | null = null;
-  private panelPinned = false;
+  private panelProjectPinned = false;
+  private panelConversationId: string | null = null;
   private currentTab: SidePanelTab = "flow";
   private developerToolsEnabled = false;
   private settingsOpen = false;
@@ -537,9 +539,14 @@ export class SidePanel {
     }
     const projectRoot = view.projectRoot ?? view.activeProject.projectRoot ?? null;
     const projectPinned = Boolean(view.projectPinned);
-    if (projectRoot !== this.panelRoot || projectPinned !== this.panelPinned) {
+    const session = view.cockpitState?.session;
+    const conversationId = session?.conversationId ?? null;
+    this.panelConversationId = conversationId;
+    this.trajectory?.setConversation(conversationId);
+    this.stats?.setConversation(conversationId);
+    if (projectRoot !== this.panelRoot || projectPinned !== this.panelProjectPinned) {
       this.panelRoot = projectRoot;
-      this.panelPinned = projectPinned;
+      this.panelProjectPinned = projectPinned;
       this.cockpit?.setProjectRoot(projectRoot);
       this.trajectory?.setProjectRoot(projectRoot);
       this.stats?.setProjectRoot(projectRoot);
@@ -634,12 +641,14 @@ export class SidePanel {
         this.trajectory = new TrajectoryView(this.trajectorySlot, {
           app: this.panelApp,
           projectRoot: this.panelRoot,
+          conversationId: this.panelConversationId,
         });
       }
       if (tab === "stats" && !this.stats) {
         this.stats = new StatsView(this.statsSlot, {
           app: this.panelApp,
           projectRoot: this.panelRoot,
+          conversationId: this.panelConversationId,
         });
       }
     }
@@ -721,7 +730,7 @@ export class SidePanel {
     const state = view.cockpitState;
     this.sessionSwitcher.update({
       title: state?.session.title?.trim() || t("app.session"),
-      pinnedConversationId: view.pinnedConversationId ?? "",
+      activeConversationId: view.activeConversationId ?? "",
       recentSessions: state?.session.recentSessions ?? [],
       currentProjectRoot:
         state?.projectRoot ?? view.projectRoot ?? view.activeProject.projectRoot ?? null,

@@ -1836,7 +1836,7 @@ test("cockpit typography uses host-tunable 14px tokens and no micro text", () =>
   assert.match(css, /\.gi-graph-title \{[\s\S]*?font-size: var\(--gi-text-md\)/);
 });
 
-test("B2 session-scoped adapter reads forward project_root and omit auto-follow ids", async () => {
+test("B2 an unbound session-scoped adapter read sends no conversation, project or auto-follow guess", async () => {
   let captured: Record<string, unknown> | null = null;
   const state = normalizeCockpitState({
     session: { conversation_id: "conv-auto", pinned: false, scoped: true },
@@ -1868,16 +1868,25 @@ test("B2 session-scoped adapter reads forward project_root and omit auto-follow 
   const sent = captured as unknown as Record<string, unknown>;
   assert.ok(sent);
   assert.equal(sent.scope, "session");
-  assert.equal(sent.auto_follow, true, "auto-follow must ask for global resolution");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(sent, "auto_follow"),
+    false,
+    "the clean panel never sends auto-follow",
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(sent, "unbound_since"),
+    false,
+    "the clean panel never sends an unbound clock",
+  );
   assert.equal(
     Object.prototype.hasOwnProperty.call(sent, "project_root"),
     false,
-    "auto-follow must not send the previous project_root sticky filter",
+    "an unbound panel sends no sticky project filter",
   );
   assert.equal(
     Object.prototype.hasOwnProperty.call(sent, "conversation_id"),
     false,
-    "auto-follow must omit the id instead of pinning a stale A conversation",
+    "an unbound panel sends no stale conversation id",
   );
 });
 })();

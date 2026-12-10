@@ -6,6 +6,10 @@ import {
   pendingCompletionSummary,
 } from "../wake/pending_completions";
 import {
+  hasRecentWakeActivity,
+  hasWakeInflight,
+} from "../shared/panel_session";
+import {
   dashboardPayload,
   resolveOpenPanelOwner,
   type Dict,
@@ -24,9 +28,15 @@ export async function dispatchModelTool(
     explicitConversationId,
     hostConversationId,
     requestedConversationId,
-    autoFollow,
   } = context;
   if (name === "dispatch_task") {
+    // Zero guessing: an explicit `conversation_id` is authoritative, this
+    // call's `_meta` is next, then this window's in-memory panel open, then
+    // the scoped binding. The frozen startup env id is the last resort only.
+    const originConversationId = host.manager.resolveDispatchOriginConversationId(
+      explicitConversationId,
+      hostConversationId,
+    );
     const result = host.manager.dispatchTask({
       executor: args.executor,
       prompt: args.prompt,
@@ -47,15 +57,10 @@ export async function dispatchModelTool(
       maxConsecutiveErrors: args.max_consecutive_errors ?? null,
       maxTurns: args.max_turns ?? null,
       allowedPaths: args.allowed_paths ?? null,
-      // Only an explicit tool argument may claim the wake origin. Host
-      // transport metadata is used for panel focus, never for wake routing.
-      originConversationId: explicitConversationId ?? host.manager.currentConversationId(),
+      originConversationId,
     });
     const pending = pendingCompletionSummary(
-      listPendingCompletions(
-        host.manager.stateDir,
-        explicitConversationId ?? host.manager.currentConversationId(),
-      ),
+      listPendingCompletions(host.manager.stateDir, originConversationId),
     );
     if (pending.length > 0) {
       result.pending_completions = pending;
@@ -80,7 +85,9 @@ export async function dispatchModelTool(
       maxConsecutiveErrors: args.max_consecutive_errors ?? null,
       maxTurns: args.max_turns ?? null,
       allowedPaths: args.allowed_paths ?? null,
-      originConversationId: host.manager.currentConversationId(),
+      // Only the explicit argument may override the parent; without it the
+      // resume inherits the parent job's `origin_conversation_id`.
+      originConversationId: explicitConversationId ?? null,
     });
   }
   if (name === "get_task_details") {
@@ -106,9 +113,9 @@ export async function dispatchModelTool(
     );
   }
   if (name === "open_dashboard" || name === "open_side_panel") {
-    // The side panel must bind to the conversation that actually owns it. A
-    // bare `+`-menu open gets no owner and stays honestly `unbound` instead of
-    // showing whichever conversation auto-follow happens to pick.
+    // The side panel must bind only to a conversation that provably owns it:
+    // explicit argument, this call's `_meta`, or this window's scoped binding.
+    // A bare `+`-menu open gets no owner and stays honestly `unbound`.
     const sidePanel = name === "open_side_panel";
     const owner = sidePanel
       ? resolveOpenPanelOwner(
@@ -118,19 +125,35 @@ export async function dispatchModelTool(
           hostConversationId,
         )
       : {
-          conversationId: requestedConversationId,
+          conversationId:
+            requestedConversationId ?? host.manager.currentConversationId(),
           source: explicitConversationId
             ? ("explicit" as const)
             : hostConversationId
               ? ("host" as const)
-              : ("none" as const),
+              : ("bound" as const),
+          interactive: false,
         };
-    // Any ownerless side panel is unbound. A non-bare model-initiated open
-    // without an explicit argument, host `_meta`, or fresh PreToolUse intent
-    // must never fall back to auto-follow: that silently leaked whichever
-    // session happened to be active into another conversation's panel.
     const unbound = sidePanel && owner.conversationId === null;
-    const openedAt = unbound ? host.manager.now() : null;
+    const wakeTurn =
+      sidePanel &&
+      owner.conversationId !== null &&
+      (hasWakeInflight(host.manager.stateDir, owner.conversationId, host.manager.now()) ||
+        hasRecentWakeActivity(
+          host.manager.stateDir,
+          owner.conversationId,
+          host.manager.now(),
+        ));
+    let panelOpenUpdated = false;
+    if (sidePanel && owner.conversationId && !wakeTurn) {
+      // Pure process-memory binding: this MCP server belongs to exactly one
+      // window, so no disk anchor, TTL, or cross-window lookup is involved.
+      panelOpenUpdated =
+        host.manager.recordActivePanelOpen(
+          owner.conversationId,
+          args.project_root ?? args.projectRoot ?? args.cwd ?? null,
+        ) !== null;
+    }
     return dashboardPayload(host.manager, {
       surface: sidePanel ? "side_panel" : "inline",
       projectRoot: args.project_root ?? null,
@@ -141,11 +164,9 @@ export async function dispatchModelTool(
       conversationId: owner.conversationId,
       conversationSource: owner.source,
       unbound,
-      openedAt,
-      // A bare manual open must not leak the sticky project's jobs either: the
-      // scope is the unbound sentinel, and auto-follow only starts after the
-      // user picks a session or turns on "Follow active session".
-      autoFollow: unbound ? false : autoFollow,
+      panelOpen: host.manager.panelOpenState(),
+      wakeTurn,
+      panelOpenUpdated,
       monitor: host.monitor,
       limit: Number(args.limit ?? 40),
     });

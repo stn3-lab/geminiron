@@ -12,9 +12,11 @@ import { shlexSplit } from "../shared/utils";
 import { CONVERSATION_UUID_RE } from "../shared/conversation_id";
 import { conversationIdlePath, resolveStateDir } from "../shared/constants";
 import {
+  recordDispatchOrigin,
   recordScopedConversationBinding,
   resolveBindingScope,
 } from "../wake/conversation_binding";
+import { pidAlive } from "../wake/ls_hub";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   normalizeBooleanSetting,
@@ -22,9 +24,11 @@ import {
 } from "../shared/settings";
 import { recordBrainIdle, recordBrainRunning } from "../cockpit/brain_state";
 import {
+  clearWakeActivity,
   consumeWakeInflight,
   recordPanelActiveSession,
   recordPanelOpenIntent,
+  recordWakeActivity,
 } from "../shared/panel_session";
 
 type Dict = Record<string, any>;
@@ -168,6 +172,10 @@ function panelToolName(tool: string, args: Dict): string {
 
 const PANEL_OPEN_TOOL_RE = /^(?:open_dashboard|open_side_panel)$/;
 
+// Tools that create/resume a job and therefore need a fresh dispatch origin.
+// `call_mcp_tool` wrappers are unwrapped by `panelToolName` first.
+const DISPATCH_ORIGIN_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|resume_task)$/;
+
 function isGeminironMcpCall(tool: string, args: Dict): boolean {
   if (!MCP_CALL_TOOLS.has(tool)) {
     return false;
@@ -211,6 +219,41 @@ function recordConversation(
   }
   // Scope the binding to this window's LS instance. Otherwise a tool call in
   // another Antigravity window overwrites the wake target for every session.
+  const stateDir = resolveStateDir(env);
+  const binding = recordScopedConversationBinding(stateDir, {
+    conversationId,
+    at: Math.floor(Date.now() / 1000),
+    projectRoot: hookProjectRoot(payload),
+    env,
+  });
+  // Dispatch provenance: the MCP server's startup env conversation id is frozen
+  // for the life of the process, so a same-window chat switch would otherwise
+  // stamp every new job with the old chat. This record is written milliseconds
+  // before `dispatch_task` / `resume_task` and is consumed by that exact scope.
+  if (binding && DISPATCH_ORIGIN_TOOL_RE.test(panelToolName(tool, args))) {
+    recordDispatchOrigin(stateDir, {
+      conversationId,
+      scopeKey: binding.scope_key ?? null,
+      ownerPpid: process.ppid,
+      at: Math.floor(Date.now() / 1000),
+    });
+  }
+}
+
+/**
+ * Record a genuine human prompt.
+ *
+ * Besides the panel tracker, a real user turn must refresh
+ * `active_conversation.json` for this exact scope. Without it, a session that
+ * only talks to MCP tools (no shell/file hooks) keeps a binding that ages past
+ * the wake TTL and every new job is stamped with a null origin.
+ */
+function recordHumanPrompt(
+  payload: Dict,
+  env: Record<string, string | undefined>,
+): void {
+  const conversationId = hookConversationId(payload);
+  if (!CONVERSATION_ID_RE.test(conversationId)) return;
   recordScopedConversationBinding(resolveStateDir(env), {
     conversationId,
     at: Math.floor(Date.now() / 1000),
@@ -325,10 +368,11 @@ function recordPanelSession(
     !isArtifactDirectoryPath(options.projectRoot)
       ? options.projectRoot
       : hookProjectRoot(payload);
+  // Scope must come only from this process's own LS env/hub/ppid. A project
+  // root is shared by every window in the repo and must never pick the scope.
   const identity = resolveBindingScope({
     env,
     conversationId,
-    projectRoot: panelProject,
     ppid: process.ppid,
   });
   const entry = recordPanelActiveSession(resolveStateDir(env), {
@@ -338,6 +382,9 @@ function recordPanelSession(
     cause: options.cause ?? "user_prompt",
     scopeKey: identity.scopeKey,
     ownerPpid: process.ppid,
+    // Real runtime only: prune scopes whose LS pid is provably gone. Tests
+    // with synthetic scope keys never pass a probe, so fixtures stay intact.
+    isPidAlive: pidAlive,
   });
   return entry !== null;
 }
@@ -995,6 +1042,31 @@ export function isWakeInvocation(
   return consumed || isWakePromptPayload(payload);
 }
 
+/**
+ * Shared PreInvocation side effects.
+ *
+ * Both `decide()` and the production CLI entrypoint MUST call this, otherwise
+ * wake classification drifts between unit tests and the real hook process.
+ */
+export function processPreInvocation(
+  payload: Dict,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  recordBrainLifecycle(payload, "running", env);
+  if (!isWakeInvocation(payload, env)) {
+    recordPanelSession(payload, env, { source: "hook", cause: "user_prompt" });
+    // A real human turn is the freshest possible evidence of the window's
+    // current conversation. Refreshing the wake binding here keeps MCP-only
+    // sessions from being hidden by a stale (>2h) `active_conversation.json`.
+    recordHumanPrompt(payload, env);
+    // A human prompt supersedes an earlier completion wake: clear its
+    // 5-minute marker so this turn's `open_side_panel` is not misclassified.
+    clearWakeActivity(resolveStateDir(env), hookConversationId(payload));
+  } else {
+    recordWakeActivity(resolveStateDir(env), hookConversationId(payload));
+  }
+}
+
 /** Return a deny decision for this payload, or null to allow it. */
 export function decide(payload: Dict, env: Record<string, string | undefined> = process.env): Dict | null {
   if (isStopHook(payload)) {
@@ -1006,12 +1078,9 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
     return null;
   }
   if (isPreInvocationHook(payload)) {
-    recordBrainLifecycle(payload, "running", env);
     // A completion wake-up also fires PreInvocation, but it is NOT a human
-    // prompt. Only a genuine user turn may move panel_active_session.json.
-    if (!isWakeInvocation(payload, env)) {
-      recordPanelSession(payload, env, { source: "hook", cause: "user_prompt" });
-    }
+    // prompt. The shared helper keeps the production CLI on the same path.
+    processPreInvocation(payload, env);
     return null;
   }
   const [tool, args] = toolParts(payload);
@@ -1056,7 +1125,6 @@ export function decide(payload: Dict, env: Record<string, string | undefined> = 
       const identity = resolveBindingScope({
         env,
         conversationId: intentConversation,
-        projectRoot: intentProject,
         ppid: process.ppid,
       });
       recordPanelOpenIntent(resolveStateDir(env), {
@@ -1226,13 +1294,7 @@ export function main(): number {
     } else if (isDict(payload) && isPreInvocationHook(payload)) {
       // PreInvocation answers `{}` as well: it is an observation hook, not a
       // PreToolUse decision, and any decision value would be rejected.
-      recordBrainLifecycle(payload, "running");
-      if (!isWakeInvocation(payload)) {
-        recordPanelSession(payload, process.env, {
-          source: "hook",
-          cause: "user_prompt",
-        });
-      }
+      processPreInvocation(payload, process.env);
       output = {};
     } else {
       output = evaluateHook(payload);

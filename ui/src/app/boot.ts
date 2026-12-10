@@ -4,7 +4,12 @@
 
 import { adoptOpenResultSession, installRootEventHandlers } from "./actions";
 import { registerPainter } from "./render";
-import { fetchCockpitState, installUnboundVisibilityGuard, scheduleCockpitPolling } from "./session";
+import {
+  fetchCockpitState,
+  installCockpitVisibilityRefresh,
+  installPanelOpenRebindHandler,
+  scheduleCockpitPolling,
+} from "./session";
 import { app, asString, nodeElapsed, parseToolResult, requestFullRender, requestRefresh, root } from "./shell";
 import { graph, state } from "./state";
 import { commitDashboard, fetchDashboard, looksLikeDashboard, schedulePolling } from "./transport";
@@ -17,7 +22,7 @@ import type { McpUiToolResultNotification } from "@modelcontextprotocol/ext-apps
 export function applyHostAppearance(context?: ReturnType<App["getHostContext"]>): void {
   const current = context ?? app.getHostContext();
   // Host context identifies the conversation that opened the pane, but an
-  // automatic/host open must stay in follow mode: pinning here would keep
+  // automatic/host open must stay in follow mode: binding here would keep
   // polling the previous conversation after the user switches chats in this window.
   const theme = asString(current?.theme).trim().toLowerCase();
   if (theme === "light" || theme === "dark") {
@@ -47,6 +52,8 @@ export async function boot(): Promise<void> {
   // boot (hot reload) cannot duplicate listeners or destructive-action routing.
   registerPainter();
   installRootEventHandlers();
+  installCockpitVisibilityRefresh();
+  installPanelOpenRebindHandler();
   // First paint must use the stored language immediately: waiting for the
   // host/tool snapshot would flash the default locale (and a `zh` <-> `en`
   // repaint) on every open. The backend snapshot then re-applies the
@@ -57,14 +64,24 @@ export async function boot(): Promise<void> {
   requestFullRender();
   app.ontoolinput = () => {
     state.toolError = "";
+    // Remember the selection when the call started. A later result must not
+    // overwrite a session the user picked while it was in flight.
+    state.pendingOpenGeneration = state.sessionGeneration;
   };
   app.ontoolresult = (params: McpUiToolResultNotification["params"]) => {
+    const openGeneration = state.pendingOpenGeneration;
+    state.pendingOpenGeneration = null;
     if (params.isError) return;
     const payload = parseToolResult(params);
     const isDashboard = looksLikeDashboard(payload);
-    // An `open_side_panel` result may still carry a `jobs` array, so adopt the
-    // owning session before (not instead of) committing the dashboard payload.
-    adoptOpenResultSession(payload, { refresh: !isDashboard });
+    // Only an explicit `open_side_panel` may (re)bind this pane. An inline
+    // dashboard snapshot must never move the side panel's session.
+    if (params.name === "open_side_panel") {
+      adoptOpenResultSession(payload, {
+        refresh: !isDashboard,
+        generation: openGeneration,
+      });
+    }
     if (isDashboard) commitDashboard(payload, true);
   };
   app.ontoolcancelled = () => {
@@ -90,6 +107,5 @@ export async function boot(): Promise<void> {
     schedulePolling();
     scheduleCockpitPolling();
   }
-  installUnboundVisibilityGuard();
   window.setInterval(tick, 1000);
 }

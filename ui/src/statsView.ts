@@ -30,6 +30,8 @@ const TURN_PAGE = 80;
 export interface StatsViewOptions {
   app: App | null;
   projectRoot: string | null;
+  /** Exact active cockpit session; null while the panel is unbound. */
+  conversationId?: string | null;
 }
 
 type ExpandMode = "newest" | "all" | "none";
@@ -166,6 +168,7 @@ export class StatsView {
   private readonly root: HTMLElement;
   private app: App | null;
   private projectRoot: string | null;
+  private conversationId: string | null;
   private payload: TrajectoryPayload = emptyTrajectoryPayload();
   private requestSeq = 0;
   private disposed = false;
@@ -192,6 +195,7 @@ export class StatsView {
     this.root = root;
     this.app = options.app;
     this.projectRoot = options.projectRoot;
+    this.conversationId = options.conversationId ?? null;
     this.root.classList.add("st");
     // A live language switch must repaint the mounted table and its toolbar.
     this.unsubscribeLanguage = onLanguageChange(() => {
@@ -306,8 +310,10 @@ export class StatsView {
     const requestId = ++this.requestSeq;
     try {
       const args: Record<string, unknown> = { action: "refresh", limit: 1 };
-      if (this.payload.conversation_id) args.conversation_id = this.payload.conversation_id;
-      if (this.projectRoot) args.project_root = this.projectRoot;
+      if (this.conversationId) {
+        args.conversation_id = this.conversationId;
+        if (this.projectRoot) args.project_root = this.projectRoot;
+      }
       const raw = await this.call(args);
       if (requestId !== this.requestSeq || this.disposed) return;
       this.payload = normalizeTrajectoryPayload(raw);
@@ -884,6 +890,26 @@ export class StatsView {
     });
   }
 
+  /** Follow the cockpit's active session (null = unbound picker). */
+  setConversation(conversationId: string | null): void {
+    const next = conversationId && conversationId.trim() ? conversationId.trim() : null;
+    if (next === this.conversationId) return;
+    this.conversationId = next;
+    this.payload = emptyTrajectoryPayload();
+    this.details.clear();
+    this.loadingDetails.clear();
+    this.state.overrides.clear();
+    this.state.openSteps.clear();
+    this.state.stepModes.clear();
+    this.state.stepFilters.clear();
+    this.state.visibleTurns = TURN_PAGE;
+    // Repaint the cleared table immediately; a slow/failed refresh must never
+    // leave the previous conversation's rows on screen.
+    this.render();
+    void this.refresh();
+  }
+
+
   setProjectRoot(projectRoot: string | null): void {
     if (projectRoot === this.projectRoot) return;
     this.projectRoot = projectRoot;
@@ -895,8 +921,9 @@ export class StatsView {
     this.state.stepModes.clear();
     this.state.stepFilters.clear();
     this.state.visibleTurns = TURN_PAGE;
-    const body = this.root.querySelector<HTMLElement>("[data-st-body]");
-    if (body) body.innerHTML = `<div class="st-empty">${escapeHtml(t("stats.loading"))}</div>`;
+    // Repaint immediately; the old project's rows must not survive a slow or
+    // failed refresh.
+    this.render();
     void this.refresh();
   }
 

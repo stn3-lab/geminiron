@@ -31,9 +31,9 @@ is omitted, so normal delegation needs no executor argument. Override the defaul
 
 1. Identify the project root `cwd`.
 2. Dispatch a read-only explorer:
-   - `dispatch_task(role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")` — `executor` is omitted and defaults to `dsh`.
+   - `dispatch_task(conversation_id="<your id from <user_information>>", role="explorer", cwd="<repo>", prompt="...", task_title="<用户语言标题>", batch_id="<feature>", phase="explore", depends_on=[], assignment_reason="Read-only codebase mapping")` — `executor` is omitted and defaults to `dsh`.
    - Ask for relevant paths, current behavior, constraints, and risks under 400 words.
-3. Call `open_side_panel(project_root="<current project root>", batch_id="<feature>")` so **Agent Flow**
+3. Call `open_side_panel(conversation_id="<your id from <user_information>>", project_root="<current project root>", batch_id="<feature>")` so **Agent Flow**
    switches to and isolates the current project while the user watches progress in the always-visible side
    panel. This is the **default** surface; every argument is optional, so `{}` works from the side pane `+`
    menu and refreshes stay in Side Panel mode via `app_job_action(surface="side_panel")`. Use the
@@ -89,7 +89,7 @@ Also:
   cost), `loop_health`/`loop_warning_reason`, `status`/`exit_code`/`last_message`, and `verification`
   (`diff_scope`, optional cross-engine `review`). There is no mandatory pass/fail gate and no checklist
   synthesized from logs. The dashboard payload adds batch `health_summary` and project-wide `project_health_summary`.
-- Call `open_side_panel(project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when
+- Call `open_side_panel(conversation_id="<your id from <user_information>>", project_root="<current project root>", batch_id="<feature>", job_id="<job>")` when
   the batch starts and whenever state changes, so the always-visible side panel never shows another
   project's jobs. Do **not** call `open_dashboard` by default; reserve the inline card for an explicit
   user request for an in-chat snapshot.
@@ -124,7 +124,7 @@ Also:
    when the follow-up changes stage.
 3. Optionally dispatch an independent read-only review to a **different engine** than the implementer
    (`dsh` ↔ `codex`/`claude`):
-   - `dispatch_task(executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent cross-engine review")`
+   - `dispatch_task(conversation_id="<your id from <user_information>>", executor="codex", role="reviewer", cwd="<effective_cwd>", prompt="Review uncommitted changes for bugs, edge cases, and missing tests.", task_title="<用户语言标题>", batch_id="<feature>", phase="review", depends_on=["<implementation job>"], assignment_reason="Independent cross-engine review")`
    - A `dsh` implementer is best reviewed by `claude` or `codex`; a `claude`/`codex` implementer can be
      reviewed by `dsh`. The implementation job's `verification.review` then tracks the reviewer
      (`pending` → `approved` / `changes_requested`) and `cross_reviewed` flags a different-engine review.

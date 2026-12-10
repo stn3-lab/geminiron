@@ -28,7 +28,7 @@ function cleanup(...dirs: string[]): void {
   }
 }
 
-test("cockpit default session binds to this window, not another window's latest", () => {
+test("cockpit binds the explicit conversation and a bare read never adopts another window's latest", () => {
   const base = tmp();
   const antigravity = path.join(base, "antigravity");
   const plugins = path.join(base, "plugins");
@@ -51,21 +51,14 @@ test("cockpit default session binds to this window, not another window's latest"
       now: () => Date.now() / 1000,
       lsIdentity: { scopeKey: "ls:111:6111", pid: 111, httpPort: 6111 },
     });
-    writeConversationBinding(state, {
-      conversationId: OWN,
-      at: 4900,
-      scopeKey: "ls:111:6111",
-      lsPid: 111,
-      lsPort: 6111,
-      projectRoot: project,
-    });
-    // Another window's human prompt is globally newest; it must not steal the
-    // default panel of this window.
+    // Another window's human prompt is globally newest but scoped elsewhere.
     recordPanelActiveSession(state, {
       conversationId: OTHER,
       projectRoot: project,
       source: "hook",
       now: Math.floor(Date.now() / 1000) + 60,
+      scopeKey: "ls:222:6222",
+      ownerPpid: 222,
     });
     const monitor = new ContextMonitor({
       antigravityDir: antigravity,
@@ -74,25 +67,27 @@ test("cockpit default session binds to this window, not another window's latest"
       clock: () => new Date(5000 * 1000),
     });
 
+    // Exact binding: this window names its own conversation and gets it.
     const own = buildCockpitState(manager, monitor, {
       projectRoot: project,
       scope: "session",
+      conversationId: OWN,
       limit: 10,
     }) as Record<string, any>;
     assert.equal(own.session.conversation_id, OWN);
-    assert.equal(own.session.source, "host");
+    assert.equal(own.session.source, "explicit");
 
-    // Explicit auto-follow deliberately crosses windows.
-    const followed = buildCockpitState(manager, monitor, {
+    // A bare session read is an unbound manual panel, never another window's
+    // newest tracker/binding.
+    const bare = buildCockpitState(manager, monitor, {
       projectRoot: project,
       scope: "session",
-      autoFollow: true,
       limit: 10,
     }) as Record<string, any>;
-    assert.equal(followed.session.conversation_id, OTHER);
-    assert.equal(followed.session.source, "hook_active");
+    assert.equal(bare.session.unbound, true);
+    assert.equal(bare.session.conversation_id, null);
 
-    // Manual selection stays authoritative.
+    // A manual pick stays authoritative.
     fs.mkdirSync(path.join(antigravity, "brain", MANUAL), { recursive: true });
     const manual = buildCockpitState(manager, monitor, {
       projectRoot: project,

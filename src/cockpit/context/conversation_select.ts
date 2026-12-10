@@ -15,21 +15,16 @@ export function selectActive(
   projectRoot: string | null,
   now: Date,
 ): Dict | null {
-  const wantsAllProjects = projectRoot === "__all__";
   const requestedId =
     conversationId && conversationId !== "auto" && conversationId !== "__auto__"
       ? conversationId
       : null;
-  if (!wantsAllProjects && requestedId) {
-    const exact = conversations.find((conversation) => conversation.id === requestedId);
-    if (
-      exact &&
-      // An explicitly requested id is authoritative even before the monitor
-      // has inferred its project (a brand-new 0-message conversation).
-      (!projectRoot || !exact.project_root || projectMatches(exact.project_root, projectRoot))
-    ) {
-      return exact;
-    }
+  // An explicit id is authoritative, including the no-match sentinel used by
+  // an unbound panel. If it does not name a real conversation, return null;
+  // NEVER fall through to another conversation (that silently leaked another
+  // window's newest transcript into an unbound panel).
+  if (requestedId) {
+    return conversations.find((conversation) => conversation.id === requestedId) ?? null;
   }
   let candidates = conversations.filter((conversation) => conversation.turns_count > 0);
   if (candidates.length === 0) {
@@ -54,9 +49,7 @@ export function selectActive(
     const unprojectedAllowed =
       newest &&
       !newest.project_root &&
-      (newest.turns_count > 0 ||
-        (requestedId && newest.id === requestedId) ||
-        (!requestedId && matching.length === 0));
+      (newest.turns_count > 0 || matching.length === 0);
     if (
       unprojectedAllowed &&
       (now.getTime() - newest.updated_dt.getTime()) / 1000 <= 300 &&

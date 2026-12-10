@@ -50,8 +50,6 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
   const projectRootOpt = options.projectRoot ?? options.project_root ?? null;
   const batchIdOpt = options.batchId ?? options.batch_id ?? null;
   const selectedJobIdOpt = options.selectedJobId ?? options.selected_job_id ?? null;
-  const autoFollow =
-    options.autoFollow === true || options.auto_follow === true;
 
   if (action === "get_cockpit_state") {
     const state = host.buildCockpitState({
@@ -62,8 +60,6 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
       scope: options.scope ?? null,
       limit: options.limit ?? 40,
       selectedJobId: selectedJobIdOpt || jobIdOpt,
-      autoFollow,
-      unboundSince: options.unboundSince ?? options.unbound_since ?? null,
     });
     const summary = {
       action,
@@ -177,12 +173,10 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
 
   if (action === "dismiss_attention") {
     try {
-      // Auto-follow dismissal follows the live panel session; the wake
-      // binding is only a lowest-priority fallback.
+      // Dismissal is exact: the caller's conversation (or the job's own
+      // recorded origin) only; no global/window guess.
       const conversationId =
-        options.conversationId ??
-        options.conversation_id ??
-        host.resolveAutoFollowConversation(projectRootOpt);
+        options.conversationId ?? options.conversation_id ?? null;
       const dismissed = dismissAttention(host.stateDir, {
         jobId: jobIdOpt,
         nodeId: options.nodeId ?? options.node_id ?? null,
@@ -244,7 +238,6 @@ export function appJobAction(host: JobManagerHost, options: AppJobActionOptions)
       projectRoot: projectRootOpt,
       scope: options.scope ?? null,
       conversationId: options.conversationId ?? options.conversation_id ?? null,
-      autoFollow,
     });
     const activeProject = state.active_project ?? {};
     const activeRoot = activeProject.project_root;

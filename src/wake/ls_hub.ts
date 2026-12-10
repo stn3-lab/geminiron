@@ -108,6 +108,10 @@ export interface ResolveHubTargetOptions extends LsHubDiscoveryOptions, LsPresen
   probeHttp?: boolean | ((hub: LsHubInfo) => Promise<boolean> | boolean);
   probeTimeoutMs?: number;
   now?: () => number;
+  /** Injectable parent-PID lookup for ancestor-chain window matching. */
+  parentPidResolver?: (pid: number) => number | null;
+  /** Max parent hops walked when matching this process's LS ancestor. */
+  ancestorHops?: number;
 }
 
 export interface LsIdentity {
@@ -144,6 +148,71 @@ export function defaultDaemonDir(): string {
 /** Default Antigravity data root (`~/.gemini/antigravity`). */
 export function defaultAgyDataDir(): string {
   return path.join(os.homedir(), ".gemini", "antigravity");
+}
+
+const PARENT_PID_CACHE = new Map<number, number | null>();
+
+/** Clear the cached parent-PID chain (tests / process re-parenting). */
+export function resetParentPidCache(): void {
+  PARENT_PID_CACHE.clear();
+}
+
+function defaultParentPid(pid: number): number | null {
+  const current = positiveInt(pid);
+  if (current === null) return null;
+  if (PARENT_PID_CACHE.has(current)) return PARENT_PID_CACHE.get(current) ?? null;
+  let parent: number | null = null;
+  // Linux exposes the parent directly and cheaply; macOS falls back to `ps`.
+  try {
+    const status = fs.readFileSync(`/proc/${current}/status`, "utf8");
+    const match = status.match(/^PPid:\s*(\d+)/m);
+    parent = match ? positiveInt(match[1]) : null;
+  } catch {
+    // not Linux / proc unavailable
+  }
+  if (parent === null) {
+    try {
+      const result = spawnSync("ps", ["-o", "ppid=", "-p", String(current)], {
+        encoding: "utf8",
+        timeout: 1_000,
+      });
+      if (result.status === 0 && typeof result.stdout === "string") {
+        parent = positiveInt(result.stdout.trim());
+      }
+    } catch {
+      parent = null;
+    }
+  }
+  PARENT_PID_CACHE.set(current, parent);
+  return parent;
+}
+
+/** Bounded ancestor pids starting at `pid` itself, nearest first. */
+export function ancestorPids(
+  pid: number | null | undefined,
+  options: {
+    parentPidResolver?: (pid: number) => number | null;
+    maxHops?: number;
+  } = {},
+): number[] {
+  const start = positiveInt(pid);
+  if (start === null) return [];
+  const parentOf = options.parentPidResolver ?? defaultParentPid;
+  const maxHops = Math.max(1, Math.min(32, options.maxHops ?? 8));
+  const chain: number[] = [];
+  const seen = new Set<number>();
+  let current: number | null = start;
+  for (let hop = 0; hop < maxHops && current !== null; hop += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    chain.push(current);
+    try {
+      current = positiveInt(parentOf(current));
+    } catch {
+      current = null;
+    }
+  }
+  return chain;
 }
 
 /** PID liveness with the usual EPERM-is-alive semantics. */
@@ -542,6 +611,122 @@ export function inspectPresenceLock(
   };
 }
 
+/**
+ * Inspect many presence locks with ONE `lsof` invocation.
+ *
+ * Auto-follow may need to prove ownership of several monitor transcripts in a
+ * poll; probing each file separately spawned dozens of synchronous processes.
+ * Missing files are reported as absent without probing, and a single lsof
+ * result is mapped back by path. Any permission failure/timeout is treated as
+ * `indeterminate` for every probed file (no ownership proof).
+ */
+export function inspectPresenceLockOwnersBatch(
+  conversationIds: readonly string[],
+  options: LsPresenceOptions = {},
+): Map<string, PresenceLockInspection> {
+  const result = new Map<string, PresenceLockInspection>();
+  const presenceDir = options.presenceDir;
+  const agyDataDir = options.agyDataDir ?? defaultAgyDataDir();
+  const pending: Array<{ id: string; file: string }> = [];
+  for (const raw of conversationIds) {
+    const id = asString(raw);
+    if (!id || result.has(id)) continue;
+    const file = presenceDir
+      ? path.join(presenceDir, `${id}.lock`)
+      : presenceLockPath(id, agyDataDir);
+    let exists = false;
+    try {
+      exists = fs.existsSync(file);
+    } catch {
+      exists = false;
+    }
+    if (!exists) {
+      result.set(id, {
+        conversationId: id,
+        lockFile: file,
+        state: "absent",
+        exists: false,
+        ownerPid: null,
+        ownerPids: [],
+        aliveOwnerPids: [],
+        ownerAlive: false,
+        error: null,
+      });
+      continue;
+    }
+    pending.push({ id, file });
+  }
+  if (pending.length === 0) return result;
+
+  let pidsByFile: Map<string, number[]> | null = null;
+  let probeError: string | null = null;
+  try {
+    const args = ["-Fpn", "--", ...pending.map((entry) => entry.file)];
+    const lsof = spawnSync("lsof", args, {
+      encoding: "utf8",
+      timeout: DEFAULT_LSOF_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    const stdout = String(lsof.stdout ?? "");
+    if (lsof.error) {
+      probeError = lsof.error.message;
+    } else if (lsof.status === 1 && stdout.trim() === "") {
+      pidsByFile = new Map();
+    } else if (lsof.status !== 0) {
+      probeError = `lsof exited ${lsof.status ?? "unknown"}`;
+    } else {
+      pidsByFile = new Map();
+      let currentPid: number | null = null;
+      for (const line of stdout.split(/\r?\n/)) {
+        if (line.startsWith("p")) {
+          currentPid = positiveInt(line.slice(1));
+        } else if (line.startsWith("n") && currentPid !== null) {
+          const file = line.slice(1);
+          const owners = pidsByFile.get(file) ?? [];
+          if (!owners.includes(currentPid)) owners.push(currentPid);
+          pidsByFile.set(file, owners);
+        }
+      }
+    }
+  } catch (error) {
+    probeError = error instanceof Error ? error.message : String(error);
+  }
+
+  const isAlive = options.isPidAlive ?? pidAlive;
+  for (const entry of pending) {
+    if (!pidsByFile) {
+      result.set(entry.id, {
+        conversationId: entry.id,
+        lockFile: entry.file,
+        state: "indeterminate",
+        exists: true,
+        ownerPid: null,
+        ownerPids: [],
+        aliveOwnerPids: [],
+        ownerAlive: false,
+        error: probeError,
+      });
+      continue;
+    }
+    const ownerPids = pidsByFile.get(entry.file) ?? [];
+    const aliveOwnerPids = ownerPids.filter((pid) => isAlive(pid));
+    result.set(entry.id, {
+      conversationId: entry.id,
+      lockFile: entry.file,
+      state: ownerPids.length === 0 ? "unheld" : "held",
+      exists: true,
+      ownerPid: ownerPids[0] ?? null,
+      ownerPids,
+      aliveOwnerPids,
+      ownerAlive: aliveOwnerPids.length > 0,
+      error: null,
+    });
+  }
+  return result;
+}
+
 function normalizeOrigins(
   origin: OriginLs | OriginLs[] | null | undefined,
 ): OriginLs[] {
@@ -849,10 +1034,11 @@ function parseAddressPort(address: string): number | null {
 /**
  * Resolve this process's LS instance identity.
  *
- * Order: explicit conversation ownership, host-provided LS address, a live hub
- * whose pid matches our parent, a unique workspace hub, then a deterministic
- * pid fallback. `scopeKey` is the stable key used to isolate the
- * `active_conversation.json` binding per LS/project.
+ * Order: explicit conversation ownership, host-provided LS address, then a
+ * live hub whose pid matches a bounded ancestor chain (a shell/node shim may
+ * sit between this MCP server and `language_server`). A sole unrelated live
+ * hub is deliberately NOT adopted: that would bind this window to another
+ * window's LS. The final fallback is a deterministic parent-pid window scope.
  */
 export function resolveLsIdentity(
   options: ResolveHubTargetOptions & {
@@ -867,6 +1053,19 @@ export function resolveLsIdentity(
   const envPid = positiveInt(env.ANTIGRAVITY_LS_PID);
   const ppid = positiveInt(options.ppid) ?? process.ppid;
   const projectRoot = asString(options.projectRoot ?? env.ANTIGRAVITY_PROJECT_ID) || null;
+  const ancestors = ancestorPids(ppid, {
+    ...(options.parentPidResolver
+      ? { parentPidResolver: options.parentPidResolver }
+      : {}),
+    maxHops: options.ancestorHops ?? 8,
+  });
+  const hubForAncestor = (): LsHubInfo | null => {
+    for (const pid of ancestors) {
+      const match = hubs.find((entry) => entry.pid === pid);
+      if (match) return match;
+    }
+    return null;
+  };
   const conversationId =
     asString(options.conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID) || null;
 
@@ -881,9 +1080,7 @@ export function resolveLsIdentity(
     // Ownership is unprovable (lock held by an unknown PID or lsof failed).
     // Only an explicit self identity may be trusted; never another hub.
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
-    if (!hub && ppid) {
-      hub = hubs.find((entry) => entry.pid === ppid) ?? null;
-    }
+    if (!hub) hub = hubForAncestor();
     if (!hub) {
       const fallbackPid = ppid ?? null;
       return {
@@ -899,18 +1096,12 @@ export function resolveLsIdentity(
   if (!hub && (envPort !== null || envPid !== null)) {
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
   }
-  if (!hub && ppid) {
-    hub = hubs.find((entry) => entry.pid === ppid) ?? null;
+  if (!hub) {
+    hub = hubForAncestor();
   }
-  if (!hub && projectRoot) {
-    const matches = hubs.filter((entry) =>
-      hubMatchesProject(entry, projectRoot, projectRoot),
-    );
-    if (matches.length === 1) hub = matches[0];
-  }
-  if (!hub && hubs.length === 1) {
-    hub = hubs[0];
-  }
+  // A sole live hub (or a project-matching hub) is not proof of ownership:
+  // adopting it would bind this window to another window's LS. Only env,
+  // presence ownership, or a positive ancestor match may identify the hub.
 
   if (hub) {
     const scopeKey =
@@ -927,21 +1118,19 @@ export function resolveLsIdentity(
     };
   }
   const fallbackPid = envPid ?? ppid ?? null;
-  // The host env explicitly names this window's LS; use it even when its hub
-  // descriptor is not (yet) visible. Two windows with different addresses must
-  // never share a binding slot.
-  // No LS env/hub: the parent pid is the stable window identity. Project
-  // roots are intentionally not part of this key — a window that switches
-  // projects must keep the same binding scope.
+  // No hub identity is available. The verified `ls:<pid>:<port>` scope can only
+  // come from env, but a hubless process still needs a *distinct* key: two
+  // unrelated hubless windows must not share one `by_scope` slot (that would
+  // let either one steal the other's wake binding). The deterministic
+  // `pid:<ppid>` fallback is stable for this window and is honoured by
+  // `isKnownWindowScopeKey`; it is never promoted to a verified LS scope.
+  // Project roots are intentionally not part of the key either; a window that
+  // switches projects keeps its LS scope.
   const scopeKey = envPort !== null
     ? `ls:${envPid ?? ppid ?? "unknown"}:${envPort}`
-    : envPid !== null
-      ? `pid:${envPid}`
-      : fallbackPid
-        ? `pid:${fallbackPid}`
-        : projectRoot
-          ? `project:${projectRoot}`
-          : "ls:unknown";
+    : fallbackPid !== null
+      ? `pid:${fallbackPid}`
+      : "ls:unknown";
   return {
     scopeKey,
     pid: fallbackPid,

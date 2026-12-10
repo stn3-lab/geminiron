@@ -43,7 +43,7 @@ export interface SidePanelCockpitHost {
     projectRoot?: string | null;
     batchId?: string | null;
     selectedJobId?: string | null;
-    /** Only an explicit/host pin may be sent; auto-follow passes null. */
+    /** Exact active conversation; null while the manual `+` panel is unbound. */
     conversationId?: string | null;
     window?: string | null;
     limit?: number;
@@ -53,12 +53,12 @@ export interface SidePanelCockpitHost {
   /** Latest backend telemetry snapshot, merged with the live dashboard. */
   cockpitState?(): CockpitState | null;
   /**
-   * Cache a fresh `get_cockpit_state` result. The host must not pin an
-   * inferred conversation from it (only `session.pinned` may pin).
+   * Cache a fresh `get_cockpit_state` result. The host must not infer a
+   * conversation binding from it.
    *
    * `token` is the selection captured before the request started. The host
    * compares it with the live selection and returns `false` to reject a stale
-   * response after the user pinned another session.
+   * response after the user picked another session.
    */
   applyCockpitState?(state: CockpitState, token?: SessionRequestToken): boolean | void;
   /** Capture the live selection token for an adapter-originated read. */
@@ -163,14 +163,12 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     };
     const sessionScope = (scope.scope ?? "session") === "session";
     if (scope.conversationId) {
-      // A real pin carries its own project root so context/jobs resolve cleanly.
+      // Exact binding: name the conversation on every read/mutation.
       args.conversation_id = scope.conversationId;
       if (scope.projectRoot) args.project_root = scope.projectRoot;
-    } else if (sessionScope) {
-      // Auto-follow is cross-project: never send the previous session's sticky
-      // project_root, or every later poll stays trapped in the stale project.
-      args.auto_follow = true;
-    } else if (scope.projectRoot) {
+    } else if (!sessionScope && scope.projectRoot) {
+      // Project-scoped reads keep their filter; an unbound session read never
+      // sends a sticky project hint.
       args.project_root = scope.projectRoot;
     }
     if (!sessionScope) {
@@ -184,7 +182,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
     const dashboard = this.host.dashboard();
     if (this.host.hostCapabilities()?.serverTools) {
       // Capture the selection before the host round-trip. A response that
-      // arrives after the user pinned another session must be rejected by the
+      // arrives after the user picked another session must be rejected by the
       // host's token check instead of repainting the previous conversation.
       const token = this.host.sessionRequestToken?.();
       const args: Json = { action: "get_cockpit_state", ...this.scopedArgs() };
@@ -198,7 +196,7 @@ export class SidePanelCockpitAdapter implements CockpitAdapter {
         const accepted = this.host.applyCockpitState?.(normalized, token);
         if (accepted === false) {
           // Stale: return the live snapshot (if any) so the caller never
-          // repaints the previous conversation over the newly pinned one.
+          // repaints the previous conversation over the newly picked one.
           return this.host.cockpitState?.() ?? null;
         }
         return normalized;

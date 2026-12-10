@@ -246,61 +246,116 @@ test("importing render.ts does not register itself and registerPainter() is idem
   setPainter(null);
 });
 
-test("a follow-mode or unbound open supersedes a stale explicit pin", async () => {
+test("open_side_panel results bind locally and a bare + open clears to unbound", async () => {
   const app = await setup();
   const state = app.stateModule.state;
-
-  state.pinnedConversationId = "pinned-a";
-  state.displayedConversationId = "pinned-a";
+  state.activeConversationId = "chat-a";
+  state.displayedConversationId = "chat-a";
   state.sessionProjectRoot = "/projects/a";
+  state.seenPanelOpenSeq = 0;
+
+  // A bound explicit open replaces the old selection and records its seq.
   app.actions.adoptOpenResultSession(
     {
-      session: {
-        conversation_id: "follow-b",
-        source: "host",
-        pinned: false,
-      },
+      session: { conversation_id: "chat-b", source: "explicit" },
+      panel_open: { conversation_id: "chat-b", project_root: "/projects/b", seq: 1 },
     },
     { refresh: false },
   );
-  assert.equal(state.pinnedConversationId, "", "follow mode clears the old pin");
-  assert.equal(state.displayedConversationId, "follow-b");
-  assert.equal(state.sessionProjectRoot, "");
+  assert.equal(state.activeConversationId, "chat-b");
+  assert.equal(state.sessionProjectRoot, "/projects/b");
+  assert.equal(state.seenPanelOpenSeq, 1);
 
-  state.pinnedConversationId = "pinned-a";
-  state.displayedConversationId = "pinned-a";
+  // A wake-turn open does not bump panel_open and must not hijack the session
+  // that is already displayed.
   app.actions.adoptOpenResultSession(
     {
-      session: {
-        conversation_id: null,
-        source: "host",
-        pinned: false,
-      },
+      session: { conversation_id: "chat-wake", source: "explicit" },
+      panel_open: { conversation_id: "chat-b", project_root: "/projects/b", seq: 1 },
+      wake_turn: true,
+      panel_open_updated: false,
+    },
+    { refresh: false, generation: state.sessionGeneration },
+  );
+  assert.equal(state.activeConversationId, "chat-b");
+
+  // A non-advancing bound result (same/older seq) is stale even without an
+  // explicit wake flag, so it cannot overwrite the displayed session.
+  app.actions.adoptOpenResultSession(
+    {
+      session: { conversation_id: "stale-old", source: "explicit" },
+      panel_open: { conversation_id: "stale-old", project_root: "/projects/old", seq: 1 },
+    },
+    { refresh: false, generation: state.sessionGeneration },
+  );
+  assert.equal(state.activeConversationId, "chat-b");
+
+  // A newer explicit open in this window switches the panel.
+  state.activeConversationId = "chat-a";
+  app.actions.adoptOpenResultSession(
+    {
+      session: { conversation_id: "chat-c", source: "explicit" },
+      panel_open: { conversation_id: "chat-c", project_root: "/projects/c", seq: 2 },
     },
     { refresh: false },
   );
-  assert.equal(
-    state.pinnedConversationId,
-    "",
-    "follow mode without a resolved session still clears the old pin",
-  );
-  assert.equal(state.displayedConversationId, "");
+  assert.equal(state.activeConversationId, "chat-c");
+  assert.equal(state.latestPanelOpen?.seq, 2);
 
-  state.pinnedConversationId = "pinned-a";
-  state.displayedConversationId = "pinned-a";
-  state.unboundSince = null;
+  // A bare `+` open is authoritative: return to the unbound picker.
   app.actions.adoptOpenResultSession(
     {
       session: {
         conversation_id: null,
         source: "unbound",
         unbound: true,
-        opened_at: 1234,
+        opened_at: null,
       },
+      // A bare `+` open reports this by design; it must still clear.
+      panel_open_updated: false,
     },
     { refresh: false },
   );
-  assert.equal(state.pinnedConversationId, "", "a bare + open clears the old pin");
+  assert.equal(state.activeConversationId, "");
   assert.equal(state.displayedConversationId, "");
-  assert.equal(state.unboundSince, 1234);
+});
+
+test("late open results cannot overwrite a newer manual selection", async () => {
+  const app = await setup();
+  const state = app.stateModule.state;
+
+  // Manual picker selection: a stale bare-open result must not clear it.
+  state.activeConversationId = "manual-chat";
+  state.displayedConversationId = "manual-chat";
+  state.sessionProjectRoot = "/projects/manual";
+  state.seenPanelOpenSeq = 3;
+  state.sessionGeneration = 7;
+  app.actions.adoptOpenResultSession(
+    {
+      session: { conversation_id: null, source: "unbound", unbound: true },
+    },
+    { refresh: false, generation: 6 },
+  );
+  assert.equal(state.activeConversationId, "manual-chat");
+  assert.equal(state.displayedConversationId, "manual-chat");
+
+  // An even newer-looking bound result from an older generation is rejected.
+  state.activeConversationId = "fresh-chat";
+  state.displayedConversationId = "fresh-chat";
+  state.sessionProjectRoot = "/projects/fresh";
+  state.seenPanelOpenSeq = 3;
+  state.sessionGeneration = 8;
+  app.actions.adoptOpenResultSession(
+    {
+      session: { conversation_id: "stale-chat", source: "explicit" },
+      panel_open: {
+        conversation_id: "stale-chat",
+        project_root: "/projects/stale",
+        seq: 4,
+      },
+    },
+    { refresh: false, generation: 7 },
+  );
+  assert.equal(state.activeConversationId, "fresh-chat");
+  assert.equal(state.seenPanelOpenSeq, 3, "a rejected result consumes nothing");
 });

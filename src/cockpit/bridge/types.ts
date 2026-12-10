@@ -29,6 +29,8 @@ export type {
   CockpitHotspotWire,
   CockpitJobWire,
   CockpitLifecycle,
+  CockpitPanelOpen,
+  CockpitPanelOpenWire,
   CockpitNodeKind,
   CockpitPriorityState,
   CockpitPulse,
@@ -84,20 +86,13 @@ export interface BuildCockpitStateOptions {
   selectedJobId?: string | null;
   selected_job_id?: string | null;
   /**
-   * Cross-project auto-follow. When true and no explicit/host conversation is
-   * pinned, resolve the globally freshest live conversation (panel tracker vs.
-   * context monitor) and scope the whole cockpit to its own project.
+   * Explicitly paint the unbound "waiting to bind this session" state. Callers
+   * normally omit it: no conversation id already means unbound.
    */
-  autoFollow?: boolean;
-  auto_follow?: boolean;
+  unbound?: boolean;
   /**
-   * Epoch seconds when a manually opened (`+` menu) side panel started waiting
-   * for an owner. While the live panel tracker has no newer activity the
-   * cockpit stays `unbound` instead of leaking an older conversation.
+   * Test/embedding hook: resolve the pids holding a conversation's presence
+   * lock. Production uses the real `presence/<id>.lock` probe.
    */
-  unboundSince?: number | null;
-  unbound_since?: number | null;
-  /** Epoch seconds echoed back as `session.opened_at` while unbound. */
-  unboundOpenedAt?: number | null;
-  unbound_opened_at?: number | null;
+  presenceOwnerResolver?: ((conversationId: string) => number[] | null) | null;
 }

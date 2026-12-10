@@ -380,11 +380,10 @@ export function resumeTask(host: JobManagerHost, opts: ResumeTaskOptions): Dict 
     originConversationId:
       opts.originConversationId ??
       opts.origin_conversation_id ??
-      host.currentConversationId() ??
       prev.origin_conversation_id ??
       null,
-    // A resume normally happens in a window: prefer that live origin, but keep
-    // the previous one when nothing can be discovered (headless retries).
+    // A resume inherits the parent job's LS origin unless the caller supplied
+    // an explicit conversation id for this follow-up.
     originLs:
       captureOriginLs({
         env: host.env,

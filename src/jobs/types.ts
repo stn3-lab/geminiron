@@ -128,6 +128,11 @@ export interface JobManagerOptions {
   /** Host-provided conversation id for this MCP window, if any. */
   conversationId?: string | null;
   conversation_id?: string | null;
+  /** Test/embedding seam for presence-lock ownership probes. */
+  presenceLockInspector?: (conversationId: string) => {
+    state: "absent" | "unheld" | "held" | "indeterminate";
+    aliveOwnerPids: number[];
+  };
 }
 
 export interface DispatchTaskOptions {
@@ -222,9 +227,6 @@ export interface DashboardOptions {
   /** Conversation title resolved by the cockpit's context monitor. */
   conversationTitle?: string | null;
   conversation_title?: string | null;
-  /** Cross-project auto-follow: ignore the sticky project hint. */
-  autoFollow?: boolean;
-  auto_follow?: boolean;
 }
 
 export interface AppJobActionOptions {
@@ -256,12 +258,6 @@ export interface AppJobActionOptions {
   node_id?: string | null;
   forceRefresh?: boolean;
   force_refresh?: boolean;
-  /** Cross-project auto-follow for refresh/state reads. */
-  autoFollow?: boolean;
-  auto_follow?: boolean;
-  /** A manual `+` open waits for the first hook/tool activity after this time. */
-  unboundSince?: number | null;
-  unbound_since?: number | null;
 }
 
 export interface TaskDetailsOptions {
@@ -316,7 +312,15 @@ export interface JobManagerHost {
   now(): number;
   capabilities(): EnvironmentCapabilities;
   currentConversationId(): string | null;
+  resolveDispatchOriginConversationId(
+    perCallConversationId?: string | null,
+  ): string | null;
+  windowScope(): { scopeKey: string; lsPid: number | null; known: boolean };
   lsScopeKey(): string;
+  conversationOwnedByThisWindow(conversationId: string | null | undefined): boolean;
+  conversationPositivelyOwnedByThisWindow(
+    conversationId: string | null | undefined,
+  ): boolean;
   boundConversationBinding(): {
     conversationId: string;
     updatedAt: number;
@@ -324,7 +328,6 @@ export interface JobManagerHost {
     scoped?: boolean;
   } | null;
   boundConversationId(): string | null;
-  resolveAutoFollowConversation(projectRoot?: string | null): string | null;
 
   childEnv(): NodeJS.ProcessEnv;
   metaPath(jobId: string): string;

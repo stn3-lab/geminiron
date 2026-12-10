@@ -28,14 +28,14 @@ writable.
 
 ## 3. Dispatch contract
 
-Every `dispatch_task` includes `task_title` (user's language), `batch_id` (stable per feature), `phase`
-(`explore` | `plan` | `execute` | `review` | `verify` | `other`), `depends_on`, and `assignment_reason`. Set
-`use_worktree: true` for concurrent writes in one repo and `timeout_sec=14400` by default (max `86400`).
-Call `open_side_panel(project_root="<workspace root>", batch_id=...)` when a batch is dispatched and whenever
-its state changes: it is the **primary, default** surface, every argument is optional (`{}` works from its
-`+` menu), and the root (not a subdirectory) keeps projects isolated (`__all__` is cross-project only). Do
-**not** call `open_dashboard` (the inline chat card) by default — it folds into `Worked for xxm`, unmounts on
-conversation switch, and duplicates across turns; use it only for an explicit in-chat snapshot.
+Every `dispatch_task` includes `conversation_id` (your id from `<user_information>`), `task_title` (user's
+language), `batch_id` (stable per feature), `phase`, `depends_on`, and `assignment_reason`; set
+`use_worktree: true` when writes may overlap and `timeout_sec=14400` by default. `resume_task` inherits
+`conversation_id`, `batch_id`, `task_title`, and `phase` from its parent; pass `conversation_id` only to re-target.
+Call `open_side_panel(conversation_id="<your conversation id>", project_root="<workspace root>", batch_id=...)`
+when a batch is dispatched and whenever its state changes: it is the **primary, default** surface (all arguments
+optional), and the root (not a subdirectory) isolates projects (`__all__` is cross-project only). Do **not** call
+`open_dashboard` by default — it folds into `Worked for xxm`, unmounts on switch, and duplicates across turns.
 
 ## 4. Dispatch, then end the turn
 

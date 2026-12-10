@@ -25,7 +25,6 @@ import {
   type CockpitSession,
   type CockpitState,
 } from "./cockpitContract";
-import { selectedConversationPin } from "./sessionState";
 import { emptyScorecard, renderDualBarScorecard } from "./scorecard";
 import { MiniTopology, pendingCapsuleMarkup } from "./miniTopo";
 import { GitGraphView } from "./gitGraphView";
@@ -55,7 +54,7 @@ export interface CockpitControllerOptions {
   onSettingsChanged?: (patch: Record<string, unknown>) => void;
   /** Let the shell keep the cockpit slot mounted while Settings overlays it. */
   onSettingsVisibilityChange?: (open: boolean) => void;
-  /** Exit the unbound card by pinning a recent session (or null for auto). */
+  /** Focus a recent session (or null to return to the unbound picker). */
   onSelectConversation?: (
     conversationId: string | null,
     projectRoot?: string | null,
@@ -82,7 +81,7 @@ export function formatLeft(seconds: number): string {
 
 export interface SessionSwitcherState {
   title: string;
-  pinnedConversationId: string;
+  activeConversationId: string;
   recentSessions: readonly CockpitRecentSession[];
   /** Project currently painted in the cockpit; tags only other projects. */
   currentProjectRoot?: string | null;
@@ -114,7 +113,7 @@ function recentProjectTag(
  * Until the host reports a live owning conversation, the panel must never paint
  * another session's scorecard / Star Map / Git Graph. The recent-session list
  * gives the user a deliberate one-click way out (and so does the header
- * switcher's "Follow active session" option).
+ * switcher's "Waiting to bind" reset).
  */
 export function unboundMarkup(
   session: Pick<CockpitSession, "recentSessions">,
@@ -141,14 +140,15 @@ export function unboundMarkup(
 
 /**
  * Compact header session switcher: a clickable title plus a small popover with
- * Auto-follow and the recent-session list. It deliberately adds no toolbar row.
+ * the unbound reset and the recent-session list. It deliberately adds no
+ * toolbar row.
  */
 export class SessionSwitcher {
   private readonly root: HTMLElement;
   private readonly button: HTMLButtonElement;
   private readonly label: HTMLElement;
   private readonly popover: HTMLElement;
-  private pinned = "";
+  private activeConversationId = "";
   private unbound = false;
   private sessions: readonly CockpitRecentSession[] = [];
   private currentProjectRoot: string | null = null;
@@ -220,7 +220,7 @@ export class SessionSwitcher {
   }
 
   update(state: SessionSwitcherState): void {
-    this.pinned = state.pinnedConversationId.trim();
+    this.activeConversationId = state.activeConversationId.trim();
     this.sessions = state.recentSessions;
     this.currentProjectRoot = state.currentProjectRoot ?? null;
     this.unbound = state.unbound === true;
@@ -245,10 +245,10 @@ export class SessionSwitcher {
   }
 
   private renderPopover(): void {
-    const auto = this.pinned === "" && !this.unbound;
+    const auto = this.activeConversationId === "" && !this.unbound;
     const rows = this.sessions
       .map((session) => {
-        const active = session.active || this.pinned === session.conversationId;
+        const active = session.active || this.activeConversationId === session.conversationId;
         const tag = recentProjectTag(session, this.currentProjectRoot);
         return `<button class="gi-session-option${active ? " is-active" : ""}" type="button"
           role="menuitemradio" aria-checked="${active}" data-session-id="${escapeHtml(session.conversationId)}"
@@ -274,11 +274,6 @@ export class SessionSwitcher {
     this.popoverSignature = html;
     this.popover.innerHTML = html;
   }
-}
-
-/** Exposed for callers that need the same auto/pin semantics as the switcher. */
-export function pinForSessionSelection(selected: string | null): string {
-  return selectedConversationPin(selected);
 }
 
 function emptyContext(): CockpitState["context"] {
@@ -376,6 +371,7 @@ function emptyState(): CockpitState {
       openedAt: null,
       recentSessions: [],
     },
+    panelOpen: null,
     pendingCompletions: [],
     pendingCompletionsCount: 0,
     scorecard: emptyScorecard(),
@@ -773,7 +769,7 @@ export class CockpitController {
   /**
    * Clear conversation-scoped transient UI: Star Map hover/popover, transient
    * selection, expanded Git Graph rows and file/attempt accordions. Used when
-   * the session switcher or auto-follow moves to a different conversation.
+   * the session switcher moves to a different conversation.
    */
   resetTransient(): void {
     // A conversation transition returns the panel to its expanded default.

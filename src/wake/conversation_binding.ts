@@ -12,6 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { conversationBindingPath } from "../shared/constants";
+import { normalizeConversationId } from "../shared/conversation_id";
+import { isKnownWindowScopeKey } from "../shared/panel_session";
 import { withFileLock } from "../shared/utils";
 import {
   defaultAgyDataDir,
@@ -191,6 +193,11 @@ export interface ReadConversationBindingOptions {
   ownerPpid?: number | null;
   /** Allow the top-level record as a fallback (default true only when no scoped map exists). */
   allowLegacyFallback?: boolean;
+  /**
+   * Positive presence proof for an unscoped v1 record. A known window scope
+   * must not inherit a flat `{conversation_id, at}` record without this.
+   */
+  positiveOwner?: (conversationId: string) => boolean;
 }
 
 /**
@@ -232,6 +239,15 @@ export function readConversationBinding(
   }
   if (ownerPpid && document.by_ppid?.[ownerPpid]) {
     const entry = document.by_ppid[ownerPpid];
+    // A shared parent pid is an alias, not a scope identity. Never let it
+    // bypass an explicitly different known scope.
+    if (
+      isKnownWindowScopeKey(scopeKey) &&
+      isKnownWindowScopeKey(entry.scope_key) &&
+      entry.scope_key !== scopeKey
+    ) {
+      return null;
+    }
     if (root && entry.project_root && entry.project_root !== root) {
       return null;
     }
@@ -248,7 +264,20 @@ export function readConversationBinding(
   if (hasScoped) {
     return null;
   }
-  return options.allowLegacyFallback === false ? null : (document.latest ?? null);
+  if (options.allowLegacyFallback === false) return null;
+  const latest = document.latest ?? null;
+  if (!latest) return null;
+  if (isKnownWindowScopeKey(scopeKey)) {
+    if (isKnownWindowScopeKey(latest.scope_key)) {
+      return latest.scope_key === scopeKey ? latest : null;
+    }
+    // Flat v1 record: only positive proof that this LS owns the conversation
+    // makes it safe to inherit after upgrade.
+    return options.positiveOwner?.(latest.conversation_id) === true
+      ? latest
+      : null;
+  }
+  return latest;
 }
 
 /**
@@ -315,7 +344,7 @@ export function writeConversationBinding(
   const at =
     typeof options.at === "number" && Number.isFinite(options.at)
       ? options.at
-      : Math.floor(Date.now() / 1000);
+      : Date.now() / 1000;
   const projectRoot = canonicalRoot(options.projectRoot);
   const scopeKey =
     typeof options.scopeKey === "string" && options.scopeKey.trim()
@@ -395,6 +424,204 @@ export function writeConversationBinding(
   } catch {
     return null;
   }
+}
+
+/**
+ * Short-lived per-scope dispatch provenance.
+ *
+ * The MCP transport does not tell the server which conversation issued a
+ * `tools/call`, and `env.ANTIGRAVITY_CONVERSATION_ID` is captured once at
+ * server startup (so it is permanently stale after the user switches chats in
+ * the same window). The PreToolUse hook *does* see the live conversation, so it
+ * records this tiny intent immediately before `dispatch_task` / `resume_task`
+ * runs. The record is keyed by the exact LS scope that emitted it, carries a
+ * very short TTL, and never overrides a fresh per-call `_meta` id.
+ */
+export const DISPATCH_ORIGIN_TTL_SEC = 30;
+/** Bound the file so a crashed/looping hook cannot grow it forever. */
+export const DISPATCH_ORIGIN_MAX_ENTRIES = 16;
+
+export interface DispatchOrigin {
+  conversation_id: string;
+  scope_key: string;
+  owner_ppid: number | null;
+  at: number;
+}
+
+export function dispatchOriginPath(stateDir: string): string {
+  return path.join(stateDir, "dispatch_origin.json");
+}
+
+function readDispatchOriginEntries(
+  stateDirOrPath: string,
+): Record<string, DispatchOrigin> {
+  const target = stateDirOrPath.endsWith(".json")
+    ? stateDirOrPath
+    : dispatchOriginPath(stateDirOrPath);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(target, "utf8"));
+  } catch {
+    return {};
+  }
+  if (!isDict(raw)) return {};
+  const source = isDict(raw.by_scope) ? raw.by_scope : {};
+  const entries: Record<string, DispatchOrigin> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!isDict(value)) continue;
+    const conversationId = normalizeConversationId(value.conversation_id);
+    const scopeKey =
+      typeof value.scope_key === "string" && value.scope_key.trim()
+        ? value.scope_key.trim()
+        : key.trim();
+    const at = Number(value.at);
+    if (!conversationId || !scopeKey || !Number.isFinite(at) || at <= 0) continue;
+    entries[scopeKey] = {
+      conversation_id: conversationId,
+      scope_key: scopeKey,
+      owner_ppid: Number.isInteger(value.owner_ppid)
+        ? Number(value.owner_ppid)
+        : null,
+      at,
+    };
+  }
+  return entries;
+}
+
+function writeDispatchOriginEntries(
+  stateDir: string,
+  entries: Record<string, DispatchOrigin>,
+): void {
+  const target = dispatchOriginPath(stateDir);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(16)
+    .slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(
+      tmp,
+      `${JSON.stringify({ version: 1, by_scope: entries })}\n`,
+      { mode: 0o600 },
+    );
+    fs.renameSync(tmp, target);
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best effort
+    }
+  }
+}
+
+/**
+ * Record the conversation that is about to dispatch/resume.
+ *
+ * Read-modify-write and the unique-temp rename both run under the shared file
+ * lock: concurrent hooks from two windows must preserve each other's scope.
+ */
+export function recordDispatchOrigin(
+  stateDir: string,
+  options: {
+    conversationId?: string | null;
+    conversation_id?: string | null;
+    scopeKey?: string | null;
+    scope_key?: string | null;
+    ownerPpid?: number | null;
+    owner_ppid?: number | null;
+    at?: number;
+    now?: number;
+  },
+): DispatchOrigin | null {
+  const conversationId = normalizeConversationId(
+    options.conversationId ?? options.conversation_id,
+  );
+  if (!conversationId) return null;
+  const scopeKeyRaw = options.scopeKey ?? options.scope_key;
+  const scopeKey =
+    typeof scopeKeyRaw === "string" && scopeKeyRaw.trim()
+      ? scopeKeyRaw.trim()
+      : "";
+  if (!scopeKey) return null;
+  const nowRaw = options.at ?? options.now;
+  const at =
+    typeof nowRaw === "number" && Number.isFinite(nowRaw)
+      ? nowRaw
+      : Date.now() / 1000;
+  const ownerPpid = Number.isInteger(options.ownerPpid ?? options.owner_ppid)
+    ? Number(options.ownerPpid ?? options.owner_ppid)
+    : null;
+  const entry: DispatchOrigin = {
+    conversation_id: conversationId,
+    scope_key: scopeKey,
+    owner_ppid: ownerPpid,
+    at,
+  };
+  try {
+    withFileLock(dispatchOriginPath(stateDir), () => {
+      const entries = readDispatchOriginEntries(stateDir);
+      // Drop expired scopes, then enforce the bound before inserting this one.
+      for (const [key, value] of Object.entries(entries)) {
+        if (at - value.at > DISPATCH_ORIGIN_TTL_SEC) delete entries[key];
+      }
+      entries[scopeKey] = entry;
+      const capped = Object.entries(entries)
+        .sort((left, right) => right[1].at - left[1].at)
+        .slice(0, DISPATCH_ORIGIN_MAX_ENTRIES);
+      writeDispatchOriginEntries(stateDir, Object.fromEntries(capped));
+    });
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the freshest dispatch provenance for this exact window scope.
+ *
+ * A record from a different scope is never eligible, so Window A's hook can
+ * never steer Window B's dispatch. When the scope is unknown, `owner_ppid` is
+ * the only safe alias.
+ */
+export function readDispatchOrigin(
+  stateDir: string,
+  options: {
+    scopeKey?: string | null;
+    ownerPpid?: number | null;
+    now?: number;
+    ttlSec?: number;
+  } = {},
+): DispatchOrigin | null {
+  const now =
+    typeof options.now === "number" && Number.isFinite(options.now)
+      ? options.now
+      : Date.now() / 1000;
+  const ttl =
+    typeof options.ttlSec === "number" && Number.isFinite(options.ttlSec)
+      ? Math.max(0, options.ttlSec)
+      : DISPATCH_ORIGIN_TTL_SEC;
+  const scopeKey =
+    typeof options.scopeKey === "string" && options.scopeKey.trim()
+      ? options.scopeKey.trim()
+      : null;
+  const ownerPpid = Number.isInteger(options.ownerPpid)
+    ? Number(options.ownerPpid)
+    : null;
+  if (!scopeKey && ownerPpid === null) return null;
+  const entries = readDispatchOriginEntries(stateDir);
+  const candidates = Object.values(entries).filter((entry) => {
+    if (entry.at <= 0 || now - entry.at > ttl) return false;
+    if (scopeKey && entry.scope_key === scopeKey) return true;
+    // A scope-less record (or an unknown local scope) may only match the parent
+    // window pid, never a different scope's entry.
+    return (
+      !scopeKey &&
+      ownerPpid !== null &&
+      entry.owner_ppid !== null &&
+      entry.owner_ppid === ownerPpid
+    );
+  });
+  if (candidates.length === 0) return null;
+  return candidates.reduce((best, entry) => (entry.at > best.at ? entry : best));
 }
 
 /** Resolve + write in one call (used by the hook guard). */

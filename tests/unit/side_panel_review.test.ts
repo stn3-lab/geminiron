@@ -20,6 +20,8 @@ import {
   recordPanelOpenIntent,
 } from "../../src/shared/panel_session";
 import { writeConversationBinding } from "../../src/wake/conversation_binding";
+import { SIDE_SETTINGS_ICON } from "../../ui/src/sidePanelIcons";
+import { EN, ZH } from "../../ui/src/i18n";
 
 const CONV_A = "aaaaaaaa-1111-4111-8111-111111111111";
 const CONV_B = "bbbbbbbb-2222-4222-8222-222222222222";
@@ -157,10 +159,10 @@ test("side panel branding is GeminIron while compat identifiers stay intact", ()
     assert.doesNotMatch(String(tool.description ?? ""), /Agent Flow/);
   }
   const resourcesSource = fs.readFileSync("src/mcp/resources.ts", "utf8");
-  const stateSource = fs.readFileSync("ui/src/app/state.ts", "utf8");
+  const surfaceSource = fs.readFileSync("ui/src/app/normalize.ts", "utf8");
   const adapter = fs.readFileSync("ui/src/cockpit/sidePanelAdapter.ts", "utf8");
   assert.match(resourcesSource, /agent-flow-surface/);
-  assert.match(stateSource, /agent-flow-surface/);
+  assert.match(surfaceSource, /agent-flow-surface/);
   assert.match(adapter, /"agent_flow"/);
   for (const file of [
     "plugin.json",
@@ -175,45 +177,59 @@ test("side panel branding is GeminIron while compat identifiers stay intact", ()
   }
 });
 
-test("a host-opened panel follows the window but an explicit pin stays pinned", async () => {
-  const fixture = setup();
-  try {
-    writeTranscript(fixture, CONV_A, "Alpha planning session");
-    writeTranscript(fixture, CONV_B, "Beta planning session");
-    seedJob(fixture, "job-a", CONV_A);
-    seedJob(fixture, "job-b", CONV_B);
-    const srv = new MCPServer(fixture.manager, fixture.monitor);
+test("side panel uses the monochrome SVG settings icon and no Pin control", () => {
+  // The adjacent header gear is SVG and emoji-free.
+  assert.match(SIDE_SETTINGS_ICON, /^<svg class="side-gear-icon"/);
+  assert.match(SIDE_SETTINGS_ICON, /viewBox="0 0 24 24"/);
+  assert.match(SIDE_SETTINGS_ICON, /width="14" height="14"/);
+  assert.match(SIDE_SETTINGS_ICON, /stroke="currentColor"/);
+  assert.match(SIDE_SETTINGS_ICON, /stroke-width="1.8"/);
+  assert.match(SIDE_SETTINGS_ICON, /aria-hidden="true"/);
 
-    const openedA = await openPanel(
-      srv,
-      { project_root: fixture.project, scope: "session" },
-      { cascadeId: CONV_A },
+  const source = fs.readFileSync("ui/src/sidePanel.ts", "utf8");
+  assert.match(source, /\$\{SIDE_SETTINGS_ICON\}/, "the header renders the SVG gear");
+  assert.doesNotMatch(source, /📌|⚙/, "no header emoji may return to the chrome");
+  assert.doesNotMatch(source, /SIDE_PIN_ICON|data-side-pin|class="side-pin"/);
+  assert.doesNotMatch(source, /togglePinSession|onTogglePin|panelPinned/);
+
+  const icons = fs.readFileSync("ui/src/sidePanelIcons.ts", "utf8");
+  assert.doesNotMatch(icons, /SIDE_PIN_ICON|side-pin/);
+
+  const css = fs.readFileSync("ui/src/styles.css", "utf8");
+  assert.doesNotMatch(css, /\.side-pin/);
+  assert.doesNotMatch(css, /emoji/i);
+
+  // The user-facing unbound/picker copy we touched is emoji-free, and the
+  // removed Pin strings stay removed from both locales.
+  for (const dict of [ZH, EN]) {
+    for (const key of [
+      "unbound.title",
+      "unbound.body",
+      "unbound.listening",
+      "unbound.pick",
+    ]) {
+      assert.doesNotMatch(dict[key], /📌|📎|📍/, key);
+    }
+    assert.equal("session.pin" in dict, false);
+    assert.equal("session.unpin" in dict, false);
+  }
+});
+
+test("StatsView repaints immediately when the conversation or project is cleared", () => {
+  const source = fs.readFileSync("ui/src/statsView.ts", "utf8");
+  for (const [startMarker, endMarker] of [
+    ["setConversation(", "setProjectRoot("],
+    ["setProjectRoot(", "setApp("],
+  ] as const) {
+    const start = source.indexOf(startMarker);
+    const end = source.indexOf(endMarker, start);
+    assert.ok(start >= 0 && end > start, `StatsView.${startMarker} must exist`);
+    const body = source.slice(start, end);
+    assert.match(
+      body,
+      /this\.render\(\);\s*void this\.refresh\(\);/,
+      `${startMarker} must clear, repaint, then refresh asynchronously`,
     );
-    assert.equal(openedA.session.conversation_id, CONV_A);
-    assert.equal(openedA.session.source, "host");
-    assert.equal(openedA.session.pinned, false);
-    assert.ok(openedA.jobs.some((job: any) => job.job_id === "job-a"));
-
-    // The user switches chats in the same window: the next host open follows.
-    const openedB = await openPanel(
-      srv,
-      { project_root: fixture.project, scope: "session" },
-      { cascadeId: CONV_B },
-    );
-    assert.equal(openedB.session.conversation_id, CONV_B);
-    assert.equal(openedB.session.pinned, false);
-    assert.ok(openedB.jobs.some((job: any) => job.job_id === "job-b"));
-
-    const pinned = await openPanel(srv, {
-      project_root: fixture.project,
-      scope: "session",
-      conversation_id: CONV_A,
-    });
-    assert.equal(pinned.session.conversation_id, CONV_A);
-    assert.equal(pinned.session.source, "explicit");
-    assert.equal(pinned.session.pinned, true);
-  } finally {
-    cleanup(fixture.base);
   }
 });
 
@@ -307,165 +323,17 @@ test("panel_open_intent is scope-first, ppid only when scope is absent", () => {
   }
 });
 
-test("bare `+` open binds this window's scoped session, never another window's", async () => {
-  const fixture = setup({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" });
-  try {
-    writeTranscript(fixture, CONV_A, "Alpha planning session");
-    seedJob(fixture, "job-a", CONV_A);
-    writeConversationBinding(fixture.state, {
-      conversationId: CONV_A,
-      scopeKey: fixture.manager.lsScopeKey(),
-      lsPort: 6111,
-      projectRoot: fixture.project,
-    });
-    const own = await openPanel(
-      new MCPServer(fixture.manager, fixture.monitor),
-      {},
-    );
-    assert.equal(own.session.conversation_id, CONV_A);
-    assert.equal(own.session.source, "bound");
-    assert.equal(own.session.pinned, false);
-    assert.equal(own.session.unbound, false);
-    assert.ok(own.jobs.some((job: any) => job.job_id === "job-a"));
-
-    // Another window in the same project has its own manager/scope. It must
-    // stay unbound because the only scoped binding belongs to window one.
-    const otherManager = new JobManager(fixture.state, {
-      pluginRoot: fixture.plugins,
-      appDataDir: fixture.antigravity,
-      env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6222" },
-      now: () => Date.now() / 1000,
-      lsIdentity: { scopeKey: "ls:222:6222", pid: 222, httpPort: 6222 },
-    });
-    const otherMonitor = new ContextMonitor({
-      antigravityDir: fixture.antigravity,
-      pluginsDir: fixture.plugins,
-      stateDir: fixture.state,
-    });
-    const other = await openPanel(new MCPServer(otherManager, otherMonitor), {});
-    assert.equal(other.session.conversation_id, null);
-    assert.equal(other.session.unbound, true);
-    assert.deepEqual(other.jobs, []);
-  } finally {
-    cleanup(fixture.base);
-  }
-});
-
-test("a bare `+` open only binds to this window's post-open prompt", async () => {
-  const fixture = setup({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" });
-  try {
-    seedJob(fixture, "job-a", CONV_A);
-    seedJob(fixture, "job-b", CONV_B);
-    const srv = new MCPServer(fixture.manager, fixture.monitor);
-    const opened = await openPanel(srv, {});
-    assert.equal(opened.session.unbound, true);
-    const openedAt = opened.session.opened_at as number;
-
-    const refresh = async (): Promise<Record<string, any>> => {
-      const response = await srv.handleRequest({
-        jsonrpc: "2.0",
-        id: 9,
-        method: "tools/call",
-        params: {
-          name: "app_job_action",
-          arguments: {
-            action: "refresh",
-            surface: "side_panel",
-            scope: "session",
-            auto_follow: true,
-            unbound_since: openedAt,
-          },
-        },
-      });
-      return (response as any).result.structuredContent as Record<string, any>;
-    };
-
-    // A prompt in another window after A's open must not bind A.
-    recordPanelActiveSession(fixture.state, {
-      conversationId: CONV_B,
-      projectRoot: fixture.project,
-      source: "hook",
-      now: openedAt + 1,
-      scopeKey: "ls:222:6222",
-      ownerPpid: 222,
-    });
-    let poll = await refresh();
-    assert.equal(poll.session.unbound, true);
-    assert.equal(poll.session.conversation_id, null);
-    assert.deepEqual(poll.dashboard?.jobs ?? poll.jobs ?? [], []);
-
-    // A prompt in this window binds it in follow mode.
-    recordPanelActiveSession(fixture.state, {
-      conversationId: CONV_A,
-      projectRoot: fixture.project,
-      source: "hook",
-      now: openedAt + 2,
-      scopeKey: fixture.manager.lsScopeKey(),
-      ownerPpid: process.ppid,
-    });
-    poll = await refresh();
-    assert.equal(poll.session.unbound, false);
-    assert.equal(poll.session.conversation_id, CONV_A);
-    assert.equal(poll.session.pinned, false);
-    assert.deepEqual(
-      (poll.dashboard?.jobs ?? poll.jobs ?? []).map((job: any) => job.job_id),
-      ["job-a"],
-    );
-  } finally {
-    cleanup(fixture.base);
-  }
-});
-
-test("unbound poll without project_root binds on scope even with a different ppid", async () => {
-  const fixture = setup({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" });
-  try {
-    seedJob(fixture, "job-a", CONV_A);
-    const srv = new MCPServer(fixture.manager, fixture.monitor);
-    const opened = await openPanel(srv, {});
-    const openedAt = opened.session.opened_at as number;
-    recordPanelActiveSession(fixture.state, {
-      conversationId: CONV_A,
-      projectRoot: fixture.project,
-      source: "hook",
-      now: openedAt + 1,
-      scopeKey: fixture.manager.lsScopeKey(),
-      ownerPpid: 999,
-    });
-    const response = await srv.handleRequest({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "tools/call",
-      params: {
-        name: "app_job_action",
-        arguments: {
-          action: "refresh",
-          surface: "side_panel",
-          scope: "session",
-          auto_follow: true,
-          unbound_since: openedAt,
-        },
-      },
-    });
-    const poll = (response as any).result.structuredContent as Record<string, any>;
-    assert.equal(poll.session.unbound, false);
-    assert.equal(poll.session.conversation_id, CONV_A);
-  } finally {
-    cleanup(fixture.base);
-  }
-});
-
 test("unbound poll without project_root rejects a different scope sharing ppid", async () => {
   const fixture = setup({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" });
   try {
     seedJob(fixture, "job-b", CONV_B);
     const srv = new MCPServer(fixture.manager, fixture.monitor);
-    const opened = await openPanel(srv, {});
-    const openedAt = opened.session.opened_at as number;
+    await openPanel(srv, {});
     recordPanelActiveSession(fixture.state, {
       conversationId: CONV_B,
       projectRoot: fixture.project,
       source: "hook",
-      now: openedAt + 1,
+      now: Date.now() / 1000 + 1,
       scopeKey: "ls:999:6999",
       ownerPpid: process.ppid,
     });
@@ -479,8 +347,6 @@ test("unbound poll without project_root rejects a different scope sharing ppid",
           action: "refresh",
           surface: "side_panel",
           scope: "session",
-          auto_follow: true,
-          unbound_since: openedAt,
         },
       },
     });

@@ -1,5 +1,8 @@
 /**
- * Dashboard transport: tool requests, commit, 2.5s polling.
+ * Dashboard transport: tool requests, commit, and running-job polling.
+ *
+ * An unbound side panel is polled by `session.ts` so it can bind from
+ * `panel_open.seq` even when this window has zero running jobs.
  */
 
 import { deriveIdleState } from "./normalize";
@@ -7,10 +10,30 @@ import { collectJobCandidates, deriveProjects, normalizeDashboard } from "./norm
 import { ALL_BATCHES, POLL_MS, app, asArray, asNumber, asRecord, asString, describeError, first, parseToolResult, requestFullRender, requestRefresh, toolResultMessage } from "./shell";
 import type { AppSurface, DashboardToolName } from "./shell";
 import { applyActiveProject, mergeProjects, scopedBatches, setNotice, state, visibleJobs } from "./state";
-import { canPollUnboundAutoBind, conversationRequestId, shouldDiscardUnboundResponse } from "../cockpit/sessionState";
+import { conversationRequestId } from "../cockpit/sessionState";
+import { followPanelOpen, readPanelOpen } from "./panelBinding";
+import {
+  commitDashboardSurface,
+  fallbackDashboardTool,
+  preferredDashboardTool,
+} from "./surfacePolicy";
 import { t } from "../i18n";
 import { statusKind } from "../labels";
 import type { Json } from "../model";
+
+let panelOpenRebindHandler: (() => void) | null = null;
+
+/**
+ * Register the session-layer refresh that must run when a dashboard payload
+ * carries a newer `panel_open.seq`.
+ *
+ * `session.ts` owns the cockpit/telemetry timers, so transport cannot import it
+ * directly (session already imports this module). The hook keeps the rebind
+ * synchronous from the payload's point of view without a circular import.
+ */
+export function setPanelOpenRebindHandler(handler: (() => void) | null): void {
+  panelOpenRebindHandler = handler;
+}
 
 export function dashboardSignature(value: unknown): string {
   const data = asRecord(value);
@@ -93,22 +116,38 @@ export function dashboardSignature(value: unknown): string {
   }
 }
 
-export function commitDashboard(value: unknown, fromHost = false): void {
-  // Keep the manual (`+`) panel unbound while the tab is hidden: a dashboard
-  // poll from another session's activity must not bind it.
-  if (
-    state.unboundSince !== null &&
-    shouldDiscardUnboundResponse(document.hidden, state.unboundSince)
-  ) {
+export function commitDashboard(
+  value: unknown,
+  fromHost = false,
+  generation?: number,
+): void {
+  // A poll captured before a focus mutation must never paint or re-arm the
+  // manual panel after the newer selection has already committed.
+  if (generation !== undefined && generation !== state.sessionGeneration) return;
+  // This window's main session may have opened the panel after this dashboard
+  // request started. Bind first; the next poll will paint that exact session.
+  const panelOpen = readPanelOpen(panelOpenIn(value));
+  if (followPanelOpen(panelOpen)) {
+    // This payload belongs to the previous session. Discard it and refresh the
+    // exact new binding from the session layer, which also restores the idle
+    // cockpit cadence immediately. The dashboard fallback keeps transport
+    // usable in isolation (unit tests, non-boot callers).
+    requestRefresh();
+    if (panelOpenRebindHandler) panelOpenRebindHandler();
+    else void fetchDashboard({ manual: true, force: true });
     return;
   }
   const signature = dashboardSignature(value);
   const dashboard = normalizeDashboard(value);
-  const changed = state.dashboard === null || signature !== state.lastDashboardSignature;
-  const surface =
-    dashboard.surface && dashboard.surface !== state.surface
-      ? (dashboard.surface as AppSurface)
-      : null;
+  const changed =
+    state.dashboard === null || signature !== state.lastDashboardSignature;
+  // Never accept an `inline` surface from a side-panel refresh: that is the
+  // legacy graph-only card and would destroy the mounted Cockpit.
+  const nextSurface = commitDashboardSurface(
+    state.surface,
+    dashboard.surface as AppSurface | null,
+  );
+  const surface = nextSurface !== state.surface ? nextSurface : null;
   if (surface) {
     state.surface = surface;
     document.body.dataset.surface = surface;
@@ -116,7 +155,9 @@ export function commitDashboard(value: unknown, fromHost = false): void {
   state.dashboard = dashboard;
   state.lastDashboardSignature = signature;
   if (dashboard.activeProject.projectRoot && (!state.projectPinned || fromHost)) {
-    applyActiveProject(dashboard.activeProject);
+    applyActiveProject(dashboard.activeProject, {
+      preserveConversation: state.activeConversationId !== "",
+    });
   }
   mergeProjects([...dashboard.projects, ...deriveProjects(dashboard.jobs)]);
 
@@ -157,6 +198,9 @@ export function commitDashboard(value: unknown, fromHost = false): void {
 }
 
 export async function requestDashboard(tool: DashboardToolName): Promise<{ ok: boolean; payload: unknown; message: string }> {
+  // Defence in depth: no caller in side-panel mode may reach the inline
+  // `open_dashboard` entrypoint, even by passing it explicitly.
+  const effectiveTool = preferredDashboardTool(tool, state.surface);
   try {
     const args: Json = { limit: 80 };
     // The side panel is a conversation view: never send batch/project hints,
@@ -164,29 +208,18 @@ export async function requestDashboard(tool: DashboardToolName): Promise<{ ok: b
     // batch (and a different scorecard) once the 2.5s poll fires.
       if (state.surface === "side_panel") {
         args.scope = "session";
-        const pin = conversationRequestId(state.pinnedConversationId);
-        if (pin) {
+        const active = conversationRequestId(state.activeConversationId);
+        if (active) {
           if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
-          args.conversation_id = pin;
-        } else if (state.unboundSince !== null || state.unboundPending) {
-          // A manual `+` panel waits for its owner. Mirror the cockpit poll so
-          // the dashboard refresh can never resolve (and leak) whichever
-          // session the tracker/cron happens to prefer before this pane binds.
-          if (state.unboundSince === null) {
-            state.unboundSince = Date.now() / 1000;
-          }
-          args.unbound_since = state.unboundSince;
-          args.auto_follow = true;
-        } else {
-          // Auto-follow: never resend the previous session's project_root.
-          args.auto_follow = true;
+          args.conversation_id = active;
         }
+        // Unbound: no conversation id, so the backend never guesses one.
       } else {
         if (state.batchScope === "all") args.batch_id = ALL_BATCHES;
         else if (state.activeBatchId) args.batch_id = state.activeBatchId;
         if (state.activeProject.projectRoot) args.project_root = state.activeProject.projectRoot;
       }
-    if (tool === "app_job_action_refresh") {
+    if (effectiveTool === "app_job_action_refresh") {
       args.action = "refresh";
       args.surface = state.surface;
       if (state.selectedJobId) {
@@ -197,16 +230,24 @@ export async function requestDashboard(tool: DashboardToolName): Promise<{ ok: b
       if (result.isError) return { ok: false, payload: null, message: toolResultMessage(result) };
       return { ok: true, payload: parseToolResult(result), message: "" };
     }
-    if (tool === "open_dashboard" && state.selectedJobId) args.job_id = state.selectedJobId;
-    if (tool === "app_get_dashboard_state" && state.selectedJobId) {
+    if (effectiveTool === "open_dashboard" && state.selectedJobId) args.job_id = state.selectedJobId;
+    if (effectiveTool === "app_get_dashboard_state" && state.selectedJobId) {
       args.selected_job_id = state.selectedJobId;
     }
-    const result = await app.callServerTool({ name: tool, arguments: args });
+    const result = await app.callServerTool({ name: effectiveTool, arguments: args });
     if (result.isError) return { ok: false, payload: null, message: toolResultMessage(result) };
     return { ok: true, payload: parseToolResult(result), message: "" };
   } catch (error) {
     return { ok: false, payload: null, message: describeError(error) };
   }
+}
+
+/** Read the panel-open block from a dashboard/open payload, tolerating wrappers. */
+function panelOpenIn(value: unknown): unknown {
+  const data = asRecord(value);
+  const nested = asRecord(first(data.dashboard, data.state, data.data));
+  const source = Object.keys(nested).length ? { ...data, ...nested } : data;
+  return first(source.panel_open, source.panelOpen, data.panel_open, data.panelOpen);
 }
 
 export async function fetchDashboard(options: { manual?: boolean; force?: boolean } = {}): Promise<void> {
@@ -233,23 +274,27 @@ export async function fetchDashboard(options: { manual?: boolean; force?: boolea
     reqSeq !== state.dashboardSeq || reqGeneration !== state.sessionGeneration;
   state.polling = true;
   try {
-    const primary = await requestDashboard(state.pollTool);
+    const primaryTool = preferredDashboardTool(state.pollTool, state.surface);
+    const primary = await requestDashboard(primaryTool);
     if (stale()) return;
     if (primary.ok && looksLikeDashboard(primary.payload)) {
+      if (primaryTool !== state.pollTool) state.pollTool = primaryTool;
       state.toolError = "";
-      commitDashboard(primary.payload);
+      commitDashboard(primary.payload, false, reqGeneration);
       return;
     }
-    const fallbackTool: DashboardToolName =
-      state.pollTool === "open_dashboard" ? "app_get_dashboard_state" : "open_dashboard";
+    const fallbackTool = fallbackDashboardTool(primaryTool, state.surface);
     const fallback = await requestDashboard(fallbackTool);
     if (stale()) return;
     if (fallback.ok && looksLikeDashboard(fallback.payload)) {
       state.pollTool = fallbackTool;
       state.toolError = "";
-      commitDashboard(fallback.payload);
+      commitDashboard(fallback.payload, false, reqGeneration);
       return;
     }
+    // A side-panel failure must leave the mounted Cockpit in place. Keep the
+    // safe poll tool (never `open_dashboard`) and let the next tick retry.
+    if (state.surface !== "side_panel") state.pollTool = primaryTool;
     if (manual) setNotice(t("main.schedulerUnavailable"), "danger");
   } finally {
     state.polling = false;
@@ -263,24 +308,17 @@ export async function fetchDashboard(options: { manual?: boolean; force?: boolea
 
 export function schedulePolling(): void {
   if (state.pollTimer) window.clearInterval(state.pollTimer);
+  // Terminal/idle batches have no dashboard work to poll; the unbound side
+  // panel keeps its own fast cockpit cadence in `session.ts`.
   const shouldPoll =
     state.autoRefresh && visibleJobs().some((job) => statusKind(job.status) === "running");
   state.pollTimer = shouldPoll ? window.setInterval(() => void pollTick(), POLL_MS) : undefined;
-}
-
-export function unboundAutoBindAllowed(): boolean {
-  if (!canPollUnboundAutoBind(document.hidden)) return false;
-  return true;
 }
 
 /** Poll only while the focused batch still has work; terminal batches stop the timer. */
 export async function pollTick(): Promise<void> {
   if (!state.autoRefresh || visibleJobs().every((job) => statusKind(job.status) !== "running")) {
     schedulePolling();
-    return;
-  }
-  // A manual panel waiting to bind must not poll auto-bind while hidden.
-  if (state.surface === "side_panel" && state.unboundSince !== null && !unboundAutoBindAllowed()) {
     return;
   }
   await fetchDashboard();

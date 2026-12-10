@@ -48,7 +48,6 @@ import {
   applySessionResponse,
   conversationRequestId,
   hostConversationIdFromContext,
-  selectedConversationPin,
   shouldHydrateCachedSession,
 } from "./sessionState";
 

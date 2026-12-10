@@ -156,4 +156,10 @@ export const DISPATCH_PROPERTIES = {
     type: "string",
     description: "Why this executor/role was chosen for the task.",
   },
+  conversation_id: {
+    type: "string",
+    description:
+      "The calling conversation's own id (from <user_information>). Pass it on every " +
+      "dispatch so job provenance is exact even with parallel chats or long idle sessions.",
+  },
 };

@@ -31,9 +31,9 @@ change the default. Explicit `executor: "claude"` / `"codex"` requests still wor
 review is strongest when the reviewer runs on a different engine (for example a `dsh` implementer
 reviewed by `codex`).
 
-Every dispatch carries a human-readable `task_title` in the user's language plus `batch_id`, `phase`,
-`depends_on`, and `assignment_reason`. AGY calls
-`open_side_panel(project_root="<current workspace root>", batch_id=...)` so the user can follow live
+Every dispatch carries `conversation_id` (AGY's own id from `<user_information>`), a human-readable
+`task_title` in the user's language plus `batch_id`, `phase`, `depends_on`, and `assignment_reason`. AGY calls
+`open_side_panel(conversation_id="<current conversation>", project_root="<current workspace root>", batch_id=...)` so the user can follow live
 progress in the always-visible **Agent Flow** side panel, scoped to the current project. Pass
 `project_root="__all__"` only for an explicit cross-project view.
 
@@ -141,11 +141,10 @@ historical cost/usage for `5h`, `since_reset`, `today`, `7d`, and `all`.
 `update_settings` with optional `conversation_id` and `window`); it is never exposed as a second `+`
 menu entry.
 
-Call `open_side_panel(project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow**
-to the current project and isolate it. Omitting `project_root` on an owned open keeps the last active
-project (`active_context.json`); an ownerless launch (no explicit id, host `_meta`, or fresh open
-intent) is an honest **unbound** panel that waits for the user to pick a session instead of borrowing
-another conversation's jobs. Use `project_root="__all__"` for the cross-project view:
+Call `open_side_panel(conversation_id="<current conversation>", project_root="<current workspace root>", batch_id=...)` to switch **Agent Flow**
+to the current project and isolate it. An ownerless launch (no explicit id, host `_meta`, or fresh open
+intent) is an honest **unbound** panel that waits for the user to pick a session or for this window's
+main session to trigger the panel, instead of borrowing another conversation's jobs. Use `project_root="__all__"` for the cross-project view:
 
 ```json
 {"project_root": "/path/to/current/project", "batch_id": "auth-refactor", "job_id": "codex-101010-abcdef", "limit": 40}

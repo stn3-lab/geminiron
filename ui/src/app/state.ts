@@ -18,13 +18,6 @@ import { buildFlowGraph } from "../flow";
 import { statusKind } from "../labels";
 import { SidePanel } from "../sidePanel";
 
-export function state_surface_is_side_panel(): boolean {
-  const meta = document
-    .querySelector('meta[name="agent-flow-surface"]')
-    ?.getAttribute("content");
-  return (meta ?? "").trim().toLowerCase() === "side_panel";
-}
-
 export const state = {
   dashboard: null as DashboardState | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
@@ -41,26 +34,26 @@ export const state = {
   batchPinned: false,
   projectPinned: false,
   selectedJobId: "",
-  /** Explicit/host/user selection. Empty means "auto-follow the live session". */
-  pinnedConversationId: "",
+  /**
+   * Conversation this panel is showing. Empty means the manual `+` panel is
+   * unbound and is waiting for a session in this window to open it.
+   */
+  activeConversationId: "",
+  /** Newest `open_side_panel` sequence applied from this window's backend. */
+  seenPanelOpenSeq: 0,
+  /** Newest panel-open record observed, used to retire stale triggers. */
+  latestPanelOpen: null as { conversationId: string; projectRoot: string; seq: number } | null,
   /** Monotonic user/host selection generation used to discard stale fetches. */
   sessionGeneration: 0,
+  /**
+   * Selection generation captured when `ontoolinput` fired. A late tool result
+   * must not overwrite a newer manual selection.
+   */
+  pendingOpenGeneration: null as number | null,
   /** Project root that belongs to the current selection (not the live display). */
   sessionProjectRoot: "",
-  /** Last conversation the backend actually resolved; never sent back as a pin. */
+  /** Last conversation the backend actually resolved. */
   displayedConversationId: "",
-  /**
-   * Epoch seconds when this aux pane was first told it is unbound (a manual `+`
-   * open with no owner). Polls then carry `unbound_since` until a live session
-   * binds or the user picks one.
-   */
-  unboundSince: null as number | null,
-  /**
-   * A manual `+` open is unbound until its first `open_side_panel` result says
-   * otherwise. The very first paint must not auto-follow another session, or
-   * the aux pane flashes Conversation B before its owner binds.
-   */
-  unboundPending: state_surface_is_side_panel(),
   autoRefresh: true,
   polling: false,
   pendingDashboardOptions: null as { manual: boolean; force: boolean } | null,
@@ -184,14 +177,18 @@ export function mergeProjects(projects: readonly ProjectInfo[]): void {
 }
 
 /** Switch project scope and drop telemetry that belongs to the previous conversation. */
-export function applyActiveProject(next: ActiveProject): void {
+export function applyActiveProject(
+  next: ActiveProject,
+  options: { preserveConversation?: boolean } = {},
+): void {
   const previousRoot = state.activeProject.projectRoot;
   const changed = next.projectRoot !== previousRoot;
   state.activeProject = next;
   // The first dashboard read only fills in the previously unknown project; it
-  // must not discard a host/tool pin that arrived before it.
-  if (changed && previousRoot) {
-    state.pinnedConversationId = "";
+  // must not discard a session binding that arrived before it. An exact session
+  // binding survives a project switch: the conversation owns its project.
+  if (changed && previousRoot && options.preserveConversation !== true) {
+    state.activeConversationId = "";
     state.sessionProjectRoot = "";
     state.sessionGeneration += 1;
     state.displayedConversationId = "";

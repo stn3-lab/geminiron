@@ -5,11 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import * as telemetry from "../telemetry/telemetry";
-import {
-  readPanelActiveSessions,
-  selectPanelActiveSession,
-  userPromptPanelSessions,
-} from "../shared/panel_session";
+import { UNBOUND_CONVERSATION_SENTINEL } from "../shared/panel_session";
 import {
   ALL_BATCHES,
   ALL_PROJECTS_NAME,
@@ -51,147 +47,6 @@ function projectActivityStamp(metas: Dict[]): number {
   }
   return stamps.length ? Math.max(...stamps) : 0.0;
 }
-
-// ---------------------------------------------------------------------------
-// Session auto-follow
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the side panel's auto-follow conversation without ever using the
- * wake-routing binding as the first choice.
- *
- * Order: panel-active tracker for the target project, then the freshest job
- * dispatched from that project, and only then the wake binding as the
- * lowest-priority fallback. `active_conversation.json` stays the
- * exclusive wake-routing source; this helper only reads it.
- */
-export function resolveAutoFollowConversation(
-  host: JobManagerHost,
-  projectRoot: string | null = null,
-): string | null {
-  const panel = selectPanelActiveSession(
-    readPanelActiveSessions(host.stateDir),
-    projectRoot,
-  );
-  const binding = host.boundConversationBinding();
-  if (panel && (!binding || panel.updated_at >= binding.updatedAt)) {
-    return panel.conversation_id;
-  }
-  // Project-scoped fallback: the freshest conversation that dispatched a job
-  // into this project. This is what a context-monitor scan would surface for
-  // a project with no hook tracker yet.
-  const target =
-    projectRoot && projectRoot !== ALL_PROJECTS_ROOT
-      ? coerceProjectRoot(projectRoot)
-      : null;
-  if (target) {
-    let bestId: string | null = null;
-    let bestAt = Number.NEGATIVE_INFINITY;
-    for (const meta of host.loadAllMetas()) {
-      if (coerceProjectRoot(meta.project_root) !== target) continue;
-      const id =
-        typeof meta.origin_conversation_id === "string"
-          ? meta.origin_conversation_id.trim()
-          : "";
-      if (!id) continue;
-      const created = Number(meta.created_at ?? meta.updated_at ?? 0);
-      if (Number.isFinite(created) && created > bestAt) {
-        bestAt = created;
-        bestId = id;
-      }
-    }
-    if (bestId && (!binding || bestAt >= binding.updatedAt)) return bestId;
-  }
-  return binding?.conversationId ?? panel?.conversation_id ?? null;
-}
-
-/**
- * Cross-project auto-follow without a context-monitor scan.
- *
- * The side panel's hook tracker and recent job origins compete globally on
- * timestamp, so a newer Project B session cannot be trapped by the Project A
- * root the panel displayed on its previous poll.
- */
-export function resolveGlobalAutoFollowTarget(
-  host: JobManagerHost,
-  fallbackProjectRoot: string | null,
-): {
-  conversationId: string | null;
-  projectRoot: string | null;
-  projectName: string | null;
-  source: "hook_active" | "monitor" | "bound";
-  updatedAt: number;
-} {
-  // Only genuine human-prompt entries may influence auto-follow; background
-  // wake-ups and tool calls are ignored here.
-  const panel = userPromptPanelSessions(readPanelActiveSessions(host.stateDir))[0] ?? null;
-  let jobCandidate: {
-    conversationId: string;
-    projectRoot: string | null;
-    projectName: string | null;
-    updatedAt: number;
-  } | null = null;
-  for (const meta of host.loadAllMetas()) {
-    const conversationId =
-      typeof meta.origin_conversation_id === "string"
-        ? meta.origin_conversation_id.trim()
-        : "";
-    if (!conversationId) continue;
-    const updatedAt = Number(meta.finished_at ?? meta.updated_at ?? meta.created_at ?? 0);
-    if (jobCandidate && updatedAt <= jobCandidate.updatedAt) continue;
-    jobCandidate = {
-      conversationId,
-      projectRoot: typeof meta.project_root === "string" ? meta.project_root : null,
-      projectName: typeof meta.project_name === "string" ? meta.project_name : null,
-      updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
-    };
-  }
-  const binding = host.boundConversationBinding();
-  let conversationId: string | null = null;
-  let projectRoot: string | null = null;
-  let projectName: string | null = null;
-  let source: "hook_active" | "monitor" | "bound" = "monitor";
-  let updatedAt = 0;
-  if (panel && (!jobCandidate || panel.updated_at >= jobCandidate.updatedAt)) {
-    conversationId = panel.conversation_id;
-    projectRoot = panel.project_root;
-    updatedAt = panel.updated_at;
-    source = "hook_active";
-  } else if (jobCandidate) {
-    conversationId = jobCandidate.conversationId;
-    projectRoot = jobCandidate.projectRoot;
-    projectName = jobCandidate.projectName;
-    updatedAt = jobCandidate.updatedAt;
-    source = "monitor";
-  }
-  // The wake-routing binding never overrides genuine human prompt activity.
-  if (!panel && binding && (!conversationId || binding.updatedAt > updatedAt)) {
-    conversationId = binding.conversationId;
-    projectRoot = null;
-    projectName = null;
-    updatedAt = binding.updatedAt;
-    source = "bound";
-  }
-  if (conversationId && !projectRoot) {
-    for (const meta of host.loadAllMetas()) {
-      if (meta.origin_conversation_id !== conversationId) continue;
-      if (typeof meta.project_root !== "string" || !meta.project_root) continue;
-      projectRoot = meta.project_root;
-      projectName = typeof meta.project_name === "string" ? meta.project_name : null;
-      break;
-    }
-  }
-  const fallback = normalizeProjectRoot(fallbackProjectRoot);
-  const root = projectRoot ?? (fallback === ALL_PROJECTS_ROOT ? null : fallback);
-  return {
-    conversationId,
-    projectRoot: root,
-    projectName: projectName ?? (root ? path.basename(root) || null : null),
-    source,
-    updatedAt,
-  };
-}
-
 
 export function dashboardBatches(jobs: Dict[]): Dict[] {
   const grouped = new Map<string, Dict[]>();
@@ -426,11 +281,8 @@ export function getDashboardState(
 
   const selectedJobIdOpt = optionsObj.selectedJobId ?? optionsObj.selected_job_id ?? null;
   const batchIdOpt = optionsObj.batchId ?? optionsObj.batch_id ?? null;
-  const autoFollow =
-    optionsObj.autoFollow === true || optionsObj.auto_follow === true;
   let projectRootOpt = optionsObj.projectRoot ?? optionsObj.project_root ?? null;
-  const requestedScope =
-    autoFollow || optionsObj.scope === "session" ? "session" : "project";
+  const requestedScope = optionsObj.scope === "session" ? "session" : "project";
   let conversationId =
     optionsObj.conversationId ?? optionsObj.conversation_id ?? null;
   if (typeof conversationId === "string") {
@@ -439,18 +291,6 @@ export function getDashboardState(
     conversationId = null;
   }
   const baseMetasAll = host.loadAllMetas();
-  if (!conversationId && autoFollow) {
-    // Cross-project auto-follow: the globally freshest tracker/job session
-    // wins, and its own project replaces the displayed root.
-    const target = resolveGlobalAutoFollowTarget(host, projectRootOpt);
-    conversationId = target.conversationId;
-    if (target.projectRoot) projectRootOpt = target.projectRoot;
-  } else if (!conversationId && requestedScope === "session") {
-    // UI auto-follow (scope=session without an explicit/host id) resolves the
-    // live panel session, not the wake-routing binding by default. A stale
-    // binding must never hide a fresher 0-message conversation.
-    conversationId = host.resolveAutoFollowConversation(projectRootOpt);
-  }
   // An explicit `scope: "session"` is absolute: project/batch hints must
   // never silently narrow it back to a single batch. Only a project scope
   // (the default) filters by projectRoot/batchId.
@@ -464,11 +304,34 @@ export function getDashboardState(
   const [resolvedRoot, resolvedName] = resolveDashboardProject(host, projectRootOpt, baseMetasAll);
   const activeProject = { project_root: resolvedRoot, project_name: resolvedName };
   if (sessionScoped) {
-    baseMetas = baseMetasAll.filter(
-      (meta) =>
+    const windowLsPid = host.windowScope().lsPid;
+    const unboundScope = conversationId === UNBOUND_CONVERSATION_SENTINEL;
+    baseMetas = baseMetasAll.filter((meta) => {
+      if (
         typeof meta.origin_conversation_id === "string" &&
-        meta.origin_conversation_id === conversationId,
-    );
+        meta.origin_conversation_id === conversationId
+      ) {
+        return true;
+      }
+      // Defensive net: a running job launched before provenance was recorded
+      // still belongs to this window when its LS pid and project match.
+      if (
+        !unboundScope &&
+        (meta.origin_conversation_id === null ||
+          meta.origin_conversation_id === undefined)
+      ) {
+        const originLs = meta.origin_ls;
+        const jobPid =
+          originLs && typeof originLs === "object" ? originLs.pid : null;
+        return (
+          String(meta.status ?? "").toLowerCase() === "running" &&
+          windowLsPid !== null &&
+          jobPid === windowLsPid &&
+          coerceProjectRoot(meta.project_root) === resolvedRoot
+        );
+      }
+      return false;
+    });
   } else if (resolvedRoot !== null && resolvedRoot !== ALL_PROJECTS_ROOT) {
     baseMetas = baseMetas.filter(
       (meta) => coerceProjectRoot(meta.project_root) === resolvedRoot,

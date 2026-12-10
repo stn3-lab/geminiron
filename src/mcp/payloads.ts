@@ -35,11 +35,27 @@ export interface ToolCallContext {
   explicitConversationId: string | null;
   hostConversationId: string | null;
   requestedConversationId: string | null;
-  autoFollow: boolean;
 }
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Wire-shape this process's in-memory panel-open record. */
+export function panelOpenWire(
+  open: {
+    conversationId: string;
+    projectRoot: string | null;
+    seq: number;
+  } | null,
+): { conversation_id: string; project_root: string | null; seq: number } | null {
+  return open
+    ? {
+        conversation_id: open.conversationId,
+        project_root: open.projectRoot,
+        seq: open.seq,
+      }
+    : null;
 }
 
 const HOST_CONVERSATION_KEYS = [
@@ -123,9 +139,7 @@ export function hasPanelOpenArguments(args: Dict): boolean {
     const value = args[key];
     if (typeof value === "string" && value.trim()) return true;
   }
-  // An explicit `auto_follow` request is a real instruction, not a bare `+`
-  // open: the user deliberately asked to follow the live session.
-  return args.auto_follow === true || args.autoFollow === true;
+  return false;
 }
 
 /**
@@ -148,37 +162,82 @@ export function resolveOpenPanelOwner(
   conversationId: string | null;
   source: "explicit" | "host" | "bound" | "none";
 } {
-  if (explicit) return { conversationId: explicit, source: "explicit" };
-  if (host) return { conversationId: host, source: "host" };
-  // This window's own strict binding is a safe fallback for a bare `+` open
-  // (and for model-initiated opens whose PreToolUse intent was missed). A
-  // The global binding is deliberately not used: another window's session must
-  // never bind this pane.
+  // Consume this conversation's hook intent immediately. Otherwise a bare `{}`
+  // open within the 15s TTL could still claim the prior intent and bind a panel
+  // the user just opened manually. Both explicit and host `_meta` opens count.
+  const consumeIntentFor = (conversationId: string): void => {
+    freshPanelOpenIntent(manager.stateDir, {
+      now: manager.now(),
+      conversationId,
+      consume: true,
+    });
+  };
+  if (explicit) {
+    consumeIntentFor(explicit);
+    return { conversationId: explicit, source: "explicit" };
+  }
+  // Host `_meta` is trusted only when its presence lock (when available) proves
+  // this window owns the conversation.
+  if (host && manager.conversationOwnedByThisWindow(host)) {
+    consumeIntentFor(host);
+    return { conversationId: host, source: "host" };
+  }
+  const windowScope = manager.windowScope();
   const own = manager.boundConversationBinding();
-  const ownScoped =
-    own?.scoped === true ? own.conversationId : null;
-  const wantsAutoFollow =
-    args.auto_follow === true || args.autoFollow === true;
-  if (wantsAutoFollow) {
-    return { conversationId: null, source: "none" };
-  }
-  if (!hasPanelOpenArguments(args)) {
-    return ownScoped
-      ? { conversationId: ownScoped, source: "bound" }
-      : { conversationId: null, source: "none" };
-  }
+  const ownScoped = own?.scoped === true ? own.conversationId : null;
+  // A fresh PreToolUse intent is the only reliable owner for an aux-pane call
+  // that carries no explicit/meta id. The hook saw the exact conversation and
+  // the intent carries the emitting window's scope, so Window A's intent can
+  // never be consumed by Window B.
   const intent = freshPanelOpenIntent(manager.stateDir, {
     now: manager.now(),
     projectRoot: args.project_root ?? args.projectRoot ?? args.cwd ?? null,
     batchId: args.batch_id ?? args.batchId ?? null,
-    scopeKey: manager.lsScopeKey(
-      args.project_root || args.projectRoot || args.cwd,
-    ),
+    // A genuinely scopeless server must not use the `ls:unknown` sentinel as
+    // an authoritative filter: its own hook intent carries the real scope and
+    // the parent-pid alias still proves it belongs to this window.
+    scopeKey: windowScope.known ? windowScope.scopeKey : null,
     ownerPpid: process.ppid,
+    consume: true,
   });
-  if (intent) return { conversationId: intent.conversation_id, source: "host" };
-  if (ownScoped) return { conversationId: ownScoped, source: "bound" };
+  if (intent) {
+    return { conversationId: intent.conversation_id, source: "host" };
+  }
+  // A bare `+`-menu open (`{}`) deliberately resolves nothing: it becomes an
+  // honest `unbound` panel instead of reopening whatever chat last owned this
+  // window or another window's session.
+  if (!hasPanelOpenArguments(args)) {
+    return { conversationId: null, source: "none" };
+  }
+  // This window's own strict binding remains a safe fallback for a
+  // model-initiated open that carries real arguments but missed its hook
+  // intent. The global binding is deliberately not used.
+  if (ownScoped) {
+    return { conversationId: ownScoped, source: "bound" };
+  }
   return { conversationId: null, source: "none" };
+}
+
+/**
+ * Requested conversation that this window may trust.
+ *
+ * Explicit tool arguments are authoritative (a user may deliberately pin any
+ * conversation). A host `_meta` id is dropped when its presence lock proves a
+ * different live LS owns it, so another window's metadata cannot retarget this
+ * window's polls.
+ */
+export function trustedRequestedConversationId(
+  manager: JobManager,
+  context: ToolCallContext,
+): string | null {
+  if (context.explicitConversationId) return context.explicitConversationId;
+  if (
+    context.hostConversationId &&
+    !manager.conversationOwnedByThisWindow(context.hostConversationId)
+  ) {
+    return null;
+  }
+  return context.requestedConversationId;
 }
 
 /**
@@ -187,10 +246,9 @@ export function resolveOpenPanelOwner(
  * This deliberately does NOT write `panel_active_session.json`: that file is
  * the *human prompt* signal used to auto-bind a manually opened (`+`) panel.
  * A tool call (even one carrying an explicit `conversation_id`) is not a human
- * prompt, and recording it here let Session B's `open_side_panel` hijack
- * Session A's `unbound` / `auto_follow` panel. An explicit id simply pins the
- * panel that called the tool; `panel_open_intent.json` covers model-initiated
- * opens that carry no `_meta.cascadeId`.
+ * prompt, and recording it here let one session's `open_side_panel` hijack
+ * another panel. An explicit id is a process-memory `panel_open` binding;
+ * `panel_open_intent.json` covers opens that carry no `_meta.cascadeId`.
  */
 export function resolvePanelSession(
   args: Dict,
@@ -209,15 +267,22 @@ export function dashboardPayload(
     jobId?: string | null;
     scope?: "session" | "project" | null;
     conversationId?: string | null;
-    /** How `conversationId` was chosen; echoed so the UI knows not to re-pin. */
+    /** How `conversationId` was chosen; echoed so the UI knows the source. */
     conversationSource?: "explicit" | "host" | "bound" | "none";
     /** Context monitor used to resolve the real title/recent sessions. */
     monitor?: ContextMonitor | null;
-    autoFollow?: boolean;
     /** A manual `+` open with no owner yet: paint "waiting to bind". */
     unbound?: boolean;
-    /** Epoch seconds when that manual open happened. */
-    openedAt?: number | null;
+    /** This window's in-memory panel open record, echoed to the side panel. */
+    panelOpen?: {
+      conversationId: string;
+      projectRoot: string | null;
+      seq: number;
+    } | null;
+    /** True when this open happened while delivering a completion wake. */
+    wakeTurn?: boolean;
+    /** False when this open did not advance the in-memory panel sequence. */
+    panelOpenUpdated?: boolean;
     limit?: number;
   } = {},
 ): Dict {
@@ -239,14 +304,15 @@ export function dashboardPayload(
     limit: options.limit ?? 40,
     selectedJobId: options.jobId ?? null,
     batchId: options.batchId ?? null,
-    projectRoot: projectArg,
+    // An unbound manual panel must not inherit the global active project's
+    // header either.
+    projectRoot: unbound ? ALL_PROJECTS_ROOT : projectArg,
     scope: pinnedScope,
     // The sentinel matches no real `origin_conversation_id`, so an unbound
     // panel's job list is genuinely empty rather than another session's work.
     conversationId: unbound
       ? UNBOUND_CONVERSATION_SENTINEL
       : options.conversationId ?? null,
-    autoFollow: options.autoFollow === true,
   });
   const activeProject = state.active_project ?? {};
   const activeRoot = activeProject.project_root;
@@ -302,6 +368,32 @@ export function dashboardPayload(
       // Title/recent enrichment is best effort and must never break an open.
     }
   }
+  if (unbound && options.monitor) {
+    // Frame 1 of a manual `+` open: show the clickable "waiting to bind"
+    // picker immediately instead of waiting for the first 2.5s poll. Keep the
+    // session unbound and its conversation id null.
+    try {
+      const snapshot = options.monitor.snapshotWithWindows(null, null, null);
+      const conversations = Array.isArray(snapshot.primary.conversations)
+        ? (snapshot.primary.conversations as Dict[])
+        : [];
+      if (state.session && typeof state.session === "object") {
+        state.session.recent_sessions = recentSessionsFor(
+          conversations,
+          null,
+          null,
+          conversationJobCounts(manager),
+          {
+            allProjects: true,
+            panelState: readPanelActiveSessions(manager.stateDir),
+            jobManager: manager,
+          },
+        );
+      }
+    } catch {
+      // Best effort: an unbound open must never fail because of list enrichment.
+    }
+  }
   if (state.session && typeof state.session === "object") {
     state.session.title = unbound ? null : conversationTitle;
     if (!Array.isArray(state.session.recent_sessions)) {
@@ -314,11 +406,11 @@ export function dashboardPayload(
       (options.conversationId ? "explicit" : conversationId ? "bound" : "none");
   if (state.session && typeof state.session === "object") {
     state.session.source = resolvedSource;
-    // Automatic host/model opens stay in follow mode; only an explicit
-    // conversation argument (or a user picker pin) is permanent.
-    state.session.pinned = !unbound && resolvedSource === "explicit";
+    // Backend `pinned` is provenance only; the side panel owns the user's
+    // explicit Pin toggle locally.
+    state.session.pinned = false;
     state.session.unbound = unbound;
-    state.session.opened_at = unbound ? options.openedAt ?? manager.now() : null;
+    state.session.opened_at = null;
     if (unbound) {
       state.session.conversation_id = null;
       state.session.title = null;
@@ -327,6 +419,9 @@ export function dashboardPayload(
       state.session.recent_sessions = [];
     }
   }
+  state.panel_open = panelOpenWire(options.panelOpen ?? null);
+  state.wake_turn = options.wakeTurn === true;
+  state.panel_open_updated = options.panelOpenUpdated === true;
   // Lazy stale-batch pruning removes zombie inbox entries on the next cockpit
   // refresh.
   pruneStalePendingCompletions(manager.stateDir, conversationId);
@@ -355,6 +450,12 @@ export function contextMonitorPayload(
     conversationId?: string | null;
     window?: string | null;
     projectRoot?: string | null;
+    unbound?: boolean;
+    panelOpen?: {
+      conversationId: string;
+      projectRoot: string | null;
+      seq: number;
+    } | null;
   } = {},
 ): Dict {
   const payload = monitor.snapshot(
@@ -363,6 +464,8 @@ export function contextMonitorPayload(
     options.projectRoot ?? null,
   ) as Dict;
   const context = payload.context;
+  payload.unbound = options.unbound === true;
+  payload.panel_open = panelOpenWire(options.panelOpen ?? null);
   const summary = {
     surface: payload.surface,
     conversation_id: payload.active_conversation_id,
@@ -373,6 +476,8 @@ export function contextMonitorPayload(
     free_space_tokens: context.free_space_tokens,
     alerts: payload.alerts.length,
     window: payload.window,
+    unbound: payload.unbound,
+    panel_open: payload.panel_open,
   };
   return { _content: summary, _structured: payload };
 }
@@ -384,6 +489,12 @@ export function trajectoryPayload(
     projectRoot?: string | null;
     limit?: number;
     beforeStep?: number | null;
+    unbound?: boolean;
+    panelOpen?: {
+      conversationId: string;
+      projectRoot: string | null;
+      seq: number;
+    } | null;
   } = {},
 ): Dict {
   const payload = monitor.trajectorySnapshot({
@@ -391,7 +502,9 @@ export function trajectoryPayload(
     projectRoot: options.projectRoot ?? null,
     limit: options.limit,
     beforeStep: options.beforeStep ?? null,
-  });
+  }) as Dict;
+  payload.unbound = options.unbound === true;
+  payload.panel_open = panelOpenWire(options.panelOpen ?? null);
   return {
     _content: {
       surface: payload.surface,
@@ -406,8 +519,10 @@ export function trajectoryPayload(
       tool_ms: payload.stats.tool_ms,
       estimated: payload.stats.estimated,
       executors: payload.executors.length,
+      unbound: payload.unbound,
+      panel_open: payload.panel_open,
     },
-    _structured: payload as unknown as Dict,
+    _structured: payload,
   };
 }
 

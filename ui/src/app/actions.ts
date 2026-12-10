@@ -3,7 +3,13 @@
  */
 
 import { refreshTelemetryAndDashboard } from "./session";
-import { app, asNumber, asRecord, asString, basename, describeError, first, parseToolResult, requestRefresh, root, toolResultMessage } from "./shell";
+import { app, asRecord, asString, describeError, first, parseToolResult, requestRefresh, root, toolResultMessage } from "./shell";
+import {
+  bindActiveConversation,
+  clearActiveConversation,
+  readPanelOpen,
+  rememberPanelOpen,
+} from "./panelBinding";
 import type { ActionName } from "./shell";
 import { disarmAction, setNotice, state } from "./state";
 import { fetchDashboard, schedulePolling } from "./transport";
@@ -261,68 +267,70 @@ export function installRootEventHandlers(): void {
 
 export function adoptOpenResultSession(
   value: unknown,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; generation?: number | null } = {},
 ): void {
   const payload = asRecord(value);
   const nested = asRecord(first(payload.state, payload.data));
-  const session = asRecord(
-    first(payload.session, nested.session),
+  const session = asRecord(first(payload.session, nested.session));
+  const panelOpen = readPanelOpen(
+    first(payload.panel_open, payload.panelOpen, nested.panel_open, nested.panelOpen),
   );
-  if (Object.keys(session).length === 0) return;
+  const wakeTurn =
+    payload.wake_turn === true || nested.wake_turn === true;
+  const updatedRaw = first(
+    payload.panel_open_updated,
+    payload.panelOpenUpdated,
+    nested.panel_open_updated,
+    nested.panelOpenUpdated,
+  );
+  const panelOpenUpdated =
+    typeof updatedRaw === "boolean" ? updatedRaw : undefined;
   const unbound =
     session.unbound === true || asString(session.source) === "unbound";
   const conversationId = asString(
     first(session.conversation_id, session.conversationId),
   ).trim();
+  // A result for an older tool-input generation must never overwrite a manual
+  // picker selection that landed while the tool was in flight.
+  if (
+    options.generation !== null &&
+    options.generation !== undefined &&
+    options.generation < state.sessionGeneration
+  ) {
+    return;
+  }
+  // Wake-turn opens intentionally do not advance `panel_open`; they must not
+  // bind or clear any panel. An unbound bare `+` open also reports
+  // `panel_open_updated: false` by design, so only reject that signal for a
+  // bound result.
+  if (wakeTurn) return;
+  if (!unbound && panelOpenUpdated === false) return;
+  // A result whose panel-open sequence is already behind this UI is stale.
+  if (panelOpen && panelOpen.seq < state.seenPanelOpenSeq) return;
+  if (!unbound && panelOpen && panelOpen.seq <= state.seenPanelOpenSeq) {
+    // Non-advancing bound results cannot move this panel.
+    return;
+  }
   if (unbound) {
-    // A bare `+` open is authoritative over a stale pin: clear it so the next
-    // poll cannot keep showing the previously pinned conversation.
-    state.pinnedConversationId = "";
-    state.sessionProjectRoot = "";
-    state.sessionGeneration += 1;
-    state.displayedConversationId = "";
-    if (state.unboundSince === null) {
-      state.unboundSince =
-        asNumber(first(session.opened_at, session.openedAt)) ?? Date.now() / 1000;
-      if (options.refresh !== false) void refreshTelemetryAndDashboard();
-    }
+    // A bare `+` open is authoritative: clear any previous binding, but keep
+    // the newest sequence so a later explicit open still binds.
+    clearActiveConversation();
+    if (panelOpen) state.seenPanelOpenSeq = panelOpen.seq;
+    if (options.refresh !== false) void refreshTelemetryAndDashboard();
     return;
   }
-  if (session.pinned !== true) {
-    // Follow-mode opens still resolve an owner; clear the manual `+` wait
-    // clock and display that conversation without permanently pinning it.
-    state.unboundSince = null;
-    state.unboundPending = false;
-    // A fresh host/bound open always supersedes an older explicit pin, even
-    // when it has not resolved a conversation yet. The next poll must be an
-    // auto-follow request rather than replaying the stale pin.
-    const hadPin = state.pinnedConversationId !== "";
-    const changedConversation =
-      conversationId !== state.displayedConversationId;
-    state.pinnedConversationId = "";
-    state.sessionProjectRoot = "";
-    state.displayedConversationId = conversationId;
-    if (hadPin || changedConversation) state.sessionGeneration += 1;
-    return;
-  }
-  if (!conversationId) return;
+  const targetId = conversationId || panelOpen?.conversationId || "";
+  if (!targetId) return;
   const projectRoot = asString(
     first(payload.project_root, nested.project_root, session.project_root),
   ).trim();
-  state.unboundSince = null;
-  state.unboundPending = false;
-  if (conversationId === state.pinnedConversationId) return;
-  // A pinned open result is authoritative; advance the generation so any
-  // in-flight auto-follow response cannot revert it.
-  state.pinnedConversationId = conversationId;
-  state.sessionProjectRoot = projectRoot;
-  state.sessionGeneration += 1;
-  state.displayedConversationId = conversationId;
-  if (projectRoot) {
-    state.activeProject = {
-      projectRoot,
-      projectName: basename(projectRoot) || state.activeProject.projectName,
-    };
+  if (panelOpen) {
+    rememberPanelOpen(panelOpen);
+    state.seenPanelOpenSeq = Math.max(state.seenPanelOpenSeq, panelOpen.seq);
   }
+  bindActiveConversation(
+    targetId,
+    projectRoot || panelOpen?.projectRoot || "",
+  );
   if (options.refresh !== false) void refreshTelemetryAndDashboard();
 }

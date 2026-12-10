@@ -80,6 +80,11 @@ export const TOOL_DEFINITIONS: Dict[] = [
       properties: {
         job_id: { type: "string", description: "Previous job_id to continue." },
         prompt: { type: "string", description: "Follow-up instruction or fix request." },
+        conversation_id: {
+          type: "string",
+          description:
+            "Optional calling conversation id. When omitted, the resume inherits the parent job's origin conversation.",
+        },
         timeout_sec: {
           type: "integer",
           default: 14400,
@@ -227,12 +232,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
         conversation_id: {
           type: "string",
           description:
-            "Optional conversation to pin the panel to. Omit to auto-follow the active conversation.",
-        },
-        auto_follow: {
-          type: "boolean",
-          description:
-            "Follow the globally freshest conversation across every project. Ignore the sticky project_root filter.",
+            "The calling conversation's own id (from <user_information>). Always pass it so this window's panel binds its exact session.",
         },
         limit: { type: "integer", default: 40 },
       },
@@ -261,11 +261,6 @@ export const TOOL_DEFINITIONS: Dict[] = [
         conversation_id: {
           type: "string",
           description: "Conversation to scope to when scope='session'.",
-        },
-        auto_follow: {
-          type: "boolean",
-          description:
-            "Follow the globally freshest live conversation across projects and scope to its project.",
         },
       },
     },
@@ -323,7 +318,8 @@ export const TOOL_DEFINITIONS: Dict[] = [
         },
         conversation_id: {
           type: "string",
-          description: "Optional conversation to focus for get_cockpit_state.",
+          description:
+            "Exact conversation to scope get_cockpit_state to. Omit only for a manually opened panel, which stays unbound.",
         },
         scope: {
           type: "string",
@@ -344,11 +340,6 @@ export const TOOL_DEFINITIONS: Dict[] = [
         project_root: {
           type: "string",
           description: "Project scope for refresh; '__all__' for all projects.",
-        },
-        auto_follow: {
-          type: "boolean",
-          description:
-            "Follow the globally freshest live conversation across projects and scope to its project.",
         },
         batch_id: { type: "string" },
         selected_job_id: { type: "string" },
@@ -471,19 +462,10 @@ export const TOOL_DEFINITIONS: Dict[] = [
 function toolCallContext(args: Dict, meta: Dict): ToolCallContext {
   const { explicit: explicitConversationId, host: hostMetaConversationId } =
     resolvePanelSession(args, meta);
-  const autoFollow = args.auto_follow === true || args.autoFollow === true;
-  // Auto-follow is global by definition. When no conversation_id argument was
-  // passed, a host-derived _meta id (cascadeId/conversationId/...) must not
-  // pin the panel to its originating conversation; otherwise the freshest
-  // session in another project can never win. Host _meta still applies to
-  // ordinary non-auto reads.
-  const hostConversationId =
-    autoFollow && !explicitConversationId ? null : hostMetaConversationId;
   return {
     explicitConversationId,
-    hostConversationId,
-    requestedConversationId: explicitConversationId ?? hostConversationId,
-    autoFollow,
+    hostConversationId: hostMetaConversationId,
+    requestedConversationId: explicitConversationId ?? hostMetaConversationId,
   };
 }
 

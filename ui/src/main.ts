@@ -29,7 +29,6 @@ export {
   applyCockpitSession,
   cockpitRequestArgs,
   fetchCockpitState,
-  installUnboundVisibilityGuard,
   scheduleCockpitPolling,
   selectPanelSession,
 } from "./app/session";

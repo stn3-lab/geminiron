@@ -43,6 +43,8 @@ export interface NodeMetric {
 }
 
 export const POLL_MS = 2500;
+/** Brisk cadence while the manual `+` panel is unbound and waiting to bind. */
+export const UNBOUND_POLL_MS = 1800;
 export const ALL_PROJECTS = "__all__";
 export const ALL_BATCHES = "__all__";
 export const PHASES = ["explore", "plan", "execute", "review", "verify"] as const;
