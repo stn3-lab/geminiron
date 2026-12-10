@@ -1123,6 +1123,23 @@ export function resolveLsIdentity(
   const envPid = positiveInt(env.ANTIGRAVITY_LS_PID);
   const ppid = positiveInt(options.ppid) ?? process.ppid;
   const projectRoot = asString(options.projectRoot ?? env.ANTIGRAVITY_PROJECT_ID) || null;
+  const envScopePid = envPid ?? ppid ?? null;
+  const envIdentity =
+    envPort !== null || envPid !== null
+      ? {
+          scopeKey:
+            envPort !== null
+              ? `ls:${envScopePid ?? "unknown"}:${envPort}`
+              : envScopePid !== null
+                ? `pid:${envScopePid}`
+                : "ls:unknown",
+          pid: envScopePid,
+          httpPort: envPort,
+          httpsPort: null,
+          lsVersion: null,
+          hubFile: null,
+        }
+      : null;
   const ancestors = ancestorPids(ppid, {
     ...(options.parentPidResolver
       ? { parentPidResolver: options.parentPidResolver }
@@ -1150,6 +1167,7 @@ export function resolveLsIdentity(
     // Ownership is unprovable (lock held by an unknown PID or the probe failed).
     // Only an explicit self identity may be trusted; never another hub.
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+    if (!hub && envIdentity) return envIdentity;
     if (!hub) hub = hubForAncestor();
     if (!hub) {
       const fallbackPid = ppid ?? null;
@@ -1163,8 +1181,11 @@ export function resolveLsIdentity(
       };
     }
   }
-  if (!hub && (envPort !== null || envPid !== null)) {
+  if (!hub && envIdentity) {
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+    // The host-provided identity is authoritative even when no descriptor is
+    // visible; an unrelated ancestor hub must never steal this window.
+    if (!hub) return envIdentity;
   }
   if (!hub) {
     hub = hubForAncestor();
@@ -1236,6 +1257,19 @@ export function captureOriginLs(
     asString(options.projectRoot ?? env.ANTIGRAVITY_PROJECT_ID) || null;
   const projectId =
     asString(options.projectId ?? env.ANTIGRAVITY_PROJECT_ID) || projectRoot;
+  const envOrigin: OriginLs | null =
+    envPort !== null
+      ? {
+          pid: envPid,
+          http_port: envPort,
+          https_port: null,
+          hub_file: null,
+          ls_version: null,
+          project_id: projectId,
+          workspace: projectRoot,
+          captured_at: now(),
+        }
+      : null;
 
   let hub: LsHubInfo | null = null;
   let ownerDeferred = false;
@@ -1248,10 +1282,14 @@ export function captureOriginLs(
     // Never persist another hub's origin when ownership cannot be proven.
     // Only the exact self identity (env address/pid or parent pid) is safe.
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+    if (!hub && envOrigin) return envOrigin;
     if (!hub && ppid) hub = hubs.find((entry) => entry.pid === ppid) ?? null;
     if (!hub) return null;
   }
   if (!hub) hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
+  // The host-provided address is authoritative even when no descriptor is
+  // visible; an unrelated ancestor hub must never steal this window.
+  if (!hub && envOrigin) return envOrigin;
   if (!hub && ppid) hub = hubs.find((entry) => entry.pid === ppid) ?? null;
   if (!hub && (projectRoot || projectId)) {
     const matches = hubs.filter((entry) =>
@@ -1270,21 +1308,6 @@ export function captureOriginLs(
       ls_version: hub.lsVersion,
       project_id: projectId,
       workspace: projectRoot ?? hub.workspace,
-      captured_at: now(),
-    };
-  }
-  // Host env may not have a descriptor we can see (restricted sandbox or a
-  // just-started LS). Recording its port still lets the notifier verify that
-  // the hub is alive and re-read the token later.
-  if (envPort !== null) {
-    return {
-      pid: envPid,
-      http_port: envPort,
-      https_port: null,
-      hub_file: null,
-      ls_version: null,
-      project_id: projectId,
-      workspace: projectRoot,
       captured_at: now(),
     };
   }

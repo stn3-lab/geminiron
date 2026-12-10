@@ -191,7 +191,7 @@ test("get cockpit state action returns unified payload", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     const job = dispatch(manager, projectDir, {
       taskTitle: "Cockpit job",
@@ -383,7 +383,7 @@ test("app context monitor action refreshes and saves settings in the unified pay
 test("dashboard payload exposes resolved model and orb state", () => {
   const stateDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const jobId = "claude-model";
     const jobDir = path.join(manager.jobsDir, jobId);
     fs.mkdirSync(jobDir, { recursive: true });
@@ -443,7 +443,7 @@ test("open dashboard and app state", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.05) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.05) });
     const srv = new server.MCPServer(manager);
     const first = dispatch(manager, projectDir, {
       role: "explorer",
@@ -496,7 +496,7 @@ test("app job action refresh returns dashboard state", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.05) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.05) });
     const srv = new server.MCPServer(manager);
     const job = dispatch(manager, projectDir, {
       role: "implementer",
@@ -531,7 +531,7 @@ test("get details action and cancel", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.05) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.05) });
     const srv = new server.MCPServer(manager);
     const job = dispatch(manager, projectDir);
     await manager.waitOrPoll([job.job_id], 5);

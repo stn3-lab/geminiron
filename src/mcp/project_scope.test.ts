@@ -64,7 +64,7 @@ test("jobs are isolated between projects", async () => {
   try {
     const projectA = initRepo(rootDir, "project-a");
     const projectB = initRepo(rootDir, "project-b");
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
 
     const jobA1 = await dispatchAndWait(manager, projectA, { taskTitle: "A one", batchId: "batch-a", phase: "explore" });
@@ -107,7 +107,7 @@ test("git worktree jobs group under main repo", async () => {
       }).status,
       0,
     );
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const job = await dispatchAndWait(manager, linked, { taskTitle: "Linked", phase: "execute" });
     const meta = manager.loadMeta(job.job_id);
     assert.equal(meta.project_root, real(repo));
@@ -132,7 +132,7 @@ test("cwd alias scopes open dashboard", async () => {
   try {
     const projectA = initRepo(rootDir, "project-a");
     const projectB = initRepo(rootDir, "project-b");
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     await dispatchAndWait(manager, projectA, { taskTitle: "A", batchId: "batch-a", phase: "execute" });
     const jobB = await dispatchAndWait(manager, projectB, { taskTitle: "B", batchId: "batch-b", phase: "execute" });
@@ -151,7 +151,7 @@ test("empty call without context defaults to latest job project", async () => {
   try {
     const projectA = initRepo(rootDir, "project-a");
     const projectB = initRepo(rootDir, "project-b");
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     await dispatchAndWait(manager, projectA, { taskTitle: "A", batchId: "batch-a", phase: "execute" });
     const newer = await dispatchAndWait(manager, projectB, { taskTitle: "B", batchId: "batch-b", phase: "execute" });
@@ -176,7 +176,7 @@ test("brand new empty project isolated and persisted", async () => {
     const projectA = initRepo(rootDir, "project-a");
     const emptyProject = path.join(rootDir, "brand-new-project");
     fs.mkdirSync(emptyProject);
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     await dispatchAndWait(manager, projectA, { taskTitle: "A job", batchId: "batch-a", phase: "execute" });
     const emptyRoot = real(emptyProject);
@@ -223,7 +223,7 @@ test("all projects view spans projects and lists them", async () => {
   try {
     const projectA = initRepo(rootDir, "project-a");
     const projectB = initRepo(rootDir, "project-b");
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     const jobA = await dispatchAndWait(manager, projectA, { taskTitle: "A", batchId: "batch-a", phase: "execute" });
     const jobB1 = await dispatchAndWait(manager, projectB, { taskTitle: "B1", batchId: "batch-b", phase: "execute" });
@@ -259,7 +259,7 @@ test("legacy meta backfills project root", () => {
   try {
     const projectA = initRepo(rootDir, "project-a");
     const projectB = initRepo(rootDir, "project-b");
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const legacyMeta = (jobId: string, originalCwd: string, worktree: Dict | null) => {
       const jobDir = path.join(manager.jobsDir, jobId);
       fs.mkdirSync(jobDir);
@@ -389,7 +389,7 @@ test("open_side_panel surfaces deferred completions and dismiss_pending clears t
   const projectDir = tmp();
   try {
     const conversation = "eeeeeeee-5555-4666-b777-888899990000";
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     seedJob(manager, projectDir, "codex-pending", "completed", Date.now() / 1000);
     fs.writeFileSync(
@@ -446,7 +446,7 @@ test("hold_pending pauses auto-return through the MCP app_job_action path", asyn
   const projectDir = tmp();
   try {
     const conversation = "ffffffff-6666-4777-8888-999900001111";
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     seedJob(manager, projectDir, "codex-hold", "completed", Date.now() / 1000);
     fs.writeFileSync(
@@ -511,7 +511,7 @@ test("prefers project with running jobs over saved context", async () => {
     const projectB = path.join(rootDir, "project-b");
     fs.mkdirSync(projectA);
     fs.mkdirSync(projectB);
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     const now = Date.now() / 1000;
     seedJob(manager, projectA, "a-done", "completed", now - 100);
@@ -533,7 +533,7 @@ test("saved context with running jobs is kept", async () => {
     const projectB = path.join(rootDir, "project-b");
     fs.mkdirSync(projectA);
     fs.mkdirSync(projectB);
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     const now = Date.now() / 1000;
     seedJob(manager, projectA, "a-live", "running", now - 10);
@@ -554,7 +554,7 @@ test("no context prefers most recently updated project", async () => {
     const projectB = path.join(rootDir, "project-b");
     fs.mkdirSync(projectA);
     fs.mkdirSync(projectB);
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     const now = Date.now() / 1000;
     seedJob(manager, projectA, "a-old", "completed", now - 100);
@@ -573,7 +573,7 @@ test("missing saved project falls back to latest", async () => {
   try {
     const projectB = path.join(rootDir, "project-b");
     fs.mkdirSync(projectB);
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const srv = new server.MCPServer(manager);
     seedJob(manager, projectB, "b-done", "completed", Date.now() / 1000);
     manager.saveActiveContext(path.join(rootDir, "ghost-project"), "ghost", null);
@@ -592,7 +592,7 @@ test("default scope is most recent batch", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const old = await dispatchAndWait(manager, projectDir, { taskTitle: "Old", batchId: "batch-old" });
     await new Promise((resolve) => setTimeout(resolve, 20));
     const newer = await dispatchAndWait(manager, projectDir, { taskTitle: "New", batchId: "batch-new" });
@@ -618,7 +618,7 @@ test("explicit batch scope filters jobs", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const old = await dispatchAndWait(manager, projectDir, { taskTitle: "Old", batchId: "batch-old" });
     await dispatchAndWait(manager, projectDir, { taskTitle: "New", batchId: "batch-new" });
     const state = manager.getDashboardState({ batchId: "batch-old" });
@@ -633,7 +633,7 @@ test("running job batch wins over newer terminal", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const done = await dispatchAndWait(manager, projectDir, { taskTitle: "Done", batchId: "batch-done" });
     const running = await dispatchAndWait(manager, projectDir, { taskTitle: "Running", batchId: "batch-live" });
     const meta = manager.loadMeta(running.job_id);
@@ -674,7 +674,7 @@ test("missing task title falls back to prompt not generic label", () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     const jobId = "codex-untitled";
     const jobDir = path.join(manager.jobsDir, jobId);
     fs.mkdirSync(jobDir);
@@ -732,7 +732,7 @@ test("open dashboard persists resolved focus batch", async () => {
   const stateDir = tmp();
   const projectDir = tmp();
   try {
-    const manager = new jobs.JobManager(stateDir, { buildCliCommand: () => sleepCommand(0.02) });
+    const manager = new jobs.JobManager(stateDir, { env: {}, buildCliCommand: () => sleepCommand(0.02) });
     const srv = new server.MCPServer(manager);
     await dispatchAndWait(manager, projectDir, { taskTitle: "Solo", batchId: "batch-solo" });
     const state = structured(await callTool(srv, "open_dashboard", { project_root: projectDir }));
@@ -1077,7 +1077,7 @@ test("B1 explicit session scope ignores project and batch hints", () => {
     fs.mkdirSync(projectB);
     const conversationA = "aaaaaaaa-1111-4222-8333-444455556666";
     const conversationB = "bbbbbbbb-2222-4333-9444-555566667777";
-    const manager = new jobs.JobManager(stateDir);
+    const manager = new jobs.JobManager(stateDir, { env: {} });
     seedMeta(manager, {
       job_id: "a-old",
       task_title: "A old batch",

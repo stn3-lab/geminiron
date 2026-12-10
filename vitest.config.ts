@@ -19,6 +19,9 @@ export default defineConfig({
       "ui/node_modules/**",
     ],
     environment: "node",
+    // Strip host Antigravity/VS Code/CI environment variables before any suite
+    // loads so the same tests pass in every launcher.
+    setupFiles: ["tests/vitest.setup.ts"],
     // Forks isolate files that mutate `process.env`, call `process.chdir()`,
     // spawn child processes, or install process-level signal handlers.
     pool: "forks",

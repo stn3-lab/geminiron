@@ -517,6 +517,39 @@ test("ancestor chain matches a wrapper-shimmed LS and never adopts a sole unrela
   }
 });
 
+test("an explicit host LS address outranks an unrelated ancestor hub", () => {
+  const base = tmp();
+  try {
+    const unrelatedHub = { httpPort: 6222, csrfToken: "y", pid: 222 } as const;
+    const parents: Record<number, number | null> = {
+      500: 333,
+      333: 222,
+      222: 1,
+      1: null,
+    };
+    const options = {
+      agyDataDir: base,
+      env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6555" },
+      ppid: 500,
+      liveHubs: [unrelatedHub],
+      isPidAlive: () => true,
+      parentPidResolver: (pid: number) => parents[pid] ?? null,
+    };
+
+    const identity = resolveLsIdentity(options as any);
+    assert.equal(identity.scopeKey, "ls:500:6555");
+    assert.equal(identity.httpPort, 6555);
+    assert.equal(identity.pid, 500);
+
+    const captured = captureOriginLs(options as any);
+    assert.equal(captured?.http_port, 6555);
+    assert.equal(captured?.pid, null);
+    assert.equal(captured?.hub_file, null);
+  } finally {
+    cleanup(base);
+  }
+});
+
 test("loopback LS addresses normalize to 127.0.0.1", () => {
   assert.equal(
     conversationServiceUrl("localhost:4321", "GetConversation"),

@@ -121,6 +121,8 @@ test("legacy active_conversation.json needs positive ownership under a known sco
 
 test("different host LS addresses isolate bindings even without hub files", () => {
   const stateDir = tmp();
+  const appDataDir = path.join(stateDir, "antigravity");
+  const daemonDir = path.join(appDataDir, "daemon");
   try {
     const envA = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6111" };
     const envB = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:6222" };
@@ -128,14 +130,18 @@ test("different host LS addresses isolate bindings even without hub files", () =
       conversationId: CONV_A,
       at: 4000,
       env: envA,
+      agyDataDir: appDataDir,
+      daemonDir,
     }));
     assert.ok(recordScopedConversationBinding(stateDir, {
       conversationId: CONV_B,
       at: 4001,
       env: envB,
+      agyDataDir: appDataDir,
+      daemonDir,
     }));
-    const a = new JobManager(stateDir, { now: () => 5000, env: envA });
-    const b = new JobManager(stateDir, { now: () => 5000, env: envB });
+    const a = new JobManager(stateDir, { now: () => 5000, env: envA, appDataDir });
+    const b = new JobManager(stateDir, { now: () => 5000, env: envB, appDataDir });
     assert.equal(a.currentConversationId(), CONV_A);
     assert.equal(b.currentConversationId(), CONV_B);
   } finally {
