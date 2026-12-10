@@ -13,8 +13,9 @@
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+
+import { resolveAntigravityDataDir } from "./platform_discovery";
 
 export type ConversationDbState = "absent" | "unreadable" | "available";
 
@@ -57,6 +58,8 @@ export interface ConversationHeadOptions {
   readDb?: boolean;
   /** Exercise the read-only `sqlite3` fallback (unit tests). */
   forceSqlite3?: boolean;
+  /** Test/diagnostic override that ignores `node:sqlite`. */
+  disableNodeSqlite?: boolean;
 }
 
 export interface WakeMarkerOptions extends ConversationHeadOptions {
@@ -82,7 +85,50 @@ function loadSqlite(): SqliteModule | null {
 }
 
 function defaultAgyDataDir(): string {
-  return path.join(os.homedir(), ".gemini", "antigravity");
+  return resolveAntigravityDataDir();
+}
+
+/** True when this runtime exposes the built-in `node:sqlite` module. */
+export function isNodeSqliteAvailable(): boolean {
+  return loadSqlite() !== null;
+}
+
+export type ConversationStoreMode = "node:sqlite" | "sqlite3" | "disabled";
+
+export interface ConversationStoreCapabilities {
+  nodeSqlite: boolean;
+  sqliteCli: boolean;
+  mode: ConversationStoreMode;
+}
+
+let sqliteCliAvailable: boolean | undefined;
+
+function hasSqliteCli(): boolean {
+  if (sqliteCliAvailable !== undefined) return sqliteCliAvailable;
+  try {
+    const result = spawnSync("sqlite3", ["-version"], {
+      encoding: "utf8",
+      timeout: 1_000,
+      maxBuffer: 16 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    sqliteCliAvailable = !result.error && result.status === 0;
+  } catch {
+    sqliteCliAvailable = false;
+  }
+  return sqliteCliAvailable;
+}
+
+/** Diagnostic surface for hosts that lack `node:sqlite`. */
+export function conversationStoreCapabilities(): ConversationStoreCapabilities {
+  const nodeSqlite = isNodeSqliteAvailable();
+  const sqliteCli = hasSqliteCli();
+  return {
+    nodeSqlite,
+    sqliteCli,
+    mode: nodeSqlite ? "node:sqlite" : sqliteCli ? "sqlite3" : "disabled",
+  };
 }
 
 function resolveDataDir(options: ConversationHeadOptions): string {
@@ -167,6 +213,7 @@ function readDbHeadViaCli(dbPath: string): ConversationDbHead | null {
 export function readConversationDbHead(
   dbPath: string,
   forceSqlite3 = false,
+  disableNodeSqlite = false,
 ): ConversationDbHead {
   const absent: ConversationDbHead = {
     path: dbPath,
@@ -197,7 +244,7 @@ export function readConversationDbHead(
       error: "sqlite3 fallback unavailable",
     };
   }
-  const sqlite = loadSqlite();
+  const sqlite = disableNodeSqlite ? null : loadSqlite();
   if (!sqlite) {
     const cli = readDbHeadViaCli(dbPath);
     if (cli) return cli;
@@ -287,7 +334,11 @@ export function readConversationStepHead(
           activityAt: 0,
           error: "disabled",
         }
-      : readConversationDbHead(dbPath, options.forceSqlite3 === true);
+      : readConversationDbHead(
+          dbPath,
+          options.forceSqlite3 === true,
+          options.disableNodeSqlite === true,
+        );
   const transcript = readTranscriptHead(conversationId, options);
   return {
     conversationId,

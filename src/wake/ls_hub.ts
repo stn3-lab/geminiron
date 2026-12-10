@@ -14,9 +14,16 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
-import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
+
+import {
+  normalizeLoopbackUrl,
+  resolveAntigravityDaemonDir,
+  resolveAntigravityDataDir,
+  resolveFileOwnerPids,
+  type ProbeCommandRunner,
+} from "./platform_discovery";
 
 export interface LsHubInfo {
   httpPort: number;
@@ -87,7 +94,13 @@ export interface LsPresenceOptions {
   /** Antigravity data root (`~/.gemini/antigravity`). */
   agyDataDir?: string | null;
   presenceDir?: string | null;
-  /** Override the `lsof` based owner resolver (tests / restricted hosts). */
+  /** Platform override for lock-owner probes (tests). */
+  platform?: NodeJS.Platform | string;
+  /** Command runner override for lock-owner probes (tests). */
+  commandRunner?: ProbeCommandRunner;
+  /** `/proc` root override for Linux lock-owner probes (tests). */
+  procRoot?: string;
+  /** Override the platform owner resolver (tests / restricted hosts). */
   lockOwnerResolver?: (lockFile: string) => number | number[] | null;
   /** Detailed override returning every holder pid and probe success. */
   lockOwnerPidsResolver?: (
@@ -142,12 +155,12 @@ function positiveInt(value: unknown): number | null {
 
 /** Default Antigravity daemon directory (`~/.gemini/antigravity/daemon`). */
 export function defaultDaemonDir(): string {
-  return path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+  return resolveAntigravityDaemonDir();
 }
 
 /** Default Antigravity data root (`~/.gemini/antigravity`). */
 export function defaultAgyDataDir(): string {
-  return path.join(os.homedir(), ".gemini", "antigravity");
+  return resolveAntigravityDataDir();
 }
 
 const PARENT_PID_CACHE = new Map<number, number | null>();
@@ -458,49 +471,42 @@ interface LsofProbeResult {
   ok: boolean;
   pids: number[];
   error: string | null;
+  degraded: boolean;
 }
 
-function lsofOwners(lockFile: string): LsofProbeResult {
+function fileOwners(
+  lockFile: string,
+  options: LsPresenceOptions,
+): LsofProbeResult {
   try {
-    const result = spawnSync("lsof", ["-t", "--", lockFile], {
-      encoding: "utf8",
-      timeout: DEFAULT_LSOF_TIMEOUT_MS,
-      maxBuffer: 64 * 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
+    const probe = resolveFileOwnerPids(lockFile, {
+      platform: options.platform,
+      commandRunner: options.commandRunner,
+      procRoot: options.procRoot,
     });
-    if (result.error) {
-      return { ok: false, pids: [], error: result.error.message };
-    }
-    const stdout = String(result.stdout ?? "");
-    if (result.status === 1 && stdout.trim() === "") {
-      // lsof completed and confirmed the file is not open by any process.
-      return { ok: true, pids: [], error: null };
-    }
-    if (result.status !== 0) {
-      return {
-        ok: false,
-        pids: [],
-        error: `lsof exited ${result.status ?? "unknown"}`,
-      };
-    }
-    const pids: number[] = [];
-    for (const line of stdout.split(/\s+/)) {
-      const pid = positiveInt(line);
-      if (pid !== null && !pids.includes(pid)) pids.push(pid);
-    }
-    return { ok: true, pids, error: null };
+    return {
+      ok: probe.ok,
+      pids: probe.pids,
+      error: probe.error,
+      degraded: probe.degraded,
+    };
   } catch (error) {
-    // lsof missing/timeout: ownership is unknown, not absent.
+    // The probe is missing or timed out: ownership is unknown, not absent.
     return {
       ok: false,
       pids: [],
       error: error instanceof Error ? error.message : String(error),
+      degraded: false,
     };
   }
 }
 
-export type PresenceLockState = "absent" | "unheld" | "held" | "indeterminate";
+export type PresenceLockState =
+  | "absent"
+  | "unheld"
+  | "held"
+  | "advisory"
+  | "indeterminate";
 
 export interface PresenceLockInspection {
   conversationId: string;
@@ -513,19 +519,22 @@ export interface PresenceLockInspection {
   ownerPids: number[];
   aliveOwnerPids: number[];
   ownerAlive: boolean;
+  /** True when the platform cannot observe the lock holder (Windows). */
+  degraded: boolean;
   error: string | null;
 }
 
 /**
  * Inspect `presence/<cid>.lock` and resolve every pid holding it open.
  *
- * Four explicit states keep a failed `lsof` from looking like "no owner":
+ * Five explicit states keep a failed probe from looking like "no owner":
  *   absent        -> no lock file
- *   unheld        -> lsof ran cleanly, no process holds it
+ *   unheld        -> the probe ran cleanly and no process holds it
  *   held          -> one or more holder pids (all captured)
- *   indeterminate -> lock file exists but lsof failed/timed out/was missing
+ *   advisory      -> a lock exists but the platform cannot query its holder
+ *   indeterminate -> the lock exists but no ownership probe could run
  *
- * Callers must fail closed on `indeterminate` when multiple hubs are live.
+ * Callers must fail closed on `indeterminate` and on multi-hub `advisory`.
  */
 export function inspectPresenceLock(
   conversationId: string,
@@ -552,6 +561,7 @@ export function inspectPresenceLock(
       ownerPids: [],
       aliveOwnerPids: [],
       ownerAlive: false,
+      degraded: false,
       error: null,
     };
   }
@@ -565,12 +575,14 @@ export function inspectPresenceLock(
           .map((pid) => positiveInt(pid))
           .filter((pid): pid is number => pid !== null),
         error: result.error ?? null,
+        degraded: false,
       };
     } catch (error) {
       probe = {
         ok: false,
         pids: [],
         error: error instanceof Error ? error.message : String(error),
+        degraded: false,
       };
     }
   } else if (options.lockOwnerResolver) {
@@ -580,24 +592,27 @@ export function inspectPresenceLock(
       const pids = candidates
         .map((pid) => positiveInt(pid))
         .filter((pid): pid is number => pid !== null);
-      probe = { ok: true, pids, error: null };
+      probe = { ok: true, pids, error: null, degraded: false };
     } catch (error) {
       probe = {
         ok: false,
         pids: [],
         error: error instanceof Error ? error.message : String(error),
+        degraded: false,
       };
     }
   } else {
-    probe = lsofOwners(lockFile);
+    probe = fileOwners(lockFile, options);
   }
   const isAlive = options.isPidAlive ?? pidAlive;
   const aliveOwnerPids = probe.pids.filter((pid) => isAlive(pid));
   const state: PresenceLockState = !probe.ok
     ? "indeterminate"
-    : probe.pids.length === 0
-      ? "unheld"
-      : "held";
+    : probe.degraded
+      ? "advisory"
+      : probe.pids.length === 0
+        ? "unheld"
+        : "held";
   return {
     conversationId: id,
     lockFile,
@@ -607,6 +622,7 @@ export function inspectPresenceLock(
     ownerPids: probe.pids,
     aliveOwnerPids,
     ownerAlive: aliveOwnerPids.length > 0,
+    degraded: probe.degraded,
     error: probe.error,
   };
 }
@@ -625,6 +641,17 @@ export function inspectPresenceLockOwnersBatch(
   options: LsPresenceOptions = {},
 ): Map<string, PresenceLockInspection> {
   const result = new Map<string, PresenceLockInspection>();
+  // Windows has no `lsof`; a batch probe there would report every held lock as
+  // indeterminate forever. Delegate to the platform-aware single-lock probe,
+  // which surfaces the explicit `advisory` degradation state instead.
+  if (options.platform === "win32" || options.commandRunner !== undefined) {
+    for (const raw of conversationIds) {
+      const id = asString(raw);
+      if (!id || result.has(id)) continue;
+      result.set(id, inspectPresenceLock(id, options));
+    }
+    return result;
+  }
   const presenceDir = options.presenceDir;
   const agyDataDir = options.agyDataDir ?? defaultAgyDataDir();
   const pending: Array<{ id: string; file: string }> = [];
@@ -650,6 +677,7 @@ export function inspectPresenceLockOwnersBatch(
         ownerPids: [],
         aliveOwnerPids: [],
         ownerAlive: false,
+        degraded: false,
         error: null,
       });
       continue;
@@ -706,6 +734,7 @@ export function inspectPresenceLockOwnersBatch(
         ownerPids: [],
         aliveOwnerPids: [],
         ownerAlive: false,
+        degraded: false,
         error: probeError,
       });
       continue;
@@ -721,6 +750,7 @@ export function inspectPresenceLockOwnersBatch(
       ownerPids,
       aliveOwnerPids,
       ownerAlive: aliveOwnerPids.length > 0,
+      degraded: false,
       error: null,
     });
   }
@@ -813,8 +843,8 @@ export async function resolveTargetHubsForConversation(
   const lock = cid ? inspectPresenceLock(cid, options) : null;
 
   if (lock?.state === "indeterminate") {
-    // The lock file exists but lsof failed/timed out. Ownership is unknown, so
-    // never fall through to a single/other hub: defer until it is provable.
+    // The lock file exists but no ownership probe could run. Ownership is
+    // unknown, so never fall through to another hub: defer until it is provable.
     return decorateResolution({
       hub: null,
       reason: "owner_unknown",
@@ -822,6 +852,19 @@ export async function resolveTargetHubsForConversation(
       lockedByLiveHub: false,
       liveHubCount: liveHubs.length,
       detail: lock.error ?? "presence lock ownership indeterminate",
+    });
+  }
+
+  if (lock?.state === "advisory" && liveHubs.length > 1) {
+    // A lock exists but Windows cannot identify its holder. With multiple
+    // hubs, a stale origin_ls must not be allowed to bypass that lock.
+    return decorateResolution({
+      hub: null,
+      reason: "owner_unknown",
+      ownerPid: lock.ownerPid,
+      lockedByLiveHub: false,
+      liveHubCount: liveHubs.length,
+      detail: lock.error ?? "presence lock holder unavailable with multiple live hubs",
     });
   }
 
@@ -982,6 +1025,17 @@ export function resolveConversationOwnerHub(
       defer: true,
     };
   }
+  if (lock.state === "advisory") {
+    return {
+      hub: null,
+      lockedByLiveHub: false,
+      ownerPid: lock.ownerPid,
+      liveHubCount: liveHubs.length,
+      ownerState: lock.state,
+      // A single live hub is unambiguous; multiple hubs need proof.
+      defer: liveHubs.length > 1,
+    };
+  }
   if (lock.state === "held" && lock.aliveOwnerPids.length > 0) {
     const ownerHubs: LsHubInfo[] = [];
     for (const pid of lock.aliveOwnerPids) {
@@ -1077,7 +1131,7 @@ export function resolveLsIdentity(
     ownerDeferred = owner.defer;
   }
   if (!hub && ownerDeferred) {
-    // Ownership is unprovable (lock held by an unknown PID or lsof failed).
+    // Ownership is unprovable (lock held by an unknown PID or the probe failed).
     // Only an explicit self identity may be trusted; never another hub.
     hub = findLiveHub({ pid: envPid, httpPort: envPort }, hubs);
     if (!hub) hub = hubForAncestor();
@@ -1229,7 +1283,7 @@ export function resolveLsConnection(
   env: Record<string, string | undefined> = process.env,
   daemonDir?: string,
 ): LsConnection | null {
-  const address = asString(env.ANTIGRAVITY_LS_ADDRESS);
+  const address = normalizeLoopbackUrl(asString(env.ANTIGRAVITY_LS_ADDRESS));
   const token = asString(env.ANTIGRAVITY_CSRF_TOKEN);
   if (address && token) return { address, token };
   const hub = readHub(daemonDir);
@@ -1242,7 +1296,7 @@ export function resolveLsConnection(
 
 /** Build a Connect/JSON endpoint URL for the product ConversationService. */
 export function conversationServiceUrl(address: string, method: string): string {
-  const trimmed = address.trim().replace(/\/+$/, "");
+  const trimmed = normalizeLoopbackUrl(address).replace(/\/+$/, "");
   const base = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
   return `${base}/product.v1.ConversationService/${method}`;
 }

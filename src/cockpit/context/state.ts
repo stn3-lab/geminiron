@@ -9,6 +9,7 @@ import { analyzeStdout } from "../../telemetry/telemetry";
 import { AgyTimingTable } from "../agy_timing";
 import { Dict, Signature } from "./types";
 import { expandUser, firstNonEmpty, nowLocal } from "./helpers";
+import { resolveAntigravityDataDir } from "../../wake/platform_discovery";
 
 /**
  * Minimal manager surface accepted by the monitor options. The monitor never
@@ -136,7 +137,7 @@ export class ContextMonitorState {
         firstNonEmpty(
           options.antigravityDir,
           process.env.ANTIGRAVITY_DIR,
-          path.join(home, ".gemini", "antigravity"),
+          resolveAntigravityDataDir({ homedir: home }),
         )!,
       ),
     );

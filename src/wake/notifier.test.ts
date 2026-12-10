@@ -786,3 +786,83 @@ test("a restarted server keeps a detached running job supervised", async () => {
     }
   }
 });
+
+test("termination verifies Windows taskkill liveness and falls back to SIGKILL", () => {
+  let alive = true;
+  const signals: string[] = [];
+  const ok = notifier.terminateJobProcess(4242, {
+    platform: "win32",
+    taskkill: () => true,
+    isAlive: () => alive,
+    kill: (target, signal) => {
+      signals.push(`${target}:${signal}`);
+      alive = false;
+    },
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(signals, ["4242:SIGKILL"]);
+
+  const alreadyGone = notifier.terminateJobProcess(4243, {
+    platform: "win32",
+    taskkill: () => true,
+    isAlive: () => false,
+    kill: () => {
+      throw new Error("must not kill a dead process");
+    },
+  });
+  assert.equal(alreadyGone, true);
+});
+
+test("termination reports failure when Windows fallback cannot kill", () => {
+  const signals: string[] = [];
+  const ok = notifier.terminateJobProcess(4343, {
+    platform: "win32",
+    taskkill: () => false,
+    isAlive: () => true,
+    kill: (target, signal) => {
+      signals.push(`${target}:${signal}`);
+    },
+  });
+  assert.equal(ok, false);
+  assert.deepEqual(signals, ["4343:SIGKILL"]);
+});
+
+test("termination sends SIGKILL when POSIX SIGTERM does not finish the process", () => {
+  let alive = true;
+  const signals: string[] = [];
+  const ok = notifier.terminateJobProcess(4444, {
+    platform: "darwin",
+    isAlive: () => alive,
+    kill: (target, signal) => {
+      signals.push(`${target}:${signal}`);
+      if (signal === "SIGKILL") alive = false;
+    },
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(signals, ["-4444:SIGTERM", "-4444:SIGKILL"]);
+});
+
+test("termination falls back to the pid when the POSIX process group is unavailable", () => {
+  let alive = true;
+  const signals: string[] = [];
+  const ok = notifier.terminateJobProcess(4545, {
+    platform: "linux",
+    isAlive: () => alive,
+    kill: (target, signal) => {
+      signals.push(`${target}:${signal}`);
+      if (target < 0) throw new Error("no process group");
+      if (signal === "SIGTERM") alive = false;
+    },
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(signals, ["-4545:SIGTERM", "4545:SIGTERM"]);
+
+  const stuck = notifier.terminateJobProcess(4546, {
+    platform: "linux",
+    isAlive: () => true,
+    kill: (_target, signal) => {
+      if (signal === "SIGKILL") throw new Error("kill denied");
+    },
+  });
+  assert.equal(stuck, false);
+});

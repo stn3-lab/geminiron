@@ -18,7 +18,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
 import { conversationIdlePath } from "../shared/constants";
@@ -40,6 +40,7 @@ import {
   readConversationStepHead,
   type ConversationStepHead,
 } from "./conversation_store";
+import { normalizeLoopbackUrl } from "./platform_discovery";
 import { ORPHAN_LOG_SETTLE_SEC } from "../jobs/jobs";
 import { inferOutcomeFromLog, logQuietSec, readLogTail } from "../telemetry/outcome";
 import {
@@ -851,7 +852,7 @@ export async function sendWake(
       return { ok: false, detail: "owner language server hub is no longer alive" };
     }
   } else {
-    const address = String(env.ANTIGRAVITY_LS_ADDRESS ?? "").trim();
+    const address = normalizeLoopbackUrl(String(env.ANTIGRAVITY_LS_ADDRESS ?? ""));
     const token = String(env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
     hub = address && token
       ? {
@@ -1152,6 +1153,86 @@ function metaMtimeSec(path: string): number | null {
   }
 }
 
+export interface TerminationHooks {
+  platform?: NodeJS.Platform;
+  isAlive?: (pid: number) => boolean;
+  kill?: (target: number, signal: NodeJS.Signals) => void;
+  taskkill?: (pid: number) => boolean;
+}
+
+function runTaskkill(pid: number): boolean {
+  try {
+    const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      encoding: "utf8",
+      stdio: "ignore",
+      timeout: 5000,
+      windowsHide: true,
+    });
+    return !result.error && result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Stop a detached job, verifying liveness before reporting success. */
+export function terminateJobProcess(
+  pid: number,
+  hooks: TerminationHooks = {},
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const platform = hooks.platform ?? process.platform;
+  const isAlive = hooks.isAlive ?? pidAlive;
+  const kill =
+    hooks.kill ??
+    ((target: number, signal: NodeJS.Signals): void => {
+      process.kill(target, signal);
+    });
+
+  if (platform === "win32") {
+    const taskkillOk = hooks.taskkill ? hooks.taskkill(pid) : runTaskkill(pid);
+    if (taskkillOk && !isAlive(pid)) return true;
+    try {
+      kill(pid, "SIGKILL");
+    } catch {
+      // Process already gone or fallback kill failed.
+    }
+    return !isAlive(pid);
+  }
+
+  let signaled = false;
+  try {
+    kill(-pid, "SIGTERM");
+    signaled = true;
+  } catch {
+    // Fall back to the single pid below.
+  }
+  if (!signaled) {
+    try {
+      kill(pid, "SIGTERM");
+      signaled = true;
+    } catch {
+      // Process already gone or signal denied.
+    }
+  }
+  if (!signaled) return !isAlive(pid);
+  if (!isAlive(pid)) return true;
+  let killed = false;
+  try {
+    kill(-pid, "SIGKILL");
+    killed = true;
+  } catch {
+    try {
+      kill(pid, "SIGKILL");
+      killed = true;
+    } catch {
+      // Process already gone or signal denied.
+    }
+  }
+  // SIGKILL cannot be caught; delivery is success even if a zombie remains
+  // visible until its parent reaps it.
+  return killed || !isAlive(pid);
+}
+
 /**
  * Keep supervising a job whose owning MCP process is gone.
  *
@@ -1221,14 +1302,10 @@ export function superviseRunningJob(jobDir: string, nowSec: number): "ok" | "tim
     return "ok";
   }
 
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // already gone
-    }
+  if (!terminateJobProcess(pid)) {
+    // Leave the job running so the next supervision tick can retry; never
+    // record a timeout for a worker that was not actually stopped.
+    return "skipped";
   }
   const next = {
     ...meta,

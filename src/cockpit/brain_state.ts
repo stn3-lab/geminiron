@@ -24,6 +24,11 @@ import {
   type LsHubInfo,
 } from "../wake/ls_hub";
 import { readConversationStepHead } from "../wake/conversation_store";
+import {
+  normalizeLoopbackUrl,
+  resolveAntigravityDataDir,
+} from "../wake/platform_discovery";
+import { loopbackRequest } from "../wake/loopback_http";
 import type { BrainActivitySource } from "../../shared/contracts/cockpit";
 
 type Dict = Record<string, any>;
@@ -383,13 +388,7 @@ function resolveTranscript(
   );
   let target = explicit;
   if (!target && conversationId) {
-    const root =
-      antigravityDir ||
-      path.join(
-        process.env.HOME || process.env.USERPROFILE || "",
-        ".gemini",
-        "antigravity",
-      );
+    const root = antigravityDir || resolveAntigravityDataDir();
     target = defaultTranscriptPath(conversationId, root);
   }
   if (!target) {
@@ -402,7 +401,7 @@ function resolveTranscript(
 
 /** Normalize the LS address (accepts a bare host:port or a full http URL). */
 function rpcUrl(address: string): string {
-  const trimmed = address.trim().replace(/\/+$/, "");
+  const trimmed = normalizeLoopbackUrl(address).replace(/\/+$/, "");
   const base = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
   return `${base}/product.v1.ConversationService/GetConversation`;
 }
@@ -415,7 +414,7 @@ function dataDirFor(options: BrainActivityOptions): string {
         options.antigravityDir ??
         options.antigravity_dir,
     ) ||
-    path.join(process.env.HOME || process.env.USERPROFILE || "", ".gemini", "antigravity")
+    resolveAntigravityDataDir()
   );
 }
 
@@ -523,7 +522,7 @@ export async function queryConversationRunState(
   }
   let result: boolean | null = null;
   try {
-    const response = await fetch(config.url, {
+    const response = await loopbackRequest(config.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -531,6 +530,7 @@ export async function queryConversationRunState(
         "x-antigravity-csrf-token": config.token,
       },
       body: JSON.stringify({ conversationId: id }),
+      timeoutMs: BRAIN_RPC_TIMEOUT_MS,
       signal:
         typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
           ? AbortSignal.timeout(BRAIN_RPC_TIMEOUT_MS)
@@ -546,7 +546,7 @@ export async function queryConversationRunState(
   return result;
 }
 
-const SYNC_RPC_SCRIPT = `
+export const SYNC_RPC_SCRIPT = `
 const http = require("node:http");
 const https = require("node:https");
 const fs = require("node:fs");
@@ -556,8 +556,12 @@ let request;
 try { request = JSON.parse(input); } catch { process.exit(0); }
 const body = JSON.stringify({ conversationId: request.conversationId });
 const target = new URL(request.url);
+const host = target.hostname.split("[").join("").split("]").join("").toLowerCase();
+const loopback = host === "127.0.0.1" || host === "::1" || host === "localhost";
+const tls = target.protocol === "https:" && loopback ? { rejectUnauthorized: false } : {};
 const transport = target.protocol === "https:" ? https : http;
 const req = transport.request(target, {
+  ...tls,
   method: "POST",
   headers: {
     "Content-Type": "application/json",

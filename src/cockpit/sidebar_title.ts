@@ -27,6 +27,7 @@ import {
   resolveLsConnection,
   type LsConnection,
 } from "../wake/ls_hub";
+import { loopbackRequest } from "../wake/loopback_http";
 import {
   listPendingCompletions,
   onPendingCompletionsChanged,
@@ -504,7 +505,8 @@ async function postConversation(
       detail: "no reachable ConversationService (LS hub/env missing)",
     };
   }
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl =
+    options.fetchImpl ?? (loopbackRequest as unknown as typeof fetch);
   if (typeof fetchImpl !== "function") {
     return {
       ok: false,

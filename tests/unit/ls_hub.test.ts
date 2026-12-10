@@ -6,13 +6,16 @@ import * as path from "node:path";
 
 import {
   captureOriginLs,
+  conversationServiceUrl,
   inspectPresenceLock,
   listHubs,
   refreshHub,
   resolveConversationOwnerHub,
+  resolveLsConnection,
   resolveLsIdentity,
   resolveTargetHubsForConversation,
 } from "../../src/wake/ls_hub";
+import type { ProbeCommandResult } from "../../src/wake/platform_discovery";
 
 function tmp(prefix = "geminiron-hub-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -64,6 +67,17 @@ function presenceLock(dataDir: string, conversationId: string): string {
   const file = path.join(dir, `${conversationId}.lock`);
   fs.writeFileSync(file, "");
   return file;
+}
+
+function missingLsof(): ProbeCommandResult {
+  return {
+    ok: false,
+    status: null,
+    stdout: "",
+    stderr: "",
+    error: "spawn lsof ENOENT",
+    code: "ENOENT",
+  };
 }
 
 function origin(httpPort: number | null, pid: number | null = null) {
@@ -497,6 +511,102 @@ test("ancestor chain matches a wrapper-shimmed LS and never adopts a sole unrela
     assert.equal(unrelated.hubFile, null);
     assert.equal(unrelated.scopeKey, "pid:500");
     assert.notEqual(unrelated.scopeKey, "ls:222:6222");
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("loopback LS addresses normalize to 127.0.0.1", () => {
+  assert.equal(
+    conversationServiceUrl("localhost:4321", "GetConversation"),
+    "http://127.0.0.1:4321/product.v1.ConversationService/GetConversation",
+  );
+  assert.equal(
+    conversationServiceUrl("http://[::1]:4321", "GetConversation"),
+    "http://[::1]:4321/product.v1.ConversationService/GetConversation",
+  );
+  assert.deepEqual(
+    resolveLsConnection({
+      ANTIGRAVITY_LS_ADDRESS: "http://localhost:4321",
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-test",
+    }),
+    { address: "http://127.0.0.1:4321", token: "csrf-test" },
+  );
+});
+
+
+test("a Windows presence lock degrades to advisory instead of blocking wake", () => {
+  const base = tmp();
+  const conversation = "99999999-aaaa-4aaa-8aaa-999999999999";
+  try {
+    presenceLock(base, conversation);
+    const probe = inspectPresenceLock(conversation, {
+      agyDataDir: base,
+      platform: "win32",
+      commandRunner: missingLsof,
+    });
+    assert.equal(probe.state, "advisory");
+    assert.equal(probe.degraded, true);
+    assert.match(String(probe.error), /advisory/);
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("an advisory Windows lock defers multi-hub routing but allows one hub", async () => {
+  const base = tmp();
+  const conversation = "99999999-bbbb-4bbb-8bbb-999999999999";
+  const hubs = [
+    { httpPort: 6111, csrfToken: "csrf-6111", pid: 111 },
+    { httpPort: 6222, csrfToken: "csrf-6222", pid: 222 },
+  ];
+  try {
+    presenceLock(base, conversation);
+    const multi = await resolveTargetHubsForConversation(conversation, {
+      agyDataDir: base,
+      liveHubs: hubs,
+      originLs: origin(6222, 222),
+      isPidAlive: () => true,
+      platform: "win32",
+      commandRunner: missingLsof,
+    });
+    assert.equal(multi.hub, null);
+    assert.equal(multi.reason, "owner_unknown");
+    assert.equal(multi.lockedByLiveHub, false);
+    assert.equal(multi.liveHubCount, 2);
+    assert.match(String(multi.detail), /advisory/);
+
+    const owner = resolveConversationOwnerHub(conversation, {
+      agyDataDir: base,
+      liveHubs: hubs,
+      isPidAlive: () => true,
+      platform: "win32",
+      commandRunner: missingLsof,
+    });
+    assert.equal(owner.hub, null);
+    assert.equal(owner.defer, true);
+    assert.equal(owner.ownerState, "advisory");
+
+    const single = await resolveTargetHubsForConversation(conversation, {
+      agyDataDir: base,
+      liveHubs: [hubs[0]],
+      originLs: origin(6222, 222),
+      isPidAlive: () => true,
+      platform: "win32",
+      commandRunner: missingLsof,
+    });
+    assert.equal(single.hub?.httpPort, 6111);
+    assert.equal(single.reason, "single_live");
+
+    const singleOwner = resolveConversationOwnerHub(conversation, {
+      agyDataDir: base,
+      liveHubs: [hubs[0]],
+      isPidAlive: () => true,
+      platform: "win32",
+      commandRunner: missingLsof,
+    });
+    assert.equal(singleOwner.defer, false);
+    assert.equal(singleOwner.ownerState, "advisory");
   } finally {
     cleanup(base);
   }
