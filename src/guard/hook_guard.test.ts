@@ -956,3 +956,93 @@ test("app_* polls never overwrite the conversation binding", () => {
     "an app_* poll must not move the wake-routing binding",
   );
 });
+
+test("PreToolUse preserves string-encoded call_mcp_tool Arguments", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    {
+      ...lockPayload("call_mcp_tool", {
+        ServerName: "geminiron_geminiron_bridge",
+        ToolName: "dispatch_task",
+        Arguments: JSON.stringify({
+          executor: "codex",
+          prompt: "string wire",
+          cwd: "/srv/work/example-project",
+        }),
+      }),
+      conversationId: AUTHORITATIVE_CONVERSATION,
+    },
+    env,
+  );
+  assert.equal(output.decision, "allow");
+  assert.equal(typeof output.overwrite?.Arguments, "string");
+  assert.deepEqual(JSON.parse(output.overwrite.Arguments), {
+    executor: "codex",
+    prompt: "string wire",
+    cwd: "/srv/work/example-project",
+    conversation_id: AUTHORITATIVE_CONVERSATION,
+  });
+});
+
+test("PreToolUse leaves malformed string Arguments untouched", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    {
+      ...lockPayload("call_mcp_tool", {
+        ServerName: "geminiron_geminiron_bridge",
+        ToolName: "dispatch_task",
+        Arguments: "{not json",
+      }),
+      conversationId: AUTHORITATIVE_CONVERSATION,
+    },
+    env,
+  );
+  assert.deepEqual(output, { decision: "allow" });
+});
+
+test("open_side_panel gets conversation_id without moving wake routing", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  assertAllowed(
+    geminironWrapper("dispatch_task", { prompt: "wake owner" }, AUTHORITATIVE_CONVERSATION),
+    env,
+  );
+  assert.equal(readBinding(stateDir), AUTHORITATIVE_CONVERSATION);
+
+  const output = assertAllowed(
+    geminironWrapper(
+      "open_side_panel",
+      { project_root: "/srv/work/example-project" },
+      FOREIGN_CONVERSATION,
+    ),
+    env,
+  );
+  assert.equal(output.decision, "allow");
+  assert.equal(
+    output.overwrite?.Arguments?.conversation_id,
+    FOREIGN_CONVERSATION,
+  );
+  assert.equal(
+    readBinding(stateDir),
+    AUTHORITATIVE_CONVERSATION,
+    "opening a panel must not move the wake-routing binding",
+  );
+});
+
+test("resume_task without conversation_id is bound to the calling conversation", () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "geminiron-overwrite-"));
+  const env = { PLUGIN_DATA: stateDir };
+  const output = assertAllowed(
+    geminironWrapper(
+      "resume_task",
+      { job_id: "claude-010203-abcdef", prompt: "continue" },
+      AUTHORITATIVE_CONVERSATION,
+    ),
+    env,
+  );
+  assert.equal(output.overwrite?.Arguments?.conversation_id, AUTHORITATIVE_CONVERSATION);
+  assert.equal(output.overwrite.Arguments.job_id, "claude-010203-abcdef");
+  assert.equal(output.overwrite.Arguments.prompt, "continue");
+});

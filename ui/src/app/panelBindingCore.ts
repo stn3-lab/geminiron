@@ -63,7 +63,6 @@ export function followPanelOpenIn(
   if (!panelOpen) return false;
   rememberPanelOpen(target, panelOpen);
   if (panelOpen.seq <= target.seenPanelOpenSeq) return false;
-  target.seenPanelOpenSeq = panelOpen.seq;
   const bound = target.activeConversationId.trim();
   // A background poll may only bind an unbound panel or refresh the exact
   // conversation it already shows. A different conversation's newer
@@ -73,6 +72,9 @@ export function followPanelOpenIn(
   if (bound && panelOpen.conversationId !== bound) {
     return false;
   }
+  // Consume the sequence only after the record was accepted. A foreign record
+  // must not make a later direct open for that same conversation look stale.
+  target.seenPanelOpenSeq = panelOpen.seq;
   return bindActiveConversationIn(
     target,
     panelOpen.conversationId,

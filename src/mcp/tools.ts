@@ -4,6 +4,7 @@ import {
   DISPATCH_PROPERTIES,
   DISPATCH_REQUIRED,
   LOOP_PROPERTIES,
+  RESUME_CONVERSATION_ID_DESCRIPTION,
   UNIFIED_SETTINGS_SCHEMA_PROPERTIES,
 } from "./tool_schemas";
 import { DASHBOARD_URI, SIDE_PANEL_META } from "./resources";
@@ -83,8 +84,7 @@ export const TOOL_DEFINITIONS: Dict[] = [
         prompt: { type: "string", description: "Follow-up instruction or fix request." },
         conversation_id: {
           type: "string",
-          description:
-            "Optional calling conversation id. When omitted, the resume inherits the parent job's origin conversation.",
+          description: RESUME_CONVERSATION_ID_DESCRIPTION,
         },
         timeout_sec: {
           type: "integer",

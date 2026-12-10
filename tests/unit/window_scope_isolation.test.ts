@@ -222,6 +222,20 @@ test("dispatch_task fails closed without an explicit conversation_id", async () 
     });
     assert.equal(panelOnly.result.isError, true, JSON.stringify(panelOnly.result));
 
+    for (const malformed of ["auto", "../bad", "bad id"]) {
+      const rejected = await callTool(srv, "dispatch_task", {
+        prompt: "malformed cannot guess",
+        cwd: fixture.projectA,
+        conversation_id: malformed,
+      });
+      assert.equal(
+        rejected.result.isError,
+        true,
+        `${malformed}: ${JSON.stringify(rejected.result)}`,
+      );
+      assert.match(String(rejected.result.content?.[0]?.text), /conversation_id/);
+    }
+
     assert.deepEqual(
       fs.readdirSync(fixture.managerA.jobsDir).sort(),
       jobsBefore,
@@ -253,6 +267,22 @@ test("resume_task inherits the parent origin or accepts an explicit conversation
       finished_at: NOW_SEC - 60,
     });
     const srv = new MCPServer(fixture.managerA, fixture.monitor);
+    const jobsBefore = fs.readdirSync(fixture.managerA.jobsDir).sort();
+
+    for (const malformed of ["auto", "../bad"]) {
+      const rejected = await callTool(srv, "resume_task", {
+        job_id: "parent-job",
+        prompt: "malformed resume",
+        conversation_id: malformed,
+      });
+      assert.equal(rejected.result.isError, true, JSON.stringify(rejected.result));
+      assert.match(String(rejected.result.content?.[0]?.text), /conversation_id/);
+    }
+    assert.deepEqual(
+      fs.readdirSync(fixture.managerA.jobsDir).sort(),
+      jobsBefore,
+      "a rejected resume must create no job directory",
+    );
 
     const inherited = await call(srv, "resume_task", {
       job_id: "parent-job",

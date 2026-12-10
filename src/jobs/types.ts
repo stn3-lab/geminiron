@@ -131,7 +131,7 @@ export interface JobManagerOptions {
   conversation_id?: string | null;
   /** Test/embedding seam for presence-lock ownership probes. */
   presenceLockInspector?: (conversationId: string) => {
-    state: "absent" | "unheld" | "held" | "indeterminate";
+    state: "absent" | "unheld" | "held" | "advisory" | "indeterminate";
     aliveOwnerPids: number[];
   };
 }

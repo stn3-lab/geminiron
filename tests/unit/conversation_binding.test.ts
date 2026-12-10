@@ -8,6 +8,7 @@ import { JobManager } from "../../src/jobs/jobs";
 import {
   inferBindingScopeKey,
   readConversationBinding,
+  recordDispatchOrigin,
   recordScopedConversationBinding,
   writeConversationBinding,
 } from "../../src/wake/conversation_binding";
@@ -439,6 +440,60 @@ test("stale scoped bindings expire for wake routing but not panel display", () =
     const m = manager(stateDir, "ls:999:6999", 100_000);
     assert.equal(m.currentConversationId(), null);
     assert.equal(m.boundConversationBinding()?.conversationId, CONV_A);
+  } finally {
+    cleanup(stateDir);
+  }
+});
+
+test("single-hub Windows advisory hook origin beats a stale activePanelOpen", () => {
+  const stateDir = tmp();
+  const appDataDir = path.join(stateDir, "antigravity");
+  const daemonDir = path.join(appDataDir, "daemon");
+  const scopeKey = `ls:${process.pid}:6111`;
+  try {
+    fs.mkdirSync(daemonDir, { recursive: true });
+    const writeHub = (port: number): void => {
+      fs.writeFileSync(
+        path.join(daemonDir, `hub_${port}.json`),
+        JSON.stringify({
+          pid: process.pid,
+          httpPort: port,
+          httpsPort: port + 1,
+          csrfToken: `csrf-${port}`,
+          lsVersion: "2.39.0",
+        }),
+      );
+    };
+    writeHub(6111);
+    const manager = new JobManager(stateDir, {
+      now: () => 5000,
+      env: {},
+      appDataDir,
+      lsIdentity: {
+        scopeKey,
+        pid: process.pid,
+        httpPort: 6111,
+      },
+      presenceLockInspector: () => ({ state: "advisory", aliveOwnerPids: [] }),
+    });
+    manager.recordActivePanelOpen(CONV_A, null);
+    recordDispatchOrigin(stateDir, {
+      conversationId: CONV_B,
+      scopeKey,
+      ownerPpid: process.ppid,
+      at: 5000,
+    });
+
+    assert.equal(
+      manager.resolveDispatchOriginConversationId(),
+      CONV_B,
+      "the fresh single-hub advisory origin must outrank the stale panel open",
+    );
+
+    // A second live hub makes advisory ambiguous: fail closed instead of
+    // silently falling back to the stale in-memory panel.
+    writeHub(6222);
+    assert.equal(manager.resolveDispatchOriginConversationId(), null);
   } finally {
     cleanup(stateDir);
   }

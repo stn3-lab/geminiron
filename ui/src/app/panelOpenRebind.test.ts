@@ -206,7 +206,11 @@ test("a background poll for conversation A never hijacks a panel bound to B", as
   });
   assert.equal(state.activeConversationId, "conv-b");
   assert.equal(state.sessionProjectRoot, "/p/b");
-  assert.equal(state.seenPanelOpenSeq, 1);
+  assert.equal(
+    state.seenPanelOpenSeq,
+    0,
+    "an ignored foreign panel_open must not consume the sequence",
+  );
   assert.equal(state.latestPanelOpen?.conversationId, "conv-a");
 
   // A later open from A with an even higher sequence still cannot move B.
@@ -219,5 +223,17 @@ test("a background poll for conversation A never hijacks a panel bound to B", as
     panel_open: { conversation_id: "conv-a", project_root: "/p/a", seq: 2 },
   });
   assert.equal(state.activeConversationId, "conv-b");
-  assert.equal(state.seenPanelOpenSeq, 2);
+  assert.equal(state.seenPanelOpenSeq, 0);
+
+  // The ignored background record must not make a direct open for A stale.
+  const actions = await import("./actions");
+  actions.adoptOpenResultSession(
+    {
+      session: { conversation_id: "conv-a", source: "explicit" },
+      panel_open: { conversation_id: "conv-a", project_root: "/p/a", seq: 1 },
+    },
+    { refresh: false },
+  );
+  assert.equal(state.activeConversationId, "conv-a");
+  assert.equal(state.seenPanelOpenSeq, 1);
 });

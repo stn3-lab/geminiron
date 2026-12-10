@@ -203,7 +203,11 @@ test("commitDashboard refuses inline downgrade and binds from panel_open", async
     panel_open: { conversation_id: "conv-b", project_root: "/p/b", seq: 2 },
   });
   assert.equal(state.activeConversationId, "conv-a");
-  assert.equal(state.seenPanelOpenSeq, 2);
+  assert.equal(
+    state.seenPanelOpenSeq,
+    1,
+    "the ignored foreign sequence is not consumed",
+  );
   assert.equal(state.latestPanelOpen?.seq, 2);
 
   // An unbound panel still adopts a newer open from this window.

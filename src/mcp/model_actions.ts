@@ -9,6 +9,7 @@ import {
   hasRecentWakeActivity,
   hasWakeInflight,
 } from "../shared/panel_session";
+import { normalizeConversationId } from "../shared/conversation_id";
 import {
   dashboardPayload,
   resolveOpenPanelOwner,
@@ -31,19 +32,17 @@ export async function dispatchModelTool(
   } = context;
   if (name === "dispatch_task") {
     // Fail closed BEFORE any job directory or worktree exists. Guessing another
-    // window's conversation silently misroutes completion wakes, so a missing
-    // or blank argument is a hard, actionable error.
-    const dispatchConversationId =
-      typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    // window's conversation silently misroutes completion wakes, so a missing,
+    // blank, or malformed argument is a hard, actionable error.
+    const dispatchConversationId = normalizeConversationId(args.conversation_id);
     if (!dispatchConversationId) {
       throw new Error(
-        "dispatch_task requires conversation_id: pass the calling conversation's own id " +
-          "from <user_information>. The PreToolUse hook normally injects it; a missing value " +
-          "is rejected so a job can never inherit another window's session.",
+        "dispatch_task requires a valid conversation_id: pass the calling conversation's own id " +
+          "from <user_information>. Missing, blank, auto-follow sentinel, and malformed ids are " +
+          "rejected so a job can never inherit another window's session.",
       );
     }
-    // The hook and this guard make the explicit id authoritative. Fallbacks only
-    // apply to old callers that still route through the manager directly.
+    // The hook and this guard make the explicit id authoritative.
     const originConversationId = host.manager.resolveDispatchOriginConversationId(
       dispatchConversationId,
       hostConversationId,
@@ -83,6 +82,17 @@ export async function dispatchModelTool(
     return { jobs };
   }
   if (name === "resume_task") {
+    const rawResumeConversation =
+      typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    const resumeConversationId = rawResumeConversation
+      ? normalizeConversationId(rawResumeConversation)
+      : null;
+    if (rawResumeConversation && !resumeConversationId) {
+      throw new Error(
+        "resume_task conversation_id is malformed: omit it to inherit the parent job's " +
+          "conversation, or pass the calling conversation's own id.",
+      );
+    }
     return host.manager.resumeTask({
       jobId: args.job_id,
       prompt: args.prompt,
@@ -96,9 +106,9 @@ export async function dispatchModelTool(
       maxConsecutiveErrors: args.max_consecutive_errors ?? null,
       maxTurns: args.max_turns ?? null,
       allowedPaths: args.allowed_paths ?? null,
-      // Only the explicit argument may override the parent; without it the
+      // Only a valid explicit argument may override the parent; without it the
       // resume inherits the parent job's `origin_conversation_id`.
-      originConversationId: explicitConversationId ?? null,
+      originConversationId: resumeConversationId,
     });
   }
   if (name === "get_task_details") {

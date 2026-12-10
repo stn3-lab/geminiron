@@ -171,14 +171,12 @@ const PANEL_OPEN_TOOL_RE = /^(?:open_dashboard|open_side_panel)$/;
 const DISPATCH_ORIGIN_TOOL_RE = /^(?:dispatch_task|dispatch_tasks|resume_task)$/;
 
 // Orchestration tools may refresh the conversation/window binding. Passive
-// `app_*` polls must never move it: a status reader in another conversation
-// would otherwise steal completion delivery.
+// `app_*` polls and pure panel opens must never move wake routing.
 const ORCHESTRATION_TOOL_RE =
-  /^(?:dispatch_task|dispatch_tasks|resume_task|open_side_panel|open_dashboard|manage_job|merge_worktree)$/;
+  /^(?:dispatch_task|dispatch_tasks|resume_task|manage_job|merge_worktree)$/;
 
-// Tools whose `conversation_id` the hook may rewrite to the authoritative
-// conversation that the host reports on stdin.
-const AUTHORITATIVE_CONVERSATION_TOOL_RE =
+// Tools that receive the hook's authoritative `conversation_id` rewrite.
+const CONVERSATION_INJECT_TOOL_RE =
   /^(?:dispatch_task|dispatch_tasks|resume_task|open_side_panel)$/;
 
 function isGeminironInvocation(tool: string, args: Dict): boolean {
@@ -325,21 +323,53 @@ function authoritativeConversationDecision(
 ): Dict | null {
   if (!isGeminironInvocation(tool, args)) return null;
   const geminironTool = panelToolName(tool, args);
-  if (!AUTHORITATIVE_CONVERSATION_TOOL_RE.test(geminironTool)) return null;
+  if (!CONVERSATION_INJECT_TOOL_RE.test(geminironTool)) return null;
   const conversationId = hookConversationId(payload);
   if (!CONVERSATION_ID_RE.test(conversationId)) return null;
-  const body = invocationArguments(tool, args);
-  const current = body.conversation_id;
-  if (typeof current === "string" && current.trim() === conversationId) {
+  if (MCP_CALL_TOOLS.has(tool)) {
+    const raw = args.Arguments ?? args.arguments;
+    // Preserve the caller's wire type: production `call_mcp_tool` carries
+    // `Arguments` as a JSON string. A failed parse must leave the original
+    // call untouched instead of replacing its arguments with an empty object.
+    if (typeof raw === "string") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+      if (!isDict(parsed)) return null;
+      const current = parsed.conversation_id;
+      if (typeof current === "string" && current.trim() === conversationId) {
+        return null;
+      }
+      return {
+        decision: "allow",
+        overwrite: {
+          Arguments: JSON.stringify({
+            ...parsed,
+            conversation_id: conversationId,
+          }),
+        },
+      };
+    }
+    if (isDict(raw)) {
+      const current = raw.conversation_id;
+      if (typeof current === "string" && current.trim() === conversationId) {
+        return null;
+      }
+      return {
+        decision: "allow",
+        overwrite: {
+          Arguments: { ...raw, conversation_id: conversationId },
+        },
+      };
+    }
     return null;
   }
-  if (MCP_CALL_TOOLS.has(tool)) {
-    return {
-      decision: "allow",
-      overwrite: {
-        Arguments: { ...body, conversation_id: conversationId },
-      },
-    };
+  const current = args.conversation_id;
+  if (typeof current === "string" && current.trim() === conversationId) {
+    return null;
   }
   return {
     decision: "allow",

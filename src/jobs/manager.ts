@@ -37,7 +37,7 @@ import {
   readDispatchOrigin,
   resolveBindingScope,
 } from "../wake/conversation_binding";
-import { inspectPresenceLock, type LsIdentity } from "../wake/ls_hub";
+import { inspectPresenceLock, listHubs, type LsIdentity } from "../wake/ls_hub";
 import {
   freshestHumanPanelForScope,
   isKnownWindowScopeKey,
@@ -124,7 +124,7 @@ export class JobManager implements JobManagerHost {
   readonly hostConversationId: string | null;
   private readonly presenceLockInspector:
     | ((conversationId: string) => {
-        state: "absent" | "unheld" | "held" | "indeterminate";
+        state: "absent" | "unheld" | "held" | "advisory" | "indeterminate";
         aliveOwnerPids: number[];
       })
     | null;
@@ -240,7 +240,7 @@ export class JobManager implements JobManagerHost {
       ownerPpid: process.ppid,
       now: this.clock(),
     });
-    if (origin && this.conversationOwnedByThisWindow(origin.conversation_id)) {
+    if (origin && this.trustedHookOrigin(origin.conversation_id)) {
       return origin.conversation_id;
     }
     const scoped = this.freshestScopedWindowConversation();
@@ -373,10 +373,13 @@ export class JobManager implements JobManagerHost {
       ownerPpid: process.ppid,
       now: this.clock(),
     });
-    if (origin && this.conversationOwnedByThisWindow(origin.conversation_id)) {
+    if (origin && this.trustedHookOrigin(origin.conversation_id)) {
       return origin.conversation_id;
     }
-    if (this.activePanelOpen?.conversationId) {
+    if (
+      this.activePanelOpen?.conversationId &&
+      this.trustedHookOrigin(this.activePanelOpen.conversationId)
+    ) {
       return this.activePanelOpen.conversationId;
     }
     const scoped = this.freshestScopedWindowConversation();
@@ -569,6 +572,33 @@ export class JobManager implements JobManagerHost {
       if (alive.length === 0) return true;
       const owner = windowScope.lsPid ?? process.ppid;
       return Number.isInteger(owner) && alive.includes(owner);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Trust a fresh hook origin for dispatch/wake routing.
+   *
+   * A positively-owned lock is always trusted; a Windows `advisory` lock is
+   * trusted only when exactly one live hub exists, because a single hub cannot
+   * be ambiguous across windows. Multi-hub advisory remains fail-closed.
+   */
+  private trustedHookOrigin(conversationId: string | null | undefined): boolean {
+    if (this.conversationOwnedByThisWindow(conversationId)) return true;
+    const id = typeof conversationId === "string" ? conversationId.trim() : "";
+    if (!id) return false;
+    const windowScope = this.windowScope();
+    if (!windowScope.known) return false;
+    try {
+      const lock = this.presenceLockInspector
+        ? this.presenceLockInspector(id)
+        : inspectPresenceLock(id, { agyDataDir: this.appDataDir });
+      if (lock.state !== "advisory") return false;
+      const hubs = listHubs({
+        daemonDir: path.join(this.appDataDir, "daemon"),
+      });
+      return hubs.length === 1;
     } catch {
       return false;
     }

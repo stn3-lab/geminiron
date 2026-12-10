@@ -30,8 +30,8 @@ writable.
 
 Every `dispatch_task` includes `conversation_id` (your id from `<user_information>`), `task_title` (user's
 language), `batch_id` (stable per feature), `phase`, `depends_on`, and `assignment_reason`; set
-`use_worktree: true` when writes may overlap and `timeout_sec=14400` by default. `resume_task` inherits
-`conversation_id`, `batch_id`, `task_title`, and `phase` from its parent; pass `conversation_id` only to re-target.
+`use_worktree: true` when writes may overlap and `timeout_sec=14400` by default. `resume_task` binds to the
+calling conversation via `PreToolUse`; non-hook callers inherit the parent's origin, batch, title, and phase.
 Call `open_side_panel(conversation_id="<your conversation id>", project_root="<workspace root>", batch_id=...)`
 when a batch is dispatched and whenever its state changes: it is the **primary, default** surface (all arguments
 optional), and the root (not a subdirectory) isolates projects (`__all__` is cross-project only). Do **not** call

@@ -195,7 +195,11 @@ test("panel_open binds only newer sequences and a user pick owns the panel", () 
     false,
   );
   assert.equal(target.activeConversationId, "conv-a");
-  assert.equal(target.seenPanelOpenSeq, 2);
+  assert.equal(
+    target.seenPanelOpenSeq,
+    1,
+    "the ignored foreign sequence is not consumed",
+  );
 
   // Once the user clears to the unbound picker, a newer open can bind it.
   clearActiveConversationIn(target);
