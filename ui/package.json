@@ -1,6 +1,6 @@
 {
   "name": "com.stn3.geminiron",
-  "version": "0.2.0",
+  "version": "0.2.0-beta",
   "private": true,
   "type": "module",
   "description": "GeminIron (com.stn3.geminiron) Antigravity MCP App UI for GeminIron and Context & Usage.",

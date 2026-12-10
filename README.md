@@ -1,104 +1,243 @@
+# GeminIron
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 <p align="center">
   <img src="assets/geminiron-reveal.gif" alt="GeminIron armor suit-up reveal" width="480">
 </p>
 
-<h1 align="center">GeminIron</h1>
+GeminIron is an Antigravity plugin that delegates code reading, editing, and test running to the local
+coding agents you already have — `dsh` (DeepSeek Harness), `claude` (Claude Code), or `codex` (Codex
+CLI). Antigravity stays in the product and architecture seat while execution happens locally, so you
+keep control of the work without paying to re-read every file in your most expensive context.
 
-<p align="center">An orchestration layer for Antigravity that delegates execution to the local coding agents you already have, powered by any LLM.</p>
+## Why GeminIron
 
-## What it does
+- **Lower token cost.** The planning model sees a bounded task summary and a diff, not the whole
+  transcript. Local coding agents burn their own cheaper context on the file work.
+- **Use the CLIs you already trust.** GeminIron auto-detects `dsh`, then `claude`, then `codex`, with
+  no opinion about the model behind them. Ask for a specific executor when you want one.
+- **Review what changed.** Every job returns an outcome and a diff, and independent review is
+  strongest when the reviewer runs on a different engine than the implementer.
+- **One live cockpit.** The **Agent Flow** side panel opens with `open_side_panel` and keeps the task
+  graph, Brain Orb, and **Context & Usage** telemetry visible while work runs.
 
-GeminIron keeps Antigravity in the product and architecture control room. Reading code, editing code, and
-running tests are handed off to the local coding agents already installed on your machine through one bridge:
-`dsh` (DeepSeek Harness, the default), `claude` (Claude Code), or `codex` (Codex CLI), with no opinion about
-which model runs underneath.
+## Prerequisites
 
-The trade is deliberate: a small, controlled quality cost in exchange for a very large token and cost
-leverage. Antigravity's planning context is expensive and compounds with every turn. A local executor burns
-its own cheap context on the file work and returns a bounded summary plus a diff, so you review the outcome
-instead of paying to re-read the transcript.
+| Requirement | Details |
+| --- | --- |
+| Antigravity | The host app that loads the plugin. |
+| Git | Required for source installs and isolated worktrees. |
+| Node.js | **≥ 22.5 recommended** for built-in `node:sqlite`. **Node 20–22.4 is supported**: the conversation store uses the `sqlite3` CLI when installed and otherwise degrades gracefully. |
+| A local coding CLI | At least one of `dsh`, `claude`, or `codex` on `PATH`, auto-detected in that order. |
 
-The always-visible **Agent Flow** side panel opens with `open_side_panel` (not a throwaway inline card) and
-shares one surface with the live **Context & Usage** view, so architecture decisions, delegated work, and
-context pressure stay in the same cockpit.
+If you use `nvm`, `fnm`, or `volta`, make sure the Node version manager initializes in a shell profile
+that GUI apps read — Antigravity launches the plugin outside an interactive terminal. A system-wide
+Node install or a version-manager shim on the GUI `PATH` avoids a "node not found" plugin load.
+
+## Supported platforms
+
+- **macOS** (Apple silicon and Intel)
+- **Linux**, including **WSL**
+- **Windows native** — first beta release
+
+## Install
 
 ### One-Prompt Install
 
-Copy this prompt to the agent inside Antigravity (or any coding agent with shell access) and let it install
+Paste this prompt into Antigravity (or any coding agent with shell access) and let it install
 GeminIron for you.
 
 ```text
 Install the GeminIron Antigravity plugin on this machine.
 
-1. Prefer the prebuilt release: download the newest geminiron-v*.tar.gz from
-   https://github.com/stn3/geminiron/releases/latest and extract it into
-   ~/.gemini/config/plugins/geminiron (create the directory first). The archive
-   already contains plugin.json, hooks.json, mcp_config.json, dist/, assets/,
-   rules/, skills/ and the docs, so it needs no build step.
-2. If no release is available or the network is restricted, build from source:
-   git clone https://github.com/stn3/geminiron.git
-   cd geminiron && npm ci && npm --prefix ui ci
+1. Detect the operating system.
+2. Prefer the newest published release, including beta/prerelease builds, from
+   https://api.github.com/repos/stn3-lab/geminiron/releases?per_page=1
+   (or browse https://github.com/stn3-lab/geminiron/releases):
+   - macOS/Linux: download geminiron-v*.tar.gz
+   - Windows: download geminiron-v*.zip
+   Also download SHA256SUMS.txt and verify the archive checksum with
+   sha256sum, shasum -a 256, or Get-FileHash before extracting.
+   Extract into ~/.gemini/config/plugins/geminiron
+   (%USERPROFILE%\.gemini\config\plugins\geminiron on Windows).
+   The archive already contains plugin.json, hooks.json, mcp_config.json,
+   dist/, assets/, rules/, skills/, LICENSE, and the docs, so no build step
+   is needed.
+3. If no release is available, the download fails, or the checksum does not
+   match, build from source instead:
+   git clone https://github.com/stn3-lab/geminiron.git
+   cd geminiron
+   npm ci
+   npm --prefix ui ci
+   npm run build:all
    npm run publish:local
-3. Verify that ~/.gemini/config/plugins/geminiron/dist/server.mjs exists and
+4. Verify that ~/.gemini/config/plugins/geminiron/dist/server.mjs exists and
    that ~/.gemini/antigravity/plugin_data/geminiron/.package-id contains
    com.stn3.geminiron.
-4. Tell me to toggle GeminIron off/on in the left sidebar Customizations
+5. Tell me to toggle GeminIron off/on in the left sidebar Customizations
    (or restart Antigravity) so the MCP server reloads.
 ```
 
-Requirements: Antigravity, Node.js 18 or newer, and at least one of `dsh`, `claude`, or `codex` on `PATH`.
-`dsh` is the default executor; the others are used when you ask for them, or when a review should run on a
-different engine than the implementer. From a source checkout, `npm run publish:local` runs the full
-verification gate (typecheck, build, tests) and syncs the runtime plugin into
-`~/.gemini/config/plugins/geminiron`; set `GEMINIRON_PLUGIN_DIR` to publish elsewhere.
+Release checksums are published as `SHA256SUMS.txt` beside both archives. The `.tar.gz` is intended
+for macOS and Linux; the `.zip` is intended for Windows and also extracts cleanly anywhere. The
+Releases API query includes prerelease builds, which `/releases/latest` would omit.
 
 <details>
 <summary>Manual install from a terminal</summary>
 
+**Prebuilt release — macOS / Linux**
+
 ```bash
-git clone https://github.com/stn3/geminiron.git && cd geminiron
+VERSION=v0.2.0-beta
+BASE="https://github.com/stn3-lab/geminiron/releases/download/${VERSION}"
+ARCHIVE="geminiron-${VERSION}.tar.gz"
+curl -fLO "${BASE}/${ARCHIVE}"
+curl -fLO "${BASE}/SHA256SUMS.txt"
+grep "  ${ARCHIVE}$" SHA256SUMS.txt | shasum -a 256 -c -   # macOS
+# Linux: grep "  ${ARCHIVE}$" SHA256SUMS.txt | sha256sum -c -
+rm -rf ~/.gemini/config/plugins/geminiron
+mkdir -p ~/.gemini/config/plugins/geminiron
+tar -xzf "${ARCHIVE}" -C ~/.gemini/config/plugins/geminiron
+```
+
+**Prebuilt release — Windows PowerShell**
+
+```powershell
+$Version = "v0.2.0-beta"
+$Base = "https://github.com/stn3-lab/geminiron/releases/download/$Version"
+$Archive = "geminiron-$Version.zip"
+Invoke-WebRequest -Uri "$Base/$Archive" -OutFile $Archive
+Invoke-WebRequest -Uri "$Base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+$Expected = (Select-String -Path SHA256SUMS.txt -Pattern "  $Archive$").Line.Split(" ")[0]
+$Actual = (Get-FileHash -Algorithm SHA256 $Archive).Hash.ToLower()
+if ($Actual -ne $Expected) { throw "SHA-256 mismatch" }
+$Target = "$env:USERPROFILE\.gemini\config\plugins\geminiron"
+Remove-Item -Recurse -Force $Target -ErrorAction SilentlyContinue
+Expand-Archive -Path $Archive -DestinationPath $Target -Force
+```
+
+**From source — macOS / Linux**
+
+```bash
+git clone https://github.com/stn3-lab/geminiron.git && cd geminiron
 npm ci && npm --prefix ui ci
 npm run publish:local
 ```
 
+**From source — Windows PowerShell**
+
+```powershell
+git clone https://github.com/stn3-lab/geminiron.git
+Set-Location geminiron
+npm ci
+npm --prefix ui ci
+npm run publish:local
+```
+
+`npm run publish:local` runs typecheck, build, and tests, then syncs the runtime payload into
+`~/.gemini/config/plugins/geminiron`. Set `GEMINIRON_PLUGIN_DIR` to publish elsewhere.
+
 </details>
 
-### Everyday use
+## Everyday use
 
-- **Ship a change** — "Refactor billing to the new pricing API and make the tests pass." Antigravity plans it, dispatches it to `dsh`, and reports the outcome and the diff.
-- **Understand a codebase** — "Map where auth lives before we touch anything." A read-only explorer job returns the paths, constraints, and risks.
-- **Get a second opinion** — "Have Claude review what Codex just wrote." The reviewer runs on a different engine than the implementer.
+- **Ship a change** — "Refactor billing to the new pricing API and make the tests pass."
+  Antigravity plans it, dispatches it to `dsh`, and reports the outcome and the diff.
+- **Understand a codebase** — "Map where auth lives before we touch anything." A read-only explorer
+  job returns the paths, constraints, and risks.
+- **Get a second opinion** — "Have Claude review what Codex just wrote." The reviewer runs on a
+  different engine than the implementer.
 
-### Where you work
+GeminIron opens in Antigravity's side panel through `open_side_panel`; the inline dashboard is
+opt-in with `open_dashboard`.
 
-GeminIron opens in Antigravity's side panel through `open_side_panel`; the inline dashboard is opt-in with
-`open_dashboard`. The panel keeps the task graph, the Brain Orb, and `Context & Usage` telemetry visible
-while the delegated work runs.
+## Privacy and security
 
-## Benchmarks / Real-World Impact
+- **100% local execution.** The plugin talks to the coding CLIs installed on your machine. It runs
+  no external server and sends no telemetry or analytics.
+- **Your credentials stay with your CLIs.** GeminIron does not collect or transmit model API keys.
+- **Local data only.** Runtime state, job logs, and settings live under
+  `~/.gemini/antigravity/plugin_data/geminiron/` (the same path pattern on Windows under your user
+  profile). Delete that directory to remove the data.
+- **Explicit boundaries.** Every dispatched job carries an executor, role, and workspace mode, and
+  the bundled hook guard blocks raw-log reads, polling loops, and direct edits by default.
 
-GeminIron's promise is leverage: the same work for far fewer of the expensive planning tokens. Numbers below are filled in by the upcoming A/B benchmark, not estimated.
+## Upgrade and uninstall
 
-**Token leverage per task** — where the tokens are actually spent.
+**Upgrade cleanly.** Download and verify the newer archive as in the install steps, then replace the
+plugin folder rather than extracting over it, so files removed in the new version do not linger.
+Plugin settings and job history in `~/.gemini/antigravity/plugin_data/geminiron/` are preserved.
 
-| Scenario | Antigravity tokens | Local executor tokens | Leverage (AGY ÷ executor) | Notes |
+macOS / Linux:
+
+```bash
+VERSION=v0.2.0-beta
+ARCHIVE="geminiron-${VERSION}.tar.gz"
+rm -rf ~/.gemini/config/plugins/geminiron
+mkdir -p ~/.gemini/config/plugins/geminiron
+tar -xzf "${ARCHIVE}" -C ~/.gemini/config/plugins/geminiron
+```
+
+Windows PowerShell:
+
+```powershell
+$Version = "v0.2.0-beta"
+$Archive = "geminiron-$Version.zip"
+$Target = "$env:USERPROFILE\.gemini\config\plugins\geminiron"
+Remove-Item -Recurse -Force $Target -ErrorAction SilentlyContinue
+Expand-Archive -Path $Archive -DestinationPath $Target -Force
+```
+
+**Uninstall.** Toggle GeminIron off in Antigravity's Customizations, then remove both directories.
+
+macOS / Linux:
+
+```bash
+rm -rf ~/.gemini/config/plugins/geminiron
+rm -rf ~/.gemini/antigravity/plugin_data/geminiron
+```
+
+Windows PowerShell:
+
+```powershell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\geminiron" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\antigravity\plugin_data\geminiron" -ErrorAction SilentlyContinue
+```
+
+Removing `plugin_data` clears all GeminIron settings, logs, and job history.
+
+## Benchmarks
+
+GeminIron's promise is leverage: the same work for far fewer expensive planning tokens. The numbers
+below will be filled in by a reproducible A/B benchmark; they are not estimates.
+
+**Token leverage per task**
+
+| Scenario | Antigravity tokens | Local executor tokens | Leverage (Antigravity ÷ executor) | Status |
 | --- | --- | --- | --- | --- |
-| One-line fix | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Single-module feature | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Multi-module refactor | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Read-only exploration | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
+| One-line fix | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Single-module feature | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Multi-module refactor | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Read-only exploration | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
 
-**Same task, with and without GeminIron** — cost, time, and quality side by side.
+**Same task, with and without GeminIron**
 
-| Task | Mode | Cost | Wall time | Quality | Verdict |
+| Task | Mode | Cost | Wall time | Quality | Status |
 | --- | --- | --- | --- | --- | --- |
-| Single-module feature | Antigravity does the edits | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Single-module feature | GeminIron + `dsh` | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Multi-module refactor | Antigravity does the edits | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
-| Multi-module refactor | GeminIron + `dsh` | *TBD* | *TBD* | *TBD* | *TBD — next milestone A/B benchmark* |
+| Single-module feature | Antigravity does the edits | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Single-module feature | GeminIron + `dsh` | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Multi-module refactor | Antigravity does the edits | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
+| Multi-module refactor | GeminIron + `dsh` | *TBD* | *TBD* | *TBD* | Awaiting benchmark |
 
-Quality is scored on the same acceptance checks per task (tests pass, review approved, no out-of-scope changes), so the comparison does not reward speed at the expense of correctness.
+Quality is scored on the same acceptance checks per task (tests pass, review approved, no
+out-of-scope changes), so the comparison does not reward speed at the expense of correctness.
 
 ## Going deeper
 
-Architecture, environment variables, executor configuration, hook guard, telemetry contract, and build/release instructions live in [DEVELOPMENT.md](DEVELOPMENT.md) — the developer and agent specification.
+Architecture, environment variables, executor configuration, the hook guard, telemetry contracts,
+and the build/release pipeline live in [DEVELOPMENT.md](DEVELOPMENT.md). Release history is in
+[CHANGELOG.md](CHANGELOG.md).
+
+GeminIron is released under the [MIT License](LICENSE). Bundled third-party license texts ship in
+`THIRD_PARTY_LICENSES.txt`.

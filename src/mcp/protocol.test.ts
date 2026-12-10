@@ -36,7 +36,7 @@ test("mcp handshake and tools list", async () => {
     );
     assert.equal(initResp.result.protocolVersion, "2025-03-26");
     assert.deepEqual(initResp.result.capabilities, { tools: {}, resources: {} });
-    assert.deepEqual(initResp.result.serverInfo, { name: "geminiron", version: "0.2.0" });
+    assert.deepEqual(initResp.result.serverInfo, { name: "geminiron", version: server.SERVER_VERSION });
 
     assert.equal(
       await srv.handleRequest({ jsonrpc: "2.0", method: "notifications/initialized" }),

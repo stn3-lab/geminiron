@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeBuildInfo, writeBuildInfoHandoff } from "./build-info.mjs";
+import { writeThirdPartyLicenses } from "./third-party-licenses.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptsDir, "..");
@@ -61,3 +62,7 @@ async function buildEntrypoints() {
 
 await buildEntrypoints();
 writeBuildInfoHandoff(path.join(rootDir, "dist"), buildInfo);
+const licenses = writeThirdPartyLicenses({ rootDir });
+console.log(
+  `Wrote dist/THIRD_PARTY_LICENSES.txt (${licenses.packages} packages, ${licenses.bytes} bytes).`,
+);

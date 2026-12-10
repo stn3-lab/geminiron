@@ -3,11 +3,25 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 
 import * as notifier from "../../src/wake/notifier";
 import { consumeWakeInflight } from "../../src/shared/panel_session";
+
+const require = createRequire(import.meta.url);
+type DatabaseSyncCtor = typeof import("node:sqlite").DatabaseSync;
+let DatabaseSyncCtor: DatabaseSyncCtor | null = null;
+try {
+  DatabaseSyncCtor = (require("node:sqlite") as typeof import("node:sqlite")).DatabaseSync;
+} catch {
+  DatabaseSyncCtor = null;
+}
+
+function openDatabase(dbPath: string) {
+  if (!DatabaseSyncCtor) throw new Error("node:sqlite is unavailable");
+  return new DatabaseSyncCtor(dbPath);
+}
 
 const CONVERSATION = "eeeeeeee-1111-4111-8111-111111111111";
 
@@ -53,7 +67,7 @@ function createConversationDb(appDataDir: string): string {
   const dir = path.join(appDataDir, "conversations");
   fs.mkdirSync(dir, { recursive: true });
   const dbPath = path.join(dir, `${CONVERSATION}.db`);
-  const db = new DatabaseSync(dbPath);
+  const db = openDatabase(dbPath);
   try {
     db.exec("CREATE TABLE steps (idx integer, step_payload blob, PRIMARY KEY (idx))");
     db.exec("INSERT INTO steps (idx, step_payload) VALUES (0, 'baseline')");
@@ -64,7 +78,7 @@ function createConversationDb(appDataDir: string): string {
 }
 
 function appendStep(dbPath: string, marker: string): void {
-  const db = new DatabaseSync(dbPath);
+  const db = openDatabase(dbPath);
   try {
     const row = db.prepare("SELECT MAX(idx) AS m FROM steps").get() as
       | { m?: number | null }
@@ -119,7 +133,7 @@ function readMeta(metaPath: string): Record<string, any> {
   return JSON.parse(fs.readFileSync(metaPath, "utf8"));
 }
 
-test("verified step advancement marks notified and records the target hub", async () => {
+test.skipIf(!DatabaseSyncCtor)("verified step advancement marks notified and records the target hub", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -155,7 +169,7 @@ test("verified step advancement marks notified and records the target hub", asyn
   }
 });
 
-test("exit 0 without a step advance never marks notified and backs off", async () => {
+test.skipIf(!DatabaseSyncCtor)("exit 0 without a step advance never marks notified and backs off", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -222,7 +236,7 @@ test("exit 0 without a step advance never marks notified and backs off", async (
   }
 });
 
-test("a correlation marker in the transcript also verifies delivery", async () => {
+test.skipIf(!DatabaseSyncCtor)("a correlation marker in the transcript also verifies delivery", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -255,7 +269,7 @@ test("a correlation marker in the transcript also verifies delivery", async () =
   }
 });
 
-test("missing owner hub queues pending without delivering or notifying", async () => {
+test.skipIf(!DatabaseSyncCtor)("missing owner hub queues pending without delivering or notifying", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -314,7 +328,7 @@ test("wake message carries a compact correlation token without bloating", () => 
   assert.ok(message.length <= 500);
 });
 
-test("retry delay is at least the inflight TTL and clears the inflight token", async () => {
+test.skipIf(!DatabaseSyncCtor)("retry delay is at least the inflight TTL and clears the inflight token", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -339,7 +353,7 @@ test("retry delay is at least the inflight TTL and clears the inflight token", a
   }
 });
 
-test("a late-arriving previous wake is recovered instead of duplicated", async () => {
+test.skipIf(!DatabaseSyncCtor)("a late-arriving previous wake is recovered instead of duplicated", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -388,7 +402,7 @@ test("a late-arriving previous wake is recovered instead of duplicated", async (
   }
 });
 
-test("permanent failures stop at MAX_WAKE_ATTEMPTS", async () => {
+test.skipIf(!DatabaseSyncCtor)("permanent failures stop at MAX_WAKE_ATTEMPTS", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   try {
@@ -470,7 +484,7 @@ test("independent conversations are verified concurrently", async () => {
   }
 });
 
-test("CSRF tokens are scrubbed from persisted errors and logs", async () => {
+test.skipIf(!DatabaseSyncCtor)("CSRF tokens are scrubbed from persisted errors and logs", async () => {
   const stateDir = tmp();
   const appDataDir = tmp();
   const logs: string[] = [];

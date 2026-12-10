@@ -14,7 +14,7 @@ export const PACKAGE_ID = "com.stn3.geminiron";
 export const PLUGIN_ID = "geminiron";
 export const DISPLAY_NAME = "GeminIron";
 export const SERVER_NAME = "geminiron";
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.2.0-beta";
 
 /**
  * Resolve the plugin root without assuming a fixed directory depth.

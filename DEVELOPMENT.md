@@ -5,7 +5,7 @@ architecture, configuration, guard rails, telemetry contract, and build/release 
 GeminIron (`com.stn3.geminiron`), an Antigravity plugin that delegates workspace execution to local
 coding agents.
 
-The plugin is a TypeScript/Node.js **>= 18** stdio MCP server (`geminiron_bridge`) bundled into
+The plugin is a TypeScript/Node.js **>= 20** stdio MCP server (`geminiron_bridge`) bundled into
 self-contained single-file artifacts. It has no runtime `node_modules` and no native addon: `dist/*.mjs`
 is produced by esbuild with the Node built-ins as its only externals, and `dist/ui/dashboard.html`
 is one statically inlined HTML file (the small set of frontend packages — `@modelcontextprotocol/ext-apps`,
@@ -39,7 +39,7 @@ progress in the always-visible **Agent Flow** side panel, scoped to the current 
 
 ## Architecture
 
-- `src/` + `dist/`: self-contained TypeScript/Node.js (>= 18) stdio MCP server
+- `src/` + `dist/`: self-contained TypeScript/Node.js (>= 20) stdio MCP server
   (`geminiron_bridge`), bundled to `dist/server.mjs` (Node built-ins only). `src/` is layered by
   domain — `mcp/` (JSON-RPC server), `jobs/` (dispatch, executors, git), `telemetry/` (usage, stream
   parsing), `wake/` (completion notifier, waiter, attention), `guard/` (hook guard), `cockpit/`
@@ -403,7 +403,7 @@ npm run publish:local                      # typecheck, build, test, and sync to
 npm run publish:local -- --build-ui        # accepted for compatibility; the UI bundle is always rebuilt
 npm run publish:local -- --skip-tests      # rebuild and sync without the typecheck/test gate
 npm run publish:local -- <target_dir>      # publish into an explicit directory
-./scripts/package-release.sh               # verify, then pack release/geminiron-v<version>.tar.gz
+npm run package:release                    # verify, then pack .tar.gz, .zip, and SHA256SUMS.txt
 ```
 
 `npm --prefix ui run analyze` runs the normal UI build with esbuild `metafile: true` and prints
@@ -419,26 +419,31 @@ Use it before changing the size budget.
 - **10 MiB platform hard limit (error):** the real maximum size of an Antigravity `ui://` MCP App
   resource; exceeding it fails the build because the host would refuse to load the bundle.
 
-The old `>= 1 MiB` failure conflated the `CallToolResult` 1 MiB *tool-response* envelope with the HTML
-resource limit, so it was demoted to the soft budget above.
-
 `scripts/publish.mjs` uses only Node.js built-ins, so it runs identically on macOS, Linux, and Windows
 with no `rsync` or shell dependency. It honours `GEMINIRON_PLUGIN_DIR` (or a positional target) to
 publish elsewhere and then prepares `~/.gemini/antigravity/plugin_data/geminiron` with a clean
 `.package-id`. It copies a closed whitelist of runtime files (`plugin.json`, `mcp_config.json`,
-`hooks.json`, `README.md`, `DEVELOPMENT.md`, `assets/`, `rules/`, `skills/`, `dist/`) and never the
-source, tests, scripts, `shared/` contracts, or project-level `.agents/` tree; it also heals a dirty
-target by removing stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`,
-`shared/`, `dist/ui/side-panel.html`, and `dist/ui/cockpit-widget.js` artifacts. Any `*.test.*` file
-that reaches the payload is scrubbed, and the publish fails if one survives. `scripts/publish.sh` is a
-thin compatibility wrapper that execs the Node script, so existing `./scripts/publish.sh` invocations
-keep working on macOS and Linux.
+`hooks.json`, `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `DEVELOPMENT.md`, `LICENSE`, `assets/`,
+`rules/`, `skills/`, `dist/`) and never the source, tests, scripts, `shared/` contracts, or
+project-level `.agents/` tree. It promotes `dist/THIRD_PARTY_LICENSES.txt` to the plugin root and
+omits the nested copy so the installed layout mirrors a release archive; it also heals a dirty target
+by removing stale `.agents/`, `release/`, `server/`, `ui/`, `scripts/`, `tests/`, `shared/`,
+`dist/ui/side-panel.html`, and `dist/ui/cockpit-widget.js` artifacts. Any `*.test.*` file that reaches the payload is scrubbed, and
+the publish fails if one survives.
+
+Before deleting anything, the publisher verifies that the target is safe to clean: it must not exist,
+must be empty, or must already contain a `plugin.json` whose `name` is `geminiron` (or a
+`.geminiron-managed` marker). A non-empty unrelated directory is refused with an actionable error, so
+an accidental `GEMINIRON_PLUGIN_DIR=~/Documents` cannot erase user files.
+
+`scripts/publish.sh` is a thin compatibility wrapper that execs the Node script, so existing
+`./scripts/publish.sh` invocations keep working on macOS and Linux.
 
 ### Test layout
 
 `npm test` runs `npm run build` first, then Vitest. The build guarantees the three production
 bundles (`dist/server.mjs`, `dist/hook-guard.mjs`, `dist/wait-jobs.mjs`) are fresh for the
-subprocess and packaging E2E suites, matching the previous contract. Use `npm run test:unit` for a
+subprocess and packaging E2E suites. Use `npm run test:unit` for a
 fast run without rebuilding (it requires an existing `dist/` for the E2E tests), or
 `npm run test:watch` while iterating.
 
@@ -448,8 +453,10 @@ fast run without rebuilding (it requires an existing `dist/` for the E2E tests),
 (so suites that mutate `process.env`, call `process.chdir()`, spawn child processes, or install
 signal handlers stay isolated). Test and hook timeouts default to 30 seconds so unit-test hangs
 fail fast; the packaging E2E publish tests opt into a 180-second per-test budget, which exceeds
-the 120–180-second child-process timeouts they wrap. The supported minimum remains
-Node.js >= 18; the pinned Vite 6 line keeps the Vitest toolchain on the same floor.
+the 120–180-second child-process timeouts they wrap. The supported minimum is Node.js 20; Node
+22.5+ is recommended for native `node:sqlite`. On Node 20–22.4 the conversation store falls back to
+the `sqlite3` CLI when installed and otherwise degrades gracefully. Tests that need `node:sqlite` skip
+themselves when it is unavailable, so the Node 20 CI jobs on Ubuntu and Windows verify that path.
 
 Tests are organised by *module*, not by development phase or version:
 
@@ -462,25 +469,52 @@ Tests are organised by *module*, not by development phase or version:
 | `tests/helpers/` | Shared, non-test fixtures (`serverHarness.ts`, `fakeCli.ts`, `pluginRoot.ts`, `miniDom.ts`). |
 
 The root of `tests/` intentionally contains only `e2e/` and `helpers/`; no `*.test.ts` may sit
-directly under `tests/`. Historical names such as `phase2_backend.test.ts`, `v5_backend.test.ts`,
-`cockpit_phase3.test.ts`, or `review_regressions.test.ts` are gone: their assertions now live with
-the module they exercise, and bug-specific cases are grouped under `regression:` headings in those
-module suites.
+directly under `tests/`. Tests live beside the module they exercise, and bug-specific cases are
+grouped under `regression:` headings in those module suites.
 
 `ui/build.mjs` refuses to ship a bundle if any `*.test.ts` module reaches the dashboard.
 `ui/tsconfig.json` typechecks `ui/src/` plus the shared contract declarations (excluding tests)
 under `isolatedModules`/`verbatimModuleSyntax`; `ui/tsconfig.test.json` typechecks both UI and shared
 tests separately with Node globals available for the imported backend modules.
 
-`package-release.sh` runs `npm run typecheck && npm run build:all && npm test`, reads the version from
-`package.json`, and packs only the runtime payload (`plugin.json`, `mcp_config.json`, `hooks.json`,
-`assets/`, `rules/`, `skills/`, `dist/`) into `release/geminiron-v<version>.tar.gz`. It refuses to pack
-a missing or empty runtime file, retired `dist/ui/` artifacts, or any test file.
+`npm run package:release` (or `scripts/package-release.sh`, a thin wrapper) runs
+`npm run typecheck && npm run build:all && npm test` and then a final `npm run build:all`, so the
+packed server and dashboard always share one build id. `--skip-tests` skips only `npm test` and still
+runs `npm run build:all`; it never packs a stale build. The packager validates `package.json`,
+`plugin.json`, and `ui/package.json` versions. A supplied `--tag <tag>` (or `GITHUB_REF_NAME`) must
+equal `v<version>` before anything is written. Under `GITHUB_ACTIONS=true`, the tag is mandatory;
+tagless packaging is intentionally allowed only for local dry runs. It stages only the runtime
+whitelist, writes
+`release/geminiron-v<version>.tar.gz` and `release/geminiron-v<version>.zip` with pure Node.js
+(`node:zlib` plus built-in tar/ZIP writers), and records both SHA-256 hashes in
+`release/SHA256SUMS.txt`. ZIP DOS timestamps use UTC, so `SOURCE_DATE_EPOCH` produces identical ZIP
+bytes regardless of the build timezone. Both archives are re-read and verified against the staged
+files: required runtime files and license notices must be present, while `.DS_Store`, `Thumbs.db`,
+test files, `dist/.build-info.json`, and retired UI artifacts must be absent. The same gate refuses a
+missing or empty runtime file.
+
+Bundled runtime dependencies are listed with their full license texts in
+`dist/THIRD_PARTY_LICENSES.txt`. `scripts/build.mjs` regenerates that file from `package.json`,
+`ui/package.json`, and installed `node_modules`, traversing `dependencies`,
+`optionalDependencies`, and `peerDependencies`, so stripping inline comments during minification does
+not drop required attribution. Publishing and release packaging promote it to
+`THIRD_PARTY_LICENSES.txt` at the plugin/archive root.
+
+### CI and releases
+
+`.github/workflows/ci.yml` runs the gate on macOS, Linux, and Windows with Node 22, plus Node 20
+compatibility jobs on Ubuntu and Windows. `.github/workflows/release.yml` triggers on `v*` tags,
+verifies across all three operating systems, builds both archives through
+`scripts/package-release.mjs --tag`, smoke-tests extraction with `tar -xzf`/`unzip -t` on POSIX and
+`Expand-Archive` on Windows, then publishes a GitHub Release with the archives and
+`SHA256SUMS.txt`. A tag containing `-` is marked as a prerelease; only the final publishing job has
+`contents: write`.
 
 `dist/` and `release/` are build outputs and stay untracked by Git; run `npm run build:all` (or
 `npm run publish:local`) to regenerate them.
 
-Node.js **>= 18** is required. If `node` is not on `PATH`, use Antigravity's built-in Node. Each
+Node.js **>= 20** is required; **>= 22.5** is recommended for native `node:sqlite`. If `node` is not
+on `PATH`, use Antigravity's built-in Node. Each
 `dist/*.mjs` entrypoint is a self-contained single-file bundle that runs with no `node_modules` and no
 native addon, and `dist/ui/dashboard.html` is one statically inlined HTML file whose few frontend
 dependencies were baked in by esbuild at build time.

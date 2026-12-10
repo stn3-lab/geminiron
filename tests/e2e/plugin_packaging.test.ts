@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 import * as context_monitor from "../../src/cockpit/context_monitor";
 import * as jobs from "../../src/jobs/jobs";
 import * as server from "../../src/mcp/server";
@@ -26,6 +28,12 @@ const PUBLISH_WRAPPER = path.join(PLUGIN_DIR, "scripts", "publish.sh");
 
 function loadJson(name: string): Dict {
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, name), "utf8"));
+}
+
+const PACKAGE_VERSION = String(loadJson("package.json").version);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function tmp(): string {
@@ -118,6 +126,67 @@ function walkFiles(root: string): string[] {
   return files;
 }
 
+function readTarGz(archive: string): Map<string, Buffer> {
+  const tar = gunzipSync(fs.readFileSync(archive));
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    if (tar[offset] === 0) break;
+    const name = tar.toString("utf8", offset, offset + 100).replace(/\0.*$/, "");
+    const prefix = tar.toString("utf8", offset + 345, offset + 500).replace(/\0.*$/, "");
+    const fullName = prefix ? `${prefix}/${name}` : name;
+    const size = Number.parseInt(
+      tar.toString("ascii", offset + 124, offset + 136).replace(/\0.*$/, "").trim(),
+      8,
+    );
+    offset += 512;
+    entries.set(fullName, tar.subarray(offset, offset + size));
+    offset += Math.ceil(size / 512) * 512;
+  }
+  return entries;
+}
+
+function readZip(archive: string): Map<string, Buffer> {
+  const buffer = fs.readFileSync(archive);
+  let end = -1;
+  for (let index = buffer.length - 22; index >= Math.max(0, buffer.length - 65_557); index -= 1) {
+    if (buffer.readUInt32LE(index) === 0x06054b50) {
+      end = index;
+      break;
+    }
+  }
+  assert.ok(end >= 0, "ZIP end-of-central-directory record must exist");
+  const entries = buffer.readUInt16LE(end + 10);
+  let offset = buffer.readUInt32LE(end + 16);
+  const files = new Map<string, Buffer>();
+  for (let entry = 0; entry < entries; entry += 1) {
+    assert.equal(buffer.readUInt32LE(offset), 0x02014b50, "valid ZIP central directory");
+    const method = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const localOffset = buffer.readUInt32LE(offset + 42);
+    const name = buffer.toString("utf8", offset + 46, offset + 46 + nameLength);
+    const localNameLength = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const compressed = buffer.subarray(dataStart, dataStart + compressedSize);
+    files.set(name, method === 8 ? inflateRawSync(compressed) : Buffer.from(compressed));
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return files;
+}
+
+function readChecksums(file: string): Map<string, string> {
+  const checksums = new Map<string, string>();
+  for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const match = line.match(/^([a-f0-9]{64}) {2}(.+)$/);
+    if (match) checksums.set(match[2], match[1]);
+  }
+  return checksums;
+}
+
 // ---------------------------------------------------------------------------
 // Manifests
 // ---------------------------------------------------------------------------
@@ -127,7 +196,7 @@ test("plugin manifest", () => {
   assert.equal(manifest.name, "geminiron");
   assert.match(manifest.name, /^[a-z0-9-]+$/);
   assert.equal(manifest.displayName, "GeminIron");
-  assert.equal(manifest.version, "0.2.0");
+  assert.equal(manifest.version, PACKAGE_VERSION);
   assert.equal(manifest.logo, "assets/logo.svg");
   // The user-facing description is positioning copy: it names the product and
   // the host, and deliberately does not repeat the reverse-DNS package id.
@@ -194,8 +263,8 @@ test("package brand exports", () => {
   const pkg = loadJson("package.json");
   assert.equal(pkg.name, PACKAGE_ID);
   assert.ok(pkg.description.includes(PACKAGE_ID));
-  assert.equal(pkg.version, "0.2.0");
-  assert.ok(/^>=18/.test(pkg.engines.node));
+  assert.equal(pkg.version, PACKAGE_VERSION);
+  assert.equal(pkg.engines.node, ">=20.0.0");
   const uiPkg = loadJson("ui/package.json");
   assert.equal(uiPkg.name, PACKAGE_ID);
 });
@@ -204,9 +273,35 @@ test("package brand exports", () => {
 // Server branding
 // ---------------------------------------------------------------------------
 
+test("single-source version stays consistent across manifests and bundles", () => {
+  const pkg = loadJson("package.json");
+  const plugin = loadJson("plugin.json");
+  const uiPkg = loadJson("ui/package.json");
+  assert.equal(plugin.version, pkg.version);
+  assert.equal(uiPkg.version, pkg.version);
+  assert.equal(server.SERVER_VERSION, pkg.version);
+
+  const shell = fs.readFileSync(path.join(PLUGIN_DIR, "ui", "src", "app", "shell.ts"), "utf8");
+  assert.match(shell, /__GEMINIRON_APP_VERSION__/);
+  assert.doesNotMatch(shell, /version:\s*"\d+\.\d+\.\d+"/);
+
+  const uiBuild = fs.readFileSync(path.join(PLUGIN_DIR, "ui", "build.mjs"), "utf8");
+  assert.match(uiBuild, /__GEMINIRON_APP_VERSION__/);
+  assert.match(uiBuild, /packageJson\.version/);
+
+  const handoff = loadJson("dist/.build-info.json");
+  assert.equal(handoff.version, pkg.version);
+  const dashboard = fs.readFileSync(path.join(PLUGIN_DIR, "dist", "ui", "dashboard.html"), "utf8");
+  assert.ok(!dashboard.includes('"0.3.0"'), "the UI bundle must not carry a stray app version");
+  assert.ok(
+    dashboard.includes(`version:"${pkg.version}"`) || dashboard.includes(`version: "${pkg.version}"`),
+    "the UI bundle must carry the package version",
+  );
+});
+
 test("server name and uris", () => {
   assert.equal(server.SERVER_NAME, "geminiron");
-  assert.equal(server.SERVER_VERSION, "0.2.0");
+  assert.equal(server.SERVER_VERSION, PACKAGE_VERSION);
   assert.equal(server.DASHBOARD_URI, "ui://geminiron/dashboard.html");
   assert.equal(server.SIDE_PANEL_URI, "ui://geminiron/side-panel.html");
   assert.ok(!("CONTEXT_MONITOR_URI" in server));
@@ -269,53 +364,150 @@ test("build:all injects one matching build id into the backend and UI bundles", 
   assert.deepEqual(serverIds, [handoff.build_id]);
   assert.deepEqual(uiIds, [handoff.build_id]);
 
-  const releaseScript = fs.readFileSync(path.join(PLUGIN_DIR, "scripts", "package-release.sh"), "utf8");
-  const verificationCommands = [...releaseScript.matchAll(/^\s*npm (?:run )?(typecheck|build:all|test)\b/gm)]
-    .map((match) => match[1]);
+  const releaseScriptPath = path.join(PLUGIN_DIR, "scripts", "package-release.mjs");
+  const releaseScript = fs.readFileSync(releaseScriptPath, "utf8");
+  const verificationCommands = releaseScript
+    .split("\n")
+    .filter((line) => line.includes("runNpm("))
+    .map((line) => [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]).filter((value) => value !== "run").pop())
+    .filter((value): value is string => Boolean(value));
+  const fullGate = verificationCommands.slice(verificationCommands.indexOf("typecheck"));
   assert.deepEqual(
-    verificationCommands.slice(0, 4),
+    fullGate,
     ["typecheck", "build:all", "test", "build:all"],
     "package-release must rebuild both surfaces after the test step",
   );
+  assert.match(
+    releaseScript,
+    /Building runtime and UI \(tests skipped\)[\s\S]{0,200}runNpm\(\["run", "build:all"\]\)/,
+    "package-release --skip-tests must still rebuild runtime and UI",
+  );
+  assert.match(releaseScript, /writeThirdPartyLicenses/);
 
-  if (process.platform !== "win32") {
-    const archive = path.join(PLUGIN_DIR, "release", "geminiron-v0.2.0.tar.gz");
-    const release = spawnSync("bash", [path.join(PLUGIN_DIR, "scripts", "package-release.sh"), "--skip-tests"], {
+  const wrapper = fs.readFileSync(path.join(PLUGIN_DIR, "scripts", "package-release.sh"), "utf8");
+  assert.ok(wrapper.includes('exec node "$(cd "$(dirname "$0")" && pwd)/package-release.mjs" "$@"'));
+  assert.ok(
+    wrapper.split(/\r?\n/).filter((line) => line.trim().length > 0).length <= 4,
+    "package-release.sh must remain a minimal wrapper",
+  );
+
+  const tarArchive = path.join(PLUGIN_DIR, "release", `geminiron-v${PACKAGE_VERSION}.tar.gz`);
+  const zipArchive = path.join(PLUGIN_DIR, "release", `geminiron-v${PACKAGE_VERSION}.zip`);
+  const checksumFile = path.join(PLUGIN_DIR, "release", "SHA256SUMS.txt");
+  const release = spawnSync(
+    process.execPath,
+    [releaseScriptPath, "--skip-tests", "--tag", `v${PACKAGE_VERSION}`],
+    {
       cwd: PLUGIN_DIR,
       encoding: "utf8",
-      timeout: 120000,
-    });
-    assert.equal(release.status, 0, `package-release failed:\n${release.stdout}\n${release.stderr}`);
-    try {
-      const listing = spawnSync("tar", ["-tzf", archive], { encoding: "utf8", timeout: 60000 });
-      assert.equal(listing.status, 0, listing.stderr);
-      assert.equal(
-        listing.stdout.split(/\r?\n/).includes("dist/.build-info.json"),
-        false,
-        "release archive must not pack the build-time handoff",
-      );
+      timeout: 180000,
+    },
+  );
+  assert.equal(release.status, 0, `package-release failed:\n${release.stdout}\n${release.stderr}`);
+  try {
+    const packagedHandoff = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
+    const tarEntries = readTarGz(tarArchive);
+    const zipEntries = readZip(zipArchive);
+    assert.deepEqual([...tarEntries.keys()].sort(), [...zipEntries.keys()].sort());
 
-      const readArchiveEntry = (entry: string): string => {
-        const extracted = spawnSync("tar", ["-xOf", archive, entry], {
-          encoding: "utf8",
-          timeout: 60000,
-        });
-        assert.equal(extracted.status, 0, `could not extract ${entry}: ${extracted.stderr}`);
-        return extracted.stdout;
-      };
-      const archivedServerIds = buildIdsIn(readArchiveEntry("dist/server.mjs"));
-      const archivedUiIds = buildIdsIn(readArchiveEntry("dist/ui/dashboard.html"));
-      assert.deepEqual(archivedServerIds, [handoff.build_id]);
-      assert.deepEqual(archivedUiIds, [handoff.build_id]);
+    for (const [label, entries] of [
+      ["tar.gz", tarEntries],
+      ["zip", zipEntries],
+    ] as const) {
+      for (const required of ["LICENSE", "THIRD_PARTY_LICENSES.txt", "README.md", "README.zh-CN.md"]) {
+        assert.ok(entries.has(required), `${label} must include ${required}`);
+      }
+      for (const forbidden of [
+        ".DS_Store",
+        "Thumbs.db",
+        "dist/.build-info.json",
+        "dist/THIRD_PARTY_LICENSES.txt",
+        "dist/ui/cockpit-widget.js",
+        "dist/ui/side-panel.html",
+      ]) {
+        assert.equal(entries.has(forbidden), false, `${label} must not include ${forbidden}`);
+      }
       assert.equal(
-        archivedServerIds[0],
-        archivedUiIds[0],
-        "release archive must pair the backend and UI build ids",
+        [...entries.keys()].some((name) => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(name)),
+        false,
+        `${label} must not include test files`,
       );
-    } finally {
-      fs.rmSync(archive, { force: true });
+      const serverIds = buildIdsIn(entries.get("dist/server.mjs")!.toString("utf8"));
+      const uiIds = buildIdsIn(entries.get("dist/ui/dashboard.html")!.toString("utf8"));
+      assert.deepEqual(serverIds, [packagedHandoff.build_id]);
+      assert.deepEqual(uiIds, [packagedHandoff.build_id]);
+    }
+
+    const checksums = readChecksums(checksumFile);
+    assert.deepEqual(
+      [...checksums.keys()].sort(),
+      [path.basename(tarArchive), path.basename(zipArchive)].sort(),
+    );
+    for (const archive of [tarArchive, zipArchive]) {
+      const expected = createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+      assert.equal(checksums.get(path.basename(archive)), expected, `${archive} checksum mismatch`);
+    }
+
+    const notices = fs.readFileSync(path.join(PLUGIN_DIR, "dist", "THIRD_PARTY_LICENSES.txt"), "utf8");
+    assert.match(notices, /third-party software licenses/i);
+    for (const packageName of [
+      "@modelcontextprotocol/client",
+      "@modelcontextprotocol/core",
+      "@modelcontextprotocol/ext-apps",
+      "eventsource",
+      "eventsource-parser",
+      "jose",
+      "pkce-challenge",
+      "thinking-orbs",
+      "zod",
+    ]) {
+      assert.match(
+        notices,
+        new RegExp(`^${escapeRegExp(packageName)} \\d+\\.\\d+\\.\\d+$`, "m"),
+        `notices must include ${packageName} with a version`,
+      );
+    }
+    assert.match(notices, /License: (?:MIT|Apache-2\.0)/);
+    assert.match(notices, /Apache License/);
+  } finally {
+    for (const artifact of [tarArchive, zipArchive, checksumFile]) {
+      fs.rmSync(artifact, { force: true });
     }
   }
+}, 180_000);
+
+test("package-release rejects a release tag that does not match the package version", () => {
+  const releaseScriptPath = path.join(PLUGIN_DIR, "scripts", "package-release.mjs");
+  const mismatch = spawnSync(
+    process.execPath,
+    [releaseScriptPath, "--skip-tests", "--tag", `v${PACKAGE_VERSION}-mismatch`],
+    { cwd: PLUGIN_DIR, encoding: "utf8", timeout: 30000 },
+  );
+  assert.equal(mismatch.status, 1, mismatch.stderr);
+  assert.match(mismatch.stderr, /release tag .* does not match package version/);
+
+  const envMismatch = spawnSync(
+    process.execPath,
+    [releaseScriptPath, "--skip-tests"],
+    {
+      cwd: PLUGIN_DIR,
+      encoding: "utf8",
+      timeout: 30000,
+      env: { ...process.env, GITHUB_REF_NAME: "v999.0.0" },
+    },
+  );
+  assert.equal(envMismatch.status, 1, envMismatch.stderr);
+  assert.match(envMismatch.stderr, /release tag v999\.0\.0 does not match package version/);
+
+  const actionsEnv: NodeJS.ProcessEnv = { ...process.env, GITHUB_ACTIONS: "true" };
+  delete actionsEnv.GITHUB_REF_NAME;
+  const actionsMissingTag = spawnSync(
+    process.execPath,
+    [releaseScriptPath, "--skip-tests"],
+    { cwd: PLUGIN_DIR, encoding: "utf8", timeout: 30000, env: actionsEnv },
+  );
+  assert.equal(actionsMissingTag.status, 1, actionsMissingTag.stderr);
+  assert.match(actionsMissingTag.stderr, /GITHUB_ACTIONS=true requires --tag/);
 });
 
 test("fixed GEMINIRON_BUILT_AT reuses the handoff and keeps bundle build ids paired", () => {
@@ -638,14 +830,24 @@ test("publish script syncs lean runtime and node server works", () => {
       false,
       "publish must not ship the retired cockpit widget",
     );
+    assert.ok(fs.statSync(path.join(target, "THIRD_PARTY_LICENSES.txt")).size > 0);
+    assert.equal(
+      fs.existsSync(path.join(target, "dist", "THIRD_PARTY_LICENSES.txt")),
+      false,
+      "publish must promote the notice to the plugin root",
+    );
     const files = walkFiles(target)
       .map((file) => path.relative(target, file).replaceAll("\\", "/"))
       .sort();
     assert.deepEqual(
       files,
       [
+        "CHANGELOG.md",
         "DEVELOPMENT.md",
+        "LICENSE",
         "README.md",
+        "README.zh-CN.md",
+        "THIRD_PARTY_LICENSES.txt",
         "assets/geminiron-reveal.gif",
         "assets/geminiron-reveal.mp4",
         "assets/logo.svg",
@@ -709,7 +911,7 @@ test("publish script syncs lean runtime and node server works", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+}, 180_000);
 
 test("publish creates a clean canonical state dir without importing old history", () => {
   const dir = tmp();
@@ -749,7 +951,7 @@ test("publish creates a clean canonical state dir without importing old history"
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+}, 180_000);
 
 test("publish heals a dirty target dir (stale .agents/, release/, side-panel.html, cockpit-widget.js)", () => {
   const dir = tmp();
@@ -787,6 +989,7 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
     fs.writeFileSync(path.join(target, "node_modules", "stale", "index.js"), "stale", "utf8");
     fs.writeFileSync(path.join(target, "package.json"), "{}", "utf8");
     fs.writeFileSync(path.join(target, "tsconfig.json"), "{}", "utf8");
+    fs.writeFileSync(path.join(target, "plugin.json"), JSON.stringify({ name: "geminiron" }), "utf8");
 
     const result = spawnSync(
       process.execPath,
@@ -825,7 +1028,94 @@ test("publish heals a dirty target dir (stale .agents/, release/, side-panel.htm
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+}, 180_000);
+
+test("publish refuses to clean an unrelated non-empty target", () => {
+  const dir = tmp();
+  const target = path.join(dir, "documents");
+  const home = path.join(dir, "home");
+  const sentinel = path.join(target, "thesis.txt");
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(sentinel, "do not delete me\n", "utf8");
+  try {
+    const refused = runPublish(
+      ["--skip-tests", target],
+      publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
+    );
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /refusing to clean/);
+    assert.match(refused.stderr, /plugin\.json/);
+    assert.equal(fs.existsSync(sentinel), true, "an unrelated target must survive a refused publish");
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "do not delete me\n");
+
+    // A target that identifies itself as a GeminIron install may be healed.
+    fs.writeFileSync(
+      path.join(target, "plugin.json"),
+      JSON.stringify({ name: "geminiron" }),
+      "utf8",
+    );
+    const managed = runPublish(
+      ["--skip-tests", target],
+      publishEnv(home, { GEMINIRON_PLUGIN_DIR: target }),
+    );
+    assert.equal(managed.status, 0, managed.stderr);
+    assert.equal(fs.existsSync(sentinel), false, "a managed target is cleaned to the runtime whitelist");
+
+    const malformedTarget = path.join(dir, "malformed");
+    const malformedSentinel = path.join(malformedTarget, "keep.txt");
+    fs.mkdirSync(malformedTarget, { recursive: true });
+    fs.writeFileSync(path.join(malformedTarget, "plugin.json"), "{not json", "utf8");
+    fs.writeFileSync(malformedSentinel, "keep malformed\n", "utf8");
+    const malformed = runPublish(
+      ["--skip-tests", malformedTarget],
+      publishEnv(home, { GEMINIRON_PLUGIN_DIR: malformedTarget }),
+    );
+    assert.equal(malformed.status, 1, malformed.stderr);
+    assert.match(malformed.stderr, /refusing to clean/);
+    assert.equal(fs.existsSync(malformedSentinel), true);
+
+    const foreignTarget = path.join(dir, "foreign-plugin");
+    const foreignSentinel = path.join(foreignTarget, "keep.txt");
+    fs.mkdirSync(foreignTarget, { recursive: true });
+    fs.writeFileSync(
+      path.join(foreignTarget, "plugin.json"),
+      JSON.stringify({ name: "some-other-plugin" }),
+      "utf8",
+    );
+    fs.writeFileSync(foreignSentinel, "keep foreign\n", "utf8");
+    const foreign = runPublish(
+      ["--skip-tests", foreignTarget],
+      publishEnv(home, { GEMINIRON_PLUGIN_DIR: foreignTarget }),
+    );
+    assert.equal(foreign.status, 1, foreign.stderr);
+    assert.match(foreign.stderr, /refusing to clean/);
+    assert.equal(fs.existsSync(foreignSentinel), true);
+
+    const linkedSource = path.join(dir, "linked-documents");
+    const linkedSentinel = path.join(linkedSource, "keep.txt");
+    const link = path.join(dir, "plugin-link");
+    fs.mkdirSync(linkedSource, { recursive: true });
+    fs.writeFileSync(linkedSentinel, "keep linked\n", "utf8");
+    let linked = false;
+    try {
+      fs.symlinkSync(linkedSource, link, process.platform === "win32" ? "junction" : "dir");
+      linked = true;
+    } catch (error) {
+      if (process.platform !== "win32") throw error;
+    }
+    if (linked) {
+      const symlinked = runPublish(
+        ["--skip-tests", link],
+        publishEnv(home, { GEMINIRON_PLUGIN_DIR: link }),
+      );
+      assert.equal(symlinked.status, 1, symlinked.stderr);
+      assert.match(symlinked.stderr, /refusing to clean/);
+      assert.equal(fs.existsSync(linkedSentinel), true, "a symlinked unrelated target must survive");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 180_000);
 
 test("publish rebuilds the UI bundle instead of trusting an existing dashboard.html", () => {
   const dir = tmp();
@@ -874,7 +1164,7 @@ test("publish rebuilds the UI bundle instead of trusting an existing dashboard.h
     }
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+}, 180_000);
 
 test("publish wrapper and package script delegate to the Node publisher", () => {
   const wrapper = fs.readFileSync(PUBLISH_WRAPPER, "utf8");
@@ -948,7 +1238,7 @@ test("publish defaults to the HOME plugin dir through the wrapper", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+}, 180_000);
 
 test("publish refuses root, home, and trailing-slash HOME without deleting anything", () => {
   const dir = tmp();

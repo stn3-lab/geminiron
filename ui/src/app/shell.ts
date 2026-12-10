@@ -15,6 +15,8 @@ import type { Job, Json } from "../model";
 import type { OrbStage, OrbState } from "../orbs";
 import { App } from "@modelcontextprotocol/ext-apps";
 
+declare const __GEMINIRON_APP_VERSION__: string;
+
 export type ActionName = "cancel" | "merge_worktree" | "cleanup_worktree";
 export type DashboardToolName = "app_get_dashboard_state" | "open_dashboard" | "app_job_action_refresh";
 export type AppSurface = Surface;
@@ -58,7 +60,12 @@ export const STAGE_LABEL_KEYS: Record<OrbStage, string> = {
   blocked: "main.stage.blocked",
 };
 
-export const app = new App({ name: "GeminIron", version: "0.3.0" }, {}, { autoResize: false });
+export const APP_VERSION =
+  typeof __GEMINIRON_APP_VERSION__ === "string" && __GEMINIRON_APP_VERSION__.trim()
+    ? __GEMINIRON_APP_VERSION__.trim()
+    : "0.0.0";
+
+export const app = new App({ name: "GeminIron", version: APP_VERSION }, {}, { autoResize: false });
 export const rootElement = document.querySelector<HTMLDivElement>("#app");
 if (!rootElement) throw new Error("Missing #app root");
 export const root: HTMLDivElement = rootElement;

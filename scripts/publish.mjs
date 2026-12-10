@@ -16,9 +16,22 @@ const STATE_DIR = resolveStateDir();
 
 // The published payload is a closed whitelist. Everything under these entries
 // is runtime content; anything else in the target is removed before copying.
-const RUNTIME_FILES = ["plugin.json", "mcp_config.json", "hooks.json", "README.md", "DEVELOPMENT.md"];
+const RUNTIME_FILES = [
+  "plugin.json",
+  "mcp_config.json",
+  "hooks.json",
+  "README.md",
+  "README.zh-CN.md",
+  "CHANGELOG.md",
+  "DEVELOPMENT.md",
+  "LICENSE",
+];
 const RUNTIME_DIRS = ["assets", "rules", "skills", "dist"];
 const RUNTIME_ENTRIES = new Set([...RUNTIME_FILES, ...RUNTIME_DIRS]);
+// The notice is generated inside dist/ by the build; publish promotes it to the
+// plugin root so the installed layout mirrors a release archive.
+const NOTICE_FILE = "THIRD_PARTY_LICENSES.txt";
+const NOTICE_SOURCE = path.join(REPO_ROOT, "dist", NOTICE_FILE);
 
 const IGNORED_NAMES = new Set([".DS_Store", "node_modules", ".git"]);
 // Stale UI artifacts. Both `ui://geminiron/*` URIs read
@@ -29,6 +42,7 @@ const RETIRED_UI_ARTIFACT_SET = new Set(RETIRED_UI_ARTIFACTS);
 // Build-time handoff only: the runtime reads its compile-time constants, so
 // this file must never reach the published plugin.
 const BUILD_HANDOFF_FILE = ".build-info.json";
+const MANAGED_MARKER = ".geminiron-managed";
 const TEST_ARTIFACT = /\.test\.(?:ts|tsx|js|jsx|mjs)$/;
 
 function usage(stream) {
@@ -244,12 +258,48 @@ function scrubTestArtifacts(target) {
   }
 }
 
+/**
+ * A publish deletes every non-whitelisted entry in the target. Only an absent
+ * directory, an empty one, or a directory already owned by GeminIron may be
+ * cleaned; anything else could be a user's unrelated folder.
+ */
+function assertSafeToClean(target) {
+  if (!fs.existsSync(target)) return;
+  if (!fs.lstatSync(target).isDirectory()) {
+    fail(`refusing to publish into ${target}: it exists and is not a directory`);
+  }
+  const entries = fs.readdirSync(target);
+  if (entries.length === 0) return;
+  if (entries.includes(MANAGED_MARKER)) return;
+
+  const manifestPath = path.join(target, "plugin.json");
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (manifest?.name === "geminiron") return;
+    } catch {
+      // A malformed manifest is not proof of ownership.
+    }
+  }
+
+  fail(
+    `refusing to clean ${target}: it is not empty and has no GeminIron plugin.json ` +
+      `(name "geminiron") or ${MANAGED_MARKER} marker. No files were deleted. ` +
+      "Choose an empty directory, or remove the directory yourself if you are sure it is disposable.",
+  );
+}
+
 function syncPayload(target) {
   for (const entry of RUNTIME_ENTRIES) {
     if (!fs.existsSync(path.join(REPO_ROOT, entry))) {
       fail(`missing required runtime payload: ${entry}`);
     }
   }
+  if (!fs.existsSync(NOTICE_SOURCE)) {
+    fail(`missing required runtime payload: dist/${NOTICE_FILE}; run npm run build:all first`);
+  }
+
+  assertSafeToClean(target);
 
   console.log(`[publish] Syncing plugin to ${target}...`);
   fs.mkdirSync(target, { recursive: true });
@@ -265,6 +315,8 @@ function syncPayload(target) {
     removePath(destination);
     copyTree(path.join(REPO_ROOT, entry), destination);
   }
+  removePath(path.join(target, "dist", NOTICE_FILE));
+  fs.copyFileSync(NOTICE_SOURCE, path.join(target, NOTICE_FILE));
 
   scrubTestArtifacts(target);
   removeRetiredUiArtifacts(target);

@@ -6,6 +6,7 @@ import { resolveUiBuildInfo } from "../scripts/build-info.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(root, "..");
+const packageJson = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"));
 const buildInfo = resolveUiBuildInfo({ rootDir: repoRoot });
 const distUi = path.resolve(root, "..", "dist", "ui");
 const dashboardPath = path.join(distUi, "dashboard.html");
@@ -93,6 +94,7 @@ const dashboard = await build({
   absWorkingDir: root,
   define: {
     __GEMINIRON_UI_BUILD_INFO__: JSON.stringify(buildInfo),
+    __GEMINIRON_APP_VERSION__: JSON.stringify(String(packageJson.version)),
   },
   plugins: [zodLocales],
   metafile: true,
